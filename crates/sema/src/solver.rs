@@ -1469,19 +1469,60 @@ impl Solver<'_> {
             sol.resize(g + 1, vec![]);
         }
         sol[g].push(b);
+        // (each binding's type where it is known, else its outer shape (`Vec<_>`: a Vec): two known types that differ,
+        // or two shapes that differ, are not one type)
         let mut known: Option<Ty> = None;
+        let mut head: Option<(u8, u32)> = None;
         for b in sol[g].clone() {
-            let t = match b {
-                FitBind::Var(x) => self.resolve(x),
-                FitBind::Ty(t) => Some(t),
+            let (t, h) = match b {
+                FitBind::Var(x) => (self.resolve(x), self.fit_head(x)),
+                FitBind::Ty(t) => (Some(t), Some(self.ty_head(t))),
             };
             match (known, t) {
                 (Some(k), Some(t)) if k != t => return false,
                 (None, Some(t)) => known = Some(t),
                 _ => {}
             }
+            match (head, h) {
+                (Some(k), Some(h)) if k != h => return false,
+                (None, Some(h)) => head = Some(h),
+                _ => {}
+            }
         }
         true
+    }
+
+    /// The outer shape of a type: its kind, and a struct's definition or a scalar's type
+    fn ty_head(&self, t: Ty) -> (u8, u32) {
+        match t {
+            Ty::Struct(sid) => (1, self.prog.base_of(sid)),
+            Ty::Array(..) => (2, 0),
+            Ty::Slice(_) => (3, 0),
+            Ty::Ref(m, _) => (4, m as u32),
+            Ty::Ptr(m, _) => (5, m as u32),
+            Ty::Box(_) => (6, 0),
+            t => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.hash(&mut h);
+                (7, h.finish() as u32)
+            }
+        }
+    }
+
+    /// The outer shape of what type variable v is, where it has one
+    fn fit_head(&mut self, v: u32) -> Option<(u8, u32)> {
+        let r = self.find(v);
+        Some(match self.shape[r as usize]? {
+            Shape::Known(t) => self.ty_head(t),
+            Shape::Adt(b, ..) => (1, b),
+            Shape::Arr(..) => (2, 0),
+            Shape::Slc(_) => (3, 0),
+            Shape::Ref(m, _) => (4, m as u32),
+            Shape::Ptr(m, _) => (5, m as u32),
+            Shape::Bx(_) => (6, 0),
+            Shape::Clo(..) => return None,
+        })
     }
 
     fn fits_in(&mut self, v: u32, pat: Ty, depth: u32, sol: &mut Vec<Vec<FitBind>>) -> bool {
