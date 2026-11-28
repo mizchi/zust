@@ -138,15 +138,15 @@ trait Source { type Item; }
 trait Target { type Out; }
 struct Wrap<T>(T);
 impl<'a, T: Source<Item = &'a u8>> Target for Wrap<T> { type Out = &'a u8; }
-trait Get { fn get(&self) -> &'static str; }
-impl Get for &'static str { fn get(&self) -> &'static str { *self } }
+trait Get { fn fetch(&self) -> &'static str; }
+impl Get for &'static str { fn fetch(&self) -> &'static str { *self } }
 fn make() -> u32 { 1 }
 fn label(_: *const u32) -> &'static str { "ok" }
 fn main() {
     let r = label(&make());
     println!("{}", r);
     let s: &'static str = "x";
-    println!("{}", s.get());
+    println!("{}", s.fetch());
 }
 "#;
     assert_eq!(check(ok), vec![]);
