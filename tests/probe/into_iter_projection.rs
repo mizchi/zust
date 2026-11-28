@@ -1,7 +1,8 @@
 // `I::Item` / `I::IntoIter` of `I: IntoIterator` in an instance of a generic fn, as fastrand's `choice` (#313): with
 // `I = &[u8]` the result is `Option<&u8>`, which the caller dereferences. std's IntoIterator impls for `&[T]`,
 // `&[T; N]`, `&Vec<T>`, `&mut Vec<T>`, `[T; N]`, a Vec and an iterator (a Range) give them; `.len()` of the iterator
-// is ExactSizeIterator's, the prelude's slice and Vec iterators' among them
+// is ExactSizeIterator's, the prelude's slice and Vec iterators' among them, and Copied's of those and a Range's of the
+// integers std gives it (tests/compile_errors/exact_size_*: not Copied's of another, nor `Range<u64>`'s)
 struct Rng(u64);
 
 impl Rng {
@@ -136,4 +137,10 @@ fn main() {
     println!("{} {} {}", exact_len(&(-128i8..127)), exact_len(&(-3i32..4)), exact_len(&(9u16..2)));
     println!("{} {} {}", remaining(&v), remaining(bytes), remaining(0..3));
     println!("{}", remaining(&mut v));
+    // (Copied over a slice iterator: an array by value is one here)
+    println!("{} {} {}", exact_len(&bytes.iter().copied()), exact_len(&v.iter().copied()), remaining(arr));
+    // (a Range of each integer std's ExactSizeIterator is for: u8 .. usize, i8 .. isize)
+    println!("{} {} {} {}", exact_len(&(0u8..255)), exact_len(&(0u16..5)), exact_len(&(1u32..5)), exact_len(&(0usize..5)));
+    println!("{} {} {}", exact_len(&(-5i8..5)), exact_len(&(i16::MIN..i16::MAX)), exact_len(&(i32::MIN..i32::MAX)));
+    println!("{} {}", exact_len(&(isize::MIN..isize::MAX)), exact_len(&(5isize..-5)));
 }

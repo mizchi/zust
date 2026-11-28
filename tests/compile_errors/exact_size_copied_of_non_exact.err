@@ -1,0 +1,1 @@
+30:20: the trait bound `Copied<It, u8>: ExactSizeIterator` is not satisfied (for `I`)

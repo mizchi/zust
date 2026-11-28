@@ -1561,7 +1561,11 @@ impl Cx<'_> {
             if let Some(Ty::Ref(mt, Ty::Struct(sid))) = self.peek(recv) {
                 let sid = *sid;
                 let by_value = self.prog.method(sid, "into_iter").is_some_and(|id| !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))));
-                if by_value {
+                // (the `&mut` one only of the prelude's collections: a program's Copy type with `into_iter(self)` beside
+                // `iter_mut(&mut self)` has no `impl IntoIterator for &mut S`, and `(&mut s).into_iter()` is its own
+                // into_iter of a copy, by the method lookup below)
+                let prelude = self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                if by_value && (!mt || prelude) {
                     // (`&mut Vec<T>`: its iter_mut, as std's `impl IntoIterator for &mut Vec<T>`)
                     let m = if mt {
                         "iter_mut"
@@ -1581,9 +1585,15 @@ impl Cx<'_> {
             }
         }
         // (`it.into_iter()` with `it` an iterator with no into_iter of its own (`(0..3).into_iter()`, a Map ..): std's
-        // `impl<I: Iterator> IntoIterator for I`, the iterator itself)
+        // `impl<I: Iterator> IntoIterator for I`, the iterator itself. And of `&mut I` (a generic fn's `I:
+        // IntoIterator` given `&mut counter`): `&mut I` is the iterator, so the reference itself, and what the callee
+        // advances is the caller's iterator, not a copy of it)
         if method == "into_iter" && margs.is_empty() {
-            if let Some(Ty::Struct(sid)) = self.peek(recv) {
+            let it = match self.peek(recv) {
+                Some(Ty::Struct(sid) | Ty::Ref(true, &Ty::Struct(sid))) => Some(sid),
+                _ => None,
+            };
+            if let Some(sid) = it {
                 if self.prog.method(sid, "into_iter").is_none() && self.prog.method(sid, "next").is_some() {
                     return self.expr(recv, expected);
                 }
@@ -1947,6 +1957,22 @@ impl Cx<'_> {
                 if self.prog.base_of(*ps) == self.prog.base_of(sid) {
                     return err(expr_start(recv), "unnecessary allocation, use `&` instead");
                 }
+            }
+        }
+        // (`r.take(2)` / `r.count()` with r: `&mut I`, I an iterator: std's `impl<I: Iterator> Iterator for &mut I`,
+        // whose by-value methods (the trait's defaults) take the reference itself, Self = `&mut I`. So the adapter
+        // advances what r points to, as does `iter.into_iter().sum()` of a generic fn given `&mut it`, and
+        // `it.by_ref().take(2)`)
+        if through_ref && !via_deref && derefs == 0 && wrap == Some(true) {
+            let sg = &self.prog.sigs[id as usize];
+            let default = sg.has_body && sg.impl_trait.is_none() && sg.trait_of.as_deref() == Some("Iterator") && matches!(sg.params.first(), Some(Ty::Param(0)));
+            if default && self.prog.method(sid, "next").is_some() && self.prog.implements(st, "Iterator") {
+                self.check_unsafe_call(id, msp.start)?;
+                // (not an adapter's type expected of it (`let t = r.take(2)`): the type inference's is of I's own
+                // method, `Take<I>`, whose Self is no `&mut I`; the receiver and the arguments give the adapter's)
+                let ret = sg.ret;
+                let expected = expected.filter(|&x| !matches!((x, ret), (Ty::Struct(a), Ty::Struct(b)) if self.prog.base_of(a) == self.prog.base_of(b)));
+                return self.call_fn(id, Some((recv_v, Ty::Ref(true, intern(st)))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
             }
         }
         // (`r.take()` with `fn take(self)` and r: &S, S not Copy: moving out of what r points to (E0507))

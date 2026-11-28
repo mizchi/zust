@@ -3674,22 +3674,60 @@ impl<I: Iterator, T: Copy> Iterator for Copied<I, T> {
     }
 }
 
-// (std's ExactSizeIterator of Copied and of an integer Range, only with the trait's name (gated_impl): an array's
-// `into_iter()` is `iter().copied()` here. A Range's length is the difference of its ends as usize, wrapping, so
-// `-128i8..127` is 255)
-impl<I: Iterator, T: Copy> ExactSizeIterator for Copied<I, T> {
+// (std's ExactSizeIterator of Copied over one, and of a Range of the integers whose every range's length fits in a
+// usize (std's set: not u64 / i64 / u128 / i128), only with the trait's name (gated_impl): an array's `into_iter()` is
+// `iter().copied()` here. A Range's length is the difference of its ends as usize, wrapping, so `-128i8..127` is 255)
+impl<I: ExactSizeIterator, T: Copy> ExactSizeIterator for Copied<I, T> {
     fn len(&self) -> usize {
         self.iter.len()
     }
 }
 
-impl<T: Copy + Ord> ExactSizeIterator for Range<T> {
+impl ExactSizeIterator for Range<u8> {
     fn len(&self) -> usize {
-        if self.start < self.end {
-            (self.end as usize).wrapping_sub(self.start as usize)
-        } else {
-            0
-        }
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<u16> {
+    fn len(&self) -> usize {
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<u32> {
+    fn len(&self) -> usize {
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<usize> {
+    fn len(&self) -> usize {
+        if self.start < self.end { self.end - self.start } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<i8> {
+    fn len(&self) -> usize {
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<i16> {
+    fn len(&self) -> usize {
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<i32> {
+    fn len(&self) -> usize {
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for Range<isize> {
+    fn len(&self) -> usize {
+        if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
     }
 }
 

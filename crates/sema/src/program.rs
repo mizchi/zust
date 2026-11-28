@@ -3474,11 +3474,21 @@ impl Program {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&a| self.implements(a, tr)))
             }
             (Ty::Box(_), "Deref" | "DerefMut") => Some(true),
+            // (std's ExactSizeIterator of Copied: of one over an iterator that is one, as its impl's `I:
+            // ExactSizeIterator` says, a bound of std's trait that impl_applies does not check. `iter().filter(p).copied()`
+            // is none)
+            (Ty::Struct(sid), "ExactSizeIterator")
+                if base_name(t) == Some("Copied") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+            {
+                Some(self.structs[sid as usize].args.first().is_some_and(|&i| self.implements(i, tr)))
+            }
             // (std's ExactSizeIterator of the prelude's iterators that know their length, which the prelude does not
-            // write out: a slice's Iter / IterMut and Vec's IntoIter, whose own `len` is the trait's (#313). And of `&mut
-            // I` when I is one)
+            // write out: a slice's Iter / IterMut and Vec's IntoIter, whose own `len` is the trait's (#313). Not of one
+            // whose impls of the trait the prelude writes out: those answer, for the instances they are for (Range's are
+            // for u8 .. isize, so `Range<u64>`, whose `len` is found by the name, is none). And of `&mut I` when I is one)
             (Ty::Struct(sid), "ExactSizeIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
                     && self.method(sid, "next").is_some()
                     && self.method(sid, "len").is_some() =>
             {
