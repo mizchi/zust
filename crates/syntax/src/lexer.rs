@@ -4327,8 +4327,49 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         j += 1;
                     }
                 };
+                // (and the items in the body, `fn inner(x: N)`, `struct W(N);`, `impl`, `use`, ..: they never see the
+                // fn's locals, so none of its bindings holds in them; their own fns are read on their own)
+                let mut in_item = vec![false; type_ctx.len()];
+                let item_at = |q: usize| -> Option<bool> {
+                    // (Some(true): the item ends at its `;` only (its `{ .. }` is a value in it); Some(false): at a `;` or
+                    // its `{ .. }` body)
+                    let id_after = q + 1 < be && toks[q + 1].0 == 0;
+                    if toks[q].0 != 0 {
+                        return None;
+                    }
+                    match tok(q) {
+                        b"fn" | b"struct" | b"enum" | b"trait" | b"mod" if id_after => Some(false),
+                        b"union" if id_after && q + 2 < be && (is_sym(q + 2, b'{') || is_sym(q + 2, b'<')) => Some(false),
+                        b"impl" if id_after || is_sym(q + 1, b'<') => Some(false),
+                        b"macro_rules" if is_sym(q + 1, b'!') => Some(false),
+                        b"type" | b"use" if id_after || is_sym(q + 1, b':') || is_sym(q + 1, b'{') => Some(true),
+                        // (a `const` / `static` item, not a `const { .. }` block, which sees the locals; `const fn` is a fn)
+                        b"const" if is_id(q + 1, b"fn") || is_id(q + 1, b"unsafe") => Some(false),
+                        b"const" | b"static" if id_after && q + 2 < be && (is_sym(q + 2, b':') || is_id(q + 1, b"mut")) => Some(true),
+                        _ => None,
+                    }
+                };
                 let mut q = b + 1;
                 while body && q < be {
+                    if let Some(semi_only) = item_at(q) {
+                        let mut j = q + 1;
+                        while j < be && !is_sym(j, b';') {
+                            if is_sym(j, b'{') && close[j] != usize::MAX {
+                                if !semi_only {
+                                    j = close[j];
+                                    break;
+                                }
+                                j = close[j];
+                            } else if (is_sym(j, b'(') || is_sym(j, b'[')) && close[j] != usize::MAX {
+                                j = close[j];
+                            }
+                            j += 1;
+                        }
+                        let j = j.min(be);
+                        in_item[q - b..=j - b].fill(true);
+                        q = j + 1;
+                        continue;
+                    }
                     if is_id(q, b"let") {
                         // (the pattern's own `:`, before its `=` / `;`: `let (a, b): (N, N)`, not `let S { x: px }`'s)
                         let mut j = q + 1;
@@ -4379,11 +4420,64 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                             j += 1;
                         }
                         mark(&mut type_ctx, q + 1, j.min(be));
+                    } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
+                        // (a closure's parameters' types, each from its pattern's `:` to the next `,` outside brackets and
+                        // `<..>`, and its result type, `-> T` to its body's `{`: `|x: &N, y: (N, u8)|`, `|x| -> Option<N>`)
+                        let mut c = q + 1;
+                        while c < be && !is_sym(c, b'|') {
+                            if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
+                                c = close[c];
+                            }
+                            c += 1;
+                        }
+                        let (mut j, mut from, mut angle) = (q + 1, None, 0i32);
+                        while j < c {
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j] + 1;
+                                continue;
+                            }
+                            if from.is_some() && is_sym(j, b'<') {
+                                angle += 1;
+                            } else if from.is_some() && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                            } else if is_sym(j, b',') && angle <= 0 {
+                                if let Some(f) = from.take() {
+                                    mark(&mut type_ctx, f, j);
+                                }
+                                angle = 0;
+                            } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                from = Some(j + 1);
+                            }
+                            j += 1;
+                        }
+                        if let Some(f) = from {
+                            mark(&mut type_ctx, f, c.min(be));
+                        }
+                        if c + 2 < be && is_sym(c + 1, b'-') && is_sym(c + 2, b'>') {
+                            let (mut e, mut angle) = (c + 3, 0i32);
+                            while e < be {
+                                if is_sym(e, b'<') {
+                                    angle += 1;
+                                } else if is_sym(e, b'>') {
+                                    angle -= 1;
+                                } else if is_sym(e, b'{') && angle <= 0 {
+                                    break;
+                                } else if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                            mark(&mut type_ctx, c + 3, e.min(be));
+                        }
                     }
                     q += 1;
                 }
                 let in_type_ctx = |q: usize| q > b && q - b < type_ctx.len() && type_ctx[q - b];
+                let in_item = |q: usize| q > b && q - b < in_item.len() && in_item[q - b];
                 for q in k + 2..be {
+                    if in_item(q) {
+                        continue;
+                    }
                     // (a generic parameter is a type: it stays the fn's there too, `fn id<C>(x: C) -> C`)
                     if (type_only(q) || in_type_ctx(q)) && !generic_names.contains(&tok(q)) {
                         continue;
