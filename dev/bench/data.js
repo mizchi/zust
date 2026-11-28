@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795910069802,
+  "lastUpdate": 1795910073246,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -165597,6 +165597,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0e5b39374c9ec07aa14322603295d9716c5c9ba9"
         },
         "date": 1795905194170,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1988,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5552,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "79ed64500ee0a3344127590c4cd036a636c3f041",
+          "message": "zago: proc_macro outside a proc macro, for crates that write `extern crate proc_macro;` (#389)\n\n* Layout: what a generic struct holds by value, from its own fields (proc-macro2's RcVec)\n\nA recursive type through a generic struct whose parameter is behind a pointer was taken\nfor an infinite one. proc-macro2's fallback `TokenStream { inner: RcVec<TokenTree> }`\nwith `RcVec<T> { inner: Rc<Vec<T>> }` (TokenTree holds a Group that holds a\nTokenStream): \"recursive type `proc_macro2__fallback__TokenStream` has infinite size\".\n\nsyn_holds_by_value took every type argument of a field for one held by value. For an\nargument of a generic struct of the build it now asks that struct's own fields whether\nthey hold the matching parameter by value (Option's do; Vec's and Rc's keep it behind a\npointer), to a depth of 8. A name that is no struct of the build (an alias, a\nprojection) is still taken to hold its arguments. Types that hold themselves by value\nare still E0072.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* zago: proc_macro outside a proc macro, for crates that write `extern crate proc_macro;`\n\nproc-macro2 with its default `proc-macro` feature (its build script then sets\n`wrap_proc_macro`) wraps the toolchain's proc_macro and falls back at run time when\n`proc_macro::is_available()` is false. zustc had no proc_macro crate, so it stopped at\n`impl From<TokenStream> for proc_macro::TokenStream` (\"cannot find type `TokenStream`\").\n\nzago now gives such a crate (one that is no proc-macro crate itself and writes `extern\ncrate proc_macro;` at its root) a `proc_macro` crate of its own (proc_macro_api.rs.in):\nproc_macro's stable API, where `is_available()` is false and every other function\npanics with rustc's \"procedural macro API is used outside of a procedural macro\", as\nrustc's proc_macro does outside a procedural macro. It is added to the plan only when a\ncrate of the build uses it, and not when a package gives a library of that name.\n\nproc-macro2 now checks past proc_macro: 11 errors remain, all of zustc and its prelude\n(`Rc::get_mut`, `Box::from`, `char::escape_debug`, `panic::catch_unwind`, ..).\n\nTest: tests/zago.rs proc_macro_outside_a_proc_macro_like_cargo (fixture proc-macro-api:\na binary that names `proc_macro::Ident` and `Span` and prints `is_available()`), against\ncargo.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* `?` on an instance with no variants yet: an error, not a panic (tests/ui crash)\n\nWith the layout fix, tests/ui impl-trait/defining-use-uncaptured-non-universal-region-2.rs\n(an enum holding a `BTreeMap<String, Self>`, which was a false E0072 before) gets to its\nbody: `self.build(further?)` in a fn returning `Option<impl Iterator>`, recursively. The\nfirst attempt at that opaque result sees an `Option` instance with no variants laid out,\nand `?`'s lowering unwrapped the variant lookup and panicked. It returns an error now;\nthe opaque type's later attempt compiles, and the test passes as rustc's does.\n\nbench/rust_ui_passing.txt / rust_ui_ratchet.txt: the 4 tests/ui tests that pass now\n(--write-baseline).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* zago proc_macro: test crates get it too; an empty TokenStream needs no server (#389 review)\n\n- A test crate (a lib's or bin's unit tests, an integration test) whose root\n  writes `extern crate proc_macro;` gets the API among its deps, as its lib\n  or bin does. With `zago test`, an integration test's root counts when\n  deciding whether the API is needed: it may be the only crate that uses it.\n- An empty TokenStream works without the server, as rustc's does outside a\n  proc macro: new, Default, is_empty, Display (nothing), Debug\n  (\"TokenStream []\"), iteration (no tokens), and collecting or extending.\n  No token is ever there to collect, since each constructor of one panics\n  first. So the TokenTree impls drain their input too.\n- `impl PartialEq<Punct> for char`, as std has.\n\nTest: proc_macro_in_test_crates_like_cargo. `zago test` and `cargo test`\ngive the same outcomes for a lib's unit tests of an empty TokenStream\n(fixture proc-macro-api), and for an integration test that is the only\ncrate of its package to use proc_macro (fixture proc-macro-api-it).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T08:46:04+09:00",
+          "tree_id": "47182a326cf032eb935bce9aa13294a3d4e1d218",
+          "url": "https://github.com/mizchi/zust/commit/79ed64500ee0a3344127590c4cd036a636c3f041"
+        },
+        "date": 1795910072467,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
