@@ -2475,8 +2475,12 @@ impl Session {
         if let Some(e) = sized_error(&sums, &src, &items, user) {
             return Err(e);
         }
-        if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
-            return Err(e);
+        // (only where the source writes a binder: `for<`, `for <`)
+        let binders = src[..user_end].match_indices("for").any(|(i, _)| src[i + 3..].trim_start().starts_with('<'));
+        if binders {
+            if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
+                return Err(e);
+            }
         }
         if let Some(e) = sized_wf_error(&prog, &sums, &src, &items, user) {
             return Err(e);
