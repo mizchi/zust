@@ -4228,9 +4228,33 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         }
                         c += 1;
                     }
+                    // (only a parameter's pattern binds, not its type: `|x: (N,)|` names the import N, `|(a, b): (T, U)|`
+                    // binds a and b. A type runs from the pattern's `:` to the next `,` outside brackets, `<..>` too)
+                    let mut in_type = vec![false; c.saturating_sub(q)];
+                    {
+                        let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
+                        for j in q + 1..c {
+                            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') {
+                                depth += 1;
+                            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') {
+                                depth -= 1;
+                            } else if ty && is_sym(j, b'<') {
+                                angle += 1;
+                            } else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                            } else if depth == 0 && angle <= 0 && is_sym(j, b',') {
+                                ty = false;
+                                angle = 0;
+                            } else if depth == 0 && !ty && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                ty = true;
+                            }
+                            in_type[j - q] = ty;
+                        }
+                    }
                     let names: Vec<usize> = (q + 1..c)
                         .filter(|&j| {
                             toks[j].0 == 0
+                                && !in_type[j - q]
                                 && renamed_names.contains(&tok(j))
                                 && (is_sym(j - 1, b'|') || is_sym(j - 1, b',') || is_sym(j - 1, b'(') || is_sym(j - 1, b'&') || is_id(j - 1, b"mut") || is_id(j - 1, b"ref"))
                                 && (is_sym(j + 1, b':') && !is_sym(j + 2, b':') || is_sym(j + 1, b',') || is_sym(j + 1, b'|') || is_sym(j + 1, b')'))
