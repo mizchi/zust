@@ -17,39 +17,48 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-28 16:53 UTC on `668c6e1`: 52 of 273 crates build (18.5% of their downloads); 1127 errors in 179 packages.
+Survey of 2026-11-28 17:06 UTC on `7a54964`: 53 of 273 crates build (18.9% of their downloads); 1071 errors in 177 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 11.4% | 12 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.1% | 1 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 3 |
-| 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 3.9% | 1 |
+| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 11.2% | 12 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.9% | 4 |
+| 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.0% | 1 |
+| 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 0 |
 | 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 6 |
 | 6 | recursive type `…` has infinite size | none yet | 1.8% | 0 |
-| 7 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.8% | 4 |
+| 7 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.7% | 4 |
 | 8 | cannot evaluate `…` in a constant | none yet | 1.7% | 3 |
 | 9 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
 | 10 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.4% | 0 |
 | 11 | cannot find constant `…` | none yet | 1.3% | 1 |
-| 12 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.3% | 0 |
+| 12 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 11.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.5% | 41 | prelude: trait `Sum` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.1% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 3.9% | 1 | value paths zustc cannot resolve |
+| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 11.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.3% | 41 | prelude: trait `Sum` |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.9% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.0% | 1 | value paths zustc cannot resolve |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 1 | mismatched types (to sort by cause) |
 | T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 1 | cannot infer an `impl Trait` return type |
-| T1 | [#266](https://github.com/mizchi/zust/issues/266) | 1.8% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
+| T1 | [#266](https://github.com/mizchi/zust/issues/266) | 1.7% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
+| T1 | [#304](https://github.com/mizchi/zust/issues/304) | 1.3% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
+| T1 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 1.0% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.8% | 1 | parser: syntax zustc does not parse |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zurgo: two versions of one crate in a graph |
 | T2 | [#253](https://github.com/mizchi/zust/issues/253) | 0.7% | 1 | a fn pointer cast to `*mut ()` in a static |
+| T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.5% | 1 | deref coercion through a program's own `Deref` impl |
+| T2 | [#305](https://github.com/mizchi/zust/issues/305) | 0.4% | 1 | literals in `assert_eq!` / `debug_assert!` not typed by their use |
 | T2 | [#298](https://github.com/mizchi/zust/issues/298) | 0.3% | 1 | a std trait's default method zustc requires |
+| T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.3% | 1 | a trait's methods named like a number's (`checked_mul`) |
+| T2 | [#320](https://github.com/mizchi/zust/issues/320) | 0.2% | 1 | float literals for a generic's parameter left unsolved (`T0`) |
+| T2 | [#318](https://github.com/mizchi/zust/issues/318) | 0.1% | 1 | `<u32>::from(x)` takes a program's `NumCast::from` that is not in scop… |
+| T2 | [#302](https://github.com/mizchi/zust/issues/302) | 0.1% | 1 | a generic's `&Box<T>` argument not deref-coerced to the `&T` the expec… |
+| T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.0% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
 No issue yet, the next to file: recursive type `…` has infinite size (1.8%); cannot evaluate `…` in a constant (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); the trait bound `…` is not satisfied (for `…`) (1.4%); cannot find constant `…` (1.3%).
