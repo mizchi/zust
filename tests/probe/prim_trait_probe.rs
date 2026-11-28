@@ -56,6 +56,10 @@ trait Fb { fn from_be(self) -> u8; }
 impl Fb for u8 { fn from_be(self) -> u8 { 77 } }
 trait Sa { fn abs(&self) -> usize; }
 impl Sa for [u8] { fn abs(&self) -> usize { self.len() } }
+// (a name the compiler has no builtin of, `cast_signed` / `checked_add_unsigned`: a blanket impl's method of it is the
+// call's, whatever integer it is)
+trait Cast { fn cast_signed(self) -> u8; fn checked_add_unsigned(self, x: u8) -> u8; }
+impl<T> Cast for T { fn cast_signed(self) -> u8 { 99 } fn checked_add_unsigned(self, _x: u8) -> u8 { 98 } }
 fn main() {
     let c = 'a';
     println!("{:?} {:?}", (&&c).leading_zeros(), c.leading_zeros());
@@ -83,4 +87,5 @@ fn main() {
     println!("{:?} {:?}", y * 2.0, 5u8.from_be());
     let sa = [1u8, 2, 3];
     println!("{:?} {:?}", (sa[1..]).abs(), sa[1..].abs());
+    println!("{:?} {:?}", 5i8.cast_signed(), 5u8.checked_add_unsigned(1));
 }
