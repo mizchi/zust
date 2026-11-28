@@ -4301,8 +4301,32 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 };
                 // (a `let`'s type annotation, `let v: N = ..` / `let v: Option<N>;`, and a turbofish's arguments,
                 // `f::<N>()`: types only, where no local is, so a bound name there is the item: `|N: u8| { let v: N = ..
-                // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value)
+                // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value. A const expression in them, a
+                // `{ .. }` block or an array's length after its `;` (`f::<{ let n = 3; n }>()`, `[u8; { n }]`), is an
+                // expression, with its locals: not marked)
                 let mut type_ctx = vec![false; if body { be - b + 1 } else { 0 }];
+                let mark = |type_ctx: &mut Vec<bool>, from: usize, to: usize| {
+                    // (the brackets open around j, with their ends: an array's `;` ends its type)
+                    let mut open: Vec<(bool, usize)> = vec![];
+                    let mut j = from;
+                    while j < to {
+                        while open.last().is_some_and(|&(_, c)| j > c) {
+                            open.pop();
+                        }
+                        if is_sym(j, b'{') && close[j] != usize::MAX {
+                            j = close[j] + 1;
+                            continue;
+                        }
+                        if (is_sym(j, b'[') || is_sym(j, b'(')) && close[j] != usize::MAX {
+                            open.push((is_sym(j, b'['), close[j]));
+                        } else if is_sym(j, b';') && open.last().is_some_and(|&(sq, _)| sq) {
+                            j = open.pop().map_or(j, |(_, c)| c) + 1;
+                            continue;
+                        }
+                        type_ctx[j - b] = true;
+                        j += 1;
+                    }
+                };
                 let mut q = b + 1;
                 while body && q < be {
                     if is_id(q, b"let") {
@@ -4331,28 +4355,30 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                                     angle -= 1;
                                 } else if angle <= 0 && (is_sym(j, b'=') || is_sym(j, b';')) {
                                     break;
-                                } else if (is_sym(j, b'(') || is_sym(j, b'[')) && close[j] != usize::MAX {
-                                    type_ctx[j - b..=close[j].min(be) - b].fill(true);
-                                    j = close[j] + 1;
-                                    continue;
+                                } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                    j = close[j];
                                 }
-                                type_ctx[j - b] = true;
                                 j += 1;
                             }
+                            mark(&mut type_ctx, c0 + 1, j.min(be));
                         }
                     } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
                         let mut angle = 1i32;
                         let mut j = q + 1;
-                        while j < be && angle > 0 {
+                        while j < be {
                             if is_sym(j, b'<') {
                                 angle += 1;
                             } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
                                 angle -= 1;
-                            } else {
-                                type_ctx[j - b] = true;
+                                if angle == 0 {
+                                    break;
+                                }
+                            } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j];
                             }
                             j += 1;
                         }
+                        mark(&mut type_ctx, q + 1, j.min(be));
                     }
                     q += 1;
                 }
