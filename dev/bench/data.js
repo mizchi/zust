@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795878176325,
+  "lastUpdate": 1795878179494,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -133107,6 +133107,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/496f66b355e58c78fee7635e49c8e7ecb5e6abc1"
         },
         "date": 1795876911378,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.238,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 64.706,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.659,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a03f13868012b67f16d50f1a6c91ec2991fc4426",
+          "message": "site: the history's length on the intro page from the dashboard data (#368)\n\nThe intro page said the history \"spans about eight days\", written when it did. It is now the span of the\nretrospective's daily dataset (dashboard/data/daily.json, first to last day), \"about 14 days\" today, and stays right as\nthe history grows; \"about two weeks\" is the text until the data loads.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-28T23:56:00+09:00",
+          "tree_id": "47db0a5d2ab38cb61764c0098b15a4a9b535fb83",
+          "url": "https://github.com/mizchi/zust/commit/a03f13868012b67f16d50f1a6c91ec2991fc4426"
+        },
+        "date": 1795878178900,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
