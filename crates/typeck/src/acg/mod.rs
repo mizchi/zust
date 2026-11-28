@@ -2320,8 +2320,14 @@ impl Cx<'_> {
 
     /// `&&T` (`&&&T` ..) を `&T` の場所に渡すときの deref の強制変換
     pub fn deref_coerce(&mut self, mut v: Option<Value>, mut t: Ty, want: Ty) -> (Option<Value>, Ty) {
-        // (a `*mut T` where a `*const T` is expected, a reference where a raw pointer is: the same thin pointer,
-        // `fn f() -> *const T { unsafe { g_mut() } }`)
+        // (`*mut T` where a `*const T` is wanted: the same pointer, thin or fat)
+        if let (Ty::Ptr(false, w), Ty::Ptr(true, a)) = (want, t) {
+            if w == a {
+                return (v, want);
+            }
+        }
+        // (a reference where a raw pointer is expected: the same thin pointer, `fn f() -> *const T { unsafe { g_mut()
+        // } }`)
         if !t.is_fat() && raw_ptr_coerces(t, want) {
             return (v, want);
         }

@@ -138,15 +138,15 @@ trait Source { type Item; }
 trait Target { type Out; }
 struct Wrap<T>(T);
 impl<'a, T: Source<Item = &'a u8>> Target for Wrap<T> { type Out = &'a u8; }
-trait Get { fn get(&self) -> &'static str; }
-impl Get for &'static str { fn get(&self) -> &'static str { *self } }
+trait Get { fn fetch(&self) -> &'static str; }
+impl Get for &'static str { fn fetch(&self) -> &'static str { *self } }
 fn make() -> u32 { 1 }
 fn label(_: *const u32) -> &'static str { "ok" }
 fn main() {
     let r = label(&make());
     println!("{}", r);
     let s: &'static str = "x";
-    println!("{}", s.get());
+    println!("{}", s.fetch());
 }
 "#;
     assert_eq!(check(ok), vec![]);
@@ -2100,6 +2100,12 @@ fn part11_review_3() {
     assert_eq!(check("trait P { fn pick<U>(self, value: U) -> U where Self: Sized { value } }\nimpl<T> P for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    let k = 7u8;\n    let v = r.pick(&k);\n    *r = 5;\n    println!(\"{}\", v);\n}\n"), vec![]);
     let d = check("trait Tc { fn touch(&mut self, _u: ()) {} }\nimpl<T> Tc for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    r.touch({ *r = 5; });\n}\n");
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot assign to `*r` because it is borrowed"), "{d:?}");
+    // (the same with a name a primitive has a method of: a `&mut self` method Program::prim_probe leaves to the
+    // lookup (#360))
+    let d = check("trait Tc { fn abs(&mut self, _u: ()) {} }\nimpl<T> Tc for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    r.abs({ *r = 5; });\n}\n");
+    assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot assign to `*r` because it is borrowed"), "{d:?}");
+    // (an argument that only reads it is the two-phase borrow's, whose reservation is shared)
+    assert_eq!(check("trait Tc { fn abs(&mut self, x: u8) -> u8; }\nimpl Tc for u8 { fn abs(&mut self, x: u8) -> u8 { *self += x; *self } }\nfn main() {\n    let mut n = 3u8;\n    n.abs(n);\n    let r = &mut n;\n    r.abs(*r);\n}\n"), vec![]);
     let d = check("trait T {\n    fn get(&self) -> &u8;\n    fn set(&mut self, v: &u8);\n}\nfn f(x: &mut dyn T) {\n    x.set(x.get());\n}\nfn main() {}\n");
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot borrow `*x` as mutable because it is also borrowed as immutable"), "{d:?}");
     assert_eq!(check("trait T {\n    fn get(&self) -> u8;\n    fn set(&mut self, v: u8);\n}\nfn f(x: &mut dyn T) {\n    x.set(x.get());\n}\nfn main() {}\n"), vec![]);
@@ -6502,5 +6508,45 @@ fn g<T>() where for<'a> T: Fn(&'a u8) + Qux<'a>, T: for<'b> Qux<'b> {}
 fn h<T>() where for<'a> &'a T: Into<Box<dyn for<'b> Qux<'b>>> {}
 fn i<F>() where for<'b> F: Iterator<Item: for<'c> Qux<'c>> {}
 fn main() {}
+"#, &[], "ok");
+}
+
+#[test]
+fn part48_fn_pointer_types_written_through_type_aliases() {
+    // (each checked with rustc 1.97. An alias without parameters of a fn pointer type has the region codes of its
+    // body: where a signature or a `let`'s annotation writes it, part 45's rules apply as to the type written out)
+    errors_at("type F1 = fn(fn(&'static ()));\ntype F2 = for<'a> fn(fn(&'a ()));\nfn issue_134410(a: &mut F1) {\n    let _: &mut F2 = a;\n}\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "let");
+    errors_at("use std::cell::Cell;\ntype Ty = for<'r> fn(Cell<(&'r i32, &'r i32)>);\nfn f<'r>(f: fn(Cell<(&'r i32, &i32)>)) -> Ty {\n    f\n}\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "ret");
+    errors_at("use std::marker::PhantomData;\ntype Sup = fn(&'static ());\ntype Sub = for<'a> fn(&'a ());\nstruct Thing<S>(PhantomData<S>);\nfn foo(x: &mut Thing<Sub>) -> &mut Thing<Sup> {\n    x\n}\nfn main() {}\n", &[(6, "one type is more general than the other (E0308)")], "invariant");
+    errors_at("struct S;\ntype G = for<'cx> fn(&'cx S) -> &'static S;\nfn want_g(_f: G) {}\nfn foo(_x: &S) -> &'static S { panic!() }\nfn baz(_x: &S) -> &S { panic!() }\nfn main() {\n    want_g(foo);\n    want_g(baz);\n}\n", &[(8, "")], "no regions");
+    // (the same aliases where what flows is as general: fine)
+    errors_at(r#"type Cb = fn(&str) -> &str;
+type St = fn(&'static str);
+type Gen = for<'a> fn(&'a str);
+type Hr = for<'a> fn(&'a u8) -> &'a u8;
+struct S { f: Cb, v: Vec<Hr> }
+impl S {
+    fn new(f: Cb) -> S { S { f, v: vec![] } }
+    fn call<'a>(&self, x: &'a str) -> &'a str { (self.f)(x) }
+    fn get(&self) -> Cb { self.f }
+    fn set(&mut self, f: Cb) { self.f = f; }
+}
+fn id(x: &str) -> &str { x }
+fn idu(x: &u8) -> &u8 { x }
+fn gen(_: &str) {}
+fn want_st(_f: St) {}
+fn conv(f: Gen) -> St { f }
+fn main() {
+    let mut s = S::new(id);
+    let a = String::from("hi");
+    let _ = s.call(&a);
+    s.set(s.get());
+    want_st(gen);
+    let g: Gen = gen;
+    let _s: St = g;
+    let _ = conv(gen);
+    let h: Hr = idu;
+    s.v.push(h);
+}
 "#, &[], "ok");
 }

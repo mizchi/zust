@@ -1002,6 +1002,20 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     Some(Box::new(crate::types::RHeadSyn { lts: s.lts, self_slots, trait_lts, trait_args, outlives, ty_outlives }))
 }
 
+/// t has a fn pointer type in it
+pub fn has_fn_ptr(t: &PTy, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match t {
+        PTy::Fn(..) => true,
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_fn_ptr(i, depth + 1),
+        PTy::Tuple(ts) => ts.iter().any(|x| has_fn_ptr(x, depth + 1)),
+        PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) if has_fn_ptr(x, depth + 1)))),
+        _ => false,
+    }
+}
+
 /// t has one of the type parameters tps inside a fn pointer type; `inside`: within one
 fn fn_ptr_param(t: &PTy, inside: bool, tps: &[&str], depth: u32) -> bool {
     if depth > 24 || tps.is_empty() {

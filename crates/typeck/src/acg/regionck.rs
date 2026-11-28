@@ -4017,6 +4017,15 @@ impl Cx<'_> {
                 let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
                 let mut codes = vec![];
                 s.slots(ann, false, &mut codes);
+                // (an alias of a fn pointer type written without lifetimes (`let _: &mut F2 = a;`): its own codes)
+                if !prog.alias_rcodes.is_empty() {
+                    if let Ok(ts) = crate::ast_types::tysyn(ann, None) {
+                        let (mut pos, mut out) = (0, vec![]);
+                        if prog.splice_alias_codes(&ts, Some(&codes), &mut pos, &mut out, &[], false, 0) && pos == codes.len() {
+                            codes = out;
+                        }
+                    }
+                }
                 let lts = self.rg.lts.clone();
                 self.rg.dyn_infer = true;
                 let tree = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
