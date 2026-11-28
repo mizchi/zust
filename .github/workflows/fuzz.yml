@@ -1,6 +1,7 @@
 name: Fuzz
 
 # zust-fuzz (crates/fuzz) over every target, seeded from rustc's tests/ui, examples/, tests/probe/ and tests/fuzz/.
+# The `diff` job builds generated programs with rustc and zustc and compares their outputs.
 # It does not run on pull requests: a new input can find a bug the pull request did not make. Pull requests run
 # tests/fuzz/'s kept findings instead (cargo test, crates/fuzz/tests/regressions.rs). Findings are uploaded as an
 # artifact; the run fails when there is one.
@@ -57,4 +58,30 @@ jobs:
         with:
           name: fuzz-findings-${{ matrix.name }}
           path: out/fuzz-${{ matrix.name }}/findings/
+          if-no-files-found: ignore
+
+  # (generated programs built by rustc and by zustc, their outputs compared: crates/fuzz/README.md's `diff`. A wrong
+  # output or a crash fails the job; programs zustc rejects are uploaded without failing it)
+  diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build zust-fuzz and zustc
+        run: cargo build --release -p zust-fuzz -p zustc
+      - name: Differential testing against rustc
+        run: |
+          secs=$(( ${{ github.event.inputs.minutes || '10' }} * 60 ))
+          target/release/zust-fuzz diff --time "$secs" --seed ${{ github.run_id }} --out out/diff
+      - name: Upload the findings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diff-findings
+          path: |
+            out/diff/wrong/
+            out/diff/crash/
+            out/diff/reject/
           if-no-files-found: ignore
