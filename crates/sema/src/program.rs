@@ -4998,8 +4998,9 @@ impl Program {
                     "ilog", "ilog2", "ilog10", "checked_ilog", "checked_ilog2", "checked_ilog10", "midpoint", "reverse_bits", "overflowing_div",
                     "overflowing_rem", "wrapping_div", "wrapping_rem", "saturating_mul", "saturating_div", "checked_next_power_of_two",
                     "checked_next_multiple_of", "checked_isqrt", "checked_div_euclid", "checked_rem_euclid", "wrapping_div_euclid", "wrapping_rem_euclid",
-                    // (not `cast_signed`, `checked_add_signed` and the like, which the compiler does not lower: a trait's
-                    // method of the name is the program's, #360; `wrapping_add_signed` is, an unsigned integer's)
+                    // (not `cast_signed`, `saturating_add_signed` and the like, which the compiler does not lower: a
+                    // trait's method of the name is the program's, #360; `wrapping_add_signed` / `checked_add_signed`
+                    // are, an unsigned integer's)
                     "is_multiple_of", "checked_neg",
                     "wrapping_neg", "overflowing_neg", "leading_ones", "trailing_ones", "abs_diff", "isqrt",
                 ];
