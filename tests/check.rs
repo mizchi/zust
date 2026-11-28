@@ -2520,6 +2520,9 @@ fn link_names_and_members_rustc_rejects() {
     // (E0197, E0084, E0777, E0184)
     assert_eq!(first("struct Foo;\nunsafe impl Foo {}\nfn main() {}\n"), e(2, "inherent impls cannot be unsafe (E0197)"), "an unsafe inherent impl");
     assert_eq!(first("unsafe trait U {}\nstruct Foo;\nunsafe impl U for Foo {}\nfn main() {}\n"), None, "an unsafe trait's impl");
+    assert_eq!(first("unsafe trait U<const N: u8> {}\nstruct Foo;\nunsafe impl U<{ 1 }> for Foo {}\nfn main() {}\n"), None, "an unsafe trait's impl with a block in its arguments");
+    assert_eq!(first("unsafe trait U<const N: u8> {}\nstruct Foo;\nunsafe impl U<{ 1 < 2 }> for Foo {}\nfn main() {}\n"), None, "an unsafe trait's impl with `<` in a block in its arguments");
+    assert_eq!(first("struct Foo<const N: u8>;\nunsafe impl Foo<{ 1 < 2 }> {}\nfn main() {}\n"), e(2, "inherent impls cannot be unsafe (E0197)"), "an unsafe inherent impl with `<` in a block in its arguments");
     assert_eq!(first("#[repr(i32)]\nenum Foo {}\nfn main() {}\n"), e(1, "unsupported representation for zero-variant enum (E0084)"), "a zero-variant enum's repr");
     assert_eq!(first("#[repr(i32)]\nenum Foo { A }\nenum Bar {}\nfn main() {}\n"), None, "an enum with a variant, one with no repr");
     assert_eq!(first("#[derive(\"Clone\")]\nstruct Foo;\nfn main() {}\n"), e(1, "expected path to a trait, found literal (E0777)"), "a literal in a derive");

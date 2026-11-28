@@ -12334,7 +12334,7 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
             }
         } else if let Some(rest) = t.strip_prefix("unsafe").and_then(|r| r.trim_start().strip_prefix("impl")) {
             // (E0197: `unsafe impl S {}`, an inherent impl)
-            let head_end = it.end - rest.len() + rest.find('{').unwrap_or(rest.len());
+            let head_end = it.end - rest.len() + impl_body_brace(rest).unwrap_or(rest.len());
             if !it.idents.iter().take_while(|&&(a, _)| (a as usize) < head_end).any(|&(a, b)| src.get(a as usize..b as usize) == Some("for")) {
                 let line = it.line + text[..text.len() - t.len()].matches('\n').count();
                 return Some(format!("{line}:1: inherent impls cannot be unsafe (E0197)"));
@@ -12349,6 +12349,28 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
             if let Some(e) = unused_alias_param_in(src, items, it, at + lt) {
                 return Some(e);
             }
+        }
+    }
+    None
+}
+
+/// The offset in an impl's head (the text after `impl`) of the `{` that opens its body: the first one outside the
+/// generic arguments and brackets (`Tr<{ 1 }> for Foo {` opens at the last)
+fn impl_body_brace(head: &str) -> Option<usize> {
+    let b = head.as_bytes();
+    let (mut angle, mut nest, mut block) = (0i32, 0i32, 0i32);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'{' if angle <= 0 && nest <= 0 && block == 0 => return Some(i),
+            b'{' => block += 1,
+            b'}' => block -= 1,
+            // angle brackets inside a block of the arguments (`{ N < 2 }`) are not generic arguments
+            _ if block > 0 => {}
+            b'<' => angle += 1,
+            b'>' if !(i > 0 && matches!(b[i - 1], b'-' | b'=')) => angle -= 1,
+            b'(' | b'[' => nest += 1,
+            b')' | b']' => nest -= 1,
+            _ => {}
         }
     }
     None
