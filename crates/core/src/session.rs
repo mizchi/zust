@@ -2475,6 +2475,9 @@ impl Session {
         if let Some(e) = sized_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = sized_wf_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -13783,6 +13786,110 @@ fn param_maybe_unsized(text: &str, n: &str) -> bool {
 /// signatures, fields and impl headers): an argument of std's containers that need Sized (`Vec<[i32]>`,
 /// `Option<[u8]>`), or of a type or trait of the program's whose parameter does not say `?Sized`; an enum variant's
 /// field, and a struct's field other than the last
+/// E0212: an associated type of a type parameter by its name alone (`I::A`, `<I>::A`) in a signature, where the only
+/// bound of the parameter's that declares it binds lifetimes its arguments name (`I: for<'x> Foo<&'x isize>`): which
+/// of the binder's lifetimes the projection is of is not known there. A body infers it; a qualified path writes it
+/// (`<I as Foo<&'a isize>>::A`). A bound's lifetime is the binder's where the item (or its impl's or trait's header)
+/// writes a `for<..>` that declares it: none in scope may be (E0496). Bounds with a nested binder, `Fn(..)` sugar or a
+/// binding in them are left alone, as are those whose trait does not declare the type itself (a supertrait may,
+/// outside the binder)
+fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::types::TySyn;
+    fn shorthands<'a>(t: &'a TySyn, out: &mut Vec<(&'a str, &'a str)>) {
+        match t {
+            TySyn::Assoc(b, n) => {
+                if let TySyn::Named(x) = &**b {
+                    if !n.starts_with('#') {
+                        out.push((x, n));
+                    }
+                }
+                shorthands(b, out);
+            }
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => shorthands(i, out),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().for_each(|x| shorthands(x, out)),
+            _ => {}
+        }
+    }
+    // (the lifetimes `for<..>` binders in a text declare)
+    fn binder_lts(text: &str) -> Vec<&str> {
+        let b = text.as_bytes();
+        let mut out = vec![];
+        for (i, _) in text.match_indices("for") {
+            if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+                continue;
+            }
+            let rest = text[i + 3..].trim_start();
+            let Some(r) = rest.strip_prefix('<') else { continue };
+            let Some(end) = r.find('>') else { continue };
+            out.extend(r[..end].split(',').map(|l| l.split(':').next().unwrap_or("").trim()).filter(|l| l.starts_with('\'')));
+        }
+        out
+    }
+    let user_sums = &sums[..user.min(sums.len()).min(items.len())];
+    for (ii, sm) in user_sums.iter().enumerate() {
+        for (_, sig) in &sm.fns {
+            if !sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains('\''))) {
+                continue;
+            }
+            let mut found = vec![];
+            for t in sig.params.iter().chain([&sig.ret]) {
+                shorthands(t, &mut found);
+            }
+            if found.is_empty() {
+                continue;
+            }
+            let it = &items[ii];
+            let text = src.get(it.start..it.end).unwrap_or("");
+            let head = match it.kind {
+                ItemKind::ImplMember(h) | ItemKind::TraitMember(h) => items.get(h as usize).and_then(|x| src.get(x.start..x.end)).unwrap_or(""),
+                _ => "",
+            };
+            let text = blank_comments(text);
+            let head = blank_comments(head.split('{').next().unwrap_or(""));
+            let sig_text = text.split('{').next().unwrap_or("");
+            let binders: Vec<&str> = binder_lts(sig_text).into_iter().chain(binder_lts(&head)).collect();
+            if binders.is_empty() {
+                continue;
+            }
+            for (x, a) in found {
+                let Some((_, bs)) = sig.generics.iter().find(|g| g.0 == x) else { continue };
+                let (mut hr, mut plain) = (None, false);
+                for b in bs {
+                    let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+                    let tr = tr.rsplit("::").next().unwrap_or(tr);
+                    if !prog.tdb.user.contains(tr) || !prog.assoc_bounds.contains_key(&(tr.to_string(), a.to_string())) {
+                        continue;
+                    }
+                    // (nor a binding's lifetimes, which are of a projection, not of the trait's arguments:
+                    // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs)
+                    let nested = b.contains("for") || b.contains("fn") || b.contains('(') || b.contains('=');
+                    let bound = !nested && b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w.len() > 1 && w.starts_with('\'') && binders.contains(&w));
+                    if bound {
+                        hr = Some(tr);
+                    } else {
+                        plain = true;
+                    }
+                }
+                if hr.is_none() || plain {
+                    continue;
+                }
+                // (at the projection as the signature writes it)
+                let pat = format!("{x}::{a}");
+                let at = sig_text.match_indices(&pat).find(|(i, _)| *i == 0 || !sig_text.as_bytes()[*i - 1].is_ascii_alphanumeric()).map(|(i, _)| i);
+                let (line, col) = match at {
+                    Some(i) => {
+                        let abs = (it.start + i).min(src.len());
+                        (it.line + sig_text[..i].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |n| n + 1) + 1)
+                    }
+                    None => (it.line, 1),
+                };
+                return Some(format!("{line}:{col}: cannot use the associated type of a trait with uninferred generic parameters: `{x}::{a}` is of a bound whose binder's lifetimes are not known here (E0212)"));
+            }
+        }
+    }
+    None
+}
+
 fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::types::TySyn;
     // (the last segment of a path: `std::vec::Vec` → `Vec`, a char search, not a str one)

@@ -163,6 +163,38 @@ pub fn instantiate_bound(p: &Program, b: &str, gn: &[&str], inst: &[Ty]) -> Opti
     Some(out.trim_end_matches([',', ' ']).to_string())
 }
 
+/// A bound's trait, its path's last segment (`a::Foo < 'x >`: `Foo`)
+fn trait_name(b: &str) -> &str {
+    let n = b.split(['<', '(']).next().unwrap_or(b).trim();
+    n.rsplit("::").next().unwrap_or(n).trim()
+}
+
+/// A bound's trait and its lifetime arguments (`Foo < 'tcx , 'x >`: Foo, ['tcx, 'x]); None where it has other
+/// arguments (types, bindings, `Fn(..)` sugar)
+fn lt_args_of(b: &str) -> Option<(&str, Vec<&str>)> {
+    let b = b.trim();
+    if b.contains('(') || b.contains('=') {
+        return None;
+    }
+    let (head, rest) = match b.find('<') {
+        Some(i) => (&b[..i], Some(&b[i + 1..])),
+        None => (b, None),
+    };
+    let name = head.trim();
+    let name = name.rsplit("::").next().unwrap_or(name).trim();
+    let args = match rest {
+        None => vec![],
+        Some(r) => {
+            let r = r.trim_end().strip_suffix('>')?;
+            if r.contains(['<', '>', '&']) {
+                return None;
+            }
+            r.split(',').map(str::trim).filter(|a| !a.is_empty()).map(|a| (a.len() > 1 && a.starts_with('\'') && a[1..].chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(a)).collect::<Option<Vec<_>>>()?
+        }
+    };
+    Some((name, args))
+}
+
 /// The std traits the solver answers of `()` from std's list
 pub fn unit_judged(tr: &str) -> bool {
     STD_EXACT.contains(&tr) || matches!(tr, "Sized" | "Send" | "Sync" | "Iterator")
@@ -555,6 +587,144 @@ impl TraitDb {
         let Some(pr) = pred_of(p, t, b, &[]) else { return Ans::Overflow };
         let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
+    }
+
+    /// A goal of a trait of the program's whose binder binds lifetime arguments (`for<'tcx> F: Foo<'tcx>`; `own`: the
+    /// callee's lifetimes, which it does not bind) of a type parameter's placeholder, against its bounds and their
+    /// supertraits all the way up: Some(the goal as rustc shows it) where a bound has the trait but none is general
+    /// enough for it (`F: Foo<'x>`, `B: Qux` of `trait Qux: Bar<'static>`). rustc's E0277: a where clause whose
+    /// lifetime is not the binder's does not hold of every one. None where an impl of the trait may be for a type
+    /// parameter (`impl<'a, T> Foo<'a> for T`), or where a bound or supertrait the check cannot read may give it
+    pub fn hr_env_lacks(&self, p: &Program, t: Ty, tr: &str, own: &[String]) -> Option<String> {
+        let Ty::Struct(sid) = t else { return None };
+        let d = &p.structs[sid as usize];
+        let bs = d.placeholder.as_ref()?;
+        if d.name.starts_with('<') {
+            return None;
+        }
+        let (gname, gargs) = lt_args_of(tr)?;
+        if !self.user.contains(gname) {
+            return None;
+        }
+        // (the goal's lifetimes: a binder's (numbered) or not)
+        let mut binder: Vec<&str> = vec![];
+        let goal: Vec<Option<usize>> = gargs
+            .iter()
+            .map(|&l| {
+                if l == "'static" || l == "'_" || own.iter().any(|x| x == l) {
+                    None
+                } else {
+                    Some(binder.iter().position(|x| *x == l).unwrap_or_else(|| {
+                        binder.push(l);
+                        binder.len() - 1
+                    }))
+                }
+            })
+            .collect();
+        if binder.is_empty() {
+            return None;
+        }
+        if self.clauses.get(gname).is_some_and(|cs| cs.iter().any(|c| c.self_ty.is_none_or(|s| matches!(s, Ty::Param(_))))) {
+            return None;
+        }
+        // (the lifetimes of the fn the placeholder is of: its bounds' others are their binders')
+        let (id, _) = p.placeholder_owner(sid)?;
+        let scope: Vec<String> = p.sigs.get(id as usize)?.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+        let mut next = 0u32;
+        // (a bound: the trait and its lifetime arguments, None for one that is not a binder's, else the binder's
+        // lifetime, numbered)
+        let mut todo: Vec<(String, Vec<Option<u32>>)> = vec![];
+        let fresh = |next: &mut u32, seen: &mut Vec<(String, u32)>, l: &str| -> u32 {
+            if let Some(x) = seen.iter().find(|x| x.0 == l) {
+                return x.1;
+            }
+            *next += 1;
+            seen.push((l.to_string(), *next));
+            *next
+        };
+        for b in bs {
+            let b = b.trim();
+            if b.starts_with('\'') || b.starts_with('?') {
+                continue;
+            }
+            let Some((n, ls)) = lt_args_of(b) else {
+                // (a bound of std's (`Iterator<Item = u8>`): no trait of the program's is its supertrait)
+                if self.user.contains(trait_name(b)) {
+                    return None;
+                }
+                continue;
+            };
+            let mut seen = vec![];
+            let ks = ls.iter().map(|&l| (l != "'static" && !scope.iter().any(|x| x == l)).then(|| fresh(&mut next, &mut seen, l))).collect();
+            todo.push((n.to_string(), ks));
+        }
+        let mut done: Vec<(String, Vec<Option<u32>>)> = vec![];
+        let mut found = false;
+        while let Some((n, ks)) = todo.pop() {
+            if done.contains(&(n.clone(), ks.clone())) {
+                continue;
+            }
+            if done.len() > 64 {
+                return None;
+            }
+            done.push((n.clone(), ks.clone()));
+            if n == gname {
+                if ks.len() != goal.len() {
+                    return None;
+                }
+                found = true;
+                // (general enough: where the goal's lifetime is the binder's, the bound's is its own binder's, and
+                // one of those stands for one of the goal's only)
+                let mut map: Vec<(u32, Option<usize>)> = vec![];
+                let ok = ks.iter().zip(&goal).all(|(&e, &g)| match e {
+                    None => g.is_none(),
+                    Some(y) => match map.iter().find(|m| m.0 == y) {
+                        Some(m) => m.1 == g,
+                        None => {
+                            map.push((y, g));
+                            true
+                        }
+                    },
+                });
+                if ok {
+                    return None;
+                }
+                continue;
+            }
+            if !self.user.contains(&n) {
+                continue;
+            }
+            match p.trait_lt_supers.get(&n) {
+                Some((params, sups)) => {
+                    for s in sups {
+                        let Some((sn, sls)) = lt_args_of(s) else {
+                            if self.user.contains(trait_name(s)) {
+                                return None;
+                            }
+                            continue;
+                        };
+                        let mut seen = vec![];
+                        let mut sks = vec![];
+                        for &l in &sls {
+                            sks.push(match params.iter().position(|x| x == l) {
+                                Some(i) => *ks.get(i)?,
+                                None if l == "'static" => None,
+                                None => Some(fresh(&mut next, &mut seen, l)),
+                            });
+                        }
+                        todo.push((sn.to_string(), sks));
+                    }
+                }
+                None => {
+                    for s in p.trait_supers.get(&n).into_iter().flatten() {
+                        if !s.starts_with('#') {
+                            todo.push((trait_name(s).to_string(), vec![]));
+                        }
+                    }
+                }
+            }
+        }
+        found.then(|| format!("for<{}> {}: {}", binder.join(", "), display_ty(p, t), display_name(&bound_text(tr))))
     }
 
     /// The impl a ground goal `t: tr<args..>` selects, by types alone: its clause and what its parameters are. None
