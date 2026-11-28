@@ -1875,6 +1875,7 @@ run-pass	const-generics/type-dependent/issue-69816.rs
 check-pass	const-generics/type-dependent/issue-70217.rs
 check-pass	const-generics/type-dependent/issue-70586.rs
 compile-fail	const-generics/type-dependent/issue-71382.rs
+run-pass	const-generics/type-dependent/issue-71805.rs
 check-pass	const-generics/type-dependent/issue-73730.rs
 run-pass	const-generics/type-dependent/qpath.rs
 run-pass	const-generics/type-dependent/simple.rs
