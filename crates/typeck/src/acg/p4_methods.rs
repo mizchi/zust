@@ -785,7 +785,15 @@ impl Cx<'_> {
                     return err(SP, format!("unsupported `align_offset` of a pointer to `{}` (its size is no power of two)", self.prog.tn(elem)));
                 }
                 let (a, _) = self.expr(args[0], Some(Ty::Usize))?;
-                let mask = self.b.ins().iadd_imm(a.unwrap(), -1);
+                let a = a.unwrap();
+                let mask = self.b.ins().iadd_imm(a, -1);
+                // (std's `assert!(align.is_power_of_two(), ..)`: 0 or any other non-power of two panics)
+                let pos = if let Expr::MethodCall(.., msp) = mc { msp.at } else { SP };
+                let low = self.b.ins().band(a, mask);
+                let pow = self.b.ins().icmp_imm(IntCC::Equal, low, 0);
+                let nz = self.b.ins().icmp_imm(IntCC::NotEqual, a, 0);
+                let ok = self.b.ins().band(pow, nz);
+                self.panic_unless_at(ok, 12, pos, Some("align_offset: align is not a power-of-two".into()));
                 let neg = self.b.ins().ineg(p);
                 let off = self.b.ins().band(neg, mask);
                 let v = if size == 1 {
