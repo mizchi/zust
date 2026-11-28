@@ -3972,6 +3972,16 @@ impl Cx<'_> {
                     rg.constrain(x, y, Var::Co, sp);
                 }
             }
+            // (its `T: 'a`: the regions of T's type there outlive it. One that must outlive a placeholder of the
+            // call does not live long enough unless it is 'static: `for<'a> G: Outlives<'a>` with `impl<'this, T>
+            // Outlives<'this> for T where T: 'this`, of `G = &'local i32`)
+            for &(k, c) in &h.ty_outlives {
+                if let (Some(Some(pt)), Some(y)) = (ptrees.get(k as usize), var_of(c)) {
+                    for &x in pt.iter() {
+                        rg.constrain(x, y, Var::Co, sp);
+                    }
+                }
+            }
         }
         // (its where clauses of such traits, on its parameters: obligations of the impl's lifetimes)
         let hscope: Vec<(String, u32)> = h.map(|h| h.lts.iter().cloned().zip(hl.iter().copied()).collect()).unwrap_or_default();

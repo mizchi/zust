@@ -994,7 +994,12 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     if !s.any && !bound && !fn_param && outlives.is_empty() {
         return None;
     }
-    Some(Box::new(crate::types::RHeadSyn { lts: s.lts, self_slots, trait_lts, trait_args, outlives }))
+    // (`T: 'this` of a type parameter: a trait obligation's regions of T outlive what 'this is there (`impl<'this, T>
+    // Outlives<'this> for T where T: 'this` for `for<'a> G: Outlives<'a>`: G's regions outlive every 'a))
+    // (indexed as the impl's generics are, const parameters too)
+    let gps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) | GParam::Const(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+    let ty_outlives = ty_outlives.iter().filter_map(|(n, c)| gps.iter().position(|t| t == n).map(|i| (i as u8, *c))).collect();
+    Some(Box::new(crate::types::RHeadSyn { lts: s.lts, self_slots, trait_lts, trait_args, outlives, ty_outlives }))
 }
 
 /// t has one of the type parameters tps inside a fn pointer type; `inside`: within one
