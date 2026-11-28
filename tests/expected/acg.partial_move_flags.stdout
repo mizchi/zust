@@ -1,0 +1,45 @@
+drop S2
+drop S1
+box_field_overwrite end
+drop S3
+drop S1
+conditional_move_then_overwrite end false
+drop W(s=3)
+drop S3
+drop S2
+drop S2
+drop S1
+conditional_move_then_overwrite end true
+drop W(s=3)
+drop S3
+drop S1
+nested_match_in_an_earlier_arm end
+drop S2
+drop S4
+if_let_or_moves end 0
+drop S5
+drop S6
+drop S6
+if_let_or_moves end 1
+drop S7
+many_alternatives end
+drop D3
+drop D2
+drop D1
+whole_after_parts end
+drop S2
+drop S1
+field_of_a_drop_part end
+drop W(s=3)
+drop S3
+drop S2
+drop S1
+drop S10
+field_of_a_drop_part_in_a_loop end
+drop W(s=11)
+drop S11
+drop S1
+variant_known_in_then_only end
+drop S2
+drop S1
+drop S2
