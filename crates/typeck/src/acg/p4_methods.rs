@@ -691,7 +691,7 @@ impl Cx<'_> {
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
-        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "drop_in_place") {
+        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
                 self.check_unsafe_op(mc_name, msp.at)?;
             }
@@ -762,6 +762,47 @@ impl Cx<'_> {
                 };
                 let Ty::Ptr(m, _) = pt else { unreachable!() };
                 (Some(p), Ty::Ptr(m, intern(to)))
+            }
+            // (`p.cast_mut()` / `p.cast_const()`: the same pointer, of the other mutability)
+            "cast_mut" | "cast_const" => (Some(p), Ty::Ptr(name == "cast_mut", intern(elem))),
+            // (`p.write_bytes(val, count)`: `count * size_of::<T>()` bytes set to val, as `ptr::write_bytes`)
+            "write_bytes" if args.len() == 2 => {
+                let (v, _) = self.expr(args[0], Some(Ty::U8))?;
+                let (n, _) = self.expr(args[1], Some(Ty::Usize))?;
+                let (size, _) = self.prog.size_align(elem);
+                let c = self.b.ins().uextend(types::I32, v.unwrap());
+                let sz = self.b.ins().iconst(PTR, size as i64);
+                let bytes = self.b.ins().imul(n.unwrap(), sz);
+                self.libc_call("memset", &[p, c, bytes]);
+                (None, Ty::Unit)
+            }
+            // (`p.align_offset(a)`, a a power of two: the elements to step until the address is a multiple of a, or
+            //  usize::MAX when no whole number of them gets there. hashbrown's `debug_assert_eq!(ptr.align_offset(
+            //  align_of::<Self>()), 0)`)
+            "align_offset" if args.len() == 1 => {
+                let (size, _) = self.prog.size_align(elem);
+                if size > 1 && !size.is_power_of_two() {
+                    return err(SP, format!("unsupported `align_offset` of a pointer to `{}` (its size is no power of two)", self.prog.tn(elem)));
+                }
+                let (a, _) = self.expr(args[0], Some(Ty::Usize))?;
+                let mask = self.b.ins().iadd_imm(a.unwrap(), -1);
+                let neg = self.b.ins().ineg(p);
+                let off = self.b.ins().band(neg, mask);
+                let v = if size == 1 {
+                    off
+                } else {
+                    let max = self.b.ins().iconst(PTR, -1);
+                    let (rest, q) = if size == 0 {
+                        (off, self.b.ins().iconst(PTR, 0))
+                    } else {
+                        let sm = self.b.ins().iconst(PTR, size as i64 - 1);
+                        let sh = self.b.ins().iconst(PTR, size.trailing_zeros() as i64);
+                        (self.b.ins().band(off, sm), self.b.ins().ushr(off, sh))
+                    };
+                    let whole = self.b.ins().icmp_imm(IntCC::Equal, rest, 0);
+                    self.b.ins().select(whole, q, max)
+                };
+                (Some(v), Ty::Usize)
             }
             // (`p.drop_in_place()`, as `ptr::drop_in_place(p)`: the drop glue of what p points to; a sized pointee)
             "drop_in_place" if !matches!(elem, Ty::Slice(_) | Ty::Str) && !elem.is_fat() => {

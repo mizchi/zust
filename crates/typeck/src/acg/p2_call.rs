@@ -4860,6 +4860,9 @@ impl Cx<'_> {
                 (Ty::Ref(m1, a), Ty::Ptr(m2, b)) if a == b && (m1 || !m2) && !a.is_fat() => (v, pt),
                 // (a `&mut [T]` for a generic `&T`, `size_of_val(iv_dst)`: the same value, thin or fat)
                 (Ty::Ref(true, a), Ty::Ref(false, b)) if a == b => (v, pt),
+                // (a `*mut T` for a `*const T` parameter: the same pointer, as rustc coerces it (hashbrown's
+                //  `Group::load(self.ctrl(0))`))
+                (Ty::Ptr(true, a), Ty::Ptr(false, b)) if a == b => (v, pt),
                 _ => (v, t),
             };
             self.same(sp, t, pt)?;

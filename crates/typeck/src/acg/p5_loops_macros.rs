@@ -2185,8 +2185,12 @@ impl Cx<'_> {
         // `core::slice::from_raw_parts(p, n)` / `_mut` and `core::str::from_utf8_unchecked(b)`
         // (not `Vec::from_raw_parts(ptr, len, cap)` / `String::from_raw_parts`: the prelude's)
         let owner = p.segs.len() >= 2 && matches!(p.segs[p.segs.len() - 2].name.as_str(), "Vec" | "String");
-        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked") && !owner && !(p.segs.len() == 1 && self.prog.index.contains_key(&name)) {
-            self.check_unsafe_op(&name, p.pos)?;
+        // (and `ptr::slice_from_raw_parts(p, n)` / `_mut`, safe: the same pair as a `*const [T]` / `*mut [T]`)
+        let raw = matches!(name.as_str(), "slice_from_raw_parts" | "slice_from_raw_parts_mut");
+        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !(p.segs.len() == 1 && self.prog.index.contains_key(&name)) {
+            if !raw {
+                self.check_unsafe_op(&name, p.pos)?;
+            }
             if name == "from_utf8_unchecked" {
                 let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
                 let (v, t) = self.expr(&cargs[0], Some(u8s))?;
@@ -2203,7 +2207,10 @@ impl Cx<'_> {
             let (n, nt) = self.expr(&cargs[1], Some(Ty::Usize))?;
             self.same(SP, nt, Ty::Usize)?;
             let fat = self.make_fat_v(pv.unwrap(), n.unwrap());
-            let m = name == "from_raw_parts_mut";
+            let m = name.ends_with("_mut");
+            if raw {
+                return Ok(Some((Some(fat), Ty::Ptr(m, intern(Ty::Slice(e))))));
+            }
             return Ok(Some((Some(fat), Ty::Ref(m, intern(Ty::Slice(e))))));
         }
         if !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_int_kind" | "zeroed") {
