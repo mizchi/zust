@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795868591455,
+  "lastUpdate": 1795868594355,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -159290,6 +159290,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/16144bc2958cf67ae167a42778a3c23eb3643424"
         },
         "date": 1795867211622,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 80.82,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1942,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 86.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1564,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 104,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 74.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5475,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "19e2c6b9ace7ea4d007c7f6490d395fe53b21842",
+          "message": "zust-fuzz: differential testing of generated programs against rustc (`diff`) (#359)\n\n`zust-fuzz diff` generates valid programs from a model of method resolution (a trait whose method is named like a builtin of str, slices, numbers or char, or not; impls for a struct, numbers, str, slices, arrays, references to them, references to a type parameter and every type; an inherent method; a default; calls in several receiver forms, through a generic fn's bound and as path calls), builds each with rustc and with zustc (--no-cache), runs both and compares the outputs.\n\nA program rustc rejects is repaired by leaving out what its errors point at. A wrong output or a crash is shrunk and saved and fails the run; a program zustc rejects is saved once per first error message. Each case comes from the seed and its number. Outputs are drained while a build runs, and both compilers are checked before a run (exit 2 when one does not run). The Fuzz workflow gets a `diff` job.\n\nFirst findings, filed: #360, #361, #362, #363.\n\nCo-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb",
+          "timestamp": "2026-11-28T21:17:13+09:00",
+          "tree_id": "b1e84ab52cf51c64a05021e990b0475e4cb08824",
+          "url": "https://github.com/mizchi/zust/commit/19e2c6b9ace7ea4d007c7f6490d395fe53b21842"
+        },
+        "date": 1795868593835,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
