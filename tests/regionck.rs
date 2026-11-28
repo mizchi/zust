@@ -6349,3 +6349,45 @@ fn f<'a>(h: fn(&())) {
 fn main() { f(|_| {}); }
 "#, &[], "ok");
 }
+
+#[test]
+fn part45_higher_ranked_subtyping_of_fn_pointer_types() {
+    // (each checked with rustc 1.97. A region the place's fn pointer type binds is a placeholder of the flow: no
+    // region the value's type names there but where 'static may outlive it)
+    errors_at("fn foo<'a>() -> fn(&'a u32) {\n    panic!()\n}\nfn main() {\n    let _: for<'b> fn(&'b u32) = foo();\n}\n", &[(5, "one type is more general than the other (E0308)")], "callee's");
+    errors_at("fn mk<'a>() -> fn(&'a u8) -> &'static u8 { |_| &1 }\nfn main() { let _f: for<'b> fn(&'b u8) -> &'static u8 = mk(); }\n", &[(2, "one type is more general than the other (E0308)")], "param");
+    errors_at("fn h<'a>(f: fn(&'a u8)) { let _g: fn(&u8) = f; }\nfn main() {}\n", &[(1, "one type is more general than the other (E0308)")], "universal");
+    errors_at("fn h(f: fn(&'static u8)) { let _g: for<'b> fn(&'b u8) = f; }\nfn main() {}\n", &[(1, "one type is more general than the other (E0308)")], "static");
+    // (behind a `ref mut` binding both ways)
+    errors_at(r#"struct Foo<T>(T);
+fn foo() {
+    let mut x: Foo<for<'a> fn(&'a str)> = Foo(|_| ());
+    let Foo(ref mut y): Foo<fn(&'static str)> = x;
+    let _ = y;
+}
+fn main() { foo(); }
+"#, &[(4, "one type is more general than the other (E0308)")], "ref mut");
+    // (and a more general value where a less general type is written, or a region inference makes, is fine)
+    errors_at(r#"fn id(x: &u8) -> &u8 { x }
+fn mk3() -> fn(&u8) -> &'static u8 { |_| &1 }
+fn mk2<'a>() -> fn() -> &'a u8 { || &1 }
+struct S { f: fn(&u8) }
+fn take(_: fn(&u8)) {}
+fn h<'a>(f: fn(&'a u8), g: for<'b> fn(&'b u8)) -> fn(&'a u8) {
+    let _x: fn(&'a u8) = f;
+    let _y: fn(&'static u8) = g;
+    let _z: fn(&'a u8) = g;
+    let _w: for<'c> fn(&'c u8) = g;
+    let _i: for<'c> fn(&'c u8) -> &'c u8 = id;
+    let _m: for<'c> fn(&'c u8) -> &'static u8 = mk3();
+    let _n: fn() -> &'static u8 = mk2();
+    let _c: for<'c> fn(&'c u8) = |_x| {};
+    let s = S { f: g };
+    take(s.f);
+    let v: Vec<fn(&u8)> = vec![g, |_| {}];
+    let _ = v;
+    f
+}
+fn main() { h(|_| {}, |_| {}); }
+"#, &[], "ok");
+}
