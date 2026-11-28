@@ -50,6 +50,12 @@ trait Rf { fn rf(&self) {} }
 impl<T: Rm> Rf for &T {}
 trait Rc { fn trailing_ones(&self) -> u32 { 99 } }
 impl<T: Rf> Rc for T {}
+// (the number's own method's type where the probe takes it, `f.floor()` an f64 beside a trait's `floor`; `from_be` is
+// an associated fn, no receiver's; a range index in parentheses is the same place)
+trait Fb { fn from_be(self) -> u8; }
+impl Fb for u8 { fn from_be(self) -> u8 { 77 } }
+trait Sa { fn abs(&self) -> usize; }
+impl Sa for [u8] { fn abs(&self) -> usize { self.len() } }
 fn main() {
     let c = 'a';
     println!("{:?} {:?}", (&&c).leading_zeros(), c.leading_zeros());
@@ -72,4 +78,9 @@ fn main() {
     println!("{:?} {:?}", Sz::leading_ones(r), Sz::leading_ones(&5u8));
     println!("{:?} {:?} {:?} {:?}", by_bound(5u32), by_bound_ref(&5u32), by_bound_abs(-2i32), Vb::value(5u32));
     println!("{:?}", (&&5u32).trailing_ones());
+    let g = 4.5f64;
+    let y = g.floor();
+    println!("{:?} {:?}", y * 2.0, 5u8.from_be());
+    let sa = [1u8, 2, 3];
+    println!("{:?} {:?}", (sa[1..]).abs(), sa[1..].abs());
 }

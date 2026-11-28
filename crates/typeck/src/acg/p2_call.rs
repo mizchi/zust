@@ -5517,7 +5517,7 @@ impl Cx<'_> {
             (Some(m), _) => {
                 tys.push(t.map(|t| Ty::Ref(m, intern(t))));
                 // (a range index is a place only right under the `&`: `&s[1..]`, not `&(s[1..])`)
-                Some(Expr::Ref(m, Box::new(if matches!(d, Expr::Index(..)) { d } else { paren(d) })))
+                Some(Expr::Ref(m, Box::new(if matches!(strip_paren(&d), Expr::Index(..)) { strip_paren(&d).clone() } else { paren(d) })))
             }
             (None, Some(Ty::Ref(true, i))) => {
                 tys.push(Some(*i));

@@ -4966,7 +4966,7 @@ impl Program {
                     "ilog", "ilog2", "ilog10", "checked_ilog", "checked_ilog2", "checked_ilog10", "midpoint", "reverse_bits", "overflowing_div",
                     "overflowing_rem", "wrapping_div", "wrapping_rem", "saturating_mul", "saturating_div", "checked_next_power_of_two",
                     "checked_next_multiple_of", "checked_isqrt", "checked_div_euclid", "checked_rem_euclid", "wrapping_div_euclid", "wrapping_rem_euclid",
-                    "from_be", "from_le", "cast_signed", "cast_unsigned", "checked_add_signed", "saturating_add_signed", "overflowing_add_signed",
+                    "cast_signed", "cast_unsigned", "checked_add_signed", "saturating_add_signed", "overflowing_add_signed",
                     "checked_sub_unsigned", "checked_add_unsigned", "saturating_add_unsigned", "wrapping_add_unsigned", "is_multiple_of", "checked_neg",
                     "wrapping_neg", "overflowing_neg", "leading_ones", "trailing_ones", "abs_diff", "isqrt",
                 ];

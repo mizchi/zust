@@ -262,6 +262,9 @@ struct Inf<'p> {
     clo_depth: u32,
     /// the receiver ref_impl_method inferred, for the lookup that takes the call over (not inferred twice)
     pre_recv: Option<(usize, u32)>,
+    /// #360: prim_probe took the type's own method for the call method_call_rest is given next, so no impl of the
+    /// program's traits (prim_method) takes it
+    prim_own: bool,
     /// (method, trait) of a path call `Tr::m(x)` the method call it becomes keeps to (the code generator's
     /// explicit_traits)
     named_trait: Option<(String, String)>,
@@ -368,6 +371,7 @@ pub fn infer_ctx_margs(
         gen_vars: vec![],
         clo_depth: 0,
         pre_recv: None,
+        prim_own: false,
         named_trait: None,
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
@@ -2659,6 +2663,7 @@ impl Inf<'_> {
                         }
                     }
                     Some(crate::program::PrimPick::Own) => {
+                        self.prim_own = true;
                         let v = self.method_call_rest(recv, n, tf, args);
                         self.pre_recv = None;
                         return v;
@@ -2802,6 +2807,8 @@ impl Inf<'_> {
     }
 
     fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+        // (this call's, not one in its receiver or arguments)
+        let prim_own = std::mem::take(&mut self.prim_own);
         // (a Vec's `as_ref()` / `as_mut()`: `&[T]` / `&mut [T]` where the bounds in scope ask for slices alone, as the
         // code generator's (a Vec is AsRef<Vec<T>> / AsMut<Vec<T>> too))
         if matches!(n, "as_ref" | "as_mut") && args.is_empty() {
@@ -3237,7 +3244,7 @@ impl Inf<'_> {
                         rr = self.find(i) as usize;
                     }
                 }
-                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
+                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     return self.apply_recv(Some(id), avs, rv);
                 }
             }
