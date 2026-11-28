@@ -4711,33 +4711,32 @@ impl Program {
             }
         }
         // (a blanket impl, `impl<T: B> Tr for T`, whose bounds hold of st; T is Sized unless `?Sized`)
+        let blanket_holds = || {
+            let Some(bounds) = self.blanket_bounds.get(tr) else { return false };
+            let unsized_ok = bounds.iter().flatten().any(|b| b.trim() == "?Sized");
+            if matches!(st, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) && !unsized_ok {
+                return false;
+            }
+            bounds.iter().flatten().all(|b| {
+                let b = b.trim();
+                if b.starts_with('?') || b.starts_with('\'') {
+                    return true;
+                }
+                let n = b.split('<').next().unwrap_or(b).trim();
+                self.implements(st, n.rsplit("::").next().unwrap_or(n))
+            })
+        };
         if let Some(cands) = self.fns_named(m) {
             for &c in cands {
                 let sg = &self.sigs[c as usize];
-                if !(matches!(sg.self_ty, Some(Ty::Param(_))) && of_tr(c)) {
-                    continue;
-                }
-                let bounds = self.blanket_bounds.get(tr).cloned().unwrap_or_default();
-                let unsized_ok = bounds.iter().flatten().any(|b| b.trim() == "?Sized");
-                if matches!(st, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) && !unsized_ok {
-                    continue;
-                }
-                let hold = bounds.iter().flatten().all(|b| {
-                    let b = b.trim();
-                    if b.starts_with('?') || b.starts_with('\'') {
-                        return true;
-                    }
-                    let n = b.split('<').next().unwrap_or(b).trim();
-                    self.implements(st, n.rsplit("::").next().unwrap_or(n))
-                });
-                if hold {
+                if matches!(sg.self_ty, Some(Ty::Param(_))) && of_tr(c) && blanket_holds() {
                     return Some(c);
                 }
             }
         }
-        // (the trait's default, of an impl that leaves m out)
+        // (the trait's default, of an impl that leaves m out: one for st, or a blanket one that holds of st)
         let d = self.traits.get(tr)?.iter().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(m))?;
-        self.implements_concrete(st, tr).then_some(d)
+        (self.implements_concrete(st, tr) || blanket_holds()).then_some(d)
     }
 
     /// Whether a std prelude trait's method m takes a receiver of type r as it is (Clone's `clone(&self)` at `&X` of
@@ -4798,6 +4797,19 @@ impl Program {
     }
 
     fn prim_probe_walk(&self, rt: Ty, m: &str, named: Option<&str>, traits: &[(String, Option<bool>)]) -> Option<PrimPick> {
+        // (a call that names its trait, `Co::count_ones(r)`, is that trait's only, and its argument is the receiver as
+        // it is, Self what a `&self` / `&mut self` points to, or a `&mut U` reborrowed for a `&self` (Self = U): no
+        // autoref, nor the type's own method before it)
+        if let Some(n) = named {
+            let (tr, kind) = traits.iter().find(|t| t.0 == n)?;
+            let (st, derefs, adj) = match (kind, rt) {
+                (None, r) => (r, 0, None),
+                (Some(km), Ty::Ref(mt, x)) if *km == mt => (*x, 0, None),
+                (Some(false), Ty::Ref(true, x)) => (*x, 1, Some(false)),
+                _ => return None,
+            };
+            return self.trait_fn_for(tr, m, st).map(|f| PrimPick::Fn(f, derefs, adj));
+        }
         let (mut cur, mut steps) = (rt, 0usize);
         loop {
             for adj in [None, Some(false), Some(true)] {
@@ -4805,9 +4817,8 @@ impl Program {
                     None => cur,
                     Some(mt) => Ty::Ref(mt, intern(cur)),
                 };
-                // (the type's own method whose receiver is r: `U::m(self)` at U, `U::m(&self)` at `&U`; not for a
-                // call that names its trait, `Co::count_ones(5u32)`, which is that trait's only)
-                let own = named.is_none() && match r {
+                // (the type's own method whose receiver is r: `U::m(self)` at U, `U::m(&self)` at `&U`)
+                let own = match r {
                     Ty::Ref(mt, u) => self.builtin_method(*u, m) == Some(Some(mt)),
                     u => self.builtin_method(u, m) == Some(None),
                 };
@@ -4815,15 +4826,12 @@ impl Program {
                     return Some(PrimPick::Own);
                 }
                 // (a std prelude trait's, which the prelude's impls lower: the lookup's, as before)
-                if named.is_none() && self.std_trait_at(r, m) {
+                if self.std_trait_at(r, m) {
                     return None;
                 }
                 // (the program's traits whose m takes r: Self is r for `self`, what r points to for `&self` / `&mut self`)
                 let mut found = None;
                 for (tr, kind) in traits {
-                    if named.is_some_and(|n| n != tr) {
-                        continue;
-                    }
                     let st = match (kind, r) {
                         (None, r) => r,
                         (Some(km), Ty::Ref(mt, x)) if *km == mt => *x,
@@ -4846,7 +4854,7 @@ impl Program {
                     steps += 1;
                 }
                 // (an array's last step, its unsizing to a slice: the slice's own methods, the lookup's)
-                _ => return if named.is_none() && matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
+                _ => return if matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
             }
         }
     }

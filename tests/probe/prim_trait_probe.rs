@@ -27,6 +27,12 @@ impl<T: Marker> Fm for [T; 2] { fn last(&self) -> u32 { 7 } }
 impl<T: Fm> Fm for &T { fn last(&self) -> u32 { (**self).last() + 1 } }
 struct Mk;
 impl Marker for Mk {}
+// (a blanket impl that keeps the trait's default is the type's at the try that takes it; a call naming its trait
+// reborrows a `&mut U` for `&self`: Self is U)
+trait Df { fn swap_bytes(&self) -> u32 { 99 } }
+impl<T> Df for T {}
+trait Sz { fn leading_ones(&self) -> usize; }
+impl<T> Sz for T { fn leading_ones(&self) -> usize { std::mem::size_of::<Self>() } }
 fn main() {
     let c = 'a';
     println!("{:?} {:?}", (&&c).leading_zeros(), c.leading_zeros());
@@ -44,4 +50,7 @@ fn main() {
     println!("{:?} {:?}", (&&ar).first(), ar.first());
     println!("{:?} {:?} {:?}", Cn::count_zeros(5u32), 5u32.count_zeros(), <u8 as Cn>::count_zeros(1));
     println!("{:?} {:?}", (&&[1i32, 2]).last(), (&&[Mk, Mk]).last());
+    println!("{:?} {:?}", (&5u32).swap_bytes(), 5u32.swap_bytes());
+    let r = &mut 5u8;
+    println!("{:?} {:?}", Sz::leading_ones(r), Sz::leading_ones(&5u8));
 }
