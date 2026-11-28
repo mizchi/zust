@@ -140,6 +140,9 @@ pub struct StructDef {
     pub placeholder: Option<Vec<String>>,
     /// That placeholder's parameter is declared `?Sized` (Program::fn_unsized_gens): it may be unsized
     pub maybe_unsized: bool,
+    /// A definition whose layout the build has computed (size, align, fields' offsets): what a constant's `size_of`
+    /// may read while the definitions are still being laid out (known_size_align)
+    pub laid: bool,
 }
 
 impl StructDef {
@@ -159,6 +162,7 @@ impl StructDef {
             symbolic: false,
             placeholder: None,
             maybe_unsized: false,
+            laid: false,
         }
     }
 }
@@ -5216,6 +5220,15 @@ impl Program {
         Ok(v as u64)
     }
 
+    /// The type an associated const's `Self` is, when it is one without parameters: `Group::WIDTH` (or `Group as
+    /// Tr::N`) of `struct Group(..)`, or a primitive's
+    fn const_self_name(&self, name: &str) -> Option<String> {
+        let (owner, _) = name.rsplit_once("::")?;
+        let base = owner.split(" as ").next()?.trim();
+        let ok = Ty::prim(base).is_some() || self.struct_index.get(base).is_some_and(|&id| self.structs[id as usize].generics.is_empty());
+        ok.then(|| base.to_string())
+    }
+
     /// Evaluates an integer const (literals, arithmetic, bit operations, shifts, casts, other consts)
     pub fn const_int(&self, name: &str, depth: u32) -> R<i128> {
         Ok(self.const_int_t(name, depth)?.0)
@@ -5418,7 +5431,18 @@ impl Program {
         let Some(&ci) = self.const_index.get(name) else {
             return Err(format!("cannot find constant `{name}`"));
         };
-        let e = crate::parse::parse_expr(&self.consts[ci as usize].expr)?;
+        let text = &self.consts[ci as usize].expr;
+        // (`Self` as a type argument in an associated const of a type without parameters, `impl Group { const WIDTH:
+        //  usize = size_of::<Self>(); }` (hashbrown): that type)
+        let owned;
+        let text = match self.const_self_name(name).filter(|_| text.contains("Self")) {
+            Some(o) => {
+                owned = crate::parse::rewrite_tokens(text, &mut |k, toks| (toks[k].text == "Self" && k > 0 && toks[k - 1].text == "<").then(|| o.clone())).unwrap_or_else(|| text.clone());
+                &owned
+            }
+            None => text,
+        };
+        let e = crate::parse::parse_expr(text)?;
         // (evaluated as the declared type: an unsuffixed literal is one (`const M: u8 = !0;` is 255), and
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
@@ -5555,7 +5579,12 @@ impl Program {
                 let v = match size {
                     Some(0) if seg.name == "align_of" => 1,
                     Some(n) => n,
-                    None => return Err(format!("cannot evaluate `{}::<{}>()` in a constant", seg.name, crate::parse::ty_text(t))),
+                    // (another type, once its layout is known: a struct or enum of the program's or the prelude's,
+                    //  `NonNull<u8>`, an array of one (#373))
+                    None => match crate::ast_types::tysyn(t, None).ok().and_then(|syn| self.resolve_g(&syn, &[]).ok()).and_then(|ty| self.known_size_align(ty, 0)) {
+                        Some((sz, al)) => (if seg.name == "align_of" { al.max(1) } else { sz }) as i128,
+                        None => return Err(format!("cannot evaluate `{}::<{}>()` in a constant", seg.name, crate::parse::ty_text(t))),
+                    },
                 };
                 // (both return a usize: `size_of::<u64>().leading_zeros()` counts 64 bits)
                 Ok((v, It::of_name("usize")))
@@ -6321,6 +6350,7 @@ impl Program {
             return id;
         }
         let mut d = StructDef::blank(format!("#tuple{n}"), false);
+        d.laid = true;
         d.generics = (0..n).map(|i| format!("T{i}")).collect();
         d.fields = (0..n)
             .map(|i| (i.to_string(), Ty::Param(i as u8), 0))
@@ -7787,7 +7817,15 @@ impl Program {
                     todo.extend(args.into_iter().zip(by_value).filter(|(_, v)| *v).map(|(a, _)| (a, gs.clone())));
                 }
                 TySyn::Tuple(es) => todo.extend(es.into_iter().map(|a| (a, gs.clone()))),
-                TySyn::Array(e, _) => todo.push((*e, gs)),
+                TySyn::Array(e, len) => {
+                    // (the types its length takes the size of, laid out first: `[u8; size_of::<Pair>()]`)
+                    if let ArrLen::Const(text) = &len {
+                        let mut deps = vec![];
+                        self.size_of_deps(text, 0, &mut deps);
+                        todo.extend(deps.into_iter().map(|d| (d, gs.clone())));
+                    }
+                    todo.push((*e, gs))
+                }
                 _ => {}
             }
         }
@@ -7910,6 +7948,7 @@ impl Program {
             }
         }
         state[id] = 2;
+        self.structs.get_mut(id).laid = true;
         Ok(())
     }
 
@@ -8263,6 +8302,94 @@ impl Program {
     /// (inherent_overload_for), for what reads how the call takes its receiver
     pub fn self_method_of(&self, sid: u32, name: &str) -> Option<u32> {
         self.self_method(sid, name).map(|id| self.inherent_overload_for(id, Ty::Struct(sid)))
+    }
+
+    /// The size and alignment of t when its layout is final, for a constant's `size_of::<T>()`, which may be
+    /// evaluated while the definitions are still being laid out (an array length in a field): a primitive or a
+    /// pointer; a struct or enum the build has laid out; an instance of a laid-out definition whose arguments are known,
+    /// laid out again from them (one made before an argument was laid out holds that argument's blank layout until
+    /// relayout_instances); an array of a known element. None for anything else (a type parameter, a placeholder)
+    pub fn known_size_align(&self, t: Ty, depth: u32) -> Option<(u32, u32)> {
+        if depth > 16 {
+            return None;
+        }
+        match t {
+            Ty::Struct(id) => {
+                let s = &self.structs[id as usize];
+                if s.placeholder.is_some() || s.symbolic {
+                    return None;
+                }
+                match s.base {
+                    None => (s.laid && s.generics.is_empty()).then_some((s.size, s.align)),
+                    Some(b) => {
+                        if !self.structs[b as usize].laid {
+                            return None;
+                        }
+                        for &a in &s.args {
+                            self.known_size_align(a, depth + 1)?;
+                        }
+                        let d = self.instantiate_inner(b, s.args.clone()).ok()?;
+                        Some((d.size, d.align))
+                    }
+                }
+            }
+            Ty::Array(e, n) => {
+                let (sz, al) = self.known_size_align(*e, depth + 1)?;
+                Some((sz.checked_mul(n)?, al))
+            }
+            Ty::Param(_) | Ty::Dyn(_) | Ty::Str | Ty::Slice(_) => None,
+            t => Some(self.size_align(t)),
+        }
+    }
+
+    /// The types a constant expression takes the size or alignment of (`size_of::<Pair>()`), also through the
+    /// constants it names (semver's `[u8; TAIL_BYTES]`, TAIL_BYTES from `size_of::<NonNull<u8>>()`): an array length
+    /// in a field, whose struct lays them out first
+    fn size_of_deps(&self, text: &str, depth: u32, out: &mut Vec<TySyn>) {
+        use crate::parse::{Expr, GArg};
+        if depth > 8 || !(text.contains("_of") || text.bytes().any(|c| c.is_ascii_uppercase())) {
+            return;
+        }
+        let Ok(e) = crate::parse::parse_expr(text) else { return };
+        let mut stack = vec![&e];
+        let mut consts: Vec<u32> = vec![];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Call(f, args) => {
+                    if let Expr::Path(None, p) = &**f {
+                        if let Some(seg) = p.segs.last().filter(|s| matches!(s.name.as_str(), "size_of" | "align_of")) {
+                            if let Some(GArg::Ty(t)) = seg.args.first() {
+                                out.extend(crate::ast_types::tysyn(t, None).ok());
+                            }
+                        }
+                    }
+                    stack.push(f);
+                    stack.extend(args.iter());
+                }
+                Expr::Path(None, p) => {
+                    let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    consts.extend(self.const_index.get(name.as_str()).copied());
+                }
+                Expr::Unary(_, x, _) | Expr::Paren(x) | Expr::Cast(x, _) | Expr::Ref(_, x) => stack.push(x),
+                Expr::Binary(_, a, b, _) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                Expr::MethodCall(r, _, _, args, _) => {
+                    stack.push(r);
+                    stack.extend(args.iter());
+                }
+                Expr::If(c, _, els) => {
+                    stack.push(c);
+                    stack.extend(els.iter().map(|x| &**x));
+                }
+                _ => {}
+            }
+        }
+        for ci in consts {
+            let text = self.consts[ci as usize].expr.clone();
+            self.size_of_deps(&text, depth + 1, out);
+        }
     }
 
     pub fn size_align(&self, t: Ty) -> (u32, u32) {
