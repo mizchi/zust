@@ -2206,7 +2206,9 @@ impl Cx<'_> {
         let owner = p.segs.len() >= 2 && matches!(p.segs[p.segs.len() - 2].name.as_str(), "Vec" | "String");
         // (and `ptr::slice_from_raw_parts(p, n)` / `_mut`, safe: the same pair as a `*const [T]` / `*mut [T]`)
         let raw = matches!(name.as_str(), "slice_from_raw_parts" | "slice_from_raw_parts_mut");
-        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !(p.segs.len() == 1 && self.prog.index.contains_key(&name)) {
+        // (not a program's fn of the name: `S::slice_from_raw_parts(..)` of its own type, or a free fn `from_raw_parts`)
+        let own_fn = (p.segs.len() == 1 && self.prog.index.contains_key(&name)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
+        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn {
             if !raw {
                 self.check_unsafe_op(&name, p.pos)?;
             }
