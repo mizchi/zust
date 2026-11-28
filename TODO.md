@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-28 17:35 UTC on `d323978`: 53 of 273 crates build (18.9% of their downloads); 1108 errors in 178 packages.
+Survey of 2026-11-28 18:58 UTC on `19e65e8`: 53 of 273 crates build (18.9% of their downloads); 1101 errors in 178 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 7.4% | 6 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.2% | 4 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.3% | 4 |
 | 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 |
 | 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 0 |
 | 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 6 |
@@ -30,17 +30,17 @@ Survey of 2026-11-28 17:35 UTC on `d323978`: 53 of 273 crates build (18.9% of th
 | 7 | recursive type `…` has infinite size | none yet | 1.8% | 0 |
 | 8 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
 | 9 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.4% | 0 |
-| 10 | cannot find constant `…` | none yet | 1.3% | 1 |
-| 11 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.3% | 0 |
+| 10 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.3% | 0 |
+| 11 | cannot find constant `…` | none yet | 1.3% | 1 |
 | 12 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 1.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 12.5% | 42 | prelude: type `Location` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 12.3% | 41 | prelude: type `Location` |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 7.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 | value paths zustc cannot resolve |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 1 | mismatched types (to sort by cause) |
 | T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 1 | cannot infer an `impl Trait` return type |
