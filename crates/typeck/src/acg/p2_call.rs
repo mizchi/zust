@@ -3576,9 +3576,15 @@ impl Cx<'_> {
         }
         // (an integer literal, `Ipv4Addr::from(0)` beside `From<[u8; 4]>` and `From<u32>`: `{integer}` is the one
         // candidate's that takes an integer, as rustc infers it; with two, or one taking `i32`, the literal is the `i32`
-        // it defaults to, below)
-        if recv.is_none() && !own.has_self && args.first().is_some_and(|a| is_int_lit(a)) {
-            let int_param = |c: &u32| self.prog.sigs[*c as usize].params.first().is_some_and(|p| p.is_int());
+        // it defaults to, below. Only among trait impls' functions that take the call's arguments: an inherent one comes
+        // first, as in rustc's path resolution, `S::f(0)` with `impl S { fn f<T>(_: T) }` beside `impl Tr for S { fn
+        // f(_: u32) }` is S's, whatever its parameters)
+        let inherent_fn = |c: &u32| self.prog.sigs[*c as usize].impl_trait.is_none();
+        if recv.is_none() && !own.has_self && args.first().is_some_and(|a| is_int_lit(a)) && !cands.iter().any(inherent_fn) {
+            let int_param = |c: &u32| {
+                let sig = &self.prog.sigs[*c as usize];
+                sig.params.len() == args.len() && sig.params.first().is_some_and(|p| p.is_int())
+            };
             let mut ints = cands.iter().copied().filter(int_param);
             if let (Some(one), None) = (ints.next(), ints.next()) {
                 return one;
