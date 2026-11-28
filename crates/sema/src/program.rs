@@ -1086,8 +1086,7 @@ pub enum PrimPick {
     /// a fn of one of the program's traits (an impl's, or the trait's default), with the receiver's derefs and the
     /// autoref then taken
     Fn(u32, usize, Option<bool>),
-    /// the type's own method (a builtin), or a std prelude trait's: the ordinary lowering's, which no impl of the
-    /// program's takes over
+    /// the type's own method (a builtin): the ordinary lowering's, which no impl of the program's takes over
     Own,
 }
 
@@ -4651,6 +4650,12 @@ impl Program {
                         continue;
                     }
                     let name = self.names[d as usize].rsplit("::").next().unwrap_or("").to_string();
+                    // (a generic trait's, `Equivalent<K>`, or a generic method's: its arguments are the lookup's to
+                    // find, which the probe leaves it (a None for the name))
+                    if sg.generics.len() > 1 {
+                        out.insert(name.clone(), vec![(String::new(), None)]);
+                        continue;
+                    }
                     let kind = match sg.params.first() {
                         Some(Ty::Ref(mt, _)) => Some(*mt),
                         _ => None,
@@ -4764,12 +4769,13 @@ impl Program {
     /// a char's, a bool's, a str's, a slice's or an array's, when the program's own traits declare an m (in the
     /// program's own code, where they are in scope). It walks the receiver's steps (rt, then what each reference points
     /// to), and at each the tries by value, by `&` and by `&mut`: at a try, the type's own method of the name that
-    /// takes that receiver (Program::builtin_method) comes first, then a std prelude trait's (std_trait_at) or the
-    /// program's trait's whose Self the try makes and implements it. None where the walk does not decide (no trait of
-    /// the program's declares m, another receiver type, two of the program's traits at one try, which rustc rejects)
+    /// takes that receiver (Program::builtin_method) comes first, then a std prelude trait's (std_trait_at: left to
+    /// the lookup, None) or the program's trait's whose Self the try makes and implements it. None where the walk does
+    /// not decide (no trait of the program's declares m, another receiver type, two of the program's traits at one try,
+    /// which rustc rejects)
     pub fn prim_probe(&self, rt: Ty, m: &str, named: Option<&str>) -> Option<PrimPick> {
         let traits = self.user_trait_methods(m);
-        if traits.is_empty() {
+        if traits.is_empty() || traits.iter().any(|t| t.0.is_empty()) {
             return None;
         }
         let mut base = rt;
@@ -4791,8 +4797,12 @@ impl Program {
                     Ty::Ref(mt, u) => self.builtin_method(*u, m) == Some(Some(mt)),
                     u => self.builtin_method(u, m) == Some(None),
                 };
-                if own || self.std_trait_at(r, m) {
+                if own {
                     return Some(PrimPick::Own);
+                }
+                // (a std prelude trait's, which the prelude's impls lower: the lookup's, as before)
+                if self.std_trait_at(r, m) {
+                    return None;
                 }
                 // (the program's traits whose m takes r: Self is r for `self`, what r points to for `&self` / `&mut self`)
                 let mut found = None;
@@ -4869,7 +4879,7 @@ impl Program {
             return None;
         }
         // (the prelude's own inherent method of the type: as its signature takes self)
-        if let Some(i) = self.prim_method(u, m).filter(|&i| self.sigs[i as usize].impl_trait.is_none() && self.sigs[i as usize].has_self) {
+        if let Some(i) = self.prim_method(u, m).filter(|&i| self.sigs[i as usize].impl_trait.is_none() && self.sigs[i as usize].trait_of.is_none() && self.sigs[i as usize].has_self) {
             return Some(match self.sigs[i as usize].params.first() {
                 Some(Ty::Ref(rm, _)) => Some(*rm),
                 _ => None,
