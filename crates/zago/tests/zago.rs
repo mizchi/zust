@@ -184,6 +184,20 @@ fn proc_macros_run_like_cargo() {
     assert_eq!(got.lines().last(), Some("shared v2"), "{got}");
 }
 
+/// proc_macro outside a procedural macro: a crate that is no proc-macro crate and writes `extern crate proc_macro;`
+/// (proc-macro2 does) gets zago's `proc_macro`, whose `is_available()` is false as rustc's is there, and whose types it
+/// can name
+#[test]
+fn proc_macro_outside_a_proc_macro_like_cargo() {
+    let m = fixture("proc-macro-api/Cargo.toml");
+    let (ok, out, err) = zago(&["run"], &m, &tdir("proc-macro-api"));
+    assert!(ok, "zago run: {err}");
+    let (cok, cout, cerr) = cargo(&["run", "-q"], &m, &tdir("proc-macro-api-cargo"));
+    assert!(cok, "cargo run: {cerr}");
+    assert_eq!(out, cout);
+    assert_eq!(out, "false\ntrue\n");
+}
+
 #[test]
 fn wasm32_runs_like_native() {
     if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
