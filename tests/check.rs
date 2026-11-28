@@ -4316,3 +4316,30 @@ fn a_wildcard_rc_of_dyn_annotation_checks_an_other_value() {
     assert_eq!(first("use std::rc::Rc;\nuse std::fmt::Debug;\nfn main() {\n    let _: Rc<dyn Debug> = Rc::new(5u8);\n}\n"), None);
     assert_eq!(first("use std::sync::Arc;\nuse std::fmt::Debug;\nfn main() {\n    let _: Arc<dyn Debug> = Arc::new(5u8);\n}\n"), None);
 }
+
+/// Check-mode cases from CodeRabbit's review of #224 (each against rustc 1.97): a char literal is a const argument of a
+/// bound, a comparison `1 + pair < 3` is no bound; a glob in braces brings the collections; `use color::red as
+/// renamed;` brings no `red` (so a `red` arm is a binding, E0170); `implé` is no `impl`; a macro's expansion error at
+/// its rule's token past a block comment, and at the call when the macro is defined twice
+#[test]
+fn bounds_imports_and_macro_error_places() {
+    let first = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()))
+    };
+    let tag = "trait Tag<const C: char> {}\nfn f<T: Tag<'x'>>(_t: T) {}\n";
+    assert_eq!(first(&format!("{tag}fn main() {{}}\n")), None);
+    assert_eq!(first(&format!("{tag}fn g<T: Tag<'x', 'y'>>(_t: T) {{}}\nfn main() {{}}\n")), Some((3, 9, "trait takes 1 generic argument but 2 generic arguments were supplied (E0107)".to_string())));
+    let pair = "#[allow(non_camel_case_types)]\ntrait pair<A, B> {}\n";
+    assert_eq!(first(&format!("{pair}fn main() {{\n    let pair = 1;\n    let _r = (1 + pair < 3);\n}}\n")), None);
+    assert_eq!(first(&format!("{pair}fn g<T: pair<u8>>() {{}}\nfn main() {{}}\n")), Some((3, 9, "trait takes 2 generic arguments but 1 generic argument was supplied (E0107)".to_string())));
+    let src = "use std::collections::{*};\nfn main() {\n    let h = HashMap::<u8, u8>::new();\n    println!(\"{}\", h.len());\n    let s: u32 = \"oops\";\n}\n";
+    assert_eq!(first(src).map(|d| d.0), Some(5), "{src}");
+    let src = "#![allow(non_camel_case_types, unused_imports, unreachable_patterns)]\nenum color { red, green }\nuse color::red as renamed;\nfn main() {\n    let r = match color::green { red => 1, _ => 2 };\n    println!(\"{}\", r);\n}\n";
+    assert_eq!(first(src), Some((5, 34, "pattern binding `red` is named the same as one of the variants of the type `color` (E0170)".to_string())));
+    assert_eq!(first("trait implé {}\nfn f<T: Iterator<Item: implé>>() {}\nfn main() {}\n"), None);
+    let src = "macro_rules! m { () => { /* } */ let x = ; } }\nfn main() { m!{} }\n";
+    assert_eq!(first(src).map(|d| (d.0, d.1)), Some((1, 42)), "{src}");
+    let src = "macro_rules! m { () => { let y = 0; } }\nmacro_rules! m { () => { let x = ; } }\nfn main() { m!{} }\n";
+    assert_eq!(first(src).map(|d| (d.0, d.1)), Some((3, 25)), "{src}");
+}

@@ -805,6 +805,11 @@ impl Cx<'_> {
         if !INT_BUILTINS.contains(&name.as_str()) {
             return Ok(None);
         }
+        // (a bool's or char's are `min` / `max` and the ASCII ones: another of the names is a trait's method the program
+        // implements for it, `true.saturating_mul(3)` with `impl Sat for bool`)
+        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name.as_str(), "min" | "max") && !name.contains("ascii") {
+            return Ok(None);
+        }
         // (the names that exist only for signed or only for unsigned types: on the others they are no built-in
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of

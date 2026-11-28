@@ -1396,7 +1396,13 @@ impl Cx<'_> {
         let n = self.b.ins().iconst(types::I64, vals.len() as i64);
         let (v, vt) = self.call_named("Vec::with_capacity", vec![e], &[(n, Ty::Usize)], span)?;
         let v = v.unwrap();
-        for x in vals.into_iter().flatten() {
+        for x in vals {
+            // (an element of a type with no value, `vec![(), ()]`, is pushed too: the Vec counts it)
+            let x = match x {
+                Some(x) => x,
+                None if !e.is_agg() && clif_ty(e).is_none() => self.b.ins().iconst(types::I8, 0),
+                None => continue,
+            };
             self.call_named("Vec::push", vec![e], &[(v, Ty::Ref(true, intern(vt))), (x, e)], span)?;
         }
         Ok((Some(v), vt))

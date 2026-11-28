@@ -924,7 +924,16 @@ impl Cx<'_> {
             let is_text = bt.is_some_and(|t| t == Ty::Str || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].name == "String"));
             if matches!(&**ix, Expr::Range(..)) && !is_text && method != "try_into" {
                 // (`&mut` for a `&mut self` method of the slice: `v[1..].first_mut()`, `v.get_mut(a..b)` as `v[..].get_mut(a..b)`)
-                let m = crate::program::Program::slice_mut_self(method);
+                // (not when a trait the program implements for the slice has a `&self` method of the name, which the
+                // shared autoref reaches before the `&mut` one: `s[1..].first_mut()` with `impl Shared for [u8]`)
+                let shared_trait = || {
+                    let st = match self.peek(recv).map(|t| self.strip_refs(t)) {
+                        Some(Ty::Slice(e)) | Some(Ty::Array(e, _)) => Ty::Slice(e),
+                        _ => return false,
+                    };
+                    self.prog.prim_self_method(st, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, _))))
+                };
+                let m = crate::program::Program::slice_mut_self(method) && !shared_trait();
                 let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(strip_paren(recv).clone()))), method.clone(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 let ne = self.keep_expr(ne);
                 return self.method_call(ne, expected);
@@ -2671,7 +2680,17 @@ impl Cx<'_> {
         // (only an impl for `()` itself, or a default of a trait implemented for it: a blanket impl's method is left to
         // the method call, which checks the impl's bounds)
         let Some(pm) = self.prog.prim_method(Ty::Unit, method).filter(|&pm| self.prog.blanket.get(method) != Some(&pm)) else { return Ok(None) };
-        let id = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
+        // (a call that names its trait, `P2::pm(&())` beside `impl P1 for ()` with a `pm` too: that trait's impl, of
+        // the same-named fns of the impls for `()`)
+        let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string()).and_then(|want| {
+            // (the first of them is under the name the others are listed by: `#tuple0::pm`, then `#tuple0::pm#1`)
+            let n = &self.prog.names[pm as usize];
+            let key = n.rsplit_once('#').filter(|(_, k)| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit())).map_or(n.as_str(), |(b, _)| b);
+            self.prog.overloads.get(key)?.iter().copied().find(|&i| {
+                self.prog.sigs[i as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some(want.as_str()))
+            })
+        });
+        let id = named.or_else(|| self.prog.prim_self_method(Ty::Unit, method)).unwrap_or(pm);
         let sig = &self.prog.sigs[id as usize];
         let tr = match sig.impl_trait.as_deref() {
             Some(it) => it.split('<').next().unwrap_or(it).trim().to_string(),

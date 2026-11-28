@@ -52,5 +52,9 @@ fn main() {
     let fv = Vec::<fn() -> u8>::from(fa);
     println!("{} {}", fv.len(), fv[1]());
     drop(ds);
+    // (elements of a type with no value are counted: `Vec::from([(), ()])`, `.into()`, `vec![(), ()]`)
+    let u: Vec<()> = Vec::from([(), ()]);
+    let ui: Vec<()> = [(), (), ()].into();
+    println!("{} {} {}", u.len(), ui.len(), vec![(), ()].len());
     println!("end");
 }

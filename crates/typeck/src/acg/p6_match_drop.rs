@@ -217,8 +217,35 @@ impl Cx<'_> {
                     continue;
                 }
                 changed = true;
-                for p in alts {
-                    out.push(crate::parse::Arm { pat: p, pos: a.pos, guard: a.guard.clone(), body: a.body.clone() });
+                // (the bindings in the first alternative's order, which their drops follow (in reverse) whichever
+                // alternative matched: `E::A(x, y) | E::B(y, x)` drops y, then x. An arm of an alternative that binds
+                // them in another order rebinds them in that order first, `let (x, y) = (x, y);`)
+                let mut first: Vec<String> = vec![];
+                self.or_pat_names(&alts[0], &mut first)?;
+                let mut muts = vec![];
+                ident_muts(&alts[0], &mut muts);
+                for (k, p) in alts.into_iter().enumerate() {
+                    let mut body = a.body.clone();
+                    if k > 0 && first.len() > 1 && !binds_by_ref(&p) {
+                        let mut mine = vec![];
+                        self.or_pat_names(&p, &mut mine)?;
+                        if mine != first {
+                            let pat = Pat::Tuple(first.iter().map(|n| Pat::Ident(false, muts.iter().any(|(m, b)| m == n && *b), n.clone(), None)).collect());
+                            let init = Expr::Tuple(first.iter().map(|n| path_expr(n)).collect());
+                            body = Expr::Block(
+                                None,
+                                false,
+                                crate::parse::Block {
+                                    stmts: vec![
+                                        crate::parse::Stmt::Let(pat, None, Some(init), None, Default::default()),
+                                        crate::parse::Stmt::Expr(body, false),
+                                    ],
+                                    spos: Default::default(),
+                                },
+                            );
+                        }
+                    }
+                    out.push(crate::parse::Arm { pat: p, pos: a.pos, guard: a.guard.clone(), body });
                     groups.push(ai as u32);
                 }
             }
@@ -563,6 +590,7 @@ impl Cx<'_> {
         let merge = self.b.create_block();
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
+        let kv0 = self.known_var.clone();
         self.pat_test(lpat, place, else_blk)?;
         self.scopes.push(vec![]);
         let ob = self.owned_binds;
@@ -595,6 +623,7 @@ impl Cx<'_> {
             }
         }
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
+        let kv_then = self.branch_facts(kv0.clone(), tt);
         self.b.switch_to_block(else_blk);
         // (the scrutinee's temporaries are dropped before the else block (Rust 2024): `if let Some(x) =
         // c.borrow().first() { .. } else { c.borrow_mut().push(1) }` does not panic. Their drop flags are cleared,
@@ -608,6 +637,7 @@ impl Cx<'_> {
         };
         let at = else_branch.as_deref().map_or(SP, branch_pos);
         self.finish_arm(ev, et, merge, &mut result_ty, &mut param, at)?;
+        self.merge_facts(kv_then, et);
         self.b.switch_to_block(merge);
         Ok(match result_ty {
             None => (None, Ty::Never),
@@ -1076,7 +1106,10 @@ impl Cx<'_> {
         // (the program's own enums, whose variants no `use` may bring into scope: zustc resolves a variant's name
         // alone as the variant, as if it were imported)
         let prelude = self.prog.struct_item.get(base as usize).is_none_or(|&ii| ii >= self.prog.prelude_from);
-        if !sd.is_enum || prelude || self.prog.use_prefixes.iter().any(|u| u == name) {
+        // (a lowercase enum's variants the `use`s bring are known one by one (use_lower): `use color::red as renamed;`
+        // brings no `red`, so a `red` arm is still a binding)
+        let lower = name.starts_with(|c: char| c.is_ascii_lowercase());
+        if !sd.is_enum || prelude || (!lower && self.prog.use_prefixes.iter().any(|u| u == name)) {
             return None;
         }
         for arm in arms {
@@ -1088,8 +1121,8 @@ impl Cx<'_> {
             if !sd.variants.iter().any(|v| v.name == *n && v.kind == crate::types::VariantKind::Unit) {
                 continue;
             }
-            // (a constant of the name is no binding)
-            if self.prog.const_index.contains_key(n.as_str()) {
+            // (a constant of the name is no binding, nor a variant a `use` brings)
+            if self.prog.const_index.contains_key(n.as_str()) || (lower && self.prog.use_lower.iter().any(|(e, v)| e == name && (v == n || v == "*"))) {
                 continue;
             }
             return Some(self.at(arm.pos, format!("pattern binding `{n}` is named the same as one of the variants of the type `{name}` (E0170)")));
@@ -2595,6 +2628,24 @@ impl Cx<'_> {
         }
     }
 
+    /// At the end of an `if`'s then branch (of type tt): what the branch knows of the locals' variants (known_var),
+    /// None when it diverges; known_var becomes kv0, what was known before it, for the else branch (a variant a match
+    /// in the then branch found holds on that path only)
+    pub(crate) fn branch_facts(&mut self, kv0: Vec<(StackSlot, u32, usize)>, tt: Ty) -> Option<Vec<(StackSlot, u32, usize)>> {
+        let then = std::mem::replace(&mut self.known_var, kv0);
+        (tt != Ty::Never).then_some(then)
+    }
+
+    /// After the else branch (of type et): what holds where the branches meet, what both know (one's alone when the
+    /// other diverges)
+    pub(crate) fn merge_facts(&mut self, then: Option<Vec<(StackSlot, u32, usize)>>, et: Ty) {
+        match (then, et == Ty::Never) {
+            (Some(t), true) => self.known_var = t,
+            (Some(t), false) => self.known_var.retain(|k| t.contains(k)),
+            (None, _) => {}
+        }
+    }
+
     /// A local e (or a part of it) is assigned or borrowed `&mut`: no variant is known of it any more (known_var)
     pub(crate) fn forget_variant(&mut self, e: &Expr) {
         let mut cur = strip_paren(e);
@@ -2692,8 +2743,7 @@ impl Cx<'_> {
     /// Whether split_part of the local of type t whose flag is f, for moved, makes no flag that is not there yet
     fn parts_ready(&self, f: StackSlot, t: Ty, moved: &[(i32, Ty)], clear: bool) -> bool {
         let mut need = vec![];
-        let _ = self.part_plan(f, 0, t, moved, clear, &mut need);
-        need.is_empty()
+        self.part_plan(f, 0, t, moved, clear, &mut need).is_some() && need.is_empty()
     }
 
     /// The flags (offset, type) split_part of the part (off, t) of the local whose flag is f would make (those not
@@ -3445,6 +3495,25 @@ impl Cx<'_> {
         if !self.needs_drop(pt) {
             return None;
         }
+        // (a target in a part that cannot be split, one with a `Drop` of its own (`x.0.s = ..` of a `D { s }` that impls
+        // Drop, after `x.1` moved out): that part is still owned whole, the new value with it. The old field is
+        // dropped when the part's flag says it is there, and the flag stays as it is (a copy of it is cleared). No flag
+        // is made, so in a loop too)
+        let mut need = vec![];
+        if self.part_plan(f, 0, t, &[(off, pt)], false, &mut need).is_none() {
+            let size = self.prog.size_align(pt).0 as i32;
+            let enclosing = self
+                .parts
+                .iter()
+                .filter(|p| p.0 == f && p.1 <= off && off + size <= p.1 + self.prog.size_align(p.2).0 as i32 && !(p.1 == off && p.2 == pt))
+                .min_by_key(|p| self.prog.size_align(p.2).0)
+                .map(|p| p.3)?;
+            let copy = self.b.create_stack_slot(1, 1);
+            let v = self.b.ins().stack_load(types::I8, enclosing, 0);
+            self.b.ins().stack_store(v, copy, 0);
+            self.emit_owned_drop(Owned { loc, ty: pt, flag: copy, depth: 0, off });
+            return Some(enclosing);
+        }
         // (in a loop the local outlives, only parts whose flags are there from before it: no flag is made there
         // (split_moved))
         if self.in_loop_since(depth) && !self.parts_ready(f, t, &[(off, pt)], false) {
@@ -3834,6 +3903,22 @@ fn binds_by_value(p: &Pat) -> bool {
 }
 
 /// Whether p has a `ref` / `ref mut` binding
+/// The `mut` flag of each name a pattern binds (`mut x` gives (x, true))
+fn ident_muts(p: &Pat, out: &mut Vec<(String, bool)>) {
+    match p {
+        Pat::Ident(_, m, n, sub) => {
+            out.push((n.clone(), *m));
+            if let Some(s) = sub {
+                ident_muts(s, out);
+            }
+        }
+        Pat::Ref(_, q) => ident_muts(q, out),
+        Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) | Pat::Or(v, _) => v.iter().for_each(|q| ident_muts(q, out)),
+        Pat::Struct(_, fs, _) => fs.iter().for_each(|f| ident_muts(&f.1, out)),
+        _ => {}
+    }
+}
+
 fn binds_by_ref(p: &Pat) -> bool {
     match p {
         Pat::Ident(r, _, _, sub) => *r || sub.as_deref().is_some_and(binds_by_ref),

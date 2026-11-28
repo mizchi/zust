@@ -222,7 +222,8 @@ pub fn bound_names(bs: &[Bound]) -> R<Vec<String>> {
 /// Whether the text writes the keyword `impl` (a whole word; not the raw identifier `r#impl`)
 fn impl_keyword_in(t: &str) -> bool {
     let b = t.as_bytes();
-    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    // (a byte of a non-ASCII character continues an identifier too: `implé` is no `impl`)
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
     t.match_indices("impl").any(|(i, _)| (i == 0 || !(id(b[i - 1]) || b[i - 1] == b'#')) && b.get(i + 4).is_none_or(|&c| !id(c)))
 }
 

@@ -135,3 +135,11 @@ drop 133
 drop 134
 or_parts false
 drop 135
+or_order x=141 y=142
+drop 142
+drop 141
+or_order true
+or_order x=144 y=143
+drop 143
+drop 144
+or_order false

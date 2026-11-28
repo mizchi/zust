@@ -2591,7 +2591,13 @@ impl Cx<'_> {
                             Some((loc, t, f)) => {
                                 let parts = self.pat_parts(place, pv0);
                                 if !self.split_moved(init, loc, t, f, parts) {
+                                    // (all of it moved, `let q @ _ = p;`: the flags of the parts an earlier move
+                                    // split out too, as mark_moved clears them)
                                     self.clear_flag(f);
+                                    let pfs: Vec<StackSlot> = self.parts.iter().filter(|p| p.0 == f).map(|p| p.3).collect();
+                                    for pf in pfs {
+                                        self.clear_flag(pf);
+                                    }
                                 }
                             }
                             None => {

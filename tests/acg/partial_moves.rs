@@ -276,6 +276,16 @@ fn or_parts(a: bool) {
     println!("or_parts {a}");
 }
 
+// (an or-pattern's alternatives that bind in another order: the drops follow the first alternative's, whichever
+// matched (CodeRabbit on #224))
+fn or_order(a: bool) {
+    let e = if a { E2::A(S(141), S(142)) } else { E2::B(S(143), S(144)) };
+    match e {
+        E2::A(x, y) | E2::B(y, x) => println!("or_order x={} y={}", x.0, y.0),
+    }
+    println!("or_order {a}");
+}
+
 fn main() {
     reinit_then_move();
     reinit_then_move_early(true);
@@ -307,4 +317,6 @@ fn main() {
     t3();
     or_parts(true);
     or_parts(false);
+    or_order(true);
+    or_order(false);
 }

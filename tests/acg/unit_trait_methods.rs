@@ -71,4 +71,6 @@ fn main() {
     println!("{} {} {}", ().dummy(D), generic(()), generic_b(()));
     println!("{} {}", ().c(), B::b(()));
     println!("{} {}", via_p1(()), via_p2(()));
+    // (and a call that names its trait: that trait's impl)
+    println!("{} {}", P1::pm(&()), P2::pm(&()));
 }

@@ -1721,12 +1721,16 @@ impl Inf<'_> {
                 match self.parse_ty(t) {
                     Some(t) => {
                         // (`&data as *const *const ()` with `let data = ptr::null();`: the reference coerces to the
-                        // pointer, so what it refers to is the pointer's pointee, when not known yet)
+                        // pointer, so what it refers to is the pointer's pointee, when not known yet; not for a
+                        // `*const dyn Trait`, which a reference to any type implementing it unsizes to)
                         let mut xe = &**x;
                         while let Expr::Paren(i) = xe {
                             xe = i;
                         }
                         if let (Ty::Ptr(_, pt), Expr::Ref(..)) = (t, xe) {
+                            if matches!(*pt, Ty::Dyn(_)) {
+                                return self.known(t);
+                            }
                             let r = self.find(xv);
                             if let Some(Shape::Ref(_, i)) = self.shape[r as usize] {
                                 if !self.known_in_full(i, 0) && !self.prog.has_param(*pt) {
@@ -2570,14 +2574,21 @@ impl Inf<'_> {
         if self.expr_peek_elem(recv).is_some() {
             return self.seq_method(recv, n, args);
         }
-        if is_builtin_scalar_method(n) {
-            let r = self.expr(recv);
-            let rv = self.deref_expr(r);
+        let r = self.expr(recv);
+        let rv = self.deref_expr(r);
+        let root = self.find(rv);
+        // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's
+        // method the program implements for it, `true.saturating_mul(3)`, as any other method)
+        let not_scalar = match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Bool | Ty::Unit)) => true,
+            Some(Shape::Known(Ty::Char)) => !n.contains("ascii"),
+            _ => false,
+        };
+        if is_builtin_scalar_method(n) && !not_scalar {
             let mut avs = vec![];
             for a in args {
                 avs.push(self.expr(a));
             }
-            let root = self.find(rv);
             let sid = match self.shape[root as usize] {
                 Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
                 Some(Shape::Adt(b, _, _)) => Some(b),
@@ -2591,9 +2602,6 @@ impl Inf<'_> {
             }
             return self.scalar_method(n, tf, args, r, rv, avs);
         }
-        let r = self.expr(recv);
-        let rv = self.deref_expr(r);
-        let root = self.find(rv);
         let sid = match self.shape[root as usize] {
             Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
             Some(Shape::Adt(b, _, _)) => Some(b),
@@ -3387,8 +3395,20 @@ fn named_fmt_arg<'a>(g: &'a str, name: &str) -> Option<&'a str> {
                     i = b[from..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| from + p + close.len() - 1);
                 }
             }
-            // (a char literal of a quote, `'"'`)
-            b'\'' if b.get(i + 1) == Some(&b'"') && b.get(i + 2) == Some(&b'\'') => i += 2,
+            // (a char literal, `'"'`, `'('`, `'\''`: what it holds is no delimiter; a lifetime's quote is left alone)
+            b'\'' if b.get(i + 1) == Some(&b'\\') => {
+                if let Some(e) = b[i + 2..].iter().position(|&c| c == b'\'') {
+                    i += 2 + e;
+                }
+            }
+            b'\'' if {
+                let l = b.get(i + 1).map_or(1, |&c| if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 });
+                b.get(i + 1 + l) == Some(&b'\'')
+            } =>
+            {
+                let l = b.get(i + 1).map_or(1, |&c| if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 });
+                i += 1 + l;
+            }
             b'"' => {
                 i += 1;
                 while i < b.len() && b[i] != b'"' {

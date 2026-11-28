@@ -2331,8 +2331,14 @@ impl Session {
             }
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
+        // (`impl Ping for () {`, or with a where clause after the self type, `impl Ping for () where (): Copy {`)
         let for_unit = |it: &&lexer::SrcItem| {
-            it.kind == lexer::ItemKind::ImplHeader && src.get(it.start..it.end).is_some_and(|h| h.trim_end().trim_end_matches('{').trim_end().ends_with("for ()"))
+            it.kind == lexer::ItemKind::ImplHeader
+                && src.get(it.start..it.end).is_some_and(|h| {
+                    let h = h.trim_end().trim_end_matches('{').trim_end();
+                    let h = h.find(" where").map_or(h, |w| h[..w].trim_end());
+                    h.ends_with("for ()")
+                })
         };
         if items[..user].iter().any(|it| for_unit(&it)) {
             prog.unit_traits = lexer::root_traits(src0);
@@ -2419,7 +2425,10 @@ impl Session {
                         } else if let Some(list) = after.strip_prefix('{').and_then(|l| l.split('}').next()) {
                             list.split(',').map(str::trim).filter(|x| !x.is_empty() && !x.contains(' ')).map(String::from).collect()
                         } else {
-                            after.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().filter(|x| !x.is_empty()).map(String::from).into_iter().collect()
+                            // (`use color::red as renamed;` brings `renamed`, not `red`)
+                            let name = after.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                            let renamed = after[name.len()..].trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_')).next() == Some("as");
+                            if name.is_empty() || renamed { vec![] } else { vec![name.to_string()] }
                         };
                         for nm in names {
                             prog.use_lower.push((enum_name.clone(), nm));
@@ -3773,7 +3782,8 @@ fn item_pos(src: &str, orig: &str, marks: &[(usize, usize)], it: &SrcItem, off: 
 /// the index of its `>`. None when it does not close
 fn angle_parts(t: &[(u8, usize, usize)], text: &[u8], open: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && text[t[k].1] == c;
-    let (mut d, mut braces, mut parts, mut from) = (0i32, 0i32, vec![], open + 1);
+    // (the open delimiters, innermost last: a `)` or `]` that closes a `<`, as in `(1 + pair < 3)`, is no argument list)
+    let (mut open_d, mut braces, mut parts, mut from) = (Vec::<u8>::new(), 0i32, vec![], open + 1);
     for k in open..t.len() {
         if sym(k, b'{') {
             braces += 1;
@@ -3787,16 +3797,23 @@ fn angle_parts(t: &[(u8, usize, usize)], text: &[u8], open: usize) -> Option<(Ve
             continue;
         }
         if sym(k, b'<') || sym(k, b'(') || sym(k, b'[') {
-            d += 1;
+            open_d.push(text[t[k].1]);
         } else if (sym(k, b'>') && !(k > 0 && sym(k - 1, b'-'))) || sym(k, b')') || sym(k, b']') {
-            d -= 1;
-            if d == 0 {
+            let want = match text[t[k].1] {
+                b'>' => b'<',
+                b')' => b'(',
+                _ => b'[',
+            };
+            if open_d.pop() != Some(want) {
+                return None;
+            }
+            if open_d.is_empty() {
                 if from < k {
                     parts.push((from, k - 1));
                 }
                 return Some((parts, k));
             }
-        } else if d == 1 && sym(k, b',') {
+        } else if open_d.len() == 1 && sym(k, b',') {
             if from < k {
                 parts.push((from, k - 1));
             }
@@ -3955,7 +3972,8 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
             let given = parts
                 .iter()
                 .filter(|p| {
-                    let lifetime = b[t[p.0].1] == b'\'' || (t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'');
+                    // (a lifetime is an identifier after its `'`; a char literal, `Tag<'x'>`, is a literal token and a const argument)
+                    let lifetime = t[p.0].0 == 0 && t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'';
                     // (`Type = ..`, `Type: ..`, and a generic associated type's `Assoc<'r> = ..` past its own arguments)
                     let mut q = p.0 + 1;
                     if t[p.0].0 == 0 && sym(q, b'<') {
@@ -8924,11 +8942,16 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
     let mut i = 0;
     while i < toks.len() {
         match text(i) {
-            // (what a `use` names, anywhere in it; a `collections::*` brings them all)
+            // (what a `use` names, anywhere in it; a glob after `collections` brings them all, or may: `collections::*`,
+            // `collections::{*}`, `collections::{self, *}`, `collections::hash_map::*`)
             "use" => {
                 let mut j = i + 1;
+                let mut collections = false;
                 while j < toks.len() && text(j) != ";" {
-                    if text(j) == "collections" && path_sep(j + 1) && text(j + 3) == "*" {
+                    if text(j) == "collections" && path_sep(j + 1) {
+                        collections = true;
+                    }
+                    if collections && text(j) == "*" {
                         return None;
                     }
                     if let Some(n) = NAMES.iter().find(|n| **n == text(j)) {
@@ -12856,6 +12879,25 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
         while e < sb.len() {
             match sb[e] {
                 b'/' if sb.get(e + 1) == Some(&b'/') => e = eol(e),
+                // (a block comment, nested ones in it too: `/* } */` closes nothing)
+                b'/' if sb.get(e + 1) == Some(&b'*') => {
+                    let mut n = 0i32;
+                    while e < sb.len() {
+                        if sb[e..].starts_with(b"/*") {
+                            n += 1;
+                            e += 2;
+                        } else if sb[e..].starts_with(b"*/") {
+                            n -= 1;
+                            e += 2;
+                            if n == 0 {
+                                break;
+                            }
+                        } else {
+                            e += 1;
+                        }
+                    }
+                    continue;
+                }
                 b'"' => {
                     e += 1;
                     while e < sb.len() && sb[e] != b'"' {
@@ -12946,7 +12988,10 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
         // (the definition by its tokens, `macro_rules ! n`: not one in a comment or a string)
         let toks = crate::lexer::tokenize(sb);
         let word = |t: &(u8, usize, usize), w: &str| t.0 == 0 && &src[t.1..t.2] == w;
-        let Some(after) = toks.windows(3).find(|w| word(&w[0], "macro_rules") && w[1].0 == 1 && sb[w[1].1] == b'!' && word(&w[2], n)).map(|w| w[2].2) else { continue };
+        // (only when the program defines it once: of two, the one a call expands is the last before it in textual
+        // scope, which this does not follow, so the error stays at the call)
+        let mut defs = toks.windows(3).filter(|w| word(&w[0], "macro_rules") && w[1].0 == 1 && sb[w[1].1] == b'!' && word(&w[2], n)).map(|w| w[2].2);
+        let (Some(after), None) = (defs.next(), defs.next()) else { continue };
         let open = skip_ws(after);
         let end = close(open)?;
         // (the rules: a matcher, `=>`, a transcriber (its tokens and its closing delimiter), and `;` between them)

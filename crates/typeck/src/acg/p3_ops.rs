@@ -1436,6 +1436,7 @@ impl Cx<'_> {
         let mut param: Option<Value> = None;
 
         self.b.switch_to_block(then_blk);
+        let kv0 = self.known_var.clone();
         let (tv, tt) = self.block(then_branch, expected)?;
         // (`if c { false }` with no `else`, where no value is wanted: the block must be `()`, at its tail as rustc
         // points (E0308); where one is wanted, E0317 below)
@@ -1447,6 +1448,7 @@ impl Cx<'_> {
             }
         }
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
+        let kv_then = self.branch_facts(kv0.clone(), tt);
 
         self.b.switch_to_block(else_blk);
         let (ev, et) = match else_branch {
@@ -1456,6 +1458,7 @@ impl Cx<'_> {
         // (a mismatch is the else branch's, at its tail as rustc points; with no else, at the `if` (E0317))
         let at = else_branch.as_deref().map_or(SP, branch_pos);
         self.finish_arm(ev, et, merge, &mut result_ty, &mut param, at)?;
+        self.merge_facts(kv_then, et);
 
         self.b.switch_to_block(merge);
         match result_ty {
