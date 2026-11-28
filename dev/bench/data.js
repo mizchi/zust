@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795869216221,
+  "lastUpdate": 1795869219099,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -132493,6 +132493,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/19e2c6b9ace7ea4d007c7f6490d395fe53b21842"
         },
         "date": 1795868590902,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75.862,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.387,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "856c2e2fe761f1a19802ba1876c25e09e432af11",
+          "message": "Region check part 45: the subtyping of higher-ranked fn pointer types (higher-ranked bounds, 3) (#364)\n\nRegion check part 45: the subtyping of higher-ranked fn pointer types (higher-ranked bounds, 3)",
+          "timestamp": "2026-11-28T21:27:18+09:00",
+          "tree_id": "1c3f4f711bfa6d53e6fa13f8db2df98f43297c47",
+          "url": "https://github.com/mizchi/zust/commit/856c2e2fe761f1a19802ba1876c25e09e432af11"
+        },
+        "date": 1795869218520,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
