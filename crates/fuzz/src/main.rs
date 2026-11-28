@@ -431,6 +431,12 @@ fn diff_main(args: &[String]) -> i32 {
         eprintln!("zust-fuzz diff: no zustc at {} (cargo build --release first, or --zustc)", zustc.display());
         return 2;
     }
+    // (a compiler that does not run would make every case one it cannot build: a run comparing nothing)
+    let probe = Tools { rustc: rustc.clone(), zustc: zustc.clone(), work: out.join("work").join("check"), timeout: Duration::from_secs(60) };
+    if let Err(e) = probe.check() {
+        eprintln!("zust-fuzz diff: {e}");
+        return 2;
+    }
     let zustc = std::fs::canonicalize(&zustc).unwrap_or(zustc);
     let deadline = Instant::now() + Duration::from_secs(time);
     #[derive(Default)]
@@ -545,5 +551,6 @@ fn tools_out(t: &zust_fuzz::difftest::Tools, rustc: bool, src: &str, name: &str)
     match t.build_run_pub(rustc, src, name) {
         zust_fuzz::difftest::Run::Ran { out, .. } => Some(out),
         zust_fuzz::difftest::Run::Rejected(e) | zust_fuzz::difftest::Run::Crashed(e) => Some(format!("(build failed) {}\n", e.lines().next().unwrap_or(""))),
+        zust_fuzz::difftest::Run::ToolMissing => Some("(the compiler could not be started)\n".into()),
     }
 }

@@ -363,23 +363,55 @@ pub enum Run {
     Rejected(String),
     /// the build crashed (a signal, a panic of the compiler) or hung
     Crashed(String),
+    /// the compiler could not be started
+    ToolMissing,
 }
 
-fn run_timed(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+/// Why a command gave no output
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoOutput {
+    /// it could not be started (no such file, not executable)
+    Spawn,
+    /// it ran past the timeout, and was killed
+    Timeout,
+}
+
+/// Runs a command to its end or the timeout: its status and both outputs. The outputs are read on threads while it
+/// runs, so one that writes more than a pipe's buffer does not block on it (and pass for a hang)
+pub fn run_timed(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, NoOutput> {
+    use std::io::Read;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| NoOutput::Spawn)?;
+    let reader = |p: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = vec![];
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(st)) => break st,
             Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                let _ = (out.join(), err.join());
+                return Err(NoOutput::Timeout);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = (out.join(), err.join());
+                return Err(NoOutput::Timeout);
+            }
         }
-    }
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
 impl Tools {
@@ -407,7 +439,11 @@ impl Tools {
             c.arg(&file).arg("-o").arg(&exe).arg("--no-cache");
             c
         };
-        let Some(out) = run_timed(&mut cmd, self.timeout) else { return Run::Crashed("the build hung".into()) };
+        let out = match run_timed(&mut cmd, self.timeout) {
+            Ok(o) => o,
+            Err(NoOutput::Timeout) => return Run::Crashed("the build hung".into()),
+            Err(NoOutput::Spawn) => return Run::ToolMissing,
+        };
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
             // (a compiler's own failure: killed by a signal, or a panic's message)
@@ -416,7 +452,11 @@ impl Tools {
             }
             return Run::Rejected(err);
         }
-        let Some(r) = run_timed(&mut Command::new(&exe), self.timeout) else { return Run::Crashed("the binary hung".into()) };
+        let r = match run_timed(&mut Command::new(&exe), self.timeout) {
+            Ok(r) => r,
+            Err(NoOutput::Timeout) => return Run::Crashed("the binary hung".into()),
+            Err(NoOutput::Spawn) => return Run::Crashed("the binary could not be run".into()),
+        };
         let _ = std::fs::remove_file(&exe);
         Run::Ran { out: String::from_utf8_lossy(&r.stdout).into_owned(), code: r.status.code() }
     }
@@ -445,7 +485,7 @@ pub fn repair(t: &Tools, c: &Case, name: &str) -> Option<(Case, String)> {
         let r = render(&c);
         match t.build_run(true, &r.src, name) {
             Run::Ran { out, code: Some(0) } => return Some((c, out)),
-            Run::Ran { .. } | Run::Crashed(_) => return None,
+            Run::Ran { .. } | Run::Crashed(_) | Run::ToolMissing => return None,
             Run::Rejected(err) => {
                 let lines = error_lines(&err, &format!("{name}.rs"));
                 let mut owners: Vec<Owner> = lines.iter().filter_map(|&l| r.owner.get(l.wrapping_sub(1)).copied()).filter(|o| *o != Owner::None).collect();
@@ -491,6 +531,23 @@ pub fn judge(t: &Tools, c: &Case, expected: &str, name: &str) -> Verdict {
         }
         Run::Rejected(e) => Verdict::Reject(e),
         Run::Crashed(e) => Verdict::Crash(e),
+        Run::ToolMissing => Verdict::Crash("zustc could not be started".into()),
+    }
+}
+
+impl Tools {
+    /// Both compilers build and run a one-line program, checked before a run: a rustc that does not run would make
+    /// every case one it cannot build, and a run that compared nothing would pass. The compiler that fails, and how
+    pub fn check(&self) -> Result<(), String> {
+        let src = "fn main() { println!(\"0: 1\"); }\n";
+        for (rustc, what) in [(true, "rustc"), (false, "zustc")] {
+            match self.build_run(rustc, src, "check") {
+                Run::Ran { out, code: Some(0) } if out == "0: 1\n" => {}
+                Run::ToolMissing => return Err(format!("{what} could not be started")),
+                r => return Err(format!("{what} does not build and run `fn main() {{ println!(..) }}`: {r:?}")),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -617,6 +674,21 @@ mod tests {
         assert_eq!(error_lines(rustc, "c0.rs"), vec![9]);
         let zustc = "error: /tmp/x/c0.rs: 12:5: mismatched types\n";
         assert_eq!(error_lines(zustc, "c0.rs"), vec![12]);
+    }
+
+    #[test]
+    fn long_outputs_do_not_pass_for_hangs() {
+        // (well past a pipe's buffer on stderr, then a quick exit)
+        let mut c = Command::new("sh");
+        c.args(["-c", "head -c 1048576 /dev/zero >&2; exit 3"]);
+        let o = run_timed(&mut c, Duration::from_secs(20)).expect("ran");
+        assert_eq!(o.stderr.len(), 1 << 20);
+        assert_eq!(o.status.code(), Some(3));
+        assert_eq!(run_timed(&mut Command::new("/nonexistent/zust-fuzz-tool"), Duration::from_secs(5)).err(), Some(NoOutput::Spawn));
+        let work = std::env::temp_dir().join(format!("zust-fuzz-check-{}", std::process::id()));
+        let t = Tools { rustc: "/nonexistent/rustc".into(), zustc: "/nonexistent/zustc".into(), work: work.clone(), timeout: Duration::from_secs(5) };
+        assert_eq!(t.check(), Err("rustc could not be started".to_string()));
+        let _ = std::fs::remove_dir_all(work);
     }
 
     #[test]
