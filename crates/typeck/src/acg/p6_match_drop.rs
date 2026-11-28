@@ -2522,6 +2522,14 @@ impl Cx<'_> {
                 return self.expr(r, None);
             }
         }
+        // (`*a == *b` with a: &str / Box<str> / &[T] / Box<[T]>: the unsized places compared by reference too, as
+        // `*self.sym == *other` (#315))
+        if let Expr::Unary(op, x, _) = strip_paren(e) {
+            if let (true, Some(Ty::Ref(_, i @ (Ty::Str | Ty::Slice(_))) | Ty::Box(i @ (Ty::Str | Ty::Slice(_))))) = (op == "*", self.peek(x)) {
+                let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
+                return self.expr(r, Some(Ty::Ref(false, i)));
+            }
+        }
         // (`None` などローカル変数でない名前は値として評価する)
         let non_local = matches!(strip_paren(e), Expr::Path(_, p)
             if ident_of(p).is_some_and(|id| self.lookup(id).is_none()));

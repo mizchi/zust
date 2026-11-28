@@ -580,6 +580,49 @@ impl Cx<'_> {
                 }
                 Ok(())
             }
+            // (`Box<str>` / `Box<[T]>`: the (pointer, length) pair's elements into a new allocation of that length (#315))
+            Ty::Box(inner @ (Ty::Str | Ty::Slice(_))) => {
+                let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
+                    return Err("internal: the allocator is missing from the prelude".into());
+                };
+                let e = if let Ty::Slice(e) = inner { **e } else { Ty::U8 };
+                let (es, _) = self.prog.size_align(e);
+                let op = self.b.ins().load(PTR, mf(), src, 0);
+                let n = self.b.ins().load(types::I64, mf(), src, 8);
+                let bytes = self.b.ins().imul_imm_s(n, es.max(1) as i64);
+                let one = self.b.ins().iconst(types::I64, 1);
+                let sz = self.b.ins().umax(bytes, one);
+                let asig = self.prog.sigs[alloc as usize].clone();
+                let fr = self.fref(alloc, &asig);
+                let call = self.b.ins().call(fr, &[sz]);
+                let np = self.b.inst_results(call)[0];
+                if self.needs_drop(e) {
+                    let head = self.b.create_block();
+                    let body = self.b.create_block();
+                    let done = self.b.create_block();
+                    let i = self.b.declare_var(types::I64);
+                    let z = self.b.ins().iconst(types::I64, 0);
+                    self.b.def_var(i, z);
+                    self.b.ins().jump(head, &[]);
+                    self.b.switch_to_block(head);
+                    let iv = self.b.use_var(i);
+                    let more = self.b.ins().icmp(IntCC::UnsignedLessThan, iv, n);
+                    self.b.ins().brif(more, body, &[], done, &[]);
+                    self.b.switch_to_block(body);
+                    let off = self.b.ins().imul_imm_s(iv, es as i64);
+                    let (s2, d2) = (self.b.ins().iadd(op, off), self.b.ins().iadd(np, off));
+                    self.clone_elem(s2, d2, e)?;
+                    let next = self.b.ins().iadd_imm_s(iv, 1);
+                    self.b.def_var(i, next);
+                    self.b.ins().jump(head, &[]);
+                    self.b.switch_to_block(done);
+                } else {
+                    self.libc_call("memcpy", &[np, op, bytes]);
+                }
+                self.b.ins().store(mf(), np, dst, 0);
+                self.b.ins().store(mf(), n, dst, 8);
+                Ok(())
+            }
             Ty::Box(inner) if !matches!(inner, Ty::Dyn(_)) => {
                 let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
                     return Err("internal: the allocator is missing from the prelude".into());

@@ -3934,6 +3934,7 @@ check-pass	inference/infer-result-type-through-dead-code.rs
 check-pass	inference/inference-thread-loop-closure.rs
 check-pass	inference/inference-variable-behind-raw-pointer.rs
 compile-fail	inference/issue-103587.rs
+compile-fail	inference/issue-104649.rs
 compile-fail	inference/issue-107090.rs
 compile-fail	inference/issue-113354.rs
 check-pass	inference/issue-28935.rs
@@ -3971,6 +3972,7 @@ run-pass	inference/newlambdas-ret-infer2.rs
 compile-fail	inference/order-dependent-cast-inference.rs
 run-pass	inference/projection-cache-registers-obligations.rs
 compile-fail	inference/question-mark-type-infer.rs
+compile-fail	inference/question-mark-type-inference-in-chain.rs
 run-pass	inference/range-type-infer.rs
 run-pass	inference/simple-infer.rs
 compile-fail	inference/stmts-as-exp-105431.rs

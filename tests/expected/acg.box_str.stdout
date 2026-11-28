@@ -1,0 +1,7 @@
+hey 3 "hey"
+abc ABC true
+abc true 3
+foo foo true true true
+true true true
+true false
+W { xs: ["a", "bc"], ys: [1, 2, 3], s: "" } W { xs: ["a", "bc"], ys: [1, 2, 3], s: "" }
