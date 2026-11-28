@@ -43,6 +43,13 @@ impl Ac for i32 { fn abs(&self) -> &'static str { "c" } }
 fn by_bound<T: Va>(x: T) -> u32 { x.value() + 1 }
 fn by_bound_ref<T: Va>(x: &T) -> u32 { x.value() }
 fn by_bound_abs<T: Ac>(x: T) -> &'static str { x.abs() }
+// (a blanket impl whose bound is a trait implemented for references holds of `&X` only where that impl's bounds
+// hold of X: no Marker for u32, so `(&&5u32).count_ones()` is the number's)
+trait Rm {}
+trait Rf { fn rf(&self) {} }
+impl<T: Rm> Rf for &T {}
+trait Rc { fn trailing_ones(&self) -> u32 { 99 } }
+impl<T: Rf> Rc for T {}
 fn main() {
     let c = 'a';
     println!("{:?} {:?}", (&&c).leading_zeros(), c.leading_zeros());
@@ -64,4 +71,5 @@ fn main() {
     let r = &mut 5u8;
     println!("{:?} {:?}", Sz::leading_ones(r), Sz::leading_ones(&5u8));
     println!("{:?} {:?} {:?} {:?}", by_bound(5u32), by_bound_ref(&5u32), by_bound_abs(-2i32), Vb::value(5u32));
+    println!("{:?}", (&&5u32).trailing_ones());
 }

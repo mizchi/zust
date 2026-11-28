@@ -4711,20 +4711,12 @@ impl Program {
             }
         }
         // (a blanket impl, `impl<T: B> Tr for T`, whose bounds hold of st; T is Sized unless `?Sized`)
+        // (ref_bounds_hold: a bound by a trait implemented for references, `impl<T: Marker> Fi for &T`, holds of `&X`
+        // only when its own bounds hold of X)
         let blanket_holds = || {
             let Some(bounds) = self.blanket_bounds.get(tr) else { return false };
-            let unsized_ok = bounds.iter().flatten().any(|b| b.trim() == "?Sized");
-            if matches!(st, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) && !unsized_ok {
-                return false;
-            }
-            bounds.iter().flatten().all(|b| {
-                let b = b.trim();
-                if b.starts_with('?') || b.starts_with('\'') {
-                    return true;
-                }
-                let n = b.split('<').next().unwrap_or(b).trim();
-                self.implements(st, n.rsplit("::").next().unwrap_or(n))
-            })
+            let all: Vec<String> = bounds.iter().flatten().cloned().collect();
+            self.ref_bounds_hold(st, &all, 0)
         };
         if let Some(cands) = self.fns_named(m) {
             for &c in cands {

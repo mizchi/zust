@@ -5501,6 +5501,7 @@ impl Cx<'_> {
             _ if derefs == 0 => None,
             _ => Some(d),
         };
+        let (l0, t0) = (self.bk.loans.len(), self.bk.call_temps.len());
         let (v, vt) = match r {
             None => self.expr(recv, None)?,
             Some(r) => {
@@ -5529,10 +5530,19 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         }
         let Some(v) = v else { return Ok((None, Ty::Never)) };
+        // (a `&mut` receiver whose arguments name it (`r.abs({ *r = 5; })`): its loan lasts while they are evaluated,
+        // as the blanket lowering's does)
+        if self.bk_on() && matches!(vt, Ty::Ref(true, _)) && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| borrowck::mentions(a, n))) {
+            if let Some(ln) = (l0..self.bk.loans.len()).rev().find(|&i| self.bk.loans[i].mutable) {
+                self.bk_call_temp(&[borrowck::Src::Loan(ln as u32)], true);
+            }
+        }
         let args: Vec<&Expr> = margs.iter().collect();
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
-        self.call_fn(f, Some((v, vt)), &args, tf, expected, SP)
+        let res = self.call_fn(f, Some((v, vt)), &args, tf, expected, SP);
+        self.bk_call_temps_end(t0);
+        res
     }
 
     /// #144: `Tr::m(x, ..)` (`crate::a::Tr::m` too) of a method a call on a reference dispatches to
