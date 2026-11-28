@@ -219,6 +219,18 @@ pub struct RgSt {
     /// The regions a fn pointer's or fn item's type binds (its own lifetimes, those elided in it, those `for<..>`
     /// binds): a call through a local of that type takes them afresh (rg_fnptr_call)
     pub late_bound: Vec<u32>,
+    /// The placeholders of trait obligations' binders (rg_obligation): the variable, the last variable made before
+    /// the obligation (those up to it are of the outer universe: none may be the placeholder), where, and the trait
+    pub hr: Vec<(u32, u32, Sp, String)>,
+    /// Trait obligations whose impl is not general enough as their types show (a fn pointer type's binder against
+    /// a region of the impl's that is not bound there): where, and the message
+    pub hr_errs: Vec<(Sp, String)>,
+    /// How deep rel is in fn pointer types (rel_fn)
+    pub fn_depth: u32,
+    /// The variables of callees' lifetimes made at calls: regions a fn pointer type that names them does not bind
+    pub call_lts: Vec<u32>,
+    /// The universal regions that stand for a region a fn pointer type binds (rg_call's bound_ph, a `let`'s fn item)
+    pub bound_univs: Vec<u32>,
     /// Rg::wf: imp's relations are required, at this span (not those of the fields: wf_declared)
     pub wf_sp: Option<Sp>,
     pub wf_no_fields: bool,
@@ -620,6 +632,32 @@ fn bound_targ_ptys(prog: &Program, sid: u32, tr: &str) -> Option<(Vec<PTy>, Vec<
         }
     }
     Some((args, lts))
+}
+
+/// The type parameters t has within a fn pointer type (`fn(A)`: A); `inside`: within one
+fn params_in_fn(prog: &Program, t: Ty, inside: bool, out: &mut [bool], depth: u32) {
+    if depth > 24 {
+        return;
+    }
+    match t {
+        Ty::Param(i) if inside => {
+            if let Some(x) = out.get_mut(i as usize) {
+                *x = true;
+            }
+        }
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => params_in_fn(prog, *i, inside, out, depth + 1),
+        Ty::Struct(s) => {
+            for &a in &prog.structs[s as usize].args {
+                params_in_fn(prog, a, inside, out, depth + 1);
+            }
+        }
+        Ty::Fn(ft) => {
+            for &p in ft.params.iter().chain(std::iter::once(&ft.ret)) {
+                params_in_fn(prog, p, true, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A bound's trait, by its last name (`a::Foo<&'x u8>`: `Foo`)
@@ -1699,6 +1737,9 @@ impl RgSt {
         }
         match t {
             Ty::Ref(m, i) => {
+                if self.fn_depth > 0 {
+                    self.rel_fn(sub[*k], sup[*k], v, sp);
+                }
                 self.constrain(sub[*k], sup[*k], v, sp);
                 *k += 1;
                 self.rel(prog, *i, sub, sup, k, if m { v.then(Var::Inv) } else { v }, sp, depth + 1);
@@ -1738,12 +1779,34 @@ impl RgSt {
             }
             // (contravariant in its parameters, covariant in its result)
             Ty::Fn(ft) => {
+                self.fn_depth += 1;
                 for &p in &ft.params {
                     self.rel(prog, p, sub, sup, k, v.then(Var::Contra), sp, depth + 1);
                 }
                 self.rel(prog, ft.ret, sub, sup, k, v, sp, depth + 1);
+                self.fn_depth -= 1;
             }
             _ => {}
+        }
+    }
+
+    /// Within fn pointer types related with variance v (a of the value's, b of the place's): a region the place's
+    /// type binds (a placeholder of the subtyping) is none of the value's regions it does not bind but itself
+    /// ('static aside, which may outlive it). A region the value's type names that the check knows (a universal one,
+    /// 'static, a callee's lifetime at a call) is not one the place's binds: `let _: for<'b> fn(&'b u32) = foo();`
+    /// with `fn foo<'a>() -> fn(&'a u32)` is "one type is more general than the other" (E0308). One inference made
+    /// may be either, so it is not taken
+    fn rel_fn(&mut self, a: u32, b: u32, v: Var, sp: Sp) {
+        let lb = |x: u32| self.late_bound.contains(&x);
+        let free = |x: u32| x == STATIC || self.call_lts.contains(&x) || (self.univ.iter().any(|u| u.0 == x) && !self.bound_univs.contains(&x));
+        let bad = match v {
+            Var::Co => lb(b) && !lb(a) && free(a) && a != STATIC,
+            Var::Contra => lb(b) && !lb(a) && free(a),
+            Var::Inv => (lb(b) && !lb(a) && free(a)) || (lb(a) && !lb(b) && free(b)),
+            Var::Bi => false,
+        };
+        if bad {
+            self.hr_errs.push((sp, "mismatched types: one type is more general than the other (E0308)".to_string()));
         }
     }
 
@@ -2044,7 +2107,7 @@ impl RgSt {
 
     /// The first universal region that must outlive another the function does not know it outlives
     pub fn check(&self) -> Option<(Sp, String)> {
-        if self.edges.is_empty() {
+        if self.edges.is_empty() && self.hr_errs.is_empty() {
             return None;
         }
         // (the universal regions and 'static, as indices; what each is known to outlive, closed)
@@ -2197,6 +2260,48 @@ impl RgSt {
                 _ => {}
             }
         }
+        // (a trait obligation's placeholder: it is none of the regions of the outer universe, made before the
+        // obligation (rustc's universes: `want_hrtb::<&u32>()` with `impl<'a> Foo<&'a isize> for &'a u32`), and it
+        // outlives no region but those it is (it contains no point of the body: rustc's check_bound_universal_region,
+        // `impl<'a, 'b: 'a> Foo<'b> for FooS<'a>` for `F: for<'b> Foo<'b>`). 'static and the universal regions are
+        // the check above's)
+        if !self.hr.is_empty() {
+            let mut radj: Vec<Vec<u32>> = vec![vec![]; n];
+            for (a, outs) in adj.iter().enumerate() {
+                for &(b, _) in outs {
+                    radj[b as usize].push(a as u32);
+                }
+            }
+            let reach = |from: u32, g: &dyn Fn(u32) -> Vec<u32>| {
+                let mut seen = vec![false; n];
+                let mut st = vec![from];
+                if (from as usize) < n {
+                    seen[from as usize] = true;
+                }
+                while let Some(x) = st.pop() {
+                    for y in g(x) {
+                        if (y as usize) < n && !seen[y as usize] {
+                            seen[y as usize] = true;
+                            st.push(y);
+                        }
+                    }
+                }
+                seen
+            };
+            let univ = |v: u32| v == STATIC || self.univ.iter().any(|u| u.0 == v);
+            for (p, v0, sp, tr) in &self.hr {
+                if (*p as usize) >= n {
+                    continue;
+                }
+                let fwd = reach(*p, &|x| adj[x as usize].iter().map(|e| e.0).collect());
+                let bwd = reach(*p, &|x| radj[x as usize].clone());
+                let bad = (1..n as u32).any(|y| y != *p && !univ(y) && fwd[y as usize] && (!bwd[y as usize] || y <= *v0));
+                if bad {
+                    errs.push((*sp, format!("implementation of `{tr}` is not general enough")));
+                }
+            }
+        }
+        errs.extend(self.hr_errs.iter().cloned());
         errs.sort_by_key(|e| (e.0.line, e.0.col));
         if debug() {
             for e in &errs {
@@ -3004,6 +3109,7 @@ impl Cx<'_> {
                 let u = self.rg.var();
                 self.rg.univ.push((u, "'_".to_string()));
                 self.rg.bound_univ = Some(u);
+                self.rg.bound_univs.push(u);
                 let lts = self.rg.lts.clone();
                 let ph = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
                 self.rg.bound_univ = None;
@@ -3781,11 +3887,13 @@ impl Cx<'_> {
             return;
         }
         let rg = &mut self.rg;
+        let v0 = rg.n;
         let mut scope = scope.to_vec();
         for l in bound_names(b) {
             if !scope.iter().any(|x| x.0 == l) {
                 let v = rg.var();
                 rg.univ.push((v, format!("{l}{HR_MARK}{tr}")));
+                rg.hr.push((v, v0, sp, tr.to_string()));
                 scope.push((l, v));
             }
         }
@@ -3793,10 +3901,32 @@ impl Cx<'_> {
         let hl: Vec<u32> = h.map(|h| h.lts.iter().map(|_| rg.var()).collect()).unwrap_or_default();
         let ptrees: Vec<Option<RT>> = isol.iter().map(|x| x.and_then(|t| rg.fresh(prog, t))).collect();
         let var_of = |c: u8| if c == R_STATIC { Some(STATIC) } else { hl.get(c as usize).copied() };
+        // (a region a fn pointer type of the goal binds (`indirect::<fn(&())>()`, `T: Trait<for<'b> fn(&'b u32)>`) is
+        // none of the impl's but one its head binds there too: `impl<'a> X for fn(&'a ())`, `impl<A> Foo for fn(A)`
+        // are not general enough for it. Nor is a region the goal does not bind (a lifetime it names, 'static) one the
+        // head binds. A region of the goal that inference made is either)
+        let known: Vec<u32> = scope.iter().map(|x| x.1).collect();
+        // (an impl's type parameter's regions are its own only where the head writes it within a fn pointer type
+        // (`fn(A)`): one that stands for the whole of such a type (`impl<T> Foo for Box<T>` and `Box<fn(&u8)>`) has
+        // its binder in it)
+        let mut in_fn = vec![false; c.n];
+        params_in_fn(prog, st, false, &mut in_fn, 0);
+        for &a in c.args.iter().flatten() {
+            params_in_fn(prog, a, false, &mut in_fn, 0);
+        }
+        let outside: Vec<u32> = ptrees.iter().enumerate().filter(|(i, _)| !in_fn.get(*i).copied().unwrap_or(false)).flat_map(|(_, t)| t.iter().flatten().copied()).collect();
+        let not_general = |rg: &RgSt, g: u32, h: u32| {
+            let (gb, hb) = (rg.late_bound.contains(&g), rg.late_bound.contains(&h));
+            (gb && !hb && !outside.contains(&h)) || (hb && !gb && (g == STATIC || known.contains(&g) || rg.univ.iter().any(|u| u.0 == g)))
+        };
+        let msg = format!("implementation of `{tr}` is not general enough");
         // (the self type: the goal's regions are the head's)
         if let Some(ht) = rg.instantiate(prog, st, h.map(|h| h.self_slots.as_slice()), &hl, &ptrees, &mut |me| me.var()) {
             if ht.len() == tree.len() {
                 for (&a, &x) in tree.iter().zip(&ht) {
+                    if not_general(rg, a, x) {
+                        rg.hr_errs.push((sp, msg.clone()));
+                    }
                     rg.constrain(a, x, Var::Inv, sp);
                 }
             }
@@ -3816,6 +3946,9 @@ impl Cx<'_> {
                         if let (Some(gt), Some(xt)) = (gt, xt) {
                             if gt.len() == xt.len() {
                                 for (&a, &x) in gt.iter().zip(&xt) {
+                                    if not_general(rg, a, x) {
+                                        rg.hr_errs.push((sp, msg.clone()));
+                                    }
                                     rg.constrain(a, x, Var::Inv, sp);
                                 }
                             }
@@ -4131,6 +4264,7 @@ impl Cx<'_> {
             .collect();
         let rg = &mut self.rg;
         let mut lts: Vec<u32> = rs.as_deref().map(|r| r.lts.iter().map(|_| rg.var()).collect()).unwrap_or_default();
+        rg.call_lts.extend(lts.iter().copied());
         // (the lifetimes the path writes on the impl's self type: `A::<'a>::new` with `impl<'a> A<'a>` is the impl's
         // `'a`. The self type's first slots are its lifetime parameters')
         // (a call in the arguments, one level deeper, leaves them: it is made before this call's check)
@@ -4251,10 +4385,29 @@ impl Cx<'_> {
                 }
             }
         }
-        // (the trait obligations of the callee's bounds: the impls they select, with their regions)
+        // (the trait obligations of the callee's bounds: the impls they select, with their regions. A fn pointer type
+        // written as a type argument (`indirect::<fn(&())>()`) gives its regions there, which it binds)
         if !prog.tdb.lt_traits.is_empty() {
             let lts2 = lts.clone();
-            let targs2 = targs.clone();
+            let mut targs2 = targs.clone();
+            if let Some(tf) = turbofish {
+                let first = sig0.trait_of.is_some() as usize;
+                for (i, a) in tf.iter().enumerate() {
+                    let (GArg::Ty(pt), Some(Some(t))) = (a, sol.get(first + i)) else { continue };
+                    if crate::regions::names_lt(pt) || !crate::regions::fn_ptr_ref(pt, false, 0) {
+                        continue;
+                    }
+                    let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                    let mut codes = vec![];
+                    s.slots(pt, false, &mut codes);
+                    let flts = self.rg.lts.clone();
+                    if let Some(tr) = self.rg.instantiate(prog, *t, Some(&codes), &flts, &[], &mut |me| me.var()) {
+                        if let Some(slot) = targs2.get_mut(first + i) {
+                            *slot = Some(tr);
+                        }
+                    }
+                }
+            }
             self.rg_obligations(id, sol, &lts2, &targs2, sp);
         }
         let rg = &mut self.rg;
@@ -4293,6 +4446,7 @@ impl Cx<'_> {
                 let u = rg.var();
                 rg.univ.push((u, "'_".to_string()));
                 rg.bound_univ = Some(u);
+                rg.bound_univs.push(u);
             }
             let tr = rg.instantiate(prog, pt, codes(i), &lts, &targs, &mut |me| match shared {
                 Some(b) => {

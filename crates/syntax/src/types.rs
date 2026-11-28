@@ -461,6 +461,9 @@ pub struct Summary {
     pub structs: Vec<(String, Vec<(String, TySyn)>)>,
     /// The names of the structs above that are unions (fields all at offset 0)
     pub unions: Vec<String>,
+    /// The struct above is a unit struct (`struct S;`, not `struct S {}`): a name of the value namespace too, which a
+    /// pattern's name is. (A flag, not a list: a list of names made every summary bigger to copy)
+    pub unit: bool,
     /// (enum, integer type) for an enum with `#[repr(u8)]` and the like
     pub reprs: Vec<(String, String)>,
     /// (name, parameter names, body text) of a free `const fn`: constants may call it
@@ -601,6 +604,9 @@ pub struct ClosureSyn {
     /// `&mut x`; ast_closure::mutates_capture). Held by reference, it is then a `&mut T` (or a unique borrow): Send when
     /// T is. The others held by reference may be either kind (a method's `&mut self` is not seen here)
     pub mutated: Vec<bool>,
+    /// Per capture: 1 + the place of the fn's parameter it is (`self` first), where the fn's body binds the name nowhere
+    /// else; 0 otherwise. Its type as the generic body writes it is the parameter's (#144, the code generator's gen_ty)
+    pub param_caps: Vec<u64>,
 }
 
 /// The owner of the members of an impl / trait
