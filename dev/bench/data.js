@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795884708372,
+  "lastUpdate": 1795884711529,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -134028,6 +134028,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0e5ae6cf05bc40aaa79e693c050d157265dea89e"
         },
         "date": 1795883550473,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 69.697,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.134,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "668c6e1e4004530afc6ee12565aca89958ca9f9c",
+          "message": "Region check part 47: the binders of bounds: impl types that capture a binder's lifetime, nested quantification and the binder's place (higher-ranked bounds, 5) (#375)\n\nRegion check part 47: the binders of bounds: impl types that capture a binder's lifetime, nested quantification and the binder's place (higher-ranked bounds, 5)",
+          "timestamp": "2026-11-29T01:45:38+09:00",
+          "tree_id": "7cc4aa41faa19fdf34706a6c52ae9a3bc37b85c9",
+          "url": "https://github.com/mizchi/zust/commit/668c6e1e4004530afc6ee12565aca89958ca9f9c"
+        },
+        "date": 1795884710940,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
