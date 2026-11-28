@@ -4299,9 +4299,67 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)
                         || (type_place_before(&toks, s, q) && !is_sym(q - 1, b':') && !is_sym(q - 1, b'<') && !is_id(q - 1, b"as"))
                 };
+                // (a `let`'s type annotation, `let v: N = ..` / `let v: Option<N>;`, and a turbofish's arguments,
+                // `f::<N>()`: types only, where no local is, so a bound name there is the item: `|N: u8| { let v: N = ..
+                // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value)
+                let mut type_ctx = vec![false; if body { be - b + 1 } else { 0 }];
+                let mut q = b + 1;
+                while body && q < be {
+                    if is_id(q, b"let") {
+                        // (the pattern's own `:`, before its `=` / `;`: `let (a, b): (N, N)`, not `let S { x: px }`'s)
+                        let mut j = q + 1;
+                        let mut colon = None;
+                        while j < be && !is_sym(j, b'=') && !is_sym(j, b';') {
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j] + 1;
+                                continue;
+                            }
+                            if is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                colon = Some(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some(c0) = colon {
+                            // (to the `=` / `;` outside `<..>` (`Box<dyn Iterator<Item = N>>`) and brackets (`[u8; N]`))
+                            let mut angle = 0i32;
+                            let mut j = c0 + 1;
+                            while j < be {
+                                if is_sym(j, b'<') {
+                                    angle += 1;
+                                } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                    angle -= 1;
+                                } else if angle <= 0 && (is_sym(j, b'=') || is_sym(j, b';')) {
+                                    break;
+                                } else if (is_sym(j, b'(') || is_sym(j, b'[')) && close[j] != usize::MAX {
+                                    type_ctx[j - b..=close[j].min(be) - b].fill(true);
+                                    j = close[j] + 1;
+                                    continue;
+                                }
+                                type_ctx[j - b] = true;
+                                j += 1;
+                            }
+                        }
+                    } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
+                        let mut angle = 1i32;
+                        let mut j = q + 1;
+                        while j < be && angle > 0 {
+                            if is_sym(j, b'<') {
+                                angle += 1;
+                            } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                            } else {
+                                type_ctx[j - b] = true;
+                            }
+                            j += 1;
+                        }
+                    }
+                    q += 1;
+                }
+                let in_type_ctx = |q: usize| q > b && q - b < type_ctx.len() && type_ctx[q - b];
                 for q in k + 2..be {
                     // (a generic parameter is a type: it stays the fn's there too, `fn id<C>(x: C) -> C`)
-                    if type_only(q) && !generic_names.contains(&tok(q)) {
+                    if (type_only(q) || in_type_ctx(q)) && !generic_names.contains(&tok(q)) {
                         continue;
                     }
                     if toks[q].0 == 0 && is_bound(q) && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':')) && !is_sym(q + 1, b':')

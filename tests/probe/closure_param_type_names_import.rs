@@ -1,10 +1,21 @@
 // A closure parameter's type names an import under another name, which stays the import there (#347's review): only
 // the parameter's pattern binds, `|x: (N,)|` binds x, `|(from_ref, n): (u8, N)|` binds from_ref and n; and the binding
-// is in the body only, `|N: N|` names the import in its type and in the result type, the parameter in the body
+// is in the body only, `|N: N|` names the import in its type and in the result type, the parameter in the body. In the
+// body, a `let`'s type annotation (`let v: N`, `let v: Option<N>`) and a turbofish (`size_of::<N>()`) name the import
+// too, a fn's parameter's as a closure's; a struct literal's field (`P { n: N }`) is the parameter
 #![allow(non_snake_case, unused_variables)]
 use std::collections::HashMap;
 use std::num::NonZeroU8 as N;
 use std::slice::from_ref;
+
+struct P {
+    n: u8,
+}
+
+fn of_param(N: u8) -> u8 {
+    let v: N = std::num::NonZeroU8::new(1).unwrap();
+    v.get() + N
+}
 
 fn main() {
     let f = |x: (N,)| x.0.get();
@@ -23,6 +34,27 @@ fn main() {
     println!("{}", f5(std::num::NonZeroU8::new(9).unwrap()));
     let f6 = |N: u8| -> N { std::num::NonZeroU8::new(N).unwrap() };
     println!("{}", f6(11));
+    let f7 = |N: u8| {
+        let v: N = std::num::NonZeroU8::new(1).unwrap();
+        v.get()
+    };
+    println!("{}", f7(3));
+    let f8 = |N: u8| {
+        let v: N = N::new(1).unwrap();
+        v.get() + N
+    };
+    println!("{}", f8(3));
+    let f9 = |N: u8| -> u8 {
+        let v: Option<N> = N::new(N);
+        v.unwrap().get()
+    };
+    println!("{}", f9(7));
+    println!("{}", of_param(3));
+    let f10 = |N: u8| {
+        let p = P { n: N };
+        p.n as usize + std::mem::size_of::<N>()
+    };
+    println!("{}", f10(5));
     let x = 9u8;
     let s: &[u8] = from_ref(&x);
     println!("{:?}", s);
