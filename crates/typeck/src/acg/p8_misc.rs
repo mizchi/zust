@@ -857,20 +857,43 @@ impl Cx<'_> {
         // (an impl's const: `Self` in it is the impl's type, `const ALIGN: usize = Self::BYTES - 1;` of `S::ALIGN` /
         // `v128 as Vector::ALIGN`)
         let saved = (self.self_sid, self.env.self_ty);
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        let mentions_self = src.match_indices("Self").any(|(i, _)| !src[..i].ends_with(word) && !src[i + 4..].starts_with(word));
-        if mentions_self {
-            let base = c.name.rsplit_once("::").map(|(a, _)| a.split(" as ").next().unwrap_or(a));
-            let st = base.and_then(|b| match prog.struct_index.get(b) {
-                Some(&sid) => Some(Ty::Struct(sid)),
-                None => Ty::prim(b).or_else(|| crate::simd_sig::vector_name(b)),
-            });
-            if let Some(st) = st {
-                if let Ty::Struct(sid) = st {
-                    self.self_sid = Some(sid);
-                }
-                self.env.self_ty = Some(st);
+        // (the type the use names: `T` of `T::C`, `Holder<u8>` of `Holder::<u8>::C`, `u8` of `<u8 as Tr>::C`)
+        let use_ty = |this: &Self| match p {
+            Expr::Path(Some(q), _) => this.parse_ty(q).ok(),
+            Expr::Path(None, path) => prog.path_self(path, &this.env),
+            _ => None,
+        };
+        // (a generic impl's: its parameters are those of the instance the use names, and so is Self (const_generics),
+        // `Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
+        let inst = prog.const_generics.get(&ci).and_then(|(pat, names)| {
+            let ut = use_ty(self)?;
+            let mut sol = vec![None; names.len()];
+            crate::traits::mtch(prog, *pat, ut, &mut sol, false, 0).then(|| (ut, names.iter().zip(sol).filter_map(|(n, t)| Some((n.clone(), t?))).collect::<Vec<_>>()))
+        });
+        let mut saved_params = None;
+        let st = match inst {
+            Some((ut, mut bound)) => {
+                bound.extend(self.env.params.iter().cloned());
+                saved_params = Some(std::mem::replace(&mut self.env.params, bound));
+                Some(ut)
             }
+            None if crate::program::names_word(&src, "Self") => {
+                let base = c.name.rsplit_once("::").map(|(a, _)| a.split(" as ").next().unwrap_or(a));
+                let st = base.and_then(|b| match prog.struct_index.get(b) {
+                    Some(&sid) => Some(Ty::Struct(sid)),
+                    None => Ty::prim(b).or_else(|| crate::simd_sig::vector_name(b)),
+                });
+                // (a trait's default: the type the use names, `T::IS_ZERO_SIZED` of `size_of::<Self>() == 0`
+                // (hashbrown) / `<u8 as Tr>::N`, not the Self of the fn reading it)
+                st.or_else(|| base.filter(|b| prog.trait_decls.contains(*b)).and_then(|_| use_ty(self)))
+            }
+            None => None,
+        };
+        if let Some(st) = st {
+            if let Ty::Struct(sid) = st {
+                self.self_sid = Some(sid);
+            }
+            self.env.self_ty = Some(st);
         }
         let r = if has_hole(prog, t) {
             self.expr(ce, hint.filter(|&h| !has_hole(prog, h))).map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name))
@@ -879,6 +902,9 @@ impl Cx<'_> {
         };
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
+        if let Some(ps) = saved_params {
+            self.env.params = ps;
+        }
         if has_hole(prog, t) {
             return r;
         }

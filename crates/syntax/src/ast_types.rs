@@ -92,7 +92,7 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             format!("{}::{k}", p.segs[0].name)
         }
         // (`size_of::<c_long>()` / `mem::align_of::<T>()`: Program::eval_const knows primitives, pointers and aliases
-        // of them; libc 0.2's `[u8; 128 - 2 * size_of::<c_int>()]`)
+        // of them (libc 0.2's `[u8; 128 - 2 * size_of::<c_int>()]`), and other types once they are laid out)
         Expr::Call(f, args)
             if args.is_empty()
                 && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "size_of" | "align_of")
@@ -117,7 +117,9 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
                 crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => "*const ()".to_string(),
                 crate::parse::Ty::Path(None, tp) if tp.segs.iter().all(|s| s.args.is_empty()) => tp.segs.last()?.name.clone(),
                 crate::parse::Ty::Tuple(v) if v.is_empty() => "()".to_string(),
-                _ => return None,
+                // (another type as written, which Program lays out: semver's `[0u8; mem::size_of::<Identifier>()]`,
+                //  `size_of::<NonNull<u8>>()`, `size_of::<[u32; 3]>()`)
+                t => const_ty_text(t, 0)?,
             };
             // (a path to core's keeps it, so a program's own fn of the name does not take the call: `mem::size_of`
             //  is core's even beside `fn size_of`)
@@ -193,6 +195,46 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             };
             format!("(if {} {{ {t} }} else {{ {} }})", const_expr_text(c)?, const_expr_text(e)?)
         }
+        _ => return None,
+    })
+}
+
+/// A type written in a constant expression as text that parses back to it (const_expr_text): paths, references,
+/// pointers, slices, arrays of a constant length and tuples; None for another
+fn const_ty_text(t: &PTy, depth: u32) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    Some(match t {
+        PTy::Path(None, p) => {
+            let mut segs = vec![];
+            for s in &p.segs {
+                if s.fn_args.is_some() {
+                    return None;
+                }
+                let mut args = vec![];
+                for a in &s.args {
+                    match a {
+                        GArg::Ty(t) => args.push(const_ty_text(t, depth + 1)?),
+                        GArg::Lifetime(_) => {}
+                        GArg::Const(e) => args.push(format!("{{ {} }}", const_expr_text(e)?)),
+                        GArg::Bind(..) => return None,
+                    }
+                }
+                segs.push(if args.is_empty() { s.name.clone() } else { format!("{}<{}>", s.name, args.join(", ")) });
+            }
+            format!("{}{}", if p.global { "::" } else { "" }, segs.join("::"))
+        }
+        PTy::Ref(_, m, i) => format!("&{}{}", if *m { "mut " } else { "" }, const_ty_text(i, depth + 1)?),
+        PTy::Ptr(m, i) => format!("*{} {}", if *m { "mut" } else { "const" }, const_ty_text(i, depth + 1)?),
+        PTy::Slice(i) => format!("[{}]", const_ty_text(i, depth + 1)?),
+        PTy::Array(i, n) => format!("[{}; {}]", const_ty_text(i, depth + 1)?, const_expr_text(n)?),
+        PTy::Tuple(v) => {
+            let v: Option<Vec<String>> = v.iter().map(|t| const_ty_text(t, depth + 1)).collect();
+            let v = v?;
+            if v.len() == 1 { format!("({},)", v[0]) } else { format!("({})", v.join(", ")) }
+        }
+        PTy::Never => "!".to_string(),
         _ => return None,
     })
 }

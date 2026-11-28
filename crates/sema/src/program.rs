@@ -173,6 +173,8 @@ thread_local! {
     static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The self type (Program::const_self) of the impl of the associated constant being evaluated, if it names one
+    static CONST_SELF: std::cell::RefCell<Option<crate::types::TySyn>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The struct / enum table. Instances such as `Option<i64>` can be added later (also during parallel codegen).
@@ -827,6 +829,19 @@ pub struct Program {
     /// The declared type (as written) of a constant whose type is not known yet during layout (`[u8; 1]`, `(u8,)`):
     /// what an element or field of it is before its type is resolved
     pub early_syn: FxMap<u32, crate::types::TySyn>,
+    /// The self type (as written) of the impl of an associated constant whose initializer names `Self`, for an impl
+    /// with no parameters (`impl Group { const WIDTH: usize = size_of::<Self>(); }`): what `Self` is when the constant
+    /// is evaluated (Program::eval_t)
+    pub const_self: FxMap<u32, crate::types::TySyn>,
+    /// The self type (over its parameters) and the type parameters of the impl of an associated constant whose
+    /// initializer names them or `Self`, for an impl with type parameters only: a use binds them to the instance it
+    /// names (`Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
+    pub const_generics: FxMap<u32, (Ty, Vec<String>)>,
+    /// The definitions laid out so far, while Program::layout runs (its state 2); layouts_final once every layout and
+    /// instance is settled (after relayout_instances). A constant evaluated during layout (an array length's
+    /// `size_of::<T>()`) reads only the layouts already settled (exact_layout)
+    pub laid_out: FxSet<u32>,
+    pub layouts_final: bool,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
     /// Consts and statics
@@ -1649,6 +1664,10 @@ impl Program {
             assoc_regions: FxMap::default(),
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
+            const_self: FxMap::default(),
+            const_generics: FxMap::default(),
+            laid_out: FxSet::default(),
+            layouts_final: false,
             alias_fixed_lt: false,
             trait_ngen: FxMap::default(),
             impl_targs: FxMap::default(),
@@ -1977,6 +1996,13 @@ impl Program {
                     if let (Some(r), Some((_, codes))) = (sums[h as usize].hdr_regions.as_ref(), sm.const_regions.iter().find(|x| x.0 == *n)) {
                         p.const_regions.insert(p.consts.len() as u32, (codes.clone(), r.self_slots.clone()));
                     }
+                    // (one that names `Self`, of an impl with no parameters: Self is its self type as written)
+                    let hs = &sums[h as usize];
+                    if hs.impl_generics.is_empty() && names_word(e, "Self") {
+                        if let Some(st) = &hs.impl_self_ty {
+                            p.const_self.insert(p.consts.len() as u32, st.clone());
+                        }
+                    }
                 }
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
@@ -2149,6 +2175,8 @@ impl Program {
         // Instances made midway through layout (`RefCell<Node>` in `Node`) were computed with types whose size was
         // not settled yet, so they are redone once everything is settled
         p.relayout_instances();
+        p.layouts_final = true;
+        p.laid_out = FxSet::default();
         // (a variant of the program's own enum wins over a prelude enum's of the same name: `use ControlFlow::*;` of its
         // own `enum ControlFlow { Break, .. }`, beside the prelude's that the name brings in. The prelude's it took the
         // name from are kept in variant_shadowed, for the imports to decide (session). When two of one side share the
@@ -2241,7 +2269,7 @@ impl Program {
         // The types of consts / statics
         let mut k = 0;
         for (it, sm) in items.iter().zip(sums) {
-            for (n, t, _) in &sm.consts {
+            for (n, t, e) in &sm.consts {
                 if anon_const(n) {
                     continue;
                 }
@@ -2251,6 +2279,17 @@ impl Program {
                     Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
+                // (one of a generic impl whose initializer names its parameters or `Self`: see const_generics)
+                if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
+                    let hs = &sums[h as usize];
+                    let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
+                    if !gn.is_empty() && only_tys && gn.iter().chain(&["Self"]).any(|w| names_word(e, w)) {
+                        if let Some(st) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok()) {
+                            p.const_generics.insert(k as u32, (st, gn.iter().map(|g| g.to_string()).collect()));
+                        }
+                    }
+                }
                 k += 1;
             }
             for (n, t, _, _) in &sm.statics {
@@ -5423,7 +5462,17 @@ impl Program {
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
         // (its places are in its initializer's text, not the source's)
-        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(unplaced)?;
+        // (`Self` in it is its impl's self type, and in no other constant it reads: `<u8 as Tr>::B` of a trait's
+        // default `size_of::<Self>()` is not of the impl reading it)
+        let (v, t) = if self.const_self.is_empty() {
+            self.eval_t(&e, depth + 1, decl)
+        } else {
+            let prev = CONST_SELF.with(|c| c.replace(self.const_self.get(&ci).cloned()));
+            let r = self.eval_t(&e, depth + 1, decl);
+            CONST_SELF.with(|c| *c.borrow_mut() = prev);
+            r
+        }
+        .map_err(unplaced)?;
         Ok(match decl {
             Some(it) => (it.wrap(v), Some(it)),
             None => (v, t),
@@ -5509,7 +5558,7 @@ impl Program {
                 self.prim_const_t(t, k)
             }
             // (`size_of::<T>()` / `align_of::<T>()` of a primitive, a pointer or an alias of one: an array length in
-            //  libc 0.2, `[u8; 128 - 2 * size_of::<c_int>()]`. Other types are not known here)
+            //  libc 0.2, `[u8; 128 - 2 * size_of::<c_int>()]`. Other types by their layout, below)
             Expr::Call(f, args)
                 if args.is_empty()
                     && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "size_of" | "align_of") && s.args.len() == 1)
@@ -5555,7 +5604,12 @@ impl Program {
                 let v = match size {
                     Some(0) if seg.name == "align_of" => 1,
                     Some(n) => n,
-                    None => return Err(format!("cannot evaluate `{}::<{}>()` in a constant", seg.name, crate::parse::ty_text(t))),
+                    // (another type: its layout as code generation has it, once settled (a struct, an enum, an instance,
+                    //  an array, `Self` of an impl's constant: hashbrown's `const WIDTH: usize = size_of::<Self>();`))
+                    None => match self.const_layout(t) {
+                        Some((s, a)) => (if seg.name == "align_of" { a } else { s }) as i128,
+                        None => return Err(format!("cannot evaluate `{}::<{}>()` in a constant", seg.name, crate::parse::ty_text(t))),
+                    },
                 };
                 // (both return a usize: `size_of::<u64>().leading_zeros()` counts 64 bits)
                 Ok((v, It::of_name("usize")))
@@ -7787,6 +7841,19 @@ impl Program {
                     todo.extend(args.into_iter().zip(by_value).filter(|(_, v)| *v).map(|(a, _)| (a, gs.clone())));
                 }
                 TySyn::Tuple(es) => todo.extend(es.into_iter().map(|a| (a, gs.clone()))),
+                // (and the types a constant length reads the layout of, which it need not hold: `[u8; size_of::<Later>()]`
+                // of a struct declared after it, `[Tag; Group::WIDTH]` of `const WIDTH: usize = size_of::<Self>();`.
+                // Not one being laid out: that is a cycle, which the constant reports)
+                TySyn::Array(e, ArrLen::Const(x)) => {
+                    let mut names = vec![];
+                    self.layout_names_of(&x, None, &mut FxSet::default(), &mut names);
+                    for n in names.iter().filter(|n| !gs.contains(n)) {
+                        if let Some(&sid) = self.struct_index.get(n).filter(|&&s| (s as usize) < sdefs.len() && state[s as usize] == 0 && sdefs[s as usize].3.is_empty()) {
+                            self.layout(sid as usize, sdefs, items, state)?;
+                        }
+                    }
+                    todo.push((*e, gs));
+                }
                 TySyn::Array(e, _) => todo.push((*e, gs)),
                 _ => {}
             }
@@ -7910,6 +7977,7 @@ impl Program {
             }
         }
         state[id] = 2;
+        self.laid_out.insert(id as u32);
         Ok(())
     }
 
@@ -8281,6 +8349,110 @@ impl Program {
             Ty::Slice(e) => (0, self.size_align(*e).1),
             Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) => (0, 1),
             t => (t.bits() / 8, t.bits() / 8),
+        }
+    }
+
+    /// size_align of t, which `size_of::<T>()` returns at run time, when it is settled: of any sized type once the
+    /// layouts are (layouts_final). While they are laid out (a constant in an array length of a field), of a definition
+    /// laid out already or an instance of one, whose fields' layouts are settled and agree with those it was laid out
+    /// with: an instance made before a type it holds was laid out has a stale one until relayout_instances. None for an
+    /// unsized type, one with parameters left, or one not settled yet
+    pub fn exact_layout(&self, t: Ty, depth: u32) -> Option<(u32, u32)> {
+        if depth > 32 || t.is_unsized() || self.has_param(t) {
+            return None;
+        }
+        match t {
+            Ty::Param(_) | Ty::Assoc(_) => None,
+            Ty::Array(e, n) => {
+                let (s, a) = self.exact_layout(*e, depth + 1)?;
+                Some((s.checked_mul(n)?, a))
+            }
+            Ty::Struct(id) => {
+                let sd = &self.structs[id as usize];
+                if sd.placeholder.is_some() || (sd.base.is_none() && !sd.generics.is_empty()) {
+                    return None;
+                }
+                if self.layouts_final {
+                    return Some((sd.size, sd.align));
+                }
+                let exact = |f: Ty| self.exact_layout(f, depth + 1).is_some_and(|l| l == self.size_align(f));
+                let fresh;
+                let d = match sd.base {
+                    None if self.laid_out.contains(&id) => sd,
+                    // (an instance: laid out again from its definition's fields as they are now)
+                    Some(b) if self.laid_out.contains(&b) => {
+                        fresh = self.instantiate_inner(b, sd.args.clone()).ok()?;
+                        &fresh
+                    }
+                    _ => return None,
+                };
+                let mut fields = d.fields.iter().chain(d.variants.iter().flat_map(|v| v.fields.iter()));
+                fields.all(|f| exact(f.1)).then_some((d.size, d.align))
+            }
+            t => Some(self.size_align(t)),
+        }
+    }
+
+    /// The layout `size_of::<T>()` / `align_of::<T>()` reads of the type t written in a constant (exact_layout), `Self`
+    /// being the self type of the impl of the constant evaluated (CONST_SELF)
+    fn const_layout(&self, t: &crate::parse::Ty) -> Option<(u32, u32)> {
+        let me = CONST_SELF.with(|c| c.borrow().clone());
+        let syn = crate::ast_types::tysyn(t, me.as_ref()).ok()?;
+        let ty = self.resolve_g(&syn, &[]).ok()?;
+        self.exact_layout(ty, 0)
+    }
+
+    /// The names of the types the constant text x reads the layout of, in the type arguments of its `size_of` /
+    /// `align_of` calls and in those of the constants it names (once each, in `seen`): what layout lays out before an
+    /// array of that length. me is the self type of the constant x initializes (const_self), for `Self` and `Self::C`
+    fn layout_names_of(&self, x: &str, me: Option<&TySyn>, seen: &mut FxSet<u32>, out: &mut Vec<String>) {
+        let me_name = match me {
+            Some(TySyn::Named(n) | TySyn::App(n, _)) => Some(n.as_str()),
+            _ => None,
+        };
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        // (the depth of `<` in a call's type argument, `size_of::<NonNull<u8>>()`; whether the word before was one of
+        // those calls; the end and text of the word before, which `Group::WIDTH` joins to its last)
+        let (b, mut i, mut in_ty, mut call) = (x.as_bytes(), 0, 0u32, false);
+        let mut prev: Option<(usize, &str)> = None;
+        while i < b.len() {
+            if !ident(b[i]) {
+                match b[i] {
+                    b'<' if in_ty > 0 || call => in_ty += 1,
+                    b'>' if in_ty > 0 => in_ty -= 1,
+                    b':' | b' ' => {}
+                    _ => call = false,
+                }
+                i += 1;
+                continue;
+            }
+            let s = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            let w = &x[s..i];
+            let before = prev.filter(|(e, _)| x[*e..s].trim() == "::").map(|p| p.1);
+            prev = Some((i, w));
+            call = in_ty == 0 && matches!(w, "size_of" | "align_of");
+            if in_ty > 0 {
+                match (w, me) {
+                    ("Self", Some(me)) => syn_names(me, out),
+                    _ if self.struct_index.contains_key(w) => out.push(w.to_string()),
+                    _ => {}
+                }
+                continue;
+            }
+            // (a constant it names: `TAIL_BYTES`, `Group::WIDTH`, `Self::WIDTH`)
+            let key = match before {
+                Some("Self") => me_name.map(|n| format!("{n}::{w}")),
+                Some(b) => Some(format!("{b}::{w}")),
+                None => Some(w.to_string()),
+            };
+            if let Some(&ci) = key.and_then(|k| self.const_index.get(&k)) {
+                if seen.insert(ci) {
+                    self.layout_names_of(&self.consts[ci as usize].expr, self.const_self.get(&ci), seen, out);
+                }
+            }
         }
     }
 
@@ -9025,6 +9197,26 @@ fn syn_holds_by_value(t: &TySyn, g: &str) -> bool {
         TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g)),
         TySyn::Array(e, _) => syn_holds_by_value(e, g),
         _ => false,
+    }
+}
+
+/// Whether the text e has the word w (`Self` in `size_of::<Self>()`, not in `SelfRef`)
+pub fn names_word(e: &str, w: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    e.match_indices(w).any(|(i, _)| !e[..i].ends_with(word) && !e[i + w.len()..].starts_with(word))
+}
+
+/// The names of the types t holds by value, itself first (Program::layout_names_of)
+fn syn_names(t: &TySyn, out: &mut Vec<String>) {
+    match t {
+        TySyn::Named(n) => out.push(n.clone()),
+        TySyn::App(n, args) => {
+            out.push(n.clone());
+            args.iter().for_each(|a| syn_names(a, out));
+        }
+        TySyn::Tuple(es) => es.iter().for_each(|a| syn_names(a, out)),
+        TySyn::Array(e, _) => syn_names(e, out),
+        _ => {}
     }
 }
 
