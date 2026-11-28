@@ -209,6 +209,25 @@ error: 3 errors in 2 crates
 - It writes no objects and no fingerprints, and every crate is checked, even one a build would take as fresh. The
   crates are checked one after another (a build compiles stale crates at once).
 
+### From an editor
+
+`Session::check_workspace_with` is the check an editor runs (zust-analyzer). It takes two more arguments:
+
+- `only`: the crates to check and report. The others are still read and expanded, for the interfaces those crates
+  use. A dependency's own bodies are not checked: on a small crate with two dependencies, a check took 60 ms instead
+  of 135 ms.
+- `overlay`: (path, text) pairs read in place of those files: the documents not saved yet. A module file in the
+  overlay is read from it too, and so is a file that `include!` or `include_str!` reads.
+
+In one Session kept between calls, the functions an edit did not change are not checked again.
+
+### As a library
+
+zago is also a library (`zago::resolve`, `zago::compile`). Its `backends` feature is on by default and gives native
+code Cranelift and the target `wasm32-unknown-unknown`, as the zustc binary has them. Without the feature
+(`default-features = false`), the library does not link Cranelift. It builds native code, build scripts included,
+with minclif, the backend zust-core has, and it has no wasm32. The zago binary needs the feature.
+
 ## Tests
 
 `zago test` works on nextest's model, not libtest's (mizchi/zust#96). It builds the selected packages' test crates:

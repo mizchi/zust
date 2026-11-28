@@ -208,6 +208,24 @@ error: 3 errors in 2 crates
 - オブジェクトもフィンガープリントも書かず、ビルドが新しいとみなすものも含めて、すべてのクレートを検査する。
   クレートは 1 つずつ順に検査する (ビルドは古いクレートを一度にコンパイルする)。
 
+### エディタから
+
+`Session::check_workspace_with` は、エディタ (zust-analyzer) が使う検査である。引数が 2 つ増える:
+
+- `only`: 検査して報告するクレート。それ以外も、それらのクレートが使うインタフェースのために読み込んで展開する。依存
+  自身の本体は検査しない: 依存が 2 つある小さなクレートで、検査は 135 ms から 60 ms になった。
+- `overlay`: それらのファイルの代わりに読む (パス, テキスト) の組。まだ保存していない文書である。overlay にある
+  モジュールのファイルも、`include!` や `include_str!` が読むファイルも、そこから読む。
+
+呼び出しの間で保持する 1 つの Session では、編集で変わらなかった関数は検査し直さない。
+
+### ライブラリとして
+
+zago はライブラリでもある (`zago::resolve`、`zago::compile`)。`backends` feature は既定で有効で、zustc のバイナリと
+同じく、ネイティブコードの Cranelift と、ターゲット `wasm32-unknown-unknown` を持つ。feature なし
+(`default-features = false`) のライブラリは Cranelift をリンクしない。ネイティブコードはビルドスクリプトも含めて
+zust-core が持つバックエンドの minclif でビルドし、wasm32 は持たない。zago のバイナリは feature を必要とする。
+
 ## テスト
 
 `zago test` は libtest ではなく nextest の方式で動く (mizchi/zust#96)。選んだパッケージのテストのクレートをビルドする:
