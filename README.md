@@ -54,10 +54,10 @@ cargo install --path crates/analyzer
 ```
 
 ```bash
-cargo install --path crates/zurgo
+cargo install --path crates/zago
 ```
 
-This puts `zustc`, `zust-analyzer` and `zurgo` in `~/.cargo/bin`. You can also run `cargo build --release --workspace` and use
+This puts `zustc`, `zust-analyzer` and `zago` in `~/.cargo/bin`. You can also run `cargo build --release --workspace` and use
 the binaries in `target/release/` without installing.
 
 ## Using zustc
@@ -122,22 +122,22 @@ zustc build workspace.txt -o target
 - Changing the body of a function in a crate that others depend on does not recompile the dependents; zustc only
   relinks.
 - See `tests/workspace/` for an example.
-- zustc does not read Cargo.toml: zurgo (next section) does.
+- zustc does not read Cargo.toml: zago (next section) does.
 
-### Cargo packages (zurgo)
+### Cargo packages (zago)
 
-`zurgo` builds a Cargo package with zustc: it reads Cargo.toml and Cargo.lock, takes crates.io sources from
+`zago` builds a Cargo package with zustc: it reads Cargo.toml and Cargo.lock, takes crates.io sources from
 `$CARGO_HOME/registry/src` (where `cargo fetch` puts them), turns on features as cargo does, and builds the graph as a
-zustc workspace ([docs/zurgo.md](docs/zurgo.md)).
+zustc workspace ([docs/zago.md](docs/zago.md)).
 
 ```bash
-zurgo run
+zago run
 ```
 
 - Commands: `build`, `run`, `test`, `metadata` (the JSON of `cargo metadata`), `clean`, with cargo's flags for them.
-  `zurgo test` runs each test in a process of its own, all at once, as cargo-nextest does.
+  `zago test` runs each test in a process of its own, all at once, as cargo-nextest does.
 - Output goes to `target/zust/<profile>/`. With `--target wasm32-unknown-unknown`, each bin is a wasm module in
-  `target/zust/wasm32-unknown-unknown/<profile>/`, and `zurgo run` runs it with
+  `target/zust/wasm32-unknown-unknown/<profile>/`, and `zago run` runs it with
   `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER`, as cargo does.
 - Build scripts run as under cargo (compiled by zustc, or by rustc when zustc cannot), and their cfgs, `rustc-env` and
   `OUT_DIR` reach the crates. A proc-macro dependency is built by rustc and run by the toolchain's proc-macro server
@@ -156,7 +156,7 @@ zurgo run
 | `--linker=wild\|mold\|lld\|bfd\|PATH` | choose the linker |
 | `--features=a,b` | enable `#[cfg(feature = "..")]` |
 | `--cfg NAME` / `--cfg NAME="V"` | set a cfg, as rustc's `--cfg` |
-| `--test` | build the `#[test]` functions with a harness: `--list`, and one test per process (see [docs/zurgo.md](docs/zurgo.md#tests)) |
+| `--test` | build the `#[test]` functions with a harness: `--list`, and one test per process (see [docs/zago.md](docs/zago.md#tests)) |
 | `-j N` | at most N worker processes: for code generation, and for `check` (default: the number of CPUs) |
 | `--time` | print the time of each phase and the peak RSS |
 | `--no-cache` | neither read nor write the cache |

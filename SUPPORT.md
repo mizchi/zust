@@ -113,7 +113,7 @@ or a `BinaryHeap`), formatting, stdin/stdout/fs/env/process basics.
 | FFI: structs by value, other ABIs | ~27 tests | |
 | a full trait solver: specialization, auto traits through `dyn` / `async`, higher-ranked bounds | | |
 | inline asm | | |
-| proc macros | dependencies run: rustc builds a proc-macro crate as a dylib, and the toolchain's proc-macro server (`rust-analyzer-proc-macro-srv`) expands its attributes, derives and function-like macros ([issue #29](https://github.com/mizchi/zust/issues/29), [docs/zurgo.md](docs/zurgo.md#proc-macro-dependencies)). zustc does not build a proc-macro crate itself, and tests/ui's `proc-macro` tests still fail ([below](#failing-tests-by-directory)) | |
+| proc macros | dependencies run: rustc builds a proc-macro crate as a dylib, and the toolchain's proc-macro server (`rust-analyzer-proc-macro-srv`) expands its attributes, derives and function-like macros ([issue #29](https://github.com/mizchi/zust/issues/29), [docs/zago.md](docs/zago.md#proc-macro-dependencies)). zustc does not build a proc-macro crate itself, and tests/ui's `proc-macro` tests still fail ([below](#failing-tests-by-directory)) | |
 
 Region checking against signatures is measured in each of its PRs, with the KPIs before and after in
 [issue #1](https://github.com/mizchi/zust/issues/1). SIMD is done in part ([tests/simd/README.md](tests/simd/README.md),

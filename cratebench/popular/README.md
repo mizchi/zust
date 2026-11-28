@@ -18,7 +18,7 @@ properties (lengths, "two draws differ") or use a seeded generator.
 | proc-macro2 | lexing a `TokenStream` from a string, walking groups, a rejected input |
 
 ```bash
-cargo build --release -p zustc -p zurgo
+cargo build --release -p zustc -p zago
 python3 cratebench/popular/run.py                 # all, or name some: run.py syn rand
 python3 cratebench/popular/run.py --rustc-only    # only the expected outputs (any platform)
 ```

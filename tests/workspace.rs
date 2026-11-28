@@ -104,7 +104,7 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An executable whose name moves between bin crates (`exe=`, as zurgo writes it) is linked again when the crate it
+/// An executable whose name moves between bin crates (`exe=`, as zago writes it) is linked again when the crate it
 /// comes from changes, though that crate's object is fresh and the file exists
 #[test]
 fn exe_moved_between_crates_relinks() {

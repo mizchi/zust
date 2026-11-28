@@ -15,7 +15,7 @@
 
 rust 重いですよね。ビルドキャッシュもでかいし、LSPの応答も悪いです。
 
-さすがに rust を置き換えることができるとは思っていませんが、編集して再ビルドする開発ループを速くする debug build が動くことは確かめたいと思いました。その結果が、独自のフロントエンドを持つ zustc と、その上の LSP サーバ zust-analyzer、cargo 代わりのビルドツール zurgo です。
+さすがに rust を置き換えることができるとは思っていませんが、編集して再ビルドする開発ループを速くする debug build が動くことは確かめたいと思いました。その結果が、独自のフロントエンドを持つ zustc と、その上の LSP サーバ zust-analyzer、cargo 代わりのビルドツール zago です。
 
 ## 先行研究
 
@@ -41,7 +41,7 @@ rust 重いですよね。ビルドキャッシュもでかいし、LSPの応答
 |---|---|---|
 | rustc 1.100.0 の tests/ui | 11,737件を rustc と同じ結果になるか(1回約94秒) | 通っていたテストが1件でも落ちたら |
 | probe テスト | 自前の小さなプログラム約290件の出力を rustc と比較 | 出力がずれたら |
-| crate survey | crates.io 上位300件+16件を zurgo で check / build | (報告のみ。main への push ごとに計測) |
+| crate survey | crates.io 上位300件+16件を zago で check / build | (報告のみ。main への push ごとに計測) |
 | KPI | valgrind で数えた命令数(no-op build、関数編集後の再ビルド、check、LSP など11項目) | 上限(ratchet)を 0.5% 超えたら |
 | レビュー | CodeRabbit の無料枠、尽きたら Codex review | 指摘が残っているうちはマージしない |
 | 差分 fuzzer | 生成したプログラムを zustc と rustc で動かして比較 | (発見したズレを Issue にする) |
@@ -60,7 +60,7 @@ rust 重いですよね。ビルドキャッシュもでかいし、LSPの応答
 | 11/24 | Polonius Alpha への追従 | 2026 年中に stable 入りする借用検査に答えを合わせる | rustc nightly(Alpha)と 1.97(NLL)の両方と照合 |
 | 11/23 | proc-macro | rustc が dylib にビルドし、ツールチェーンの proc-macro サーバで展開する。`macro_rules!` と組み込み derive(Debug、Clone、Hash、Ord など)は自前 | crate survey(serde などを使うクレート) |
 | 11/23 | トレイトソルバ | 文字列検索だったトレイト解決を、先に Lean 4 で定義と証明を書いてから実装 | Lean の証明と tests/ui |
-| 11/21 | zurgo | Cargo.toml / Cargo.lock を読み、features と build script を扱う cargo 互換ドライバ | 上位 300 クレートの survey そのもの |
+| 11/21 | zago | Cargo.toml / Cargo.lock を読み、features と build script を扱う cargo 互換ドライバ | 上位 300 クレートの survey そのもの |
 | 11/21 | WebAssembly | `--target wasm32-unknown-unknown`。ネイティブと同じ中間命令から生成するので、キャッシュも差分ビルドもそのまま効く(関数 1 つの編集で 16 ms)。wasm SIMD も | rustc と同じ出力か、サンドボックスから出られないか |
 | 11/21 | zustscript | zust を土台にした TS 風の言語。JS と、Rust 経由の wasm に書き出す。本体の改善を邪魔しないよう別ワークスペース、別 CI | 独自のテストと JS 側のサイズ・速度 KPI |
 | 11/21 | セキュリティ回帰テスト | Rust の過去の CVE と健全性バグをテストにし、同じ穴を通さないか | tests/security |
