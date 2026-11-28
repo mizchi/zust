@@ -1302,7 +1302,8 @@ impl Solver<'_> {
                 }
             }
         }
-        for _ in 0..4 {
+        // (until a pass picks none: each pass that picks one drops it, so at most as many passes as bounds)
+        loop {
             let before = pending.len();
             pending.retain(|&(v, tr)| !self.hint_impl(v, tr, 0));
             if pending.len() == before {
