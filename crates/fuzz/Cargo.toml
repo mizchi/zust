@@ -3,7 +3,7 @@ name = "zust-fuzz"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Mutation-based fuzzing of zustc's front end and checker (std only): panics, hangs and crashes, and the fast macro expander against the reference one"
+description = "Mutation-based fuzzing of zustc's front end and checker (std only): panics, hangs and crashes, the fast macro expander against the reference one, and generated programs against rustc"
 publish = false
 
 [[bin]]

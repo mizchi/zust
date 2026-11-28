@@ -3450,6 +3450,7 @@ run-pass	higher-ranked/trait-bounds/hrtb-closure-lifetime-infer.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-conflate-regions.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-debruijn-in-receiver.rs
 run-pass	higher-ranked/trait-bounds/hrtb-debruijn-object-types-in-closures.rs
+compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-fn.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-contravariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-covariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-invariant.rs
@@ -4997,6 +4998,7 @@ compile-fail	methods/wrong-ambig-message.rs
 compile-fail	mir/build-async-error-body-correctly.rs
 compile-fail	mir/drop-elaboration-after-borrowck-error.rs
 build-pass	mir/field-projection-invariant.rs
+compile-fail	mir/field-projection-mutating-context.rs
 compile-fail	mir/field-projection-mutating-context2.rs
 build-pass	mir/field-ty-ascription-enums.rs
 build-pass	mir/field-ty-ascription.rs
