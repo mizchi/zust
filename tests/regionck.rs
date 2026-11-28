@@ -138,15 +138,15 @@ trait Source { type Item; }
 trait Target { type Out; }
 struct Wrap<T>(T);
 impl<'a, T: Source<Item = &'a u8>> Target for Wrap<T> { type Out = &'a u8; }
-trait Get { fn get(&self) -> &'static str; }
-impl Get for &'static str { fn get(&self) -> &'static str { *self } }
+trait Get { fn fetch(&self) -> &'static str; }
+impl Get for &'static str { fn fetch(&self) -> &'static str { *self } }
 fn make() -> u32 { 1 }
 fn label(_: *const u32) -> &'static str { "ok" }
 fn main() {
     let r = label(&make());
     println!("{}", r);
     let s: &'static str = "x";
-    println!("{}", s.get());
+    println!("{}", s.fetch());
 }
 "#;
     assert_eq!(check(ok), vec![]);
@@ -2100,6 +2100,12 @@ fn part11_review_3() {
     assert_eq!(check("trait P { fn pick<U>(self, value: U) -> U where Self: Sized { value } }\nimpl<T> P for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    let k = 7u8;\n    let v = r.pick(&k);\n    *r = 5;\n    println!(\"{}\", v);\n}\n"), vec![]);
     let d = check("trait Tc { fn touch(&mut self, _u: ()) {} }\nimpl<T> Tc for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    r.touch({ *r = 5; });\n}\n");
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot assign to `*r` because it is borrowed"), "{d:?}");
+    // (the same with a name a primitive has a method of: a `&mut self` method Program::prim_probe leaves to the
+    // lookup (#360))
+    let d = check("trait Tc { fn abs(&mut self, _u: ()) {} }\nimpl<T> Tc for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    r.abs({ *r = 5; });\n}\n");
+    assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot assign to `*r` because it is borrowed"), "{d:?}");
+    // (an argument that only reads it is the two-phase borrow's, whose reservation is shared)
+    assert_eq!(check("trait Tc { fn abs(&mut self, x: u8) -> u8; }\nimpl Tc for u8 { fn abs(&mut self, x: u8) -> u8 { *self += x; *self } }\nfn main() {\n    let mut n = 3u8;\n    n.abs(n);\n    let r = &mut n;\n    r.abs(*r);\n}\n"), vec![]);
     let d = check("trait T {\n    fn get(&self) -> &u8;\n    fn set(&mut self, v: &u8);\n}\nfn f(x: &mut dyn T) {\n    x.set(x.get());\n}\nfn main() {}\n");
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot borrow `*x` as mutable because it is also borrowed as immutable"), "{d:?}");
     assert_eq!(check("trait T {\n    fn get(&self) -> u8;\n    fn set(&mut self, v: u8);\n}\nfn f(x: &mut dyn T) {\n    x.set(x.get());\n}\nfn main() {}\n"), vec![]);
@@ -6473,4 +6479,34 @@ impl<T> Fun for T { type F<'a> = Self; }
 fn h<'a, T: for<'b> Fun<F<'b> = T>>(t: T) -> T::F<'a> { t }
 fn main() {}
 "#, &[], "E0212 ok");
+}
+
+#[test]
+fn part47_binders_of_bounds_nested_impl_types_and_quantification() {
+    // (each checked with rustc 1.97. An `impl` type in the arguments of an `impl` / `dyn` type's higher-ranked bound
+    // that names the binder's lifetime: E0657, or in an argument's `impl` type "can only mention lifetimes from an fn
+    // or impl")
+    errors_at("trait Foo<'a> { type Assoc; }\nimpl Foo<'_> for () { type Assoc = (); }\nfn a() -> impl for<'a> Foo<'a, Assoc = impl Sized + 'a> {}\nfn main() {}\n", &[(3, "cannot capture higher-ranked lifetime from outer `impl Trait` (E0657)")], "ret");
+    errors_at("trait Foo<'a> { type Assoc; }\nfn a(_: impl for<'a> Foo<'a, Assoc = impl Copy + 'a>) {}\nfn main() {}\n", &[(2, "can only mention lifetimes from an fn or impl")], "arg");
+    errors_at("trait Id<T> {}\ntrait Lt<'a> {}\nimpl<'a> Lt<'a> for () {}\nimpl<T> Id<T> for T {}\nfn f() -> Box<dyn for<'a> Id<impl Lt<'a>>> { Box::new(()) }\nfn main() {}\n", &[(5, "cannot capture higher-ranked lifetime from `dyn` type (E0657)")], "dyn");
+    // (a where clause's predicate with a binder takes no bound with another (E0316); the binder goes before `?`)
+    errors_at("trait Bar<'a> {}\nfn foo<T>(x: &T) where for<'a> &'a T: for<'b> Bar<'b> {}\nfn main() {}\n", &[(2, "nested quantification of lifetimes (E0316)")], "E0316");
+    errors_at("fn f<T: ?for<'a> Sized>() {}\nfn main() {}\n", &[(1, "`for<...>` binder should be placed before trait bound modifiers")], "placement");
+    // (a nested `impl` type that names the fn's lifetime or its own binder's, associated type bounds, a predicate's
+    // binder with `Fn(..)` sugar or a `dyn` binder inside its bounds: fine)
+    errors_at(r#"trait Foo<'a> { type Assoc; }
+trait Qux<'a> {}
+impl Foo<'_> for () { type Assoc = (); }
+impl Qux<'_> for () {}
+fn a<'b>() -> impl for<'a> Foo<'a, Assoc = impl Qux<'b>> {}
+fn b() -> impl for<'a> Foo<'a, Assoc = impl for<'c> Qux<'c>> {}
+fn c(_: impl for<'a> Foo<'a, Assoc: Copy>) {}
+fn d(_: &dyn for<'a> Fn(&'a u8) -> &'a u8) {}
+fn e(_: impl for<'a> Fn(&'a u8) -> &'a u8) {}
+fn f<T>() where for<'a> &'a T: Qux<'a> {}
+fn g<T>() where for<'a> T: Fn(&'a u8) + Qux<'a>, T: for<'b> Qux<'b> {}
+fn h<T>() where for<'a> &'a T: Into<Box<dyn for<'b> Qux<'b>>> {}
+fn i<F>() where for<'b> F: Iterator<Item: for<'c> Qux<'c>> {}
+fn main() {}
+"#, &[], "ok");
 }

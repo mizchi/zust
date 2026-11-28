@@ -675,6 +675,34 @@ impl Cx<'_> {
                 self.method_privacy(sid, method, msp.at)?;
             }
         }
+        // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
+        // the program's traits of the name: rustc's probe, Program::prim_probe. A fn of the program's it takes runs here;
+        // where it takes the type's own method or a std trait's (prim_own), no impl of the program's takes the call)
+        let mut prim_own = false;
+        // (not a value of a type parameter, whose method is its bound's whatever the instance makes it: the walk of
+        // ref_impl_pick, and the lookup's)
+        let of_param = || {
+            let mut g = self.gen_ty(recv, 0);
+            while let Some(Ty::Ref(_, i)) = g {
+                g = Some(*i);
+            }
+            // (or a parameter the fn declares with a type parameter, `x: T` / `x: &T`, whose bound's method rustc
+            // calls (bound_method_call), which gen_ty sees only where the program has impls for references)
+            matches!(g, Some(Ty::Param(_)))
+                || matches!(strip_paren(recv), Expr::Path(None, rp) if ident_of(rp).is_some_and(|rn| self.generic_args.iter().any(|a| a.0 == rn) && self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0)))
+        };
+        // (nor where two scopes define traits of one name (trait_scopes): which is in scope at the call is the lookup's,
+        // pick_overload's (#371))
+        if self.user_code && self.prog.trait_scopes.is_empty() && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
+            if let Some(rt) = self.peek(recv) {
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.clone());
+                match self.prog.prim_probe(rt, method, named.as_deref()) {
+                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
+                    Some(crate::program::PrimPick::Own) => prim_own = true,
+                    None => {}
+                }
+            }
+        }
         // (`(*s).m()` / `(**self).m()` reaching a `str` or a slice: its method takes it by reference, so the receiver is
         // the reference again, `(&*s).m()` (`&mut *s` through a `&mut`), not `*s` as a value (whose size is not known).
         // A trait object's place has its own lowering (dyn_method_call_on))
@@ -703,7 +731,7 @@ impl Cx<'_> {
         }
         // (#144: a method of `impl<T: B> Tr for &T` that rustc's probe takes for this receiver, which runs the impl's
         // own code (or the trait's default with Self = &X): `n.name()` of `n: N` with N = &S)
-        if !self.prog.ref_dispatch.is_empty() {
+        if !self.prog.ref_dispatch.is_empty() && !prim_own {
             match self.ref_impl_pick(recv, method) {
                 Ok(Some((f, derefs, autoref))) => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
                 Ok(None) => {}
@@ -1221,7 +1249,8 @@ impl Cx<'_> {
         // ブランケット impl のメソッドをプリミティブ型・&str で呼ぶ (`5.describe()` / `"x".describe()`)
         // (and `()`, and a reference to one (`r.use_mut()` with `r: &mut ()`): Self is the referent, and the reference
         // itself is the receiver, as rustc's probe matches `&mut self` with it)
-        if let Some(&bid) = self.prog.blanket.get(method) {
+        // (not where Program::prim_probe found the number's own method first, #360)
+        if let Some(&bid) = self.prog.blanket.get(method).filter(|_| !prim_own) {
             let pt = self.peek(recv);
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
             // (or the reference's own impl, `impl Tr for &u8` (`u8::__ref_m`): rustc's probe takes the receiver's type
@@ -1564,7 +1593,7 @@ impl Cx<'_> {
             }
         }
         // (str / スライスへの trait 実装は、組み込みのメソッドより先に: `"x".hash(&mut h)`)
-        if self.peek(recv).is_some_and(|t| matches!(self.strip_refs(t), Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
+        if !prim_own && self.peek(recv).is_some_and(|t| matches!(self.strip_refs(t), Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
             if let Some(r) = self.prim_trait_method(e, expected)? {
                 return Ok(r);
             }
@@ -1573,8 +1602,10 @@ impl Cx<'_> {
             self.rg_builtin(e, recv, r.1);
             return Ok(r);
         }
-        if let Some(r) = self.prim_trait_method(e, expected)? {
-            return Ok(r);
+        if !prim_own {
+            if let Some(r) = self.prim_trait_method(e, expected)? {
+                return Ok(r);
+            }
         }
         // (メソッドがなく、Deref の先が構造体でない (`PathBuf` → str): `recv.deref().m(..)` にして str などのメソッドを探す)
         if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
@@ -3779,6 +3810,35 @@ impl Cx<'_> {
                 }
             }
         }
+        // (an integer literal, `Ipv4Addr::from(0)` beside `From<[u8; 4]>` and `From<u32>`: `{integer}` is the one
+        // candidate's that takes an integer, as rustc infers it; with two, or one taking `i32`, the literal is the `i32`
+        // it defaults to, below. Only among trait impls' functions that take the call's arguments: an inherent one comes
+        // first, as in rustc's path resolution, `S::f(0)` with `impl S { fn f<T>(_: T) }` beside `impl Tr for S { fn
+        // f(_: u32) }` is S's, whatever its parameters)
+        // (an unsuffixed literal only, `1f32` / `1u8` are of their types; and the one candidate whose parameters all
+        // take the arguments, as sema's pick_by_trait_args asks: `M::make(0, true)` is `impl<T> Make<T, bool>`'s, not
+        // `Make<u32, u8>`'s, whose first parameter alone takes the literal)
+        let inherent_fn = |c: &u32| self.prog.sigs[*c as usize].impl_trait.is_none();
+        if recv.is_none() && !own.has_self && args.first().is_some_and(|a| is_unsuffixed_int_lit(a)) && !cands.iter().any(inherent_fn) {
+            let takes = |c: &u32| {
+                let sig = &self.prog.sigs[*c as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                sig.params.len() == args.len()
+                    && sig.params.iter().zip(args).all(|(&pt, a)| {
+                        if is_unsuffixed_int_lit(a) {
+                            pt.is_int() || self.prog.has_param(pt)
+                        } else if is_float_lit(a) {
+                            pt.is_float() || self.prog.has_param(pt)
+                        } else {
+                            self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol))
+                        }
+                    })
+            };
+            let mut fit = cands.iter().copied().filter(takes);
+            if let (Some(one), None) = (fit.next(), fit.next()) {
+                return one;
+            }
+        }
         let Some(at) = recv.or_else(|| args.first().and_then(|a| self.peek(a))) else {
             return id;
         };
@@ -4860,8 +4920,8 @@ impl Cx<'_> {
                 (Ty::Ref(m1, a), Ty::Ptr(m2, b)) if a == b && (m1 || !m2) && !a.is_fat() => (v, pt),
                 // (a `&mut [T]` for a generic `&T`, `size_of_val(iv_dst)`: the same value, thin or fat)
                 (Ty::Ref(true, a), Ty::Ref(false, b)) if a == b => (v, pt),
-                // (a `*mut T` for a `*const T` parameter: the same pointer, as rustc coerces it (hashbrown's
-                //  `Group::load(self.ctrl(0))`))
+                // (a `*mut T` for a `*const T` parameter, `ptr::copy(p.add(1), p, n)` with p: *mut u8: the same
+                // pointer)
                 (Ty::Ptr(true, a), Ty::Ptr(false, b)) if a == b => (v, pt),
                 _ => (v, t),
             };
@@ -5488,7 +5548,8 @@ impl Cx<'_> {
         let r = match (autoref, t) {
             (Some(m), _) => {
                 tys.push(t.map(|t| Ty::Ref(m, intern(t))));
-                Some(Expr::Ref(m, Box::new(paren(d))))
+                // (a range index is a place only right under the `&`: `&s[1..]`, not `&(s[1..])`)
+                Some(Expr::Ref(m, Box::new(if matches!(strip_paren(&d), Expr::Index(..)) { strip_paren(&d).clone() } else { paren(d) })))
             }
             (None, Some(Ty::Ref(true, i))) => {
                 tys.push(Some(*i));
@@ -5877,6 +5938,16 @@ pub(crate) fn is_int_lit(e: &Expr) -> bool {
     match strip_paren(e) {
         Expr::Lit(t, _) => t.starts_with(|c: char| c.is_ascii_digit()) && !t.contains('.') && !t.contains(['i', 'u']) && !t.contains('e'),
         Expr::Unary(op, x, _) => op == "-" && is_int_lit(x),
+        _ => false,
+    }
+}
+
+/// An integer literal with no type suffix, by the literal's own parse (`3`, `-3`, `0xfe`; not `1u8`, nor `1f32`,
+/// which is_int_lit takes)
+pub(crate) fn is_unsuffixed_int_lit(e: &Expr) -> bool {
+    match strip_paren(e) {
+        Expr::Lit(t, _) => matches!(super::lit::lit(t), Some(Lit::Int(i)) if i.suffix().is_empty()),
+        Expr::Unary(op, x, _) => op == "-" && is_unsuffixed_int_lit(x),
         _ => false,
     }
 }

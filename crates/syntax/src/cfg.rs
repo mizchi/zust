@@ -688,9 +688,10 @@ fn strip_toks(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs:
             *env |= matches!(t(i), b"env" | b"option_env");
             let g = if t(i + 2) == b"(" || t(i + 2) == b"[" || t(i + 2) == b"{" {
                 Some(i + 2)
-            // (`macro_rules! name { .. }`; not `if !done { .. }`, whose block is code: aho-corasick's `if !cfg!(..) {
-            // debug!(..); }` keeps a `#[cfg(feature = "logging")]` from its expansion until it is stripped)
-            } else if t(i) == b"macro_rules" && toks.get(i + 2).is_some_and(|x| x.0 == 0) && t(i + 3) == b"{" {
+            // (`macro_rules! name { .. }`, or `( .. );` / `[ .. ];` (litemap's `litemap_impl!(..)` with a `#[cfg($cfg)]`
+            // struct); not `if !done { .. }`, whose block is code: aho-corasick's `if !cfg!(..) { debug!(..); }` keeps a
+            // `#[cfg(feature = "logging")]` from its expansion until it is stripped)
+            } else if t(i) == b"macro_rules" && toks.get(i + 2).is_some_and(|x| x.0 == 0) && is_open(t(i + 3)) {
                 Some(i + 3)
             } else {
                 None
@@ -910,6 +911,9 @@ mod tests {
         assert_eq!(run("fn f() { #[cfg(test)] g(); h(); }", &[]), "fn f() { h(); }");
         assert_eq!(run("[1, #[cfg(test)] 2, 3]", &[]), "[1, 3]");
         assert_eq!(run("m! { if #[cfg(test)] { a } } macro_rules! n { () => { #[cfg(test)] fn f() {} } }", &[]), "m! { if #[cfg(test)] { a } } macro_rules! n { () => { #[cfg(test)] fn f() {} } }");
+        // (a `macro_rules!` body in `( .. );` or `[ .. ];` too: its `#[cfg($c)]` item waits for the expansion)
+        assert_eq!(run("macro_rules! n( ($c:meta) => { #[cfg($c)] struct S; } ); n!(all());", &[]), "macro_rules! n( ($c:meta) => { #[cfg($c)] struct S; } ); n!(all());");
+        assert_eq!(run("macro_rules! n[ () => { #[cfg(test)] fn f() {} } ]; fn g() {}", &[]), "macro_rules! n[ () => { #[cfg(test)] fn f() {} } ]; fn g() {}");
         assert_eq!(run("#[cfg(feature = \"alloc\")] extern crate alloc; extern crate std as s; fn f() {}", &["alloc"]), "fn f() {}");
         assert_eq!(run("extern crate util as u; extern crate geom as _; fn f() {}", &[]), "use util as u; fn f() {}");
         assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use util as u; fn f() {}");
