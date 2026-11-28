@@ -1650,6 +1650,7 @@ compile-fail	coercion/pin-dyn-dispatch-sound.rs
 compile-fail	coercion/ptr-mutability-errors.rs
 compile-fail	coercion/retslot-cast.rs
 check-pass	coercion/struct-literal-field-type-coercion-to-expected-type.rs
+compile-fail	coercion/subtyping-inhibits-deref-coercion.rs
 run-pass	coercion/trait-object-arrays-11205.rs
 compile-fail	coercion/type-errors.rs
 run-pass	coercion/unsafe-coercion.rs
@@ -1875,6 +1876,7 @@ run-pass	const-generics/type-dependent/issue-69816.rs
 check-pass	const-generics/type-dependent/issue-70217.rs
 check-pass	const-generics/type-dependent/issue-70586.rs
 compile-fail	const-generics/type-dependent/issue-71382.rs
+run-pass	const-generics/type-dependent/issue-71805.rs
 check-pass	const-generics/type-dependent/issue-73730.rs
 run-pass	const-generics/type-dependent/qpath.rs
 run-pass	const-generics/type-dependent/simple.rs
@@ -3450,6 +3452,7 @@ compile-fail	higher-ranked/hrtb-fn-ptr-impl-not-general-enough-57936.rs
 check-pass	higher-ranked/hrtb-projection-closure-62201.rs
 compile-fail	higher-ranked/hrtb-with-assoc-type-projection.rs
 check-pass	higher-ranked/leak-check/leak-check-in-selection-7-coherence.rs
+compile-fail	higher-ranked/nested-binder-cmp-fn-sig-print.rs
 check-pass	higher-ranked/region-leak-rc-and-mut-ptr.rs
 compile-fail	higher-ranked/subtype/placeholder-pattern-fail.rs
 check-pass	higher-ranked/subtype/placeholder-pattern.rs
@@ -6774,6 +6777,7 @@ compile-fail	regions/do-not-suggest-adding-bound-to-opaque-type.rs
 compile-fail	regions/explicit-static-bound-on-trait.rs
 check-pass	regions/forall-wf-reflexive.rs
 run-pass	regions/init-res-into-things.rs
+compile-fail	regions/issue-101280.rs
 compile-fail	regions/issue-102374.rs
 compile-fail	regions/issue-102392.rs
 check-pass	regions/issue-11612.rs
@@ -6855,6 +6859,7 @@ compile-fail	regions/regions-escape-method.rs
 compile-fail	regions/regions-escape-via-trait-or-not.rs
 run-pass	regions/regions-expl-self.rs
 run-pass	regions/regions-fn-subtyping-2.rs
+compile-fail	regions/regions-fn-subtyping-return-static-fail.rs
 check-pass	regions/regions-fn-subtyping-return-static.rs
 run-pass	regions/regions-fn-subtyping.rs
 compile-fail	regions/regions-free-region-ordering-callee-4.rs
