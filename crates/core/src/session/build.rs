@@ -888,14 +888,14 @@ pub struct CrateSpec {
     /// The enabled features (`features=a,b`)
     pub features: Vec<String>,
     /// (a bin: the name of the executable, when it is not `name`. A Cargo package's lib and bin share the package's
-    /// name, so zurgo gives the bin another crate name and keeps the executable's here)
+    /// name, so zago gives the bin another crate name and keeps the executable's here)
     pub exe: Option<String>,
     /// more cfgs (a build script's `rustc-cfg`): `name`, or `name = "value"` (`cfg=name`, `cfg=name=value`)
     pub cfgs: Vec<(String, Option<String>)>,
     /// the compile-time environment for `env!` / `option_env!` (`env=KEY=VALUE`): cargo's `CARGO_PKG_*`, `OUT_DIR`,
     /// a build script's `rustc-env`
     pub env: Vec<(String, String)>,
-    /// (a proc-macro crate, which zurgo builds as a stub library of its name: the dylib rustc built from it. The
+    /// (a proc-macro crate, which zago builds as a stub library of its name: the dylib rustc built from it. The
     /// crates that reach it use its macros (crate::pm, the toolchain's proc-macro server runs them). `pm=PATH`)
     pub proc_macro: Option<std::path::PathBuf>,
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
@@ -1441,11 +1441,11 @@ impl Session {
         r
     }
 
-    /// Checks a workspace (`zurgo check`): every crate, in dependency order, as build_workspace prepares it, and
+    /// Checks a workspace (`zago check`): every crate, in dependency order, as build_workspace prepares it, and
     /// each one's errors instead of its object (Session::check). A crate's errors do not stop the others: a crate
     /// uses its dependencies' sources, not their objects. A crate whose source cannot be read or expanded has that
     /// error, and the crates that use it are not checked (they have no interface of it to use). `failed`: the crates
-    /// the caller already found so, with their errors (zurgo's plan). Writes no objects nor fingerprints
+    /// the caller already found so, with their errors (zago's plan). Writes no objects nor fingerprints
     pub fn check_workspace(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, failed: Vec<(String, String)>) -> R<Vec<CrateCheck>> {
         self.ws_diags = Some(failed.into_iter().map(|(name, e)| CrateCheck { name, errors: vec![e], blocked_by: None }).collect());
         let r = self.build_workspace(crates, out_dir);
@@ -1488,7 +1488,7 @@ impl Session {
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
         for &i in &order {
             let c = &crates[i];
-            // (a workspace's crates have no edition of their own here (zurgo gives each package's to rustc only): the
+            // (a workspace's crates have no edition of their own here (zago gives each package's to rustc only): the
             // edition-dependent token checks stay off, as an edition 2018 package may write `m!(foo#bar)`)
             let cfg = crate::cfg::CfgSet { edition: 0, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
             let (text, map) = match crate::srcmap::load_crate(c.root.as_path(), &c.display, &cfg) {

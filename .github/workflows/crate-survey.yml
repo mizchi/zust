@@ -1,6 +1,6 @@
 name: Crate survey
 
-# Builds the top crates of crates.io (cratebench/survey/crates.tsv) with zurgo, each in a probe package in a temporary
+# Builds the top crates of crates.io (cratebench/survey/crates.tsv) with zago, each in a probe package in a temporary
 # directory (sources from crates.io, versions from cratebench/survey/Cargo.lock), and commits what it finds to main:
 # CRATES_SUPPORT.md, TODO.md's "what to fix next", cratebench/survey/results.json and a row of
 # cratebench/survey/history.tsv. The Pages workflow then
@@ -47,8 +47,8 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
-      - name: Build zustc and zurgo
-        run: cargo build --release -p zustc -p zurgo
+      - name: Build zustc and zago
+        run: cargo build --release -p zustc -p zago
       - name: Survey the crates
         run: python3 cratebench/survey/survey.py run --work "$RUNNER_TEMP/crate-survey" --commit "${GITHUB_SHA::7}" --history
       - name: Summary
@@ -64,7 +64,7 @@ jobs:
             cratebench/survey/history.tsv
           if-no-files-found: error
 
-  # (as bench.yml commits the README's numbers: on main only, retried when main moves on. No cargo, zurgo or crate
+  # (as bench.yml commits the README's numbers: on main only, retried when main moves on. No cargo, zago or crate
   #  code runs here)
   publish:
     needs: survey

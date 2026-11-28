@@ -12,5 +12,5 @@
  {"time": "2026-11-20T16:07:43Z", "commit": "fbd8c19c", "label": "Ratchet", "detail": "bench/rust_ui_ratchet.txt: the number of passing tests/ui tests may not go down"},
  {"time": "2026-11-21T05:11:56Z", "commit": "41397329", "label": "CVE regression tests", "detail": "past Rust CVEs and soundness bugs"},
  {"time": "2026-11-21T05:24:41Z", "commit": "b85f3eeb", "label": "wasm32", "detail": "wasm32-unknown-unknown output"},
- {"time": "2026-11-21T16:10:06Z", "commit": "fc481a2f", "label": "zurgo", "detail": "a Cargo-compatible driver (M0)"}
+ {"time": "2026-11-21T16:10:06Z", "commit": "fc481a2f", "label": "zago", "detail": "a Cargo-compatible driver (M0)"}
 ]

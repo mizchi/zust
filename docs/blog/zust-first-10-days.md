@@ -21,7 +21,7 @@ Rust is heavy. The build cache is big, and the language server is slow to answer
 
 I did not expect to replace rustc. I wanted to see whether a debug build for the edit-and-rebuild loop of
 development could work. The result is zustc, with its own front end, zust-analyzer, an LSP server on top of it, and
-zurgo, a build tool in cargo's place.
+zago, a build tool in cargo's place.
 
 ## Prior work
 
@@ -52,7 +52,7 @@ anything. This was the investment that paid off most.
 |---|---|---|
 | rustc 1.100.0's tests/ui | whether 11,737 tests give rustc's result (about 94 s a run) | a test that passed fails |
 | probe tests | the output of about 290 small programs of zust's own, against rustc's | an output differs |
-| crate survey | `zurgo check` / `zurgo build` of crates.io's top 300 crates and 16 more | (reported only; measured on each push to main) |
+| crate survey | `zago check` / `zago build` of crates.io's top 300 crates and 16 more | (reported only; measured on each push to main) |
 | KPIs | instruction counts by valgrind: no-op build, rebuild after editing one function, `check`, an LSP session, 11 in all | 0.5% over the ceiling (the ratchet) |
 | review | CodeRabbit's free tier, then Codex review when it runs out | no merge while a finding is open |
 | differential fuzzer | generated programs, run by zustc and by rustc | (each difference found becomes an issue) |
@@ -75,7 +75,7 @@ rustc's results.
 | 11-24 | Polonius Alpha | the borrow check gives the answers of the checker due in stable Rust before the end of 2026 | against rustc nightly (Alpha) and 1.97 (NLL) |
 | 11-23 | proc macros | rustc builds a proc-macro dependency as a dylib, and the toolchain's proc-macro server expands it. `macro_rules!` and the built-in derives (Debug, Clone, Hash, Ord, ...) are zustc's own | the crate survey (crates that use serde and the like) |
 | 11-23 | trait solver | trait goals, decided by string lookups before, now by an algorithm defined and proved in Lean 4 first | the Lean proofs, tests/ui |
-| 11-21 | zurgo | a cargo-compatible driver: reads Cargo.toml / Cargo.lock, handles features and build scripts | the crate survey itself |
+| 11-21 | zago | a cargo-compatible driver: reads Cargo.toml / Cargo.lock, handles features and build scripts | the crate survey itself |
 | 11-21 | WebAssembly | `--target wasm32-unknown-unknown`, generated from the same recorded instructions as native code, so caching and incremental builds work as they are (16 ms to rebuild after editing one function). wasm SIMD too | output against rustc's; the module cannot leave its sandbox |
 | 11-21 | zustscript | a TypeScript-like language on top of zust, compiled to JS and, through Rust, to wasm. Its own workspace and CI, so that it does not slow zust down | its own tests, and KPIs of the JS output's size and speed |
 | 11-21 | security regression tests | Rust's past CVEs and soundness bugs as tests: zustc must not let the same holes through | tests/security |

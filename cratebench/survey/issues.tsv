@@ -2,8 +2,8 @@
 # survey.py gives each error the first fix whose regex matches. A name zustc cannot find is, without a match here, a
 # prelude addition (#250) when the crate does not define it, or a crate's own item zustc lost (#254) when it does. The
 # other errors are grouped by their text without places and names. The report's "What to fix, by importance" lists them.
-renames its dependency	249	zurgo: renamed dependencies
-Two versions of one crate are not supported	28	zurgo: two versions of one crate in a graph
+renames its dependency	249	zago: renamed dependencies
+Two versions of one crate are not supported	28	zago: two versions of one crate in a graph
 cannot find derive macro `\w+__\w+`	251	a derive's name resolved to a glob-imported type
 impls for references to a type parameter	144	`impl<T: Tr> Tr for &T`
 macro expansion is too deep|recursion limit reached while expanding	252	macro expansion too deep at a crate's first line

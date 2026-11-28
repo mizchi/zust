@@ -23,11 +23,11 @@ crates.io の上位のクレートをカテゴリごとに広く調べるのは 
 
 結果は [../docs/reports/2026-11-16-21-cratebench.md](../docs/reports/2026-11-16-21-cratebench.md)。
 
-## test.py: `zurgo test` と `cargo test`
+## test.py: `zago test` と `cargo test`
 
-`python3 cratebench/test.py [名前..] [--check] [--write]` (リポジトリの根で、`cargo build --release -p zurgo` の後)。
+`python3 cratebench/test.py [名前..] [--check] [--write]` (リポジトリの根で、`cargo build --release -p zago` の後)。
 vendor/ のクレート自身のテスト (lib・bin・tests/。doc テストは数えない) を out/cratebench-test/ に写して、
-`cargo test` と `zurgo test` で動かし、(ターゲット, テスト) ごとに ok / FAILED / ignored を比べる。
+`cargo test` と `zago test` で動かし、(ターゲット, テスト) ごとに ok / FAILED / ignored を比べる。
 
 - `locks/<名前>.lock`: 両方が使う Cargo.lock (`--locked`)。ないものは cargo が作り、ここに残す
 - `test_passing.txt`: cargo と一致したクレート。`--check` (CI) はこれらが一致し続けることを確かめる
@@ -38,7 +38,7 @@ vendor/ のクレート自身のテスト (lib・bin・tests/。doc テストは
 - `ui/apps/<名前>/`: そのフレームワークのカウンタのアプリ (Cargo.toml と Cargo.lock で版を固定。zust の Cargo の
   ワークスペースには入らない)
 - `ui/run.py`: `python3 cratebench/ui/run.py [名前..] [--rustc]` (リポジトリの根で、`cargo build --release --workspace` の後。
-  クレートを crates.io から取るのでネットワークが要る)。`zurgo metadata` の wasm32 向けのグラフを、葉から順に
+  クレートを crates.io から取るのでネットワークが要る)。`zago metadata` の wasm32 向けのグラフを、葉から順に
   zustc でビルドし、失敗するクレートとその最初のエラーを、その上にあるクレートの数の順に出す。`--rustc` は先に
   `cargo build --target wasm32-unknown-unknown` で、rustc ならビルドできることを確かめる
 
