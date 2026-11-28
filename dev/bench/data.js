@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795905191573,
+  "lastUpdate": 1795905194721,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -165246,6 +165246,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1595,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5552,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0e5b39374c9ec07aa14322603295d9716c5c9ba9",
+          "message": "Layout: what a generic struct holds by value, from its own fields (proc-macro2's RcVec) (#388)\n\n* Layout: what a generic struct holds by value, from its own fields (proc-macro2's RcVec)\n\nA recursive type through a generic struct whose parameter is behind a pointer was taken\nfor an infinite one. proc-macro2's fallback `TokenStream { inner: RcVec<TokenTree> }`\nwith `RcVec<T> { inner: Rc<Vec<T>> }` (TokenTree holds a Group that holds a\nTokenStream): \"recursive type `proc_macro2__fallback__TokenStream` has infinite size\".\n\nsyn_holds_by_value took every type argument of a field for one held by value. For an\nargument of a generic struct of the build it now asks that struct's own fields whether\nthey hold the matching parameter by value (Option's do; Vec's and Rc's keep it behind a\npointer), to a depth of 8. A name that is no struct of the build (an alias, a\nprojection) is still taken to hold its arguments. Types that hold themselves by value\nare still E0072.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* `?` on an instance with no variants yet: an error, not a panic (tests/ui crash)\n\nWith the layout fix, tests/ui impl-trait/defining-use-uncaptured-non-universal-region-2.rs\n(an enum holding a `BTreeMap<String, Self>`, which was a false E0072 before) gets to its\nbody: `self.build(further?)` in a fn returning `Option<impl Iterator>`, recursively. The\nfirst attempt at that opaque result sees an `Option` instance with no variants laid out,\nand `?`'s lowering unwrapped the variant lookup and panicked. It returns an error now;\nthe opaque type's later attempt compiles, and the test passes as rustc's does.\n\nbench/rust_ui_passing.txt / rust_ui_ratchet.txt: the 4 tests/ui tests that pass now\n(--write-baseline).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T07:26:55+09:00",
+          "tree_id": "1927d1a6ad79f84d9853cd57adea65652aaaa9ec",
+          "url": "https://github.com/mizchi/zust/commit/0e5b39374c9ec07aa14322603295d9716c5c9ba9"
+        },
+        "date": 1795905194170,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1988,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
             "unit": "tests"
           },
           {
