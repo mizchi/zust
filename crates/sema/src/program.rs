@@ -8275,8 +8275,11 @@ impl Program {
                         let bg = sdefs[sid as usize].3.clone();
                         let fs = fields_of(&sdefs[sid as usize].2);
                         if bg.len() == args.len() {
+                            // (a struct's parameters and field types, for what its fields hold by value)
+                            let index = &self.struct_index;
+                            let defs = |m: &str| index.get(m).map(|&d| (sdefs[d as usize].3.clone(), fields_of(&sdefs[d as usize].2)));
                             for (k, g) in bg.iter().enumerate() {
-                                by_value[k] = fs.iter().any(|f| syn_holds_by_value(f, g));
+                                by_value[k] = fs.iter().any(|f| syn_holds_by_value(f, g, &defs, 0));
                             }
                         }
                         if visited_bases.insert(sid) {
@@ -9613,13 +9616,21 @@ fn syn_has_app(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> bool
 }
 
 /// Whether t holds type parameter g by value (not behind a reference, pointer or Box; assumed in other types' args)
-fn syn_holds_by_value(t: &TySyn, g: &str) -> bool {
+/// Whether t holds the type parameter g by value, in its layout rather than behind a pointer: g itself, in a tuple or an
+/// array, or an argument of a generic struct that holds that parameter by value, read from the struct's own fields
+/// (`defs`: a struct's parameters and field types). `Option<T>` holds its T; `Vec<T>` and `Rc<Vec<T>>` do not, whose T
+/// is behind a pointer (proc-macro2's `TokenStream { inner: RcVec<TokenTree> }`, `RcVec<T> { inner: Rc<Vec<T>> }`). A
+/// name that is no struct of the build (an alias, a projection), or one past the depth, is taken to hold its arguments
+fn syn_holds_by_value(t: &TySyn, g: &str, defs: &dyn Fn(&str) -> Option<(Vec<String>, Vec<TySyn>)>, depth: u32) -> bool {
     match t {
         TySyn::Named(n) => n == g,
         TySyn::App(n, _) if n == "Box" => false,
-        TySyn::App(_, args) => args.iter().any(|a| syn_holds_by_value(a, g)),
-        TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g)),
-        TySyn::Array(e, _) => syn_holds_by_value(e, g),
+        TySyn::App(n, args) => match defs(n).filter(|(ps, _)| ps.len() == args.len() && depth < 8) {
+            Some((ps, fs)) => args.iter().zip(&ps).any(|(a, p)| syn_holds_by_value(a, g, defs, depth + 1) && fs.iter().any(|f| syn_holds_by_value(f, p, defs, depth + 1))),
+            None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1)),
+        },
+        TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g, defs, depth)),
+        TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth),
         _ => false,
     }
 }
