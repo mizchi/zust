@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795905185054,
+  "lastUpdate": 1795905188273,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -101848,6 +101848,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 164.438,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0e5b39374c9ec07aa14322603295d9716c5c9ba9",
+          "message": "Layout: what a generic struct holds by value, from its own fields (proc-macro2's RcVec) (#388)\n\n* Layout: what a generic struct holds by value, from its own fields (proc-macro2's RcVec)\n\nA recursive type through a generic struct whose parameter is behind a pointer was taken\nfor an infinite one. proc-macro2's fallback `TokenStream { inner: RcVec<TokenTree> }`\nwith `RcVec<T> { inner: Rc<Vec<T>> }` (TokenTree holds a Group that holds a\nTokenStream): \"recursive type `proc_macro2__fallback__TokenStream` has infinite size\".\n\nsyn_holds_by_value took every type argument of a field for one held by value. For an\nargument of a generic struct of the build it now asks that struct's own fields whether\nthey hold the matching parameter by value (Option's do; Vec's and Rc's keep it behind a\npointer), to a depth of 8. A name that is no struct of the build (an alias, a\nprojection) is still taken to hold its arguments. Types that hold themselves by value\nare still E0072.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* `?` on an instance with no variants yet: an error, not a panic (tests/ui crash)\n\nWith the layout fix, tests/ui impl-trait/defining-use-uncaptured-non-universal-region-2.rs\n(an enum holding a `BTreeMap<String, Self>`, which was a false E0072 before) gets to its\nbody: `self.build(further?)` in a fn returning `Option<impl Iterator>`, recursively. The\nfirst attempt at that opaque result sees an `Option` instance with no variants laid out,\nand `?`'s lowering unwrapped the variant lookup and panicked. It returns an error now;\nthe opaque type's later attempt compiles, and the test passes as rustc's does.\n\nbench/rust_ui_passing.txt / rust_ui_ratchet.txt: the 4 tests/ui tests that pass now\n(--write-baseline).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T07:26:55+09:00",
+          "tree_id": "1927d1a6ad79f84d9853cd57adea65652aaaa9ec",
+          "url": "https://github.com/mizchi/zust/commit/0e5b39374c9ec07aa14322603295d9716c5c9ba9"
+        },
+        "date": 1795905187682,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.179,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.917,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.044,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 13.08,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.256,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.243,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.371,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 393.411,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.395,
             "unit": "MiB"
           }
         ]
