@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795902689335,
+  "lastUpdate": 1795902692088,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -136791,6 +136791,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/07a3522816e773fccaa2f36881b0bff500d9973c"
         },
         "date": 1795895704360,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1f1efb0dcafff778515bf01a7fe8fb85147bd278",
+          "message": "Raw pointer methods: #379's review findings, and their types in the inference pass (#387)\n\n* Raw pointer methods: CodeRabbit's #379 findings, and their types in the inference pass\n\nReview of #379 (merged before these were pushed):\n- `p.align_offset(a)` panics, as std's assert does, when a is 0 or no power of two\n  (\"align_offset: align is not a power-of-two\", exit 101).\n- The raw-parts builtins (`slice_from_raw_parts(_mut)`, `from_raw_parts(_mut)`) are not\n  taken for a program's own fn of the name (`S::slice_from_raw_parts(..)`): fn_by_p, as\n  the `size_of` branch already checks.\n- The test writes through a pointer from `as_mut_ptr()`, not `as_ptr()`, which rustc's\n  rules do not allow writes through.\n\nFound on the way: the inference pass typed `align_offset` (and `cast_mut` /\n`cast_const`) as `()`, so `let w = p.align_offset(8); w < 8` compared wrongly. It now\ngives them their types, and `write_bytes`'s arguments a u8 and a usize.\n\ntests/panic_loc.rs: std_panic_messages_like_rustc compares the messages and exit codes of\npanics std raises in its own source, whose location rustc gives in library/core.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI ratchet: traits check and patterns check from main's drift\n\nThe KPI job measured this PR's base (main 2966398) already 0.45% (traits check, 1145.0\nvs 1139.8) and 0.43% (patterns check, 742.9 vs 739.7) above their ceilings, set at\nec7f25b4; this PR adds 0.07% and 0.11% (the inference pass's arms for the raw pointer\nmethods), which takes both past the 0.5% tolerance. The ceilings are the head's\nmeasures, as the KPI comment gives them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T06:43:49+09:00",
+          "tree_id": "8a09d82dfe5ac24f02680e5a4182cadaa3cf0f8f",
+          "url": "https://github.com/mizchi/zust/commit/1f1efb0dcafff778515bf01a7fe8fb85147bd278"
+        },
+        "date": 1795902691537,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
