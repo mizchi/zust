@@ -997,6 +997,18 @@ mod tests {
         assert!(out.contains("use {crate::p::q as b, crate::p::{q as c}};"), "{out}");
     }
 
+    /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
+    /// `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`, whose `alloc::AllocErr` stays its own)
+    #[test]
+    fn an_outside_import_is_not_a_module_alias() {
+        let src = "mod alloc {\n    pub struct AllocErr;\n}\nuse std::alloc::{alloc, dealloc, Layout};\nuse core_alloc::alloc::alloc as a2;\npub use alloc::AllocErr;\nfn main() {}\n";
+        assert_eq!(expand_module_aliases(src), None);
+        // (a path from one of the program's modules is: `use p::q as b;` at the root)
+        let src = "mod p {\n    pub mod q { pub struct S; }\n}\nuse p::q as b;\nfn f() -> b::S { b::S }\nfn main() {}\n";
+        let out = expand_module_aliases(src).unwrap();
+        assert!(out.contains("fn f() -> p::q::S { p::q::S }"), "{out}");
+    }
+
     /// A `self` entry brings the type namespace only (#254 review): `use crate::a::m::{self};` is the module m, not a's
     /// fn m beside it, so `m()` is the one a glob brings
     #[test]
@@ -4990,6 +5002,11 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
             if path.len() < 2 || alias == b"*" || alias == b"_" || !names.contains(&last.as_slice()) {
+                continue;
+            }
+            // (a path from outside the program, std's or another crate's, is not one of its modules, whatever its last
+            //  name: bumpalo's `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`)
+            if !(matches!(path[0].as_slice(), b"crate" | b"self" | b"super") || names.contains(&path[0].as_slice())) {
                 continue;
             }
             // (from `::` as the `use` is: `use ::common::inner as i;`, `::common::inner::hi()`)

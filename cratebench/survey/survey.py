@@ -588,7 +588,9 @@ def defines(key, name):
     d = package_dir(key)
     if d is None:
         return None
-    pat = re.compile(rf"\b(struct|enum|union|type|trait|const|static|fn|mod|macro_rules!)\s+{re.escape(name)}\b")
+    # (a keyword that starts an item: not the lifetime `&'static Location` (log) nor the pointer `*const RawWaker`
+    #  (futures-task), whose name is std's)
+    pat = re.compile(rf"(?<![\w'*])(struct|enum|union|type|trait|const|static|fn|mod|macro_rules!)\s+{re.escape(name)}\b")
     for dp, dirs, fs in os.walk(d):
         dirs[:] = [x for x in dirs if x not in ("target", ".git", "tests", "benches", "examples")]
         for f in fs:

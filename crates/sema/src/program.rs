@@ -1758,7 +1758,7 @@ impl Program {
             .flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())))
             .collect();
         p.unit_structs.extend(sums[..user.min(sums.len())].iter().filter(|sm| sm.unit).filter_map(|sm| sm.structs.first().map(|x| x.0.clone())));
-        for sm in sums {
+        for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
                 p.const_fns.insert(n.clone(), (ps.clone(), b.clone()));
@@ -1785,7 +1785,10 @@ impl Program {
             }
             p.alias_fixed_lt |= !sm.alias_fixed_lts.is_empty();
             for (n, g, t) in &sm.aliases {
-                if !adt_names.contains(n.as_str()) {
+                // (the program's `type Result<T> = core::result::Result<T, Error>;` at the crate root, beside the
+                // prelude's enum: a use's arguments tell the two apart, as a one-parameter alias given two can only be
+                // std's (resolve_with))
+                if !adt_names.contains(n.as_str()) || (si < user && n == "Result") {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
                     if !sm.adt_defaults.is_empty() {
                         p.add_alias_defaults(n, &sm.adt_defaults);
@@ -5122,10 +5125,28 @@ impl Program {
                 if vals.len() < g.len() {
                     self.fill_alias_defaults(n, &g, &mut vals)?;
                 }
-                return self.resolve_with(&t, &|x| match g.iter().position(|y| y == x) {
+                let sub = |x: &str| match g.iter().position(|y| y == x) {
                     Some(i) => Some(vals[i]),
                     None => names(x),
-                });
+                };
+                // (a body naming the type of the alias's own name, `type Result<T, E = Error> = core::result::Result<T,
+                // E>`: that is the prelude's, not the alias again)
+                if let TySyn::App(m, bargs) = &t
+                    && m == n
+                    && let Some(&id) = self.struct_index.get(n)
+                {
+                    let bvals = bargs.iter().map(|a| self.resolve_with(a, &sub)).collect::<R<Vec<Ty>>>()?;
+                    return Ok(Ty::Struct(self.instantiate(id, bvals)?));
+                }
+                return self.resolve_with(&t, &sub);
+            }
+            // (`Result<T>` that is not an alias of the program's: `std::io::Result` imported by name, Err the prelude's IoError)
+            TySyn::App(n, args) if n == "Result" && args.len() == 1 => {
+                let (Some(&id), Some(&io)) = (self.struct_index.get(n), self.struct_index.get("IoError")) else {
+                    return Err("cannot find type `IoError`".into());
+                };
+                let ok = r(&args[0])?;
+                Ty::Struct(self.instantiate(id, vec![ok, Ty::Struct(io)])?)
             }
             TySyn::App(n, args) => {
                 let Some(&id) = self.struct_index.get(n) else {

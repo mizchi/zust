@@ -3590,10 +3590,20 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     let PTy::Path(None, tp) = self_path else {
         return err("unsupported impl self type");
     };
+    // (`impl From<Domain> for c_int` / `for core::ffi::c_int`: a C type of core::ffi is its primitive, as in a
+    // signature (socket2))
+    let self_syn = tysyn(self_path, None)?;
+    if let TySyn::Prim(t) = &self_syn
+        && (tp.segs.len() != 1 || crate::ast_types::ffi_alias(&tp.segs[0].name).is_some())
+    {
+        sm.impl_self = Some(format!("{t:?}").to_lowercase());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
+        return Ok(());
+    }
     if tp.segs.len() != 1 {
         // (`impl foo::Point` / `impl Tr for std::result::Result<O, E>`: the type the path names, as in a
         // signature)
-        let (TySyn::Named(n) | TySyn::App(n, _)) = tysyn(self_path, None)? else {
+        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn else {
             return err("unsupported impl self type");
         };
         sm.impl_self = Some(n);
