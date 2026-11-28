@@ -4645,6 +4645,8 @@ impl Program {
     pub fn user_trait_methods(&self, m: &str) -> &[(String, Option<bool>)] {
         let map = self.user_methods.get_or_init(|| {
             let mut out: FxMap<String, Vec<(String, Option<bool>)>> = FxMap::default();
+            // (each name's builtin_named once: many traits declare one name)
+            let mut named: FxMap<String, bool> = FxMap::default();
             let mut trs: Vec<&String> = self.user_traits.iter().collect();
             trs.sort();
             for tr in trs {
@@ -4654,6 +4656,19 @@ impl Program {
                         continue;
                     }
                     let name = self.names[d as usize].rsplit("::").next().unwrap_or("").to_string();
+                    // (a name no primitive has a method of, `r.touch(..)`: no builtin to come first, the lookup's, as
+                    // before; so for most programs this is empty)
+                    let b = match named.get(&name) {
+                        Some(&b) => b,
+                        None => {
+                            let b = self.builtin_named(&name);
+                            named.insert(name.clone(), b);
+                            b
+                        }
+                    };
+                    if !b {
+                        continue;
+                    }
                     // (a generic trait's, `Equivalent<K>`, or a generic method's: its arguments are the lookup's to
                     // find, which the probe leaves it (a None for the name))
                     if sg.generics.len() > 1 {
@@ -4672,7 +4687,28 @@ impl Program {
             }
             out
         });
+        if map.is_empty() {
+            return &[];
+        }
         map.get(m).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Whether some primitive has a method m of its own (builtin_static) or of the prelude's inherent impls
+    fn builtin_named(&self, m: &str) -> bool {
+        let u8s = intern(Ty::U8);
+        [Ty::I64, Ty::U8, Ty::F64, Ty::Bool, Ty::Char, Ty::Str, Ty::Slice(u8s), Ty::Array(u8s, 1)].into_iter().any(|t| {
+            self.builtin_static(t, m).is_some() || {
+                let base = match t {
+                    Ty::Slice(_) => "__slice".to_string(),
+                    Ty::Array(..) => "__array".to_string(),
+                    t => self.tn(t),
+                };
+                self.index.get(&format!("{base}::{m}")).is_some_and(|&i| {
+                    let sg = &self.sigs[i as usize];
+                    sg.impl_trait.is_none() && sg.trait_of.is_none() && sg.has_self
+                })
+            }
+        })
     }
 
     /// The fn trait tr runs for `m` with Self = st, when st implements tr: the impl's for st itself (`impl Tr for u8`,
@@ -4766,15 +4802,16 @@ impl Program {
     /// not decide (no trait of the program's declares m, another receiver type, two of the program's traits at one try,
     /// which rustc rejects)
     pub fn prim_probe(&self, rt: Ty, m: &str, named: Option<&str>) -> Option<PrimPick> {
-        let traits = self.user_trait_methods(m);
-        if traits.is_empty() || traits.iter().any(|t| t.0.is_empty()) {
-            return None;
-        }
+        // (the receiver's type first: most calls are of other types, which need no lookup of m)
         let mut base = rt;
         while let Ty::Ref(_, i) = base {
             base = *i;
         }
         if !(base.is_int() || base.is_float() || matches!(base, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
+            return None;
+        }
+        let traits = self.user_trait_methods(m);
+        if traits.is_empty() || traits.iter().any(|t| t.0.is_empty()) {
             return None;
         }
         let key = (rt, named.map(str::to_string));
@@ -4806,12 +4843,6 @@ impl Program {
                 _ => return None,
             };
             return self.trait_fn_for(tr, m, st).map(|f| PrimPick::Fn(f, derefs, adj));
-        }
-        // (a name no primitive has a method of, `r.touch(..)`: no builtin to come first, the lookup's, as before)
-        let u8s = intern(Ty::U8);
-        let builtin_named = [Ty::I64, Ty::U8, Ty::F64, Ty::Bool, Ty::Char, Ty::Str, Ty::Slice(u8s), Ty::Array(u8s, 1)].into_iter().any(|t| self.builtin_method(t, m).is_some());
-        if !builtin_named {
-            return None;
         }
         let (mut cur, mut steps) = (rt, 0usize);
         loop {
@@ -4881,27 +4912,6 @@ impl Program {
     /// impl's for `&T`, nor `s.as_mut_ptr()` of `s: &[u8]` the slice's `as_mut_ptr(&mut self)`), before an impl's
     /// method of a trait at that step (#144)
     pub fn builtin_method(&self, u: Ty, m: &str) -> Option<Option<bool>> {
-        // (std's own methods of a str, a slice, an array; a number's that take `&self` (its others take self by
-        // value); the names the compiler knows for numbers that are not numbers' (a pointer's, a str's))
-        const STR: &[&str] = &[
-            "len", "is_empty", "is_char_boundary", "as_bytes", "as_bytes_mut", "as_ptr", "as_mut_ptr", "get", "get_mut", "get_unchecked", "get_unchecked_mut", "split_at",
-            "split_at_mut", "chars", "char_indices", "bytes", "split_whitespace", "split_ascii_whitespace", "lines", "encode_utf16", "contains", "starts_with", "ends_with",
-            "find", "rfind", "split", "rsplit", "split_terminator", "rsplit_terminator", "split_inclusive", "splitn", "rsplitn", "split_once", "rsplit_once", "matches",
-            "rmatches", "match_indices", "rmatch_indices", "trim", "trim_start", "trim_end", "trim_matches", "trim_start_matches", "trim_end_matches", "strip_prefix",
-            "strip_suffix", "parse", "is_ascii", "eq_ignore_ascii_case", "make_ascii_uppercase", "make_ascii_lowercase", "escape_debug", "escape_default", "escape_unicode",
-            "replace", "replacen", "to_lowercase", "to_uppercase", "repeat", "to_ascii_uppercase", "to_ascii_lowercase",
-        ];
-        const SLICE: &[&str] = &[
-            "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
-            "rchunks", "rchunks_exact", "split_at", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
-            "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
-        ];
-        // (an array's own; a slice's are at the unsized step, `[T]`, not at `[T; N]`)
-        const ARRAY: &[&str] = &["map", "as_slice", "as_mut_slice", "each_ref", "each_mut"];
-        const NUM_BY_REF: &[&str] = &["eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "make_ascii_uppercase", "make_ascii_lowercase"];
-        const NOT_NUM: &[&str] = &["as_bytes", "as_ptr", "is_null", "read_volatile", "write_volatile", "offset", "wrapping_offset", "read_unaligned", "write_unaligned", "try_into"];
-        let helper = |pre: &str| self.index.contains_key(&format!("{pre}{m}"));
         if !matches!(u, Ty::Str | Ty::Slice(_) | Ty::Array(..) | Ty::Bool | Ty::Char) && !u.is_int() && !u.is_float() {
             return None;
         }
@@ -4912,6 +4922,17 @@ impl Program {
                 _ => None,
             });
         }
+        self.builtin_static(u, m)
+    }
+
+    /// builtin_method's methods of the compiler's own and the prelude's helpers, without the prelude's inherent ones
+    fn builtin_static(&self, u: Ty, m: &str) -> Option<Option<bool>> {
+        const STR: &[&str] = BUILTIN_STR;
+        const SLICE: &[&str] = BUILTIN_SLICE;
+        const ARRAY: &[&str] = &["map", "as_slice", "as_mut_slice", "each_ref", "each_mut"];
+        const NUM_BY_REF: &[&str] = &["eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "make_ascii_uppercase", "make_ascii_lowercase"];
+        const NOT_NUM: &[&str] = &["as_bytes", "as_ptr", "is_null", "read_volatile", "write_volatile", "offset", "wrapping_offset", "read_unaligned", "write_unaligned", "try_into"];
+        let helper = |pre: &str| self.index.contains_key(&format!("{pre}{m}"));
         // (by reference, `&mut self` for the methods that mutate)
         let by_ref = || Some(Some(MUT_SLICE_METHODS.contains(&m) || m.ends_with("_mut")));
         match u {
@@ -9866,3 +9887,21 @@ fn receiver_mismatch(line: &str, m: &str, s: &FnSig, in_impl: bool) -> String {
         format!("{line}method `{m}` has a `{recv}` declaration in the trait, but not in the impl (E0186)")
     }
 }
+
+/// Program::builtin_static: std's own methods of a str (by reference)
+const BUILTIN_STR: &[&str] = &[
+    "len", "is_empty", "is_char_boundary", "as_bytes", "as_bytes_mut", "as_ptr", "as_mut_ptr", "get", "get_mut", "get_unchecked", "get_unchecked_mut", "split_at",
+    "split_at_mut", "chars", "char_indices", "bytes", "split_whitespace", "split_ascii_whitespace", "lines", "encode_utf16", "contains", "starts_with", "ends_with",
+    "find", "rfind", "split", "rsplit", "split_terminator", "rsplit_terminator", "split_inclusive", "splitn", "rsplitn", "split_once", "rsplit_once", "matches",
+    "rmatches", "match_indices", "rmatch_indices", "trim", "trim_start", "trim_end", "trim_matches", "trim_start_matches", "trim_end_matches", "strip_prefix",
+    "strip_suffix", "parse", "is_ascii", "eq_ignore_ascii_case", "make_ascii_uppercase", "make_ascii_lowercase", "escape_debug", "escape_default", "escape_unicode",
+    "replace", "replacen", "to_lowercase", "to_uppercase", "repeat", "to_ascii_uppercase", "to_ascii_lowercase",
+];
+
+/// Program::builtin_static: std's own methods of a slice (by reference)
+const BUILTIN_SLICE: &[&str] = &[
+    "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
+    "rchunks", "rchunks_exact", "split_at", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
+    "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
+    "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
+];

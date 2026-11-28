@@ -2628,10 +2628,30 @@ impl Inf<'_> {
             }
             matches!(g, Some(Ty::Param(_)))
         };
-        if self.user && !self.prog.user_trait_methods(n).is_empty() && !of_param(self) {
+        if self.user && self.prog.trait_scopes.is_empty() && !self.prog.user_trait_methods(n).is_empty() && !of_param(self) {
             let r = self.expr(recv);
             self.pre_recv = Some((recv as *const Expr as usize, r));
-            if let Some(t) = self.resolve(r).filter(|t| !self.prog.has_param(*t)) {
+            // (the receiver's shape under its references, before resolving it whole: only a number's, a char's, a bool's,
+            // a str's, a slice's or an array's (an integer or float literal's too) can be prim_probe's)
+            let prim_like = |s: &mut Solver<'_>| {
+                let mut v = s.find(r);
+                for _ in 0..16 {
+                    match s.shape[v as usize] {
+                        Some(Shape::Ref(_, i)) => v = s.find(i),
+                        Some(Shape::Known(mut t)) => {
+                            while let Ty::Ref(_, i) = t {
+                                t = *i;
+                            }
+                            return t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..));
+                        }
+                        Some(Shape::Arr(..) | Shape::Slc(_)) => return true,
+                        None => return s.int_lit[v as usize] || s.float_lit[v as usize],
+                        _ => return false,
+                    }
+                }
+                false
+            };
+            if let Some(t) = if prim_like(&mut self.s) { self.resolve(r) } else { None }.filter(|t| !self.prog.has_param(*t)) {
                 match self.prog.prim_probe(t, n, named.as_deref()) {
                     Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => {
                         if let Some(v) = self.apply_pick(t, f, derefs, autoref, tf, args) {
