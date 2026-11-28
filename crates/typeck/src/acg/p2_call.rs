@@ -12,7 +12,8 @@ fn paren(e: Expr) -> Expr {
     Expr::Paren(Box::new(e))
 }
 
-/// Whether e assigns to, or takes a `&mut` of, a place whose root is the local n (`*r = 5`, `n += 1`, `&mut n.0`)
+/// Whether e assigns to a place whose root is the local n, or takes a reference to one (`*r = 5`, `n += 1`,
+/// `&mut n.0`, `&n`: a reference an argument holds is live when the receiver's `&mut` is taken, E0502)
 fn writes_local(e: &Expr, n: &str) -> bool {
     let rooted = |x: &Expr| {
         let mut b = strip_paren(x);
@@ -27,7 +28,7 @@ fn writes_local(e: &Expr, n: &str) -> bool {
     };
     match e {
         Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) if rooted(l) => return true,
-        Expr::Ref(true, x) | Expr::RawRef(true, x) if rooted(x) => return true,
+        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted(x) => return true,
         _ => {}
     }
     let mut found = false;
@@ -5557,8 +5558,9 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         }
         let Some(v) = v else { return Ok((None, Ty::Never)) };
-        // (a `&mut` receiver whose arguments write it (`r.abs({ *r = 5; })`, E0506): its loan lasts while they are
-        // evaluated. One that only reads it (`n.abs(n)`) is the two-phase borrow's, whose reservation is shared)
+        // (a `&mut` receiver whose arguments write it or take a reference to it (`r.abs({ *r = 5; })`, E0506;
+        // `n.abs(&n)`, E0502): its loan lasts while they are evaluated. One that only reads it, a copy (`n.abs(n)`),
+        // is the two-phase borrow's, whose reservation is shared)
         if self.bk_on() && matches!(vt, Ty::Ref(true, _)) && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| writes_local(a, n))) {
             if let Some(ln) = (l0..self.bk.loans.len()).rev().find(|&i| self.bk.loans[i].mutable) {
                 self.bk_call_temp(&[borrowck::Src::Loan(ln as u32)], true);
