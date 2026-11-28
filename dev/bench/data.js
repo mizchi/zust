@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795878179494,
+  "lastUpdate": 1795878182564,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -160403,6 +160403,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/496f66b355e58c78fee7635e49c8e7ecb5e6abc1"
         },
         "date": 1795876913836,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1983,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 87.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1595,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 74.88,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5531,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a03f13868012b67f16d50f1a6c91ec2991fc4426",
+          "message": "site: the history's length on the intro page from the dashboard data (#368)\n\nThe intro page said the history \"spans about eight days\", written when it did. It is now the span of the\nretrospective's daily dataset (dashboard/data/daily.json, first to last day), \"about 14 days\" today, and stays right as\nthe history grows; \"about two weeks\" is the text until the data loads.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-28T23:56:00+09:00",
+          "tree_id": "47db0a5d2ab38cb61764c0098b15a4a9b535fb83",
+          "url": "https://github.com/mizchi/zust/commit/a03f13868012b67f16d50f1a6c91ec2991fc4426"
+        },
+        "date": 1795878181927,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
