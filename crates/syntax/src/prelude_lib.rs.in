@@ -1120,6 +1120,25 @@ impl<T> Vec<T> {
         self.len -= hi - lo;
         r.into_iter()
     }
+    // `v.splice(a..b, it)`: the range's elements as an iterator, it put in their place. Here at once, not when the
+    // iterator is dropped: the Vec is borrowed while it lives, so nothing sees the difference
+    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> IntoIter<T> {
+        if r.start > r.end {
+            panic!("slice index starts at {} but ends at {}", r.start, r.end);
+        }
+        if r.end > self.len {
+            panic!("range end index {} out of range for slice of length {}", r.end, self.len);
+        }
+        let mut removed = self.split_off(r.start);
+        let rest = removed.split_off(r.end - r.start);
+        for x in replace_with {
+            self.push(x);
+        }
+        for x in rest {
+            self.push(x);
+        }
+        removed.into_iter()
+    }
     pub fn __flat_prep(&mut self) {
         self.reverse();
     }
@@ -3263,6 +3282,21 @@ impl<T, F: FnMut(&T) -> Option<T>> Iterator for __IterSuccessors<T, F> {
 }
 pub fn __core_successors<T, F: FnMut(&T) -> Option<T>>(first: Option<T>, f: F) -> __IterSuccessors<T, F> {
     __IterSuccessors { next: first, f: f }
+}
+// `std::iter::from_fn(f)` (not a `__core_` fn: `array::from_fn` is another). Its Item a parameter of its own, so
+// that the impl's T comes from the self type
+pub struct __IterFromFn<T, F> {
+    f: F,
+    _p: PhantomData<T>,
+}
+impl<T, F: FnMut() -> Option<T>> Iterator for __IterFromFn<T, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        (self.f)()
+    }
+}
+pub fn __exr_iter_from_fn<T, F: FnMut() -> Option<T>>(f: F) -> __IterFromFn<T, F> {
+    __IterFromFn { f: f, _p: PhantomData }
 }
 
 pub struct Fuse<I> {
@@ -7723,6 +7757,12 @@ impl __AsPathStr for String {
 impl __AsPathStr for PathBuf {
     fn __as_path_str(&self) -> &str {
         self.s.as_str()
+    }
+}
+// (`map(Path::new)` over `&&str`s: std's `impl<T: AsRef<U> + ?Sized> AsRef<U> for &T`)
+impl<T: __AsPathStr> __AsPathStr for &T {
+    fn __as_path_str(&self) -> &str {
+        T::__as_path_str(*self)
     }
 }
 impl __AsBytes for PathBuf {

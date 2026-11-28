@@ -59,6 +59,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "next_multiple_of"
             | "div_ceil"
             | "wrapping_add_signed"
+            | "checked_add_signed"
             | "next_power_of_two"
             | "isqrt"
             | "try_into"
@@ -414,6 +415,7 @@ pub fn infer_ctx_margs(
     s.finish_bound_hints();
     s.finish_collects();
     s.finish_assocs();
+    s.finish_gen_fns();
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -519,6 +521,44 @@ impl Inf<'_> {
         let mut pp = PPath::of(p);
         pp.segs.last_mut()?.args = false;
         self.prog.struct_by_p(&pp, self.self_sid)
+    }
+
+    /// A fn named as a value (`f`, `S::new`): its fn pointer type
+    fn fn_path_value(&mut self, p: &Path) -> u32 {
+        match self.fn_by(p) {
+            Some(id) if !self.prog.sigs[id as usize].is_generic() && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) => {
+                let s = &self.prog.sigs[id as usize];
+                let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
+                self.known(Ty::Fn(f))
+            }
+            // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
+            // pointer type, so that a call through it knows its arguments' types)
+            Some(id) if self.prog.sigs[id as usize].impl_of.is_none() && self.prog.sigs[id as usize].trait_of.is_none() => {
+                let ng = self.prog.sigs[id as usize].generics.len();
+                let ts: Option<Vec<Ty>> = p.segs.last().map(|sg| sg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).map(|t| self.parse_ty(t)).collect()).unwrap_or(None);
+                match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
+                    Some(ts) => {
+                        let s = &self.prog.sigs[id as usize];
+                        let f = intern_fn(FnTy { params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
+                        self.known(Ty::Fn(f))
+                    }
+                    None => self.gen_fn_value(id, p),
+                }
+            }
+            Some(id) => self.gen_fn_value(id, p),
+            None => self.var(),
+        }
+    }
+
+    /// A generic fn named as a value with no type arguments written (`map(Path::new)`): a variable that a call through
+    /// it gives the instance's types (Solver::gen_fns). Not a trait's method: its impl is the receiver's
+    fn gen_fn_value(&mut self, id: u32, p: &Path) -> u32 {
+        let v = self.var();
+        let sig = &self.prog.sigs[id as usize];
+        if sig.is_generic() && sig.trait_of.is_none() && p.segs.iter().all(|s| s.args.is_empty()) {
+            self.gen_fns.push((v, id, None));
+        }
+        v
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
@@ -1629,7 +1669,8 @@ impl Inf<'_> {
                                 {
                                     self.adt_ctor(sid, None, vec![])
                                 }
-                                _ => self.var(),
+                                // (`map(PathBuf::as_path)`: a fn through its type's or module's path)
+                                _ => self.fn_path_value(p),
                             },
                         }
                     }
@@ -1672,31 +1713,7 @@ impl Inf<'_> {
                     let sid = self.struct_by(p).unwrap();
                     self.adt_ctor(sid, None, vec![])
                 }
-                None => match self.fn_by(p) {
-                    Some(id)
-                        if !self.prog.sigs[id as usize].is_generic()
-                            && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) =>
-                    {
-                        let s = &self.prog.sigs[id as usize];
-                        let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
-                        self.known(Ty::Fn(f))
-                    }
-                    // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
-                    // pointer type, so that a call through it knows its arguments' types)
-                    Some(id) if self.prog.sigs[id as usize].impl_of.is_none() && self.prog.sigs[id as usize].trait_of.is_none() => {
-                        let ng = self.prog.sigs[id as usize].generics.len();
-                        let ts: Option<Vec<Ty>> = p.segs.last().map(|sg| sg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).map(|t| self.parse_ty(t)).collect()).unwrap_or(None);
-                        match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
-                            Some(ts) => {
-                                let s = &self.prog.sigs[id as usize];
-                                let f = intern_fn(FnTy { params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
-                                self.known(Ty::Fn(f))
-                            }
-                            None => self.var(),
-                        }
-                    }
-                    _ => self.var(),
-                },
+                None => self.fn_path_value(p),
             },
             Expr::Unary(op, x, _) => {
                 let v = self.expr(x);
@@ -3234,6 +3251,12 @@ impl Inf<'_> {
                     if let Some(&id) = self.prog.index.get(&format!("__exr_str_{h}")) {
                         return self.apply_helper(id, tf, avs);
                     }
+                    // (else a trait's method implemented for `str` (`impl Tr for str`, the prelude's `as_os_str` of
+                    // an OsString, which is a String): through String's deref, as rustc's autoderef reaches it)
+                    if let Some(id) = self.prog.prim_method(Ty::Str, n).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some()) {
+                        let s = self.known(Ty::Str);
+                        return self.apply_recv(Some(id), avs, s);
+                    }
                 }
             }
         }
@@ -3277,7 +3300,9 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "splitn" if self.prog.index.contains_key(&format!("__exr_slice_{n}")) => {
+            "split_first" | "split_last" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+                if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
+            {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
                 self.apply_seq_helper(id, el, avs)
             }
@@ -3485,7 +3510,7 @@ impl Inf<'_> {
                 rv
             }
             // (the argument is the signed type of the receiver's width)
-            "wrapping_add_signed" => {
+            "wrapping_add_signed" | "checked_add_signed" => {
                 let st = match self.resolve(rv) {
                     Some(Ty::U8) => Some(Ty::I8),
                     Some(Ty::U16) => Some(Ty::I16),
@@ -3499,7 +3524,11 @@ impl Inf<'_> {
                     let k = self.known(st.unwrap_or(Ty::Isize));
                     self.unify(a, k);
                 }
-                rv
+                if name == "checked_add_signed" {
+                    self.option_of(rv)
+                } else {
+                    rv
+                }
             }
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {

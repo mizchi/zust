@@ -4690,7 +4690,7 @@ impl Program {
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
                         let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg");
-                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_next_power_of_two");
+                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
                             && !(unsigned_only && u.signed())
@@ -9333,6 +9333,7 @@ impl Program {
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),

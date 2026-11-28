@@ -592,7 +592,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
                         | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory"
-                        | "Instant" | "TryLockError" => Some(w),
+                        | "Instant" | "TryLockError" | "__IterFromFn" => Some(w),
                         // (std::num's NonZero types: their impls only with them)
                         w if w.starts_with("NonZero") => Some(w),
                         // HashMap's iterators (HmIter and so on) only when HashMap is used
@@ -1877,8 +1877,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`iter::repeat(x).take(n)`: the iterator these return needs the trait, even with no `next` written; only
     // with `iter::` written: `is_empty` / `call_once` are not these)
-    if sc.has("iter::") && (sc.has("repeat") || sc.has("once") || sc.has("empty") || sc.has("successors")) {
+    if sc.has("iter::") && (sc.has("repeat") || sc.has("once") || sc.has("empty") || sc.has("successors") || sc.has("from_fn")) {
         need.extend(["Iterator", "next"]);
+        if sc.has("iter::from_fn") {
+            need.insert("__exr_iter_from_fn");
+        }
+    }
+    // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
+    if sc.has("Range<") && sc.has(".len()") {
+        need.insert("ExactSizeIterator");
     }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);

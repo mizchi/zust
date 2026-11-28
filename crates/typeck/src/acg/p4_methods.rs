@@ -822,7 +822,7 @@ impl Cx<'_> {
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of
         // a char or bool; `div_ceil` of a 128-bit one, which Cranelift cannot divide)
-        let unsigned_only = matches!(name.as_str(), "div_ceil" | "wrapping_add_signed");
+        let unsigned_only = matches!(name.as_str(), "div_ceil" | "wrapping_add_signed" | "checked_add_signed");
         // (the checked / wrapping / overflowing Euclidean division of a 128-bit one likewise: its arms below take
         // narrower types only)
         let euclid_128 = t.is_int()
@@ -874,7 +874,9 @@ impl Cx<'_> {
                 (Some(self.b.ins().iadd(a, b)), t)
             }
             // (unsigned: `sum.wrapping_add_signed(isize::from(d))`, unicode-width's; the bits of the signed one added)
-            "wrapping_add_signed" => {
+            // (and `i.checked_add_signed(offset)`, matchit's: None below 0 or past MAX, where the sum's bits are past
+            // the receiver's on the side the signed one's sign is not)
+            "wrapping_add_signed" | "checked_add_signed" => {
                 let st = match t {
                     Ty::U8 => Ty::I8,
                     Ty::U16 => Ty::I16,
@@ -884,7 +886,17 @@ impl Cx<'_> {
                     _ => Ty::Isize,
                 };
                 let b = arg(self, 0, st)?;
-                (Some(self.b.ins().iadd(a, b)), t)
+                let v = self.b.ins().iadd(a, b);
+                if name == "wrapping_add_signed" {
+                    (Some(v), t)
+                } else {
+                    let z = self.int_const(st, 0);
+                    let neg = self.b.ins().icmp(IntCC::SignedLessThan, b, z);
+                    let below = self.b.ins().icmp(IntCC::UnsignedGreaterThan, v, a);
+                    let past = self.b.ins().icmp(IntCC::UnsignedLessThan, v, a);
+                    let of = self.b.ins().select(neg, below, past);
+                    self.option_if(v, t, of)?
+                }
             }
             "wrapping_sub" => {
                 let b = arg(self, 0, t)?;
@@ -1567,7 +1579,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
-    "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed",
+    "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
     "next_power_of_two", "isqrt", "ilog2", "ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",

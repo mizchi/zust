@@ -90,6 +90,10 @@ pub struct Solver<'p> {
     /// (a type argument of `S<..>` passed where `S<[T]>` is expected (a coercion), the `T`): the argument may be
     /// any `[T; N]`, so only its element is unified, once the argument is known to be an array (finish_unsize)
     pub unsize_later: Vec<(u32, u32)>,
+    /// a generic fn named as a value (`map(Path::new)`): (its variable, the fn, its parameters' and result's variables
+    /// once a call through it asks for them (callable)). The variable is that instance's fn pointer once they are
+    /// known (finish_gen_fns)
+    pub gen_fns: Vec<(u32, u32, Option<(Vec<u32>, u32)>)>,
 }
 
 impl<'p> Solver<'p> {
@@ -125,6 +129,7 @@ impl<'p> Solver<'p> {
             bound_hints: vec![],
             pre_pv: vec![],
             unsize_later: vec![],
+            gen_fns: vec![],
         }
     }
 }
@@ -654,8 +659,45 @@ impl Solver<'_> {
                     let ps = ps.into_iter().map(|t| self.known(t)).collect();
                     return Some((ps, self.known(r)));
                 }
+                None if !self.gen_fns.is_empty() => return self.gen_fn_sig(r, n),
                 _ => return None,
             }
+        }
+    }
+    /// callable of a generic fn's value (gen_fns, r its variable's root): its signature with a new variable for each
+    /// type parameter, the same ones for each call through it
+    #[cold]
+    fn gen_fn_sig(&mut self, r: u32, n: usize) -> Option<(Vec<u32>, u32)> {
+        let k = (0..self.gen_fns.len()).find(|&k| {
+            let v = self.gen_fns[k].0;
+            self.find(v) == r
+        })?;
+        if let Some((ps, rv)) = &self.gen_fns[k].2 {
+            return (ps.len() == n).then(|| (ps.clone(), *rv));
+        }
+        let sig = &self.prog.sigs[self.gen_fns[k].1 as usize];
+        if sig.params.len() != n {
+            return None;
+        }
+        let (params, ret) = (sig.params.clone(), sig.ret);
+        let mut pv = vec![None; sig.generics.len()];
+        let ps: Vec<u32> = params.into_iter().map(|p| self.known_g(p, &mut pv)).collect();
+        let rv = self.known_g(ret, &mut pv);
+        self.gen_fns[k].2 = Some((ps.clone(), rv));
+        Some((ps, rv))
+    }
+    /// The generic fns' values that calls through them gave all their types: the instance's fn pointer
+    pub fn finish_gen_fns(&mut self) {
+        for k in 0..self.gen_fns.len() {
+            let (v, _, Some((ps, rv))) = self.gen_fns[k].clone() else { continue };
+            let r = self.find(v);
+            if self.shape[r as usize].is_some() {
+                continue;
+            }
+            let Some(params) = ps.iter().map(|&p| self.resolve(p)).collect::<Option<Vec<Ty>>>() else { continue };
+            let Some(ret) = self.resolve(rv) else { continue };
+            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret })));
+            self.unify(v, f);
         }
     }
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
