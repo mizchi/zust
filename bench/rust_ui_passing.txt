@@ -352,6 +352,7 @@ run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
 compile-fail	associated-types/issue-64855.rs
 check-pass	associated-types/issue-69398.rs
+check-pass	associated-types/issue-71113.rs
 compile-fail	associated-types/issue-72806.rs
 check-pass	associated-types/issue-91069.rs
 run-pass	associated-types/method-on-impl-with-assoc-type-projection.rs
@@ -3552,6 +3553,7 @@ run-pass	impl-trait/closure-in-impl-trait-arg.rs
 check-pass	impl-trait/closure-in-type.rs
 compile-fail	impl-trait/confusing-lifetime-error-issue-79033.rs
 build-pass	impl-trait/defined-by-trait-resolution.rs
+check-pass	impl-trait/defining-use-uncaptured-non-universal-region-2.rs
 compile-fail	impl-trait/diagnostics/fully-qualified-path-impl-trait.rs
 check-pass	impl-trait/different_where_bounds.rs
 check-pass	impl-trait/divergence.rs
@@ -3934,6 +3936,7 @@ check-pass	inference/infer-result-type-through-dead-code.rs
 check-pass	inference/inference-thread-loop-closure.rs
 check-pass	inference/inference-variable-behind-raw-pointer.rs
 compile-fail	inference/issue-103587.rs
+compile-fail	inference/issue-104649.rs
 compile-fail	inference/issue-107090.rs
 compile-fail	inference/issue-113354.rs
 check-pass	inference/issue-28935.rs
@@ -3971,6 +3974,7 @@ run-pass	inference/newlambdas-ret-infer2.rs
 compile-fail	inference/order-dependent-cast-inference.rs
 run-pass	inference/projection-cache-registers-obligations.rs
 compile-fail	inference/question-mark-type-infer.rs
+compile-fail	inference/question-mark-type-inference-in-chain.rs
 run-pass	inference/range-type-infer.rs
 run-pass	inference/simple-infer.rs
 compile-fail	inference/stmts-as-exp-105431.rs
