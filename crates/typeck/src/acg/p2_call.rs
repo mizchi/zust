@@ -686,7 +686,10 @@ impl Cx<'_> {
             while let Some(Ty::Ref(_, i)) = g {
                 g = Some(*i);
             }
+            // (or a parameter the fn declares with a type parameter, `x: T` / `x: &T`, whose bound's method rustc
+            // calls (bound_method_call), which gen_ty sees only where the program has impls for references)
             matches!(g, Some(Ty::Param(_)))
+                || matches!(strip_paren(recv), Expr::Path(None, rp) if ident_of(rp).is_some_and(|rn| self.generic_args.iter().any(|a| a.0 == rn) && self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0)))
         };
         if self.user_code && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
             if let Some(rt) = self.peek(recv) {

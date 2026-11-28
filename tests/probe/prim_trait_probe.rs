@@ -33,6 +33,16 @@ trait Df { fn swap_bytes(&self) -> u32 { 99 } }
 impl<T> Df for T {}
 trait Sz { fn leading_ones(&self) -> usize; }
 impl<T> Sz for T { fn leading_ones(&self) -> usize { std::mem::size_of::<Self>() } }
+// (a value of a type parameter takes its bound's method, whichever other trait the type it stands for implements)
+trait Va { fn value(&self) -> u32; }
+trait Vb { fn value(self) -> &'static str; }
+impl Va for u32 { fn value(&self) -> u32 { 1 } }
+impl Vb for u32 { fn value(self) -> &'static str { "b" } }
+trait Ac { fn abs(&self) -> &'static str; }
+impl Ac for i32 { fn abs(&self) -> &'static str { "c" } }
+fn by_bound<T: Va>(x: T) -> u32 { x.value() + 1 }
+fn by_bound_ref<T: Va>(x: &T) -> u32 { x.value() }
+fn by_bound_abs<T: Ac>(x: T) -> &'static str { x.abs() }
 fn main() {
     let c = 'a';
     println!("{:?} {:?}", (&&c).leading_zeros(), c.leading_zeros());
@@ -53,4 +63,5 @@ fn main() {
     println!("{:?} {:?}", (&5u32).swap_bytes(), 5u32.swap_bytes());
     let r = &mut 5u8;
     println!("{:?} {:?}", Sz::leading_ones(r), Sz::leading_ones(&5u8));
+    println!("{:?} {:?} {:?} {:?}", by_bound(5u32), by_bound_ref(&5u32), by_bound_abs(-2i32), Vb::value(5u32));
 }
