@@ -159,7 +159,7 @@
             are partial, so it does not replace rustc for checking correctness. zust-analyzer implements part of what
             rust-analyzer does.</p>
         </div>
-        <p class="note">This repository's history spans about eight days, and almost all of its commits were made by
+        <p class="note">This repository's history spans <span id="history-days">about two weeks</span>, and almost all of its commits were made by
           coding agents, with rustc's test suite as the spec and the KPIs checked on every change.
           <a href="dashboard/">See the retrospective.</a></p>
       </div>
@@ -212,6 +212,12 @@
       row.querySelector('.fill').style.width = v + '%';
       row.querySelector('.v').textContent = v.toFixed(1) + '%';
     });
+  }).catch(() => {});
+  // (how long the history is: the retrospective's first and last day, so the page does not go stale)
+  fetch('dashboard/data/daily.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((rows) => {
+    if (!rows.length) return;
+    const days = Math.round((Date.parse(rows[rows.length - 1].date) - Date.parse(rows[0].date)) / 864e5) + 1;
+    document.getElementById('history-days').textContent = `about ${days} days`;
   }).catch(() => {});
   // (what the open pull requests add, and how far 90% is: the retrospective's forecast dataset)
   fetch('dashboard/data/forecast.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((rows) => {
