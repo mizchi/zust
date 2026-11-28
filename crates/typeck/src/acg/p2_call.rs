@@ -3779,6 +3779,35 @@ impl Cx<'_> {
                 }
             }
         }
+        // (an integer literal, `Ipv4Addr::from(0)` beside `From<[u8; 4]>` and `From<u32>`: `{integer}` is the one
+        // candidate's that takes an integer, as rustc infers it; with two, or one taking `i32`, the literal is the `i32`
+        // it defaults to, below. Only among trait impls' functions that take the call's arguments: an inherent one comes
+        // first, as in rustc's path resolution, `S::f(0)` with `impl S { fn f<T>(_: T) }` beside `impl Tr for S { fn
+        // f(_: u32) }` is S's, whatever its parameters)
+        // (an unsuffixed literal only, `1f32` / `1u8` are of their types; and the one candidate whose parameters all
+        // take the arguments, as sema's pick_by_trait_args asks: `M::make(0, true)` is `impl<T> Make<T, bool>`'s, not
+        // `Make<u32, u8>`'s, whose first parameter alone takes the literal)
+        let inherent_fn = |c: &u32| self.prog.sigs[*c as usize].impl_trait.is_none();
+        if recv.is_none() && !own.has_self && args.first().is_some_and(|a| is_unsuffixed_int_lit(a)) && !cands.iter().any(inherent_fn) {
+            let takes = |c: &u32| {
+                let sig = &self.prog.sigs[*c as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                sig.params.len() == args.len()
+                    && sig.params.iter().zip(args).all(|(&pt, a)| {
+                        if is_unsuffixed_int_lit(a) {
+                            pt.is_int() || self.prog.has_param(pt)
+                        } else if is_float_lit(a) {
+                            pt.is_float() || self.prog.has_param(pt)
+                        } else {
+                            self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol))
+                        }
+                    })
+            };
+            let mut fit = cands.iter().copied().filter(takes);
+            if let (Some(one), None) = (fit.next(), fit.next()) {
+                return one;
+            }
+        }
         let Some(at) = recv.or_else(|| args.first().and_then(|a| self.peek(a))) else {
             return id;
         };
@@ -4860,6 +4889,9 @@ impl Cx<'_> {
                 (Ty::Ref(m1, a), Ty::Ptr(m2, b)) if a == b && (m1 || !m2) && !a.is_fat() => (v, pt),
                 // (a `&mut [T]` for a generic `&T`, `size_of_val(iv_dst)`: the same value, thin or fat)
                 (Ty::Ref(true, a), Ty::Ref(false, b)) if a == b => (v, pt),
+                // (a `*mut T` for a `*const T` parameter, `ptr::copy(p.add(1), p, n)` with p: *mut u8: the same
+                // pointer)
+                (Ty::Ptr(true, a), Ty::Ptr(false, b)) if a == b => (v, pt),
                 _ => (v, t),
             };
             self.same(sp, t, pt)?;
@@ -5874,6 +5906,16 @@ pub(crate) fn is_int_lit(e: &Expr) -> bool {
     match strip_paren(e) {
         Expr::Lit(t, _) => t.starts_with(|c: char| c.is_ascii_digit()) && !t.contains('.') && !t.contains(['i', 'u']) && !t.contains('e'),
         Expr::Unary(op, x, _) => op == "-" && is_int_lit(x),
+        _ => false,
+    }
+}
+
+/// An integer literal with no type suffix, by the literal's own parse (`3`, `-3`, `0xfe`; not `1u8`, nor `1f32`,
+/// which is_int_lit takes)
+pub(crate) fn is_unsuffixed_int_lit(e: &Expr) -> bool {
+    match strip_paren(e) {
+        Expr::Lit(t, _) => matches!(super::lit::lit(t), Some(Lit::Int(i)) if i.suffix().is_empty()),
+        Expr::Unary(op, x, _) => op == "-" && is_unsuffixed_int_lit(x),
         _ => false,
     }
 }

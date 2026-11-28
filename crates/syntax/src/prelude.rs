@@ -571,13 +571,21 @@ fn owner(h: usize) -> Option<&'static str> {
                     return None;
                 }
                 // (`impl From<String> for PathBuf` belongs to PathBuf: with a `for`, look at the type after it)
-                let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
-                let from = ws.iter().position(|w| *w == "for").map(|i| i + 1).unwrap_or(0);
-                // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name)
-                ws[from..]
+                // (the words read in place, with no Vec per item: this runs over every impl of the prelude, once per
+                // process, and so is part of every build)
+                let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
+                let from = it.idents.iter().position(|w| word(w) == "for").map(|i| i + 1).unwrap_or(0);
+                // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name. Nor is a
+                // number type when the trait's arguments name an owner: `impl From<Ipv6Addr> for u128` comes with
+                // Ipv6Addr, not with every program that names u128)
+                let number = |w: &str| from > 0 && matches!(w, "u128" | "i128" | "f64" | "f32");
+                let (before, after) = it.idents.split_at(from);
+                after
                     .iter()
-                    .chain(ws[..from].iter())
-                    .copied()
+                    .map(word)
+                    .filter(|w| !number(w))
+                    .chain(before.iter().map(word))
+                    .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
                         "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
@@ -1560,6 +1568,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`__core_ptr_swap`, whose definition is looked up as `ptr_swap`)
     if sc.has("ptr::swap") {
         need.insert("ptr_swap");
+    }
+    // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
+    // names `from_ref` / `from_mut` (ptr's, `__core_from_ref`, is in need then): a look in need, not a search of the
+    // whole source on every build)
+    for (name, path, f) in [("from_ref", "slice::from_ref", "slice_from_ref"), ("from_mut", "slice::from_mut", "slice_from_mut")] {
+        if need.contains(name) && sc.has(path) {
+            need.insert(f);
+        }
     }
     for (path, f) in [("Ref::map", "__exr_ref_map"), ("RefMut::map", "__exr_refmut_map"), ("Ref::clone", "__exr_ref_clone")] {
         if sc.has(path) {
