@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795867205927,
+  "lastUpdate": 1795867208984,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -131934,6 +131934,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 94.021,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "16144bc2958cf67ae167a42778a3c23eb3643424",
+          "message": "IntoIterator Item / IntoIter of std impls in a generic instance; zurgo check no longer panics on it (#344)\n\nfastrand / tempfile / phf_generator's build-fail `type <T0>::Item cannot be dereferenced`: `<T as IntoIterator>::Item` / `::IntoIter` of std's impls (iterators, `&[T]`, `&Vec<T>`, collections, arrays) resolve in a generic instance, `ExactSizeIterator` holds for the prelude's exact iterators (Copied only over an exact one; Range only for std's eight integer types), `into_iter()` of a `&mut I` iterator is the reference itself, and `zurgo check` no longer panics in the cache encoder on an instance with a type parameter in its arguments.\n\nFixes #313\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz",
+          "timestamp": "2026-11-28T11:54:03Z",
+          "tree_id": "2872e7b84c223c4ad6e0c8f92bcf0166946cc7d5",
+          "url": "https://github.com/mizchi/zust/commit/16144bc2958cf67ae167a42778a3c23eb3643424"
+        },
+        "date": 1795867208386,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75.862,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.387,
             "unit": "%"
           }
         ]
