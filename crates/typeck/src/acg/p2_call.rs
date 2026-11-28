@@ -675,6 +675,34 @@ impl Cx<'_> {
                 self.method_privacy(sid, method, msp.at)?;
             }
         }
+        // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
+        // the program's traits of the name: rustc's probe, Program::prim_probe. A fn of the program's it takes runs here;
+        // where it takes the type's own method or a std trait's (prim_own), no impl of the program's takes the call)
+        let mut prim_own = false;
+        // (not a value of a type parameter, whose method is its bound's whatever the instance makes it: the walk of
+        // ref_impl_pick, and the lookup's)
+        let of_param = || {
+            let mut g = self.gen_ty(recv, 0);
+            while let Some(Ty::Ref(_, i)) = g {
+                g = Some(*i);
+            }
+            // (or a parameter the fn declares with a type parameter, `x: T` / `x: &T`, whose bound's method rustc
+            // calls (bound_method_call), which gen_ty sees only where the program has impls for references)
+            matches!(g, Some(Ty::Param(_)))
+                || matches!(strip_paren(recv), Expr::Path(None, rp) if ident_of(rp).is_some_and(|rn| self.generic_args.iter().any(|a| a.0 == rn) && self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0)))
+        };
+        // (nor where two scopes define traits of one name (trait_scopes): which is in scope at the call is the lookup's,
+        // pick_overload's (#371))
+        if self.user_code && self.prog.trait_scopes.is_empty() && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
+            if let Some(rt) = self.peek(recv) {
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.clone());
+                match self.prog.prim_probe(rt, method, named.as_deref()) {
+                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
+                    Some(crate::program::PrimPick::Own) => prim_own = true,
+                    None => {}
+                }
+            }
+        }
         // (`(*s).m()` / `(**self).m()` reaching a `str` or a slice: its method takes it by reference, so the receiver is
         // the reference again, `(&*s).m()` (`&mut *s` through a `&mut`), not `*s` as a value (whose size is not known).
         // A trait object's place has its own lowering (dyn_method_call_on))
@@ -703,7 +731,7 @@ impl Cx<'_> {
         }
         // (#144: a method of `impl<T: B> Tr for &T` that rustc's probe takes for this receiver, which runs the impl's
         // own code (or the trait's default with Self = &X): `n.name()` of `n: N` with N = &S)
-        if !self.prog.ref_dispatch.is_empty() {
+        if !self.prog.ref_dispatch.is_empty() && !prim_own {
             match self.ref_impl_pick(recv, method) {
                 Ok(Some((f, derefs, autoref))) => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
                 Ok(None) => {}
@@ -1221,7 +1249,8 @@ impl Cx<'_> {
         // ブランケット impl のメソッドをプリミティブ型・&str で呼ぶ (`5.describe()` / `"x".describe()`)
         // (and `()`, and a reference to one (`r.use_mut()` with `r: &mut ()`): Self is the referent, and the reference
         // itself is the receiver, as rustc's probe matches `&mut self` with it)
-        if let Some(&bid) = self.prog.blanket.get(method) {
+        // (not where Program::prim_probe found the number's own method first, #360)
+        if let Some(&bid) = self.prog.blanket.get(method).filter(|_| !prim_own) {
             let pt = self.peek(recv);
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
             // (or the reference's own impl, `impl Tr for &u8` (`u8::__ref_m`): rustc's probe takes the receiver's type
@@ -1564,7 +1593,7 @@ impl Cx<'_> {
             }
         }
         // (str / スライスへの trait 実装は、組み込みのメソッドより先に: `"x".hash(&mut h)`)
-        if self.peek(recv).is_some_and(|t| matches!(self.strip_refs(t), Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
+        if !prim_own && self.peek(recv).is_some_and(|t| matches!(self.strip_refs(t), Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
             if let Some(r) = self.prim_trait_method(e, expected)? {
                 return Ok(r);
             }
@@ -1573,8 +1602,10 @@ impl Cx<'_> {
             self.rg_builtin(e, recv, r.1);
             return Ok(r);
         }
-        if let Some(r) = self.prim_trait_method(e, expected)? {
-            return Ok(r);
+        if !prim_own {
+            if let Some(r) = self.prim_trait_method(e, expected)? {
+                return Ok(r);
+            }
         }
         // (メソッドがなく、Deref の先が構造体でない (`PathBuf` → str): `recv.deref().m(..)` にして str などのメソッドを探す)
         if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
@@ -5517,7 +5548,8 @@ impl Cx<'_> {
         let r = match (autoref, t) {
             (Some(m), _) => {
                 tys.push(t.map(|t| Ty::Ref(m, intern(t))));
-                Some(Expr::Ref(m, Box::new(paren(d))))
+                // (a range index is a place only right under the `&`: `&s[1..]`, not `&(s[1..])`)
+                Some(Expr::Ref(m, Box::new(if matches!(strip_paren(&d), Expr::Index(..)) { strip_paren(&d).clone() } else { paren(d) })))
             }
             (None, Some(Ty::Ref(true, i))) => {
                 tys.push(Some(*i));
