@@ -17,33 +17,33 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-28 14:44 UTC on `496f66b`: 52 of 273 crates build (18.5% of their downloads); 1129 errors in 179 packages.
+Survey of 2026-11-28 15:16 UTC on `882c84c`: 52 of 273 crates build (18.5% of their downloads); 1125 errors in 179 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 11.4% | 12 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.5% | 1 |
+| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 11.6% | 12 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.2% | 1 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 3 |
 | 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 3.9% | 1 |
-| 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.5% | 6 |
+| 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 6 |
 | 6 | recursive type `…` has infinite size | none yet | 1.8% | 0 |
 | 7 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.8% | 4 |
 | 8 | cannot evaluate `…` in a constant | none yet | 1.7% | 3 |
 | 9 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
 | 10 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.4% | 0 |
-| 11 | build: type annotations needed for an empty array | none yet | 1.3% | 3 |
-| 12 | cannot find constant `…` | none yet | 1.3% | 1 |
+| 11 | cannot find constant `…` | none yet | 1.3% | 1 |
+| 12 | pattern binding `…` is named the same as one of the variants of the type `…` (E0… | none yet | 1.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 11.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 11.6% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.5% | 41 | prelude: trait `Sum` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.5% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.2% | 1 | mismatched types (to sort by cause) |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#265](https://github.com/mizchi/zust/issues/265) | 3.9% | 1 | value paths zustc cannot resolve |
-| T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.5% | 1 | cannot infer an `impl Trait` return type |
+| T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 1 | cannot infer an `impl Trait` return type |
 | T1 | [#266](https://github.com/mizchi/zust/issues/266) | 1.8% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 1.0% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.8% | 1 | parser: syntax zustc does not parse |
@@ -52,7 +52,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#298](https://github.com/mizchi/zust/issues/298) | 0.3% | 1 | a std trait's default method zustc requires |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: recursive type `…` has infinite size (1.8%); cannot evaluate `…` in a constant (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); the trait bound `…` is not satisfied (for `…`) (1.4%); build: type annotations needed for an empty array (1.3%).
+No issue yet, the next to file: recursive type `…` has infinite size (1.8%); cannot evaluate `…` in a constant (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); the trait bound `…` is not satisfied (for `…`) (1.4%); cannot find constant `…` (1.3%).
 
 <!-- /crate-priorities -->
 
@@ -364,11 +364,12 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 match, and CI keeps them so
 (`--check`). Tracking issue for the rest: #200.
 
-- either does not build under zurgo yet. The first error is the empty array of its `seek` test,
-  `Left(io::Cursor::new([]))` (`type annotations needed for an empty array`): rustc takes the element type from the
-  other arm's `Right(io::Cursor::new(&mockdata[..]))` and the `Read` the reader is used as. Its `deref` test (the deref
-  coercion of `is_str(&value)` through `impl Deref for Either<L, R>`, tests/probe/deref_either.rs) and its `fmt_traits`
-  test (tests/probe/fmt_radix_traits.rs) are right in a single file. Then serde_core, through the dev-dependency serde_json: #197, #198, and std types
+- either does not build under zurgo yet. The first error is its `read_write` test's `Left(io::stdin())` read as a
+  Read: `the trait bound \`Stdin: Read\` is not satisfied` (the prelude's Stdin / Stdout have no Read / Write impls; the
+  test writes to `Left(io::stdout())` too). Its `seek` test (the empty array `Left(io::Cursor::new([]))` typed by the
+  one Read impl of Cursor that fits, tests/probe/empty_array_by_impl.rs), its `deref` test
+  (tests/probe/deref_either.rs) and its `fmt_traits` test (tests/probe/fmt_radix_traits.rs) are right in a single
+  file. Then serde_core, through the dev-dependency serde_json: #197, #198, and std types
   the prelude lacks (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`).
 - A method of a trait with several impls for one type that differ only in the trait's arguments is not chosen by a
   bound: `fn f<T: AsMut<[u8]>>(t: &mut T) { t.as_mut() }` with `T = Either<..>` (either's `AsMut<str>` /
