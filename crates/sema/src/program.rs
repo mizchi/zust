@@ -711,6 +711,8 @@ pub struct Program {
     /// The methods the program's own traits declare taking self (name → (trait, how it takes self, as
     /// trait_recv_kind)), made the first time prim_probe asks (#360)
     pub user_methods: std::sync::OnceLock<FxMap<String, Vec<(String, Option<bool>)>>>,
+    /// What prim_probe found for a method name, a receiver type and the trait the call names
+    pub prim_picks: PrimPicks,
     /// The structs that are unions
     pub unions: HashSet<String>,
     /// The program's unit structs (`struct S;`; not the prelude's): `let S = 1;` is a pattern of S, not a new name
@@ -1085,6 +1087,16 @@ pub struct CloRg {
     pub known: Vec<(u8, u8)>,
     /// The function's named lifetimes (a `let` annotation in the closure names them)
     pub lts: Vec<(String, u8)>,
+}
+
+/// Program::prim_picks: a clone of the program starts it afresh
+#[derive(Default)]
+pub struct PrimPicks(std::sync::Mutex<FxMap<String, FxMap<(Ty, Option<String>), Option<PrimPick>>>>);
+
+impl Clone for PrimPicks {
+    fn clone(&self) -> Self {
+        PrimPicks::default()
+    }
 }
 
 /// What rustc's probe takes for a method call on a receiver whose type is a number's, a char's, a bool's, a str's, a
@@ -1685,6 +1697,7 @@ impl Program {
             ref_dispatch: FxMap::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
+            prim_picks: Default::default(),
             unions: Default::default(),
             unit_structs: Default::default(),
             reprs: Default::default(),
@@ -4374,7 +4387,7 @@ impl Program {
                 Some(_) if depth > 8 => true,
                 Some(impls) => match x {
                     Ty::Ref(m, y) if impls.iter().any(|i| i.0 == m) => impls.iter().any(|i| i.0 == m && self.ref_bounds_hold(*y, &i.1, depth + 1)),
-                    _ => self.implements_concrete(x, n) || self.has_impl_fns(x, n),
+                    _ => self.implements_concrete(x, n) || self.has_impl_fns(x, n, depth + 1),
                 },
             }
         })
@@ -4597,9 +4610,21 @@ impl Program {
         })
     }
 
+    /// Whether the impl fn i's Self matches x and the bounds of the impl's parameters hold of what they match there
+    /// (`impl<T: Marker> Fi for [T; 3]` is no `[i32; 3]`'s without an `impl Marker for i32`)
+    fn self_fits(&self, i: u32, x: Ty, depth: u32) -> bool {
+        let sg = &self.sigs[i as usize];
+        let mut subs = vec![None; sg.generics.len()];
+        sg.self_ty.is_some_and(|t| self.match_ty_exact(t, x, &mut subs))
+            && sg.generics.iter().zip(&subs).all(|((_, bs), s)| s.is_none_or(|s| bs.is_empty() || self.ref_bounds_hold(s, bs, depth + 1)))
+    }
+
     /// Whether an impl of trait tr for the type x itself (not a blanket one) has a fn: `impl Tr for [i32; 3]`'s
     /// `__array::m`, which implements_concrete does not see for an array or a slice
-    fn has_impl_fns(&self, x: Ty, tr: &str) -> bool {
+    fn has_impl_fns(&self, x: Ty, tr: &str, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
         let base = match x {
             Ty::Slice(_) => "__slice".to_string(),
             Ty::Array(..) => "__array".to_string(),
@@ -4607,7 +4632,7 @@ impl Program {
         };
         let of_tr = |i: u32| {
             let sg = &self.sigs[i as usize];
-            sg.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr) && sg.self_ty.is_some_and(|t| self.match_ty_exact(t, x, &mut vec![None; sg.generics.len()]))
+            sg.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr) && self.self_fits(i, x, depth)
         };
         self.traits.get(tr).into_iter().flatten().any(|&d| {
             let m = self.names[d as usize].rsplit("::").next().unwrap_or("");
@@ -4655,10 +4680,7 @@ impl Program {
     /// (`impl<T> Tr for T`), or the trait's default the impl leaves out. None when st does not implement tr
     fn trait_fn_for(&self, tr: &str, m: &str, st: Ty) -> Option<u32> {
         let of_tr = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr);
-        let fits = |i: u32| {
-            let sg = &self.sigs[i as usize];
-            sg.self_ty.is_some_and(|t| self.match_ty_exact(t, st, &mut vec![None; sg.generics.len()]))
-        };
+        let fits = |i: u32| self.self_fits(i, st, 0);
         // (an impl for st itself: its fns are `X::m`, `X::__ref_m` for `&X`, `__slice::m` for `[T]`)
         let (mut pre, mut b) = (String::new(), st);
         while let Ty::Ref(_, i) = b {
@@ -4764,6 +4786,18 @@ impl Program {
         if !(base.is_int() || base.is_float() || matches!(base, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
             return None;
         }
+        let key = (rt, named.map(str::to_string));
+        if let Some(p) = self.prim_picks.0.lock().ok().and_then(|c| c.get(m).and_then(|c| c.get(&key)).copied()) {
+            return p;
+        }
+        let p = self.prim_probe_walk(rt, m, named, traits);
+        if let Ok(mut c) = self.prim_picks.0.lock() {
+            c.entry(m.to_string()).or_default().insert(key, p);
+        }
+        p
+    }
+
+    fn prim_probe_walk(&self, rt: Ty, m: &str, named: Option<&str>, traits: &[(String, Option<bool>)]) -> Option<PrimPick> {
         let (mut cur, mut steps) = (rt, 0usize);
         loop {
             for adj in [None, Some(false), Some(true)] {
@@ -4771,8 +4805,9 @@ impl Program {
                     None => cur,
                     Some(mt) => Ty::Ref(mt, intern(cur)),
                 };
-                // (the type's own method whose receiver is r: `U::m(self)` at U, `U::m(&self)` at `&U`)
-                let own = match r {
+                // (the type's own method whose receiver is r: `U::m(self)` at U, `U::m(&self)` at `&U`; not for a
+                // call that names its trait, `Co::count_ones(5u32)`, which is that trait's only)
+                let own = named.is_none() && match r {
                     Ty::Ref(mt, u) => self.builtin_method(*u, m) == Some(Some(mt)),
                     u => self.builtin_method(u, m) == Some(None),
                 };
@@ -4780,7 +4815,7 @@ impl Program {
                     return Some(PrimPick::Own);
                 }
                 // (a std prelude trait's, which the prelude's impls lower: the lookup's, as before)
-                if self.std_trait_at(r, m) {
+                if named.is_none() && self.std_trait_at(r, m) {
                     return None;
                 }
                 // (the program's traits whose m takes r: Self is r for `self`, what r points to for `&self` / `&mut self`)
@@ -4811,7 +4846,7 @@ impl Program {
                     steps += 1;
                 }
                 // (an array's last step, its unsizing to a slice: the slice's own methods, the lookup's)
-                _ => return if matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
+                _ => return if named.is_none() && matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
             }
         }
     }
