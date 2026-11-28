@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795884714541,
+  "lastUpdate": 1795885603876,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -69482,6 +69482,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.06,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7a549647dfab73ebb58b94a7abc0d7e40a2807fd",
+          "message": "typeck: mismatched types in the top crates, the bounded causes; ten more split out (#259) (#347)\n\n* typeck: the bounded causes of `mismatched types` in the top crates (#259)\n\nThe crate survey's \"mismatched types\" row (#259) mixes many causes.\nThis fixes the bounded ones and gives ten others their own issues\n(#301-#306, #318-#321) and rows in issues.tsv, ahead of #259's.\n\n- `p as *mut _` / `as *const _` takes its pointee from the pointer\n  expected there, as rustc unifies the cast's type with it (errno's\n  `buf.as_mut_ptr() as *mut _` for a `*mut c_char`, getrandom 0.2's\n  `as *const _`); the source's pointee only when no pointer is expected.\n  A raw slice / str pointer cast to a `dyn` one or back is E0606, as\n  in rustc (tests/ui cast/casts-differing-anon.rs).\n- `*mut T` coerces to `*const T` at a call's argument, a fn pointer's,\n  a return value (also in -O's inlined bodies) and a struct field\n  (ryu's `ptr::copy(p.offset(1), p, n)`, getrandom 0.4, smallvec,\n  parking_lot_core).\n- std::net: `From<u32> for Ipv4Addr` and back, `From<u128> for\n  Ipv6Addr` and back, `from_bits` / `to_bits`, `From<[u16; 8]>`, the\n  arrays into `IpAddr`. `impl From<Ipv6Addr> for u128` belongs to\n  Ipv6Addr in the prelude's selection, not to every program naming\n  u128. `Ipv4Addr::from(0)` takes the one candidate taking an integer.\n- Type inference picks, among impls of one trait with different trait\n  arguments for one type, the one the arguments' types fit (ipnet's\n  `IpSub<Ipv4Addr>` / `IpSub<u32>`, `TryFrom<&str>` / `TryFrom<&[u8]>`\n  through `Self::try_from`), not the group's first.\n- `?` converts with the `From` impl of the error's own type when the\n  function's error type has several (base64ct, regex-syntax, quick-xml).\n- `SystemTime` +, -, +=, -= `Duration` (httpdate).\n- `slice::from_ref` / `from_mut` are one-value slices, not\n  ptr::from_ref's pointer, by path and through `use core::slice::from_ref;`\n  (utf_types, regex-syntax).\n\nProbes: ptr_cast_hole_expected, ptr_mut_to_const_coerce, net_addr_bits,\ntrait_arg_impls_by_arg, systime_add_duration, slice_from_ref,\ntry_from_impl_of_error (expected output from rustc 1.97); compile_errors\nptr_cast_hole_slice_as_dyn. tests/ui: consts/const-eval/ptr_fragments.rs and\nconsts/min_const_fn/min_const_fn_unsafe_ok.rs pass now (baseline, ratchet).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* bench: ratchet after merging main (one line per kind)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* prelude: take the selection's new costs out (KPI traits edit / crates edit)\n\nThe prelude's owner table (computed once per process, over every impl\nheader) collected two more Vecs per item for the number types; it now\nreads the words in place, with no Vec at all. The two searches of the\nwhole source for `slice::from_ref` / `slice::from_mut` run only for a\nprogram that names `from_ref` / `from_mut` (in need already).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* typeck: an inherent associated fn before the integer literal's trait impl\n\n`S::f(0)` with `impl S { fn f<T>(_: T) }` beside `impl Tr for S { fn\nf(_: u32) }` is S's, as rustc resolves the path, whatever the inherent\nfn's parameters. The choice of the one candidate taking an integer for\nan integer literal (`Ipv4Addr::from(0)` beside `From<[u8; 4]>`) is now\nmade only when no inherent fn of the name is a candidate, and only among\nthe candidates that take as many arguments as the call has.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* typeck, syntax: the review's cases of #347's fixes\n\n- `?` converts an error with a `From` impl's `from` only, never another\n  trait's `fn from(e: E1) -> Self` of the same shape.\n- The integer literal's choice among one trait's impls takes an\n  unsuffixed literal only (`1f32` / `2u32` are of their types), and the\n  one candidate whose parameters all take the arguments, as sema's\n  pick_by_trait_args (`M::make(0, true)` is `impl<T> Make<T, bool>`'s).\n- A thin raw pointer cast to a slice's or str's (`p as *const _` where a\n  `*const [u8]` is expected) is E0607, as rustc, not a thin value typed\n  as a fat one.\n- A closure's parameters are locals of its body for the renaming of std\n  imports: `|from_ref: &u8| *from_ref` beside `use std::slice::from_ref;`\n  (or a parameter named as a `use std::.. as x` alias).\n- A block's `use std::slice::from_ref;` shadows the module's own\n  `fn from_ref` in that block.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* bench: tests/ui baseline (+2 compile-fail, E0607 of a thin-to-wide pointer cast)\n\ncast/invalid-thin-to-fat-pointer-cast.rs and error-codes/E0607.rs. The\nratchet is this run's counts (each kind's at least its line before).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* syntax: only a closure parameter's pattern binds, not its type\n\n`|x: (N,)|` beside `use std::num::NonZeroU8 as N;` names the import in\nits type: the scan of a closure's parameters took the type's names as\nbindings too, and left `N` unexpanded there (cannot find type N). The\nnames are now those of each parameter's pattern, before its `:` (`(a,\nb): (T, U)`, `&x: &T`), the type running to the next `,` outside\nbrackets and `<..>`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* syntax: a closure parameter's scope is the body, not the parameters' types\n\n`|N: N| 42` beside `use std::num::NonZeroU8 as N;` names the import in\nthe parameter's type: the parameter's binding ran from its pattern to\nthe body's end, over the types of the parameter list and the result\ntype, which so kept `N` unexpanded there. It is now the pattern's own\nname and the body (after `-> T`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* syntax: a bound name in a `let`'s type or a turbofish is the item\n\n`|N: u8| { let v: N = .. }` beside `use std::num::NonZeroU8 as N;`: the\nparameter's binding in the body took the `N` of the `let`'s annotation\nfor the parameter too, and left it unexpanded (cannot find type N). A\n`let` pattern's type annotation (to its `=` / `;`, outside `<..>` and\nbrackets) and a turbofish's arguments are types only, where no local\nis: a bound name there stays the item, for a fn's parameters as for a\nclosure's. A struct literal's field (`P { n: N }`) is still the local.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* syntax: a const expression in a type position keeps its locals\n\n`f::<{ let n = 3; n }>()` beside `use std::mem::size_of as n;`: the\ntype-position marking of a turbofish's arguments and a `let`'s\nannotation covered the const block in them too, and rewrote its local\n`n` to the import (const arguments must be a literal or a name). A\n`{ .. }` block and an array's length after its `;` (`[u8; { n }]`) are\nexpressions: not marked, so a local bound in them, or an enclosing\nparameter, stays the local.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* syntax: no binding of a fn's or closure's parameter in its body's items and closure types\n\nA parameter named as a std import under another name (`|N: u8|` beside\n`use std::num::NonZeroU8 as N;`) is no local where none can be seen:\n- in an item of the body (`fn inner(x: N)`, `struct W(N);`, `enum`,\n  `union`, `impl`, `trait`, `type`, `const` / `static` items, `mod`,\n  `use`, `macro_rules!`; not a `const { .. }` block): its whole span is\n  left out of the fn's bindings, and its own fns are read on their own;\n- in a nested closure's parameter types (`|x: &N, y: (N, u8)|`, each\n  from its pattern's `:` to the next `,`) and its whole result type\n  (`-> Option<N>` to its body's `{`), as in a `let`'s annotation, with\n  their const blocks and array lengths still expressions.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* syntax: the renamed names looked up by first byte and length; closures without one skipped\n\nThe binding scan of every fn's parameters, `let`s and closures asked\neach name against the list of renamed names (hundreds in a program with\nmodules, 236 in bench/gen_patterns.py mix 4), and read every closure's\nparameters and their types: the KPI patterns edit +0.16% on the push\nbefore. The names are now in buckets by first byte and length, and a\nclosure whose parameters have none of them is not read further.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T02:00:38+09:00",
+          "tree_id": "ef1aab88ffec861767c686d0b6a884ee2d410e40",
+          "url": "https://github.com/mizchi/zust/commit/7a549647dfab73ebb58b94a7abc0d7e40a2807fd"
+        },
+        "date": 1795885603510,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 130.942,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.734,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.55,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 42.789,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.195,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 125.366,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 796.201,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 589.241,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.734,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 70.462,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 195.655,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.516,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 598.746,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3928.443,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.446,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 89.594,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.537,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.722,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 95.459,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 149.069,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.967,
             "unit": "ms"
           }
         ]
