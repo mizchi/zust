@@ -5,6 +5,17 @@
 use std::mem::align_of;
 use std::ptr;
 
+// (a type of the program's with fns named as the builtins: called as its own)
+struct Own;
+impl Own {
+    fn slice_from_raw_parts(a: usize, b: usize) -> usize {
+        a * 10 + b
+    }
+    fn from_raw_parts(a: u8) -> u8 {
+        a + 1
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Tag(u8);
 struct Group(u8);
@@ -61,7 +72,7 @@ fn main() {
     unsafe { words.as_mut_ptr().write_bytes(0xff, 2) };
     println!("{:?}", words);
 
-    let c: *const u8 = bytes.as_ptr();
+    let c: *const u8 = bytes.as_mut_ptr().cast_const();
     let mm: *mut u8 = c.cast_mut();
     unsafe { *mm = 9 };
     println!("{} {}", takes(mm.cast_const()), bytes[0]);
@@ -72,4 +83,5 @@ fn main() {
     unsafe { (&mut *raw)[0] = 10 };
     let s: &[u32] = unsafe { &*shared };
     println!("{} {:?} {:?}", unsafe { (&*raw).len() }, s, v);
+    println!("{} {}", Own::slice_from_raw_parts(1, 2), Own::from_raw_parts(4));
 }
