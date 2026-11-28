@@ -30,6 +30,13 @@ pub enum Shape {
     Bx(u32),
 }
 
+/// What an impl's type parameter is bound to while fits matches its self type: a type variable, or a known type
+#[derive(Clone, Copy)]
+pub enum FitBind {
+    Var(u32),
+    Ty(Ty),
+}
+
 pub struct Solver<'p> {
     pub prog: &'p Program,
     /// impl の中なら self 型
@@ -1367,38 +1374,47 @@ impl Solver<'_> {
     }
 
     /// Whether type variable v may be an instance of pat (its type parameters and const lengths any, each parameter
-    /// one type throughout: `W<T, T>` fits `W<u8, u8>`, not `W<u8, u16>`): what is not known yet fits
+    /// one type throughout: `W<T, T>` fits `W<u8, u8>`, not `W<u8, u16>` nor `W<_, u8, u16>` of `W<T, T, T>`): what is
+    /// not known yet fits
     pub fn fits(&mut self, v: u32, pat: Ty, depth: u32) -> bool {
-        let mut sol: Vec<Option<u32>> = vec![];
+        let mut sol: Vec<Vec<FitBind>> = vec![];
         self.fits_in(v, pat, depth, &mut sol)
     }
 
-    fn fits_in(&mut self, v: u32, pat: Ty, depth: u32, sol: &mut Vec<Option<u32>>) -> bool {
+    /// Bind parameter g to b, and whether every known type it is bound to is one type
+    fn fit_bind(&mut self, g: u8, b: FitBind, sol: &mut Vec<Vec<FitBind>>) -> bool {
+        let g = g as usize;
+        if sol.len() <= g {
+            sol.resize(g + 1, vec![]);
+        }
+        sol[g].push(b);
+        let mut known: Option<Ty> = None;
+        for b in sol[g].clone() {
+            let t = match b {
+                FitBind::Var(x) => self.resolve(x),
+                FitBind::Ty(t) => Some(t),
+            };
+            match (known, t) {
+                (Some(k), Some(t)) if k != t => return false,
+                (None, Some(t)) => known = Some(t),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn fits_in(&mut self, v: u32, pat: Ty, depth: u32, sol: &mut Vec<Vec<FitBind>>) -> bool {
         if depth > 8 {
             return true;
         }
         let r = self.find(v);
         let prog = self.prog;
         if let Ty::Param(g) = pat {
-            let g = g as usize;
-            if sol.len() <= g {
-                sol.resize(g + 1, None);
-            }
-            return match sol[g] {
-                None => {
-                    sol[g] = Some(r);
-                    true
-                }
-                // (bound before: the same variable, or two that are not known to differ)
-                Some(p) => {
-                    let p = self.find(p);
-                    p == r || !matches!((self.resolve(p), self.resolve(r)), (Some(a), Some(b)) if a != b)
-                }
-            };
+            return self.fit_bind(g, FitBind::Var(r), sol);
         }
         match (self.shape[r as usize], pat) {
             (None, _) => true,
-            (Some(Shape::Known(t)), p) => prog.match_ty(p, t, &mut vec![None; 64]),
+            (Some(Shape::Known(t)), p) => self.fits_ty(t, p, depth, sol),
             (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) => {
                 if prog.base_of(sid) != b {
                     return false;
@@ -1411,6 +1427,29 @@ impl Solver<'_> {
             (Some(Shape::Slc(x)), Ty::Slice(e)) | (Some(Shape::Bx(x)), Ty::Box(e)) => self.fits_in(x, *e, depth + 1, sol),
             (Some(Shape::Ref(m, x)), Ty::Ref(n, e)) | (Some(Shape::Ptr(m, x)), Ty::Ptr(n, e)) => m == n && self.fits_in(x, *e, depth + 1, sol),
             _ => false,
+        }
+    }
+
+    /// fits_in of a known type t: its parts against pat's, with the same bindings
+    fn fits_ty(&mut self, t: Ty, pat: Ty, depth: u32, sol: &mut Vec<Vec<FitBind>>) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        let prog = self.prog;
+        match (t, pat) {
+            (t, Ty::Param(g)) => self.fit_bind(g, FitBind::Ty(t), sol),
+            (Ty::Struct(a), Ty::Struct(b)) => {
+                if prog.base_of(a) != prog.base_of(b) {
+                    return false;
+                }
+                let (xs, ys) = (prog.structs[a as usize].args.clone(), prog.structs[b as usize].args.clone());
+                xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.fits_ty(x, y, depth + 1, sol))
+            }
+            (Ty::Array(x, n), Ty::Array(y, m)) => (m >= crate::types::CONST_LEN_BASE || n == m) && self.fits_ty(*x, *y, depth + 1, sol),
+            (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) => self.fits_ty(*x, *y, depth + 1, sol),
+            (Ty::Ref(m, x), Ty::Ref(n, y)) | (Ty::Ptr(m, x), Ty::Ptr(n, y)) => m == n && self.fits_ty(*x, *y, depth + 1, sol),
+            (t, p) if !prog.has_param(p) => t == p,
+            (t, p) => prog.match_ty(p, t, &mut vec![None; 64]),
         }
     }
 
