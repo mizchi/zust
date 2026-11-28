@@ -4794,6 +4794,11 @@ impl Program {
         // autoref, nor the type's own method before it)
         if let Some(n) = named {
             let (tr, kind) = traits.iter().find(|t| t.0 == n)?;
+            // (a `&mut self` method: the lookup's, as before (its two-phase borrow of the receiver is the ordinary
+            // lowering's, which a call this probe lowers would not have))
+            if *kind == Some(true) {
+                return None;
+            }
             let (st, derefs, adj) = match (kind, rt) {
                 (None, r) => (r, 0, None),
                 (Some(km), Ty::Ref(mt, x)) if *km == mt => (*x, 0, None),
@@ -4836,7 +4841,9 @@ impl Program {
                         _ => continue,
                     };
                     if let Some(f) = self.trait_fn_for(tr, m, st) {
-                        if found.is_some() {
+                        // (two of the program's traits at one try, which rustc rejects; or a `&mut self` method, the
+                        // lookup's as before, whose receiver's two-phase borrow is the ordinary lowering's)
+                        if found.is_some() || *kind == Some(true) {
                             return None;
                         }
                         found = Some(f);

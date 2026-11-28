@@ -12,34 +12,6 @@ fn paren(e: Expr) -> Expr {
     Expr::Paren(Box::new(e))
 }
 
-/// Whether e assigns to a place whose root is the local n, or takes a reference to one (`*r = 5`, `n += 1`,
-/// `&mut n.0`, `&n`: a reference an argument holds is live when the receiver's `&mut` is taken, E0502)
-fn writes_local(e: &Expr, n: &str) -> bool {
-    let rooted = |x: &Expr| {
-        let mut b = strip_paren(x);
-        loop {
-            match b {
-                Expr::Unary(op, i, _) if op == "*" => b = strip_paren(i),
-                Expr::Field(i, _, _) | Expr::Index(i, _, _) => b = strip_paren(i),
-                _ => break,
-            }
-        }
-        matches!(b, Expr::Path(None, p) if ident_of(p) == Some(n))
-    };
-    match e {
-        Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) if rooted(l) => return true,
-        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted(x) => return true,
-        _ => {}
-    }
-    let mut found = false;
-    crate::ast_closure::each_child_pub(e, &mut |c| {
-        if !found && writes_local(c, n) {
-            found = true;
-        }
-    });
-    found
-}
-
 /// `let name = init;`
 fn let_stmt(name: &str, init: Expr) -> Stmt {
     Stmt::Let(Pat::Ident(false, false, name.to_string(), None), None, Some(init), None, Default::default())
@@ -5529,7 +5501,6 @@ impl Cx<'_> {
             _ if derefs == 0 => None,
             _ => Some(d),
         };
-        let (l0, t0) = (self.bk.loans.len(), self.bk.call_temps.len());
         let (v, vt) = match r {
             None => self.expr(recv, None)?,
             Some(r) => {
@@ -5558,20 +5529,10 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         }
         let Some(v) = v else { return Ok((None, Ty::Never)) };
-        // (a `&mut` receiver whose arguments write it or take a reference to it (`r.abs({ *r = 5; })`, E0506;
-        // `n.abs(&n)`, E0502): its loan lasts while they are evaluated. One that only reads it, a copy (`n.abs(n)`),
-        // is the two-phase borrow's, whose reservation is shared)
-        if self.bk_on() && matches!(vt, Ty::Ref(true, _)) && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| writes_local(a, n))) {
-            if let Some(ln) = (l0..self.bk.loans.len()).rev().find(|&i| self.bk.loans[i].mutable) {
-                self.bk_call_temp(&[borrowck::Src::Loan(ln as u32)], true);
-            }
-        }
         let args: Vec<&Expr> = margs.iter().collect();
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
-        let res = self.call_fn(f, Some((v, vt)), &args, tf, expected, SP);
-        self.bk_call_temps_end(t0);
-        res
+        self.call_fn(f, Some((v, vt)), &args, tf, expected, SP)
     }
 
     /// #144: `Tr::m(x, ..)` (`crate::a::Tr::m` too) of a method a call on a reference dispatches to

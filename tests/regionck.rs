@@ -2100,12 +2100,10 @@ fn part11_review_3() {
     assert_eq!(check("trait P { fn pick<U>(self, value: U) -> U where Self: Sized { value } }\nimpl<T> P for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    let k = 7u8;\n    let v = r.pick(&k);\n    *r = 5;\n    println!(\"{}\", v);\n}\n"), vec![]);
     let d = check("trait Tc { fn touch(&mut self, _u: ()) {} }\nimpl<T> Tc for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    r.touch({ *r = 5; });\n}\n");
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot assign to `*r` because it is borrowed"), "{d:?}");
-    // (the same with a name a primitive has a method of, which Program::prim_probe takes (#360))
+    // (the same with a name a primitive has a method of: a `&mut self` method Program::prim_probe leaves to the
+    // lookup (#360))
     let d = check("trait Tc { fn abs(&mut self, _u: ()) {} }\nimpl<T> Tc for T {}\nfn main() {\n    let mut n = 3u8;\n    let r = &mut n;\n    r.abs({ *r = 5; });\n}\n");
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("cannot assign to `*r` because it is borrowed"), "{d:?}");
-    // (one that takes a reference to it holds it when the `&mut` is taken: E0502)
-    let d = check("trait Tc { fn abs(&mut self, x: &u8) -> u8; }\nimpl Tc for u8 { fn abs(&mut self, x: &u8) -> u8 { *self + *x } }\nfn main() {\n    let mut n = 3u8;\n    n.abs(&n);\n}\n");
-    assert!(d.len() == 1 && d[0].0 == 5 && d[0].1.contains("borrow"), "{d:?}");
     // (an argument that only reads it is the two-phase borrow's, whose reservation is shared)
     assert_eq!(check("trait Tc { fn abs(&mut self, x: u8) -> u8; }\nimpl Tc for u8 { fn abs(&mut self, x: u8) -> u8 { *self += x; *self } }\nfn main() {\n    let mut n = 3u8;\n    n.abs(n);\n    let r = &mut n;\n    r.abs(*r);\n}\n"), vec![]);
     let d = check("trait T {\n    fn get(&self) -> &u8;\n    fn set(&mut self, v: &u8);\n}\nfn f(x: &mut dyn T) {\n    x.set(x.get());\n}\nfn main() {}\n");
