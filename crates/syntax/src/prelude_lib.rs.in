@@ -2788,6 +2788,9 @@ pub trait Iterator {
     fn inspect<F: FnMut(&Self::Item)>(self, f: F) -> Inspect<Self, F> {
         Inspect { iter: self, f: f }
     }
+    fn map_while<B, P: FnMut(Self::Item) -> Option<B>>(self, p: P) -> MapWhile<Self, P, B> {
+        MapWhile { iter: self, p: p }
+    }
     fn count(self) -> usize {
         let mut it = self;
         let mut n = 0;
@@ -3595,6 +3598,21 @@ impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
         let x = self.iter.next()?;
         (self.f)(&x);
         Some(x)
+    }
+}
+
+// (std's `MapWhile<I, P>` is this with B, what P gives Some of, as Map's B (std_adapter_args). Not fused, as std's: a
+// next after a None asks the iterator again)
+pub struct MapWhile<I, P, B> {
+    iter: I,
+    p: P,
+}
+
+impl<I: Iterator, P: FnMut(I::Item) -> Option<B>, B> Iterator for MapWhile<I, P, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        let x = self.iter.next()?;
+        (self.p)(x)
     }
 }
 
@@ -6031,6 +6049,7 @@ pub trait Read {
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> { __exr_read_to_end(self, buf) }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
+    fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
 }
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
@@ -17312,6 +17331,29 @@ fn __exr_read_to_end<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> Result<u
             return Ok(buf.len() - start);
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+// std::io::Bytes (Read's `bytes()`; `io::Bytes<R>` names it): a byte at a time, Interrupted read again, as std's
+pub struct IoBytes<R> {
+    inner: R,
+}
+
+impl<R: Read> Iterator for IoBytes<R> {
+    type Item = Result<u8, IoError>;
+    fn next(&mut self) -> Option<Result<u8, IoError>> {
+        let mut b = [0u8; 1];
+        loop {
+            match self.inner.read(&mut b) {
+                Ok(0) => return None,
+                Ok(_) => return Some(Ok(b[0])),
+                Err(e) => {
+                    if !(e.os && e.code == 4) {
+                        return Some(Err(e));
+                    }
+                }
+            }
+        }
     }
 }
 
