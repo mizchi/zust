@@ -91,6 +91,20 @@ pub fn plan_labeled(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, 
 
 /// plan_labeled; with `errs` (a check), a crate the proc-macro stubs' check cannot read, or that uses a stub's
 /// macro, is not an error of the plan but the crate's own: (crate, error) in errs
+/// The `proc_macro` crate outside a procedural macro (its API, every function of which panics but `is_available`)
+const PROC_MACRO_API: &str = include_str!("proc_macro_api.rs.in");
+
+/// Whether a crate's root writes `extern crate proc_macro;` (by zustc's tokens: not in a comment or a string)
+fn uses_proc_macro(root: &Path) -> bool {
+    let Ok(src) = std::fs::read_to_string(root) else { return false };
+    if !src.contains("proc_macro") {
+        return false;
+    }
+    let toks = zust_core::lexer::tokenize(src.as_bytes());
+    let t = |k: usize| toks.get(k).map_or("", |x| &src[x.1..x.2]);
+    (0..toks.len()).any(|k| t(k) == "extern" && t(k + 1) == "crate" && t(k + 2) == "proc_macro")
+}
+
 fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
     let host = Target::host();
     let target = match &o.target {
@@ -212,6 +226,40 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     //  an error, as zustc would drop the attribute)
     // (the proc macros of each stub, checked against the crates once they are all planned)
     let mut pm_macros: Vec<(usize, proc_macro_stub::Macros)> = vec![];
+    // (`proc_macro` for the crates that write `extern crate proc_macro;` and are no proc-macro crates themselves,
+    //  proc-macro2's `wrap_proc_macro`: the API outside a procedural macro, which is not available there
+    //  (proc_macro_api.rs.in). Not when a package of the graph gives a library of that name. An integration test's
+    //  root counts too where tests are built: it may be the only one that uses it)
+    let pm_api = !g.pkgs.iter().any(|p| p.m.lib.as_ref().is_some_and(|l| l.name == "proc_macro"))
+        && order.iter().any(|n| {
+            let m = &g.pkgs[n.0].m;
+            !m.is_proc_macro()
+                && (m.lib.as_ref().is_some_and(|l| uses_proc_macro(&l.path))
+                    || m.bins.iter().any(|b| uses_proc_macro(&b.path))
+                    || (o.test && m.tests.iter().any(|t| uses_proc_macro(&t.path))))
+        });
+    if pm_api {
+        let dir = out_dir(g, o).join("proc-macro-api");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let root = dir.join("lib.rs");
+        if std::fs::read_to_string(&root).ok().as_deref() != Some(PROC_MACRO_API) {
+            std::fs::write(&root, PROC_MACRO_API).map_err(|e| format!("{}: {e}", root.display()))?;
+        }
+        crates.push(CrateSpec {
+            name: "proc_macro".into(),
+            display: root.display().to_string(),
+            root,
+            lib: true,
+            deps: vec![],
+            aliases: vec![],
+            features: vec![],
+            exe: None,
+            cfgs: vec![],
+            env: vec![],
+            proc_macro: None,
+            test: false,
+        });
+    }
     if !pms.is_empty() {
         let run_pm = zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
@@ -313,7 +361,10 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         }
         lib_of.insert(lib.name.clone(), n.0);
         let (cfgs, env) = build_script::crate_env(&pk.m, &lib.name, bs_out.get(&n));
-        let (deps, aliases) = deps_of(g, &r, n, false);
+        let (mut deps, aliases) = deps_of(g, &r, n, false);
+        if pm_api && uses_proc_macro(&lib.path) {
+            deps.push("proc_macro".into());
+        }
         node_of.push(n);
         crates.push(CrateSpec {
             name: lib.name.clone(),
@@ -349,6 +400,9 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let (mut deps, aliases) = deps_of(g, &r, n, false);
             if let Some(l) = &pk.m.lib {
                 deps.insert(0, l.name.clone());
+            }
+            if pm_api && uses_proc_macro(&b.path) {
+                deps.push("proc_macro".into());
             }
             // (a crate name of its own when another crate has the bin's name: the package's library, or another
             //  bin's crate name)
@@ -426,6 +480,10 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 } else if let Some(l) = lib {
                     // (the lib's own unit tests are the lib: a dev-dependency on the package itself is left out)
                     deps.retain(|d| *d != l.name);
+                }
+                // (a test crate whose root writes `extern crate proc_macro;`: the API too, as its lib or bin has it)
+                if pm_api && uses_proc_macro(&t.path) && !deps.iter().any(|d| d == "proc_macro") {
+                    deps.push("proc_macro".into());
                 }
                 let aliases: Vec<(String, String)> = dev_aliases.iter().filter(|x| deps.contains(&x.1)).cloned().collect();
                 let kind = if t.kind.iter().any(|k| k == "test") { "test" } else if t.kind.iter().any(|k| k == "bin") { "bin" } else { "lib" };
