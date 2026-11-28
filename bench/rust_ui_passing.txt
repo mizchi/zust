@@ -1282,6 +1282,7 @@ check-pass	cast/dyn-tails-need-normalization.rs
 compile-fail	cast/enum-to-numeric-cast.rs
 compile-fail	cast/fat-ptr-cast.rs
 compile-fail	cast/ice-cast-type-with-error-124848.rs
+compile-fail	cast/invalid-thin-to-fat-pointer-cast.rs
 compile-fail	cast/issue-106883-is-empty.rs
 compile-fail	cast/issue-10991.rs
 compile-fail	cast/issue-17444.rs
@@ -2755,6 +2756,7 @@ compile-fail	error-codes/E0603.rs
 compile-fail	error-codes/E0604.rs
 compile-fail	error-codes/E0605.rs
 compile-fail	error-codes/E0606.rs
+compile-fail	error-codes/E0607.rs
 compile-fail	error-codes/E0608.rs
 compile-fail	error-codes/E0609-private-method.rs
 compile-fail	error-codes/E0609.rs
