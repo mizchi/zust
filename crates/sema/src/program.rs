@@ -644,6 +644,10 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
+    /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
+    /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
+    /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
+    pub borrow_imported: bool,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
     /// without, only an uppercase one is looked up
     pub lower_consts: bool,
@@ -1716,6 +1720,7 @@ impl Program {
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
             fmt_imports: 0,
+            borrow_imported: false,
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
             tdb: Default::default(),
@@ -3260,6 +3265,11 @@ impl Program {
                 return Err(format!("{}:1: {why} (E0080)", items[c.item as usize].line));
             }
         }
+        // (a const parameter's default is evaluated where the type is declared, used or not, as rustc's: `struct
+        // S<const N: u8 = { u8::MAX + 1 }>` is an E0080. One with an operation only (a name or a literal has none))
+        if !p.struct_defaults.is_empty() {
+            p.const_default_errs(items, user)?;
+        }
         let header = |ii: usize| match items.get(ii).map(|it| it.kind) {
             Some(crate::lexer::ItemKind::ImplMember(h)) => Some(h as usize),
             _ => None,
@@ -3495,10 +3505,17 @@ impl Program {
                 Some(true)
             }
             (Ty::Ref(true, i), "ExactSizeIterator") => Some(self.implements(*i, tr)),
-            // (std's Deref of a reference, a String and a Vec, which the compiler derefs itself: `L: Deref` of an
-            // `Either<String, &str>`)
-            (Ty::Ref(_, _), "Deref") | (Ty::Ref(true, _), "DerefMut") => Some(true),
-            (Ty::Struct(_), "Deref" | "DerefMut") if matches!(base_name(t), Some("String" | "Vec")) => Some(true),
+            // (`&T: Deref`, `&mut T: DerefMut`; std's Deref of its strings, collections, smart pointers and guards,
+            // which the prelude gives inherent methods instead of an impl (`String: Deref<Target = str>`, `Vec<T>:
+            // DerefMut`, `Rc<T>: Deref` but not DerefMut). A supertrait's goal, `unsafe impl StableDeref for String`)
+            (Ty::Ref(..), "Deref") | (Ty::Ref(true, _), "DerefMut") => Some(true),
+            (Ty::Struct(sid), "Deref" | "DerefMut") if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
+                match base_name(t)? {
+                    "String" | "Vec" | "RefMut" | "ManuallyDrop" | "MutexGuard" | "RwLockWriteGuard" | "PathBuf" => Some(true),
+                    "Rc" | "Arc" | "Ref" | "CString" | "RwLockReadGuard" | "Cow" | "__CowStr" if tr == "Deref" => Some(true),
+                    _ => None,
+                }
+            }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
             (Ty::Struct(sid), "Copy")
@@ -4293,6 +4310,37 @@ impl Program {
     /// Whether alias n's type parameters from the k-th on all have defaults (a use may give only the first k)
     pub fn alias_fills(&self, n: &str, k: usize) -> bool {
         self.alias_defaults.get(n).is_some_and(|ds| k < ds.len() && ds[k..].iter().all(Option::is_some))
+    }
+
+    /// The first E0080 of a const parameter's default of the program's types, at the type's line (build_in)
+    #[cold]
+    #[inline(never)]
+    fn const_default_errs(&self, items: &[SrcItem], user: usize) -> R<()> {
+        let mut ids: Vec<&u32> = self.struct_defaults.keys().collect();
+        ids.sort();
+        for &id in ids {
+            let Some(&ii) = self.struct_item.get(id as usize).filter(|&&ii| (ii as usize) < user) else { continue };
+            for (k, d) in self.struct_defaults[&id].iter().enumerate() {
+                let Some(TySyn::Array(_, ArrLen::Const(text))) = d else { continue };
+                if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
+                    continue;
+                }
+                let ty = self.const_param_tys.get(&id).and_then(|v| v.iter().find(|x| x.0 == k)).and_then(|x| Ty::prim(&x.1)).unwrap_or(Ty::Usize);
+                let Ok(e) = crate::parse::parse_expr(text) else { continue };
+                match self.eval_const_as(&e, ty) {
+                    Err(m) if m.ends_with("(E0080)") => return Err(format!("{}:1: {m}", items[ii as usize].line)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether struct n is generic with defaults, so that written with no arguments it is a type only through them:
+    /// an expression's path leaves its arguments to inference, as rustc does (`Buf::default()` of `struct Buf<const N:
+    /// usize = 3>` may be a `Buf<5>`), while a type's place takes the defaults
+    pub fn bare_by_defaults(&self, n: &str) -> bool {
+        self.struct_index.get(n).is_some_and(|id| self.struct_defaults.contains_key(id) && !self.structs[*id as usize].generics.is_empty())
     }
 
     /// A method of primitive type t (from a trait impl, or else the trait's default method)
@@ -5762,7 +5810,15 @@ impl Program {
                 continue;
             }
             seen.push(tr);
-            if matches!(tr, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin" | "Debug" | "Display" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone") {
+            if matches!(tr, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin" | "Debug" | "Display" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Copy") {
+                // (std's supertraits of these: `Ord: Eq + PartialOrd`, `Eq: PartialEq`, `PartialOrd: PartialEq`,
+                // `Copy: Clone`. `Q: Ord` is `Q: Eq`, as the blanket impl of equivalent's `Comparable` needs)
+                stack.extend(match tr {
+                    "Ord" => &["Eq", "PartialOrd"][..],
+                    "Eq" | "PartialOrd" => &["PartialEq"][..],
+                    "Copy" => &["Clone"][..],
+                    _ => &[][..],
+                });
                 continue;
             }
             if self.trait_marker_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()) || (m == "Copy" && want.contains(&"Clone")))) {
@@ -8334,7 +8390,19 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
         TySyn::Slice(i) => TySyn::Slice(Box::new(r(i))),
-        TySyn::Array(i, n) => TySyn::Array(Box::new(r(i)), n.clone()),
+        // (a length that is a const parameter takes its argument's: `struct S<const N: usize = 2, const M: usize = N>`
+        // used as `S` is `S<2, 2>`, M's default `[(); N]` written with N's argument, not a name of the user's scope)
+        TySyn::Array(i, n) => {
+            let len = match n {
+                ArrLen::Const(c) => match ps.iter().position(|p| p == c).map(|k| &args[k]) {
+                    Some(TySyn::Array(e, l)) if matches!(**e, TySyn::Prim(Ty::Unit)) => l.clone(),
+                    Some(TySyn::Named(x)) => ArrLen::Const(x.clone()),
+                    _ => n.clone(),
+                },
+                ArrLen::Lit(_) => n.clone(),
+            };
+            TySyn::Array(Box::new(r(i)), len)
+        }
         TySyn::Tuple(v) => TySyn::Tuple(v.iter().map(r).collect()),
         TySyn::FnPtr(v) => TySyn::FnPtr(v.iter().map(r).collect()),
         TySyn::Assoc(b, n) => TySyn::Assoc(Box::new(r(b)), n.clone()),

@@ -6230,3 +6230,122 @@ fn take2<'a: 'static>(x: Box<dyn Gen<&'static u32>>, _: &'a u32) {
 fn main() {}
 "#, &[], "d4");
 }
+
+#[test]
+fn part43_trait_obligations_of_calls_relate_the_impls_they_select() {
+    // (each checked with rustc 1.97. A bound of the callee that selects one of the program's impls: the impl's head is
+    // the goal's type. A lifetime the bound binds (`for<'a>`) is a placeholder of the call, which no region of the
+    // impl's may be but its own)
+    errors_at("trait Foo<X> {}\nfn want_hrtb<T>() where T: for<'a> Foo<&'a isize> {}\nstruct StaticInt;\nimpl Foo<&'static isize> for StaticInt {}\nfn give_static() {\n    want_hrtb::<StaticInt>()\n}\nfn main() {}\n", &[(6, "implementation of `Foo` is not general enough")], "static");
+    errors_at("trait Foo<X> {}\nfn want_hrtb<T>() where T: for<'a> Foo<&'a isize> {}\nimpl<'a> Foo<&'a isize> for &'a u32 {}\nfn give_some<'a>() {\n    want_hrtb::<&'a u32>()\n}\nfn main() {}\n", &[(5, "implementation of `Foo` is not general enough")], "some");
+    errors_at("trait Foo<X> {}\nfn want_foo2<T: for<'a, 'b> Foo<(&'a isize, &'b isize)>>() {}\nstruct SomeStruct;\nimpl<'a> Foo<(&'a isize, &'a isize)> for SomeStruct {}\nfn b() { want_foo2::<SomeStruct>(); }\nfn main() {}\n", &[(5, "implementation of `Foo` is not general enough")], "conflate");
+    errors_at("trait Bar<'x> {}\nimpl Bar<'static> for u16 {}\nfn want_bar_hr<T: for<'q> Bar<'q>>() {}\nfn f() { want_bar_hr::<u16>(); }\nfn main() {}\n", &[(4, "implementation of `Bar` is not general enough")], "lifetime arg");
+    // (the impl's where clauses of such traits are obligations in turn, with its header's `'de: 'a`)
+    errors_at(r#"trait Deserialize<'de> {}
+trait DeserializeOwned: for<'de> Deserialize<'de> {}
+impl<T> DeserializeOwned for T where T: for<'de> Deserialize<'de> {}
+impl<'de: 'a, 'a> Deserialize<'de> for &'a str {}
+fn main() {
+    fn assert_deserialize_owned<T: DeserializeOwned>() {}
+    assert_deserialize_owned::<&'static str>();
+}
+"#, &[(7, "implementation of `Deserialize` is not general enough")], "where clause");
+    // (not only under a binder: an impl for `'static` makes the callee's lifetime 'static)
+    errors_at("trait Foo<X> {}\nstruct St;\nimpl Foo<&'static isize> for St {}\nfn want_a<'a, T: Foo<&'a isize>>(_: &'a isize) {}\nfn f() { let x = 5; want_a::<St>(&x); }\nfn main() {}\n", &[(5, "does not live long enough")], "static arg");
+    errors_at("trait Bar<'x> {}\nimpl Bar<'static> for u16 {}\nfn want_bar<'q, T: Bar<'q>>(_: &'q u8) {}\nfn f() { let x = 5u8; want_bar::<u16>(&x); }\nfn main() {}\n", &[(4, "does not live long enough")], "static lifetime arg");
+    // (and impls that hold for every lifetime, or for the ones given, are fine)
+    errors_at(r#"trait Foo<X> { fn foo(&self, _x: X) { } }
+fn want_hrtb<T>() where T : for<'a> Foo<&'a isize> {}
+fn want_foo1<T>() where T : for<'z> Foo<(&'z isize, &'z isize)> {}
+fn want_a<'a, T: Foo<&'a isize>>(_: &'a isize) {}
+struct AnyInt;
+impl<'a> Foo<&'a isize> for AnyInt { }
+struct SomeStruct;
+impl<'a> Foo<(&'a isize, &'a isize)> for SomeStruct {}
+struct Pair;
+impl<'a, 'b> Foo<(&'a isize, &'b isize)> for Pair {}
+struct St;
+impl Foo<&'static isize> for St {}
+impl<'a> Foo<&'a isize> for &'a u32 { }
+trait Bar<'x> {}
+impl<'x> Bar<'x> for u8 {}
+impl Bar<'static> for u16 {}
+fn want_bar<'q, T: Bar<'q>>(_: &'q u8) {}
+fn want_bar_hr<T: for<'q> Bar<'q>>() {}
+fn caller<'c>(r: &'c isize, q: &'c u8) {
+    want_hrtb::<AnyInt>();
+    want_foo1::<SomeStruct>();
+    want_foo1::<Pair>();
+    want_a::<AnyInt>(r);
+    want_a::<&u32>(r);
+    want_bar::<u8>(q);
+    want_bar_hr::<u8>();
+    static S: isize = 1;
+    want_a::<St>(&S);
+    want_bar::<u16>(&7);
+}
+fn main() { caller(&1, &2); }
+"#, &[], "ok");
+}
+
+#[test]
+fn part44_placeholders_universes_and_outlives_and_fn_pointer_binders() {
+    // (each checked with rustc 1.97. A trait obligation's placeholder is none of the regions of the outer universe:
+    // the reference's region of `&u32`, which inference makes, is not the impl's `'a` for every `'a`)
+    errors_at("trait Foo<X> {}\nfn want_hrtb<T>() where T: for<'a> Foo<&'a isize> {}\nimpl<'a> Foo<&'a isize> for &'a u32 {}\nfn give() { want_hrtb::<&u32>(); }\nfn main() {}\n", &[(4, "implementation of `Foo` is not general enough")], "universe");
+    // (and outlives only itself)
+    errors_at(r#"fn main() {
+    test::<FooS>(&mut 42);
+}
+trait Foo<'a> {}
+struct FooS<'a> {
+    data: &'a mut u32,
+}
+impl<'a, 'b: 'a> Foo<'b> for FooS<'a> {}
+fn test<'a, F>(_data: &'a mut u32) where F: for<'b> Foo<'b> {}
+"#, &[(2, "implementation of `Foo` is not general enough")], "outlives");
+    // (a region a goal's fn pointer type binds is none of the impl's that its head does not bind there, both ways)
+    errors_at("trait X {}\nimpl<'a> X for fn(&'a ()) {}\nfn indirect<T: X>() {}\nfn f() { indirect::<fn(&())>(); }\nfn main() {}\n", &[(4, "implementation of `X` is not general enough")], "fn binds");
+    errors_at("trait Foo {}\nimpl<A> Foo for fn(A) {}\nfn assert_foo<T: Foo>() {}\nfn main() { assert_foo::<fn(&i32)>(); }\n", &[(4, "implementation of `Foo` is not general enough")], "fn(A)");
+    errors_at("trait X {}\nimpl X for fn(&()) {}\nfn indirect<T: X>() {}\nfn f<'a>() { indirect::<fn(&'a ())>(); }\nfn main() {}\n", &[(4, "implementation of `X` is not general enough")], "head binds");
+    errors_at("trait Trait<T> {}\nfn foo<T>() where T: Trait<for<'b> fn(fn(&'b u32))> {}\nimpl<'a> Trait<fn(fn(&'a u32))> for () {}\nfn main() { foo::<()>(); }\n", &[(4, "implementation of `Trait` is not general enough")], "bound's fn");
+    errors_at("trait Foo {}\nimpl<A> Foo for Vec<fn(A)> {}\nimpl<'a> Foo for &'a u8 {}\nfn f<T: Foo>() {}\nfn main() { f::<Vec<fn(&u8)>>(); }\n", &[(5, "implementation of `Foo` is not general enough")], "Vec<fn(A)>");
+    // (a type parameter of the impl that stands for the whole fn pointer type has its binder in it: fine)
+    errors_at("trait Foo {}\nimpl<T> Foo for Box<T> {}\nimpl<T> Foo for Vec<T> {}\nimpl<T> Foo for (T, u8) {}\nimpl<'a, T> Foo for &'a [T] {}\nimpl<'a> Foo for &'a u8 {}\nfn f<T: Foo>() {}\nfn main() {\n    f::<Box<fn(&u8)>>();\n    f::<Vec<fn(&u8)>>();\n    f::<(fn(&u8), u8)>();\n    f::<&[fn(&u8)]>();\n}\n", &[], "T around fn");
+    // (and impls general enough for them are fine; a region inference makes is either)
+    errors_at(r#"trait X {}
+impl X for fn(&()) {}
+fn indirect<T: X>() {}
+trait Y {}
+impl<'a> Y for fn(&'a ()) {}
+fn ind_y<T: Y>() {}
+trait Foo {}
+impl<A> Foo for fn(A) {}
+fn assert_foo<T: Foo>() {}
+trait Bar<'b> {}
+struct FooS<'a>(&'a u8);
+impl<'a, 'b> Bar<'b> for FooS<'a> {}
+fn want_bar<F: for<'b> Bar<'b>>() {}
+trait Baz<'x> {}
+struct G<'y>(&'y u8);
+impl<'a, 'b: 'a> Baz<'a> for G<'b> {}
+fn want_baz<F: for<'x> Baz<'x>>() {}
+trait Q<T> {}
+impl<'a> Q<&'a u8> for u8 {}
+fn want_q<T: for<'z> Q<&'z u8>>(_: T) {}
+fn f<'a>(h: fn(&())) {
+    indirect::<fn(&())>();
+    indirect::<for<'b> fn(&'b ())>();
+    ind_y::<fn(&'a ())>();
+    ind_y::<fn(&'static ())>();
+    assert_foo::<fn(i32)>();
+    assert_foo::<fn(&'static i32)>();
+    assert_foo::<fn(&'a i32)>();
+    want_bar::<FooS>();
+    want_baz::<G>();
+    want_q(5u8);
+    let _ = h;
+}
+fn main() { f(|_| {}); }
+"#, &[], "ok");
+}

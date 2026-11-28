@@ -4781,6 +4781,16 @@ impl Cx<'_> {
                 };
                 let m = Expr::MethodCall(Box::new(Expr::Paren(Box::new(recv))), p.segs[1].name.clone(), p.segs[1].args.clone(), cargs[1..].to_vec(), span);
                 let m = self.keep_expr(m);
+                // (`Borrow::borrow(&s)` of std's Borrow (not a trait of the program's of that name): in scope as the path
+                // names it, whatever is imported: std's impls (borrow_rewrite))
+                if let Expr::MethodCall(r, ..) = m {
+                    if p.segs[0].name == "Borrow" && p.segs[1].name == "borrow" && cargs.len() == 1 && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")) {
+                        if let Some((ne, _)) = self.borrow_rewrite(r, expected, true) {
+                            let ne = self.keep_expr(ne);
+                            return self.expr(ne, expected);
+                        }
+                    }
+                }
                 // (`Foo::tag(&s)`: the trait's method, not an inherent `tag` of the receiver's type)
                 if user {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
@@ -4882,8 +4892,12 @@ impl Cx<'_> {
                         }
                     }
                 }
-            } else if n == 2 && self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t)) {
-                // `T::dec(r)` (T a concrete type in the instance): the generic impl's type arguments from Self
+            } else if n == 2
+                && self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
+                && !(p.segs[0].args.is_empty() && self.prog.bare_by_defaults(&p.segs[0].name))
+            {
+                // `T::dec(r)` (T a concrete type in the instance): the generic impl's type arguments from Self (not
+                // from a struct's defaults: `W::new(5u64)` of `struct W<T = u8>` infers them)
                 let seg = p.segs[0].clone();
                 let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
@@ -4892,8 +4906,11 @@ impl Cx<'_> {
         // (a trait's default fn called through a type (`S::f()` / `<S as Tr>::f()`): Self is that type)
         if self.seg_self.is_none() && self.prog.sigs[id as usize].trait_of.is_some() && matches!(self.prog.sigs[id as usize].self_ty, None | Some(Ty::Param(0))) && !self.prog.sigs[id as usize].generics.is_empty() {
             if let Expr::Path(q, p) = &**func {
+                // (a struct's defaults only without an expected type: `let b: Buf<5> = Buf::default();` is a Buf<5>)
+                let by_defaults = || expected.is_some() && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.bare_by_defaults(&p.segs[0].name);
                 self.seg_self = match q {
                     Some(q) => self.parse_ty(q).ok(),
+                    None if by_defaults() => None,
                     None => self.path_self_ty(p),
                 }
                 .filter(|&t| !self.prog.has_param(t));
