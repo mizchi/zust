@@ -280,7 +280,18 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         map.volatile = true;
         changed = crate::macros::expand_env(&raw, cfg);
     }
-    match crate::macros::expand_includes(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new("."))) {
+    // (an included file in the overlay is read from it, as a module's file is)
+    let read = |p: &Path| -> std::io::Result<Vec<u8>> {
+        if !map.overlay.is_empty() {
+            let k = file_key(p);
+            if let Some(o) = map.overlay.iter().find(|o| o.0 == k) {
+                return Ok(o.1.clone().into_bytes());
+            }
+        }
+        std::fs::read(p)
+    };
+    let inc = crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read);
+    match inc {
         Ok(Some(s)) => {
             map.volatile = true;
             // (and the `env!` of what `include!` put in: before it, `env!` gave the include's path)
@@ -1057,6 +1068,14 @@ mod missing_mod_tests {
         assert_eq!(map.files, ["src/main.rs", "src/a.rs"]);
         let (text, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
         assert!(text.contains("on_disk"), "{text}");
+        // (and a file `include!` / `include_str!` reads)
+        std::fs::write(dir.join("main.rs"), "include!(\"inc.rs\");\nconst S: &str = include_str!(\"s.txt\");\nfn main() {}\n").unwrap();
+        std::fs::write(dir.join("inc.rs"), "pub fn inc_on_disk() {}\n").unwrap();
+        std::fs::write(dir.join("s.txt"), "disk text").unwrap();
+        let ov = vec![(dir.join("inc.rs"), "pub fn inc_unsaved() {}\n".to_string()), (dir.join("s.txt"), "unsaved text".to_string())];
+        let (text, _) = super::load_crate_overlay(&dir.join("main.rs"), "src/main.rs", &cfg, &ov).unwrap();
+        assert!(text.contains("inc_unsaved") && !text.contains("inc_on_disk"), "{text}");
+        assert!(text.contains("unsaved text") && !text.contains("disk text"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

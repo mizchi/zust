@@ -217,7 +217,7 @@ error: 3 errors in 2 crates
   use. A dependency's own bodies are not checked: on a small crate with two dependencies, a check took 60 ms instead
   of 135 ms.
 - `overlay`: (path, text) pairs read in place of those files: the documents not saved yet. A module file in the
-  overlay is read from it too.
+  overlay is read from it too, and so is a file that `include!` or `include_str!` reads.
 
 In one Session kept between calls, the functions an edit did not change are not checked again.
 
