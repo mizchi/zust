@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795866581508,
+  "lastUpdate": 1795866583716,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -158548,6 +158548,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c7cbe59bf4a86594078f0c48a45b00ef1943d5f1"
         },
         "date": 1795865740401,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 80.82,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1942,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 86.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1564,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 104,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 74.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5475,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6bce3c525981890e3292fe3da24e6f890568f935",
+          "message": "ref impls: the cases #328's dispatch lacked, in inference and code generation (#340)\n\nOn #328's design (gen_ty's provenance, Program::ref_dispatch), the cases where its probe of `impl<T: Tr> Tr for &T` differed from rustc's:\n\n- the probe walk (ref_impl_walk / ref_impl_fn / ref_bounds_hold) moves to Program; inference follows it with the same provenance (parameters, lets, fields, closure captures of parameters and annotated closure parameters), so results naming Self agree (`take(self) -> Take<Self>`, `by_ref`)\n- `(*s).m()` on a str / slice place reborrows `&*s` (`&mut *s` for a `&mut self` method, unless the `&` autoref takes an impl)\n- std's own methods of str, slices, arrays, numbers, floats, char and bool come first at their step, by the receiver kind they take (`s.len()`, `x.sqrt()`, not `(&x).abs()` or `s.as_mut_ptr()` of a shared slice)\n- an impl for `&T` without `?Sized` is not for `&str` / `&[T]` / `&dyn Tr`\n- `Tr::m(m)` of `m: &mut X` for `&self` takes Self = X\n- `T::f(..)` of an associated fn default an impl for `&T` leaves out\n- a value of a type of its own takes a `self` method by the autoref (`a.len()` of an array), after its own and std prelude traits' by-value methods (`x.min(2)`, `into`); only in the program's own code\n\nProbes: ref_impl_dispatch_{autoref,bound,builtin,builtin_mut,crates,dyn,review,self_ret,ufcs}, ref_impl_default_left_out, ref_impl_not_forwarding{,_path_bound}, ref_impl_turbofish_not_own.\n\nCo-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb",
+          "timestamp": "2026-11-28T20:43:48+09:00",
+          "tree_id": "a6853e7de02cdc718821833abeb27450801c6def",
+          "url": "https://github.com/mizchi/zust/commit/6bce3c525981890e3292fe3da24e6f890568f935"
+        },
+        "date": 1795866583437,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
