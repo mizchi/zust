@@ -1,8 +1,10 @@
 //! The `proc_macro` crate a program uses outside a procedural macro (zago gives it to a crate that writes
 //! `extern crate proc_macro;` and is not itself a proc-macro crate: proc-macro2's `wrap_proc_macro`, mizchi/zust#29).
-//! Outside a procedural macro rustc's proc_macro has no server to talk to: `is_available()` is false and every other
-//! function panics. These have its stable API with that behavior, so a crate that wraps it (proc-macro2, which then
-//! takes its fallback) compiles, and runs as it does when rustc builds it outside a proc macro.
+//! Outside a procedural macro rustc's proc_macro has no server to talk to: `is_available()` is false and every
+//! function that needs the server panics. What does not is an empty `TokenStream`: `new`, `Default`, `is_empty`, its
+//! formatting and iteration, and collecting or extending with empty streams. No token can be made without the server,
+//! so every stream here is empty. These have its stable API with that behavior, so a crate that wraps it (proc-macro2,
+//! which then takes its fallback) compiles, and runs as it does when rustc builds it outside a proc macro.
 #![allow(dead_code)]
 use std::fmt;
 use std::ops::RangeBounds;
@@ -42,16 +44,16 @@ impl std::error::Error for LexError {}
 
 impl TokenStream {
     pub fn new() -> TokenStream {
-        bridge()
+        TokenStream { _p: () }
     }
     pub fn is_empty(&self) -> bool {
-        bridge()
+        true
     }
 }
 
 impl Default for TokenStream {
     fn default() -> TokenStream {
-        bridge()
+        TokenStream::new()
     }
 }
 
@@ -62,15 +64,16 @@ impl FromStr for TokenStream {
     }
 }
 
+// (an empty stream prints nothing, and its Debug is rustc's `TokenStream []`)
 impl fmt::Display for TokenStream {
     fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        bridge()
+        Ok(())
     }
 }
 
 impl fmt::Debug for TokenStream {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        bridge()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenStream []")
     }
 }
 
@@ -80,27 +83,31 @@ impl From<TokenTree> for TokenStream {
     }
 }
 
+// (empty streams concatenate to an empty one. No token is ever there to collect: each constructor of one needs the
+//  server, and panics first)
 impl FromIterator<TokenTree> for TokenStream {
-    fn from_iter<I: IntoIterator<Item = TokenTree>>(_: I) -> TokenStream {
-        bridge()
+    fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
+        trees.into_iter().for_each(drop);
+        TokenStream::new()
     }
 }
 
 impl FromIterator<TokenStream> for TokenStream {
-    fn from_iter<I: IntoIterator<Item = TokenStream>>(_: I) -> TokenStream {
-        bridge()
+    fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> TokenStream {
+        streams.into_iter().for_each(drop);
+        TokenStream::new()
     }
 }
 
 impl Extend<TokenTree> for TokenStream {
-    fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, _: I) {
-        bridge()
+    fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
+        trees.into_iter().for_each(drop);
     }
 }
 
 impl Extend<TokenStream> for TokenStream {
-    fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, _: I) {
-        bridge()
+    fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+        streams.into_iter().for_each(drop);
     }
 }
 
@@ -112,13 +119,14 @@ pub mod token_stream {
         _p: (),
     }
 
+    // (the iterator of an empty stream)
     impl Iterator for IntoIter {
         type Item = TokenTree;
         fn next(&mut self) -> Option<TokenTree> {
-            super::bridge()
+            None
         }
         fn size_hint(&self) -> (usize, Option<usize>) {
-            super::bridge()
+            (0, Some(0))
         }
     }
 
@@ -126,7 +134,7 @@ pub mod token_stream {
         type Item = TokenTree;
         type IntoIter = IntoIter;
         fn into_iter(self) -> IntoIter {
-            super::bridge()
+            IntoIter { _p: () }
         }
     }
 }
@@ -322,6 +330,12 @@ impl Punct {
 
 impl PartialEq<char> for Punct {
     fn eq(&self, _: &char) -> bool {
+        bridge()
+    }
+}
+
+impl PartialEq<Punct> for char {
+    fn eq(&self, _: &Punct) -> bool {
         bridge()
     }
 }

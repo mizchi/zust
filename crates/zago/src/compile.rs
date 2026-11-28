@@ -228,11 +228,15 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     let mut pm_macros: Vec<(usize, proc_macro_stub::Macros)> = vec![];
     // (`proc_macro` for the crates that write `extern crate proc_macro;` and are no proc-macro crates themselves,
     //  proc-macro2's `wrap_proc_macro`: the API outside a procedural macro, which is not available there
-    //  (proc_macro_api.rs.in). Not when a package of the graph gives a library of that name)
+    //  (proc_macro_api.rs.in). Not when a package of the graph gives a library of that name. An integration test's
+    //  root counts too where tests are built: it may be the only one that uses it)
     let pm_api = !g.pkgs.iter().any(|p| p.m.lib.as_ref().is_some_and(|l| l.name == "proc_macro"))
         && order.iter().any(|n| {
             let m = &g.pkgs[n.0].m;
-            !m.is_proc_macro() && (m.lib.as_ref().is_some_and(|l| uses_proc_macro(&l.path)) || m.bins.iter().any(|b| uses_proc_macro(&b.path)))
+            !m.is_proc_macro()
+                && (m.lib.as_ref().is_some_and(|l| uses_proc_macro(&l.path))
+                    || m.bins.iter().any(|b| uses_proc_macro(&b.path))
+                    || (o.test && m.tests.iter().any(|t| uses_proc_macro(&t.path))))
         });
     if pm_api {
         let dir = out_dir(g, o).join("proc-macro-api");
@@ -476,6 +480,10 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 } else if let Some(l) = lib {
                     // (the lib's own unit tests are the lib: a dev-dependency on the package itself is left out)
                     deps.retain(|d| *d != l.name);
+                }
+                // (a test crate whose root writes `extern crate proc_macro;`: the API too, as its lib or bin has it)
+                if pm_api && uses_proc_macro(&t.path) && !deps.iter().any(|d| d == "proc_macro") {
+                    deps.push("proc_macro".into());
                 }
                 let aliases: Vec<(String, String)> = dev_aliases.iter().filter(|x| deps.contains(&x.1)).cloned().collect();
                 let kind = if t.kind.iter().any(|k| k == "test") { "test" } else if t.kind.iter().any(|k| k == "bin") { "bin" } else { "lib" };

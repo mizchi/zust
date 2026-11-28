@@ -198,6 +198,22 @@ fn proc_macro_outside_a_proc_macro_like_cargo() {
     assert_eq!(out, "false\ntrue\n");
 }
 
+/// `zago test` of crates that write `extern crate proc_macro;`, as `cargo test`: a lib's unit tests (an empty
+/// TokenStream, which needs no server), and an integration test that is the only crate of its package to write it
+#[test]
+fn proc_macro_in_test_crates_like_cargo() {
+    for (name, n) in [("proc-macro-api", 2), ("proc-macro-api-it", 1)] {
+        let m = fixture(&format!("{name}/Cargo.toml"));
+        let (ok, out, err) = cargo(&["test", "--offline"], &m, &tdir(&format!("{name}-test-cargo")));
+        assert!(ok, "cargo test: {err}");
+        let want = cargo_outcomes(&out);
+        assert_eq!(want.len(), n, "{want:?}");
+        let (ok, _, err) = zago(&["test"], &m, &tdir(&format!("{name}-test")));
+        assert!(ok, "zago test: {err}");
+        assert_eq!(zago_outcomes(&err), want, "\n{err}");
+    }
+}
+
 #[test]
 fn wasm32_runs_like_native() {
     if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
