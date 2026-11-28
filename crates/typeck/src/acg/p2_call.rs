@@ -12,6 +12,33 @@ fn paren(e: Expr) -> Expr {
     Expr::Paren(Box::new(e))
 }
 
+/// Whether e assigns to, or takes a `&mut` of, a place whose root is the local n (`*r = 5`, `n += 1`, `&mut n.0`)
+fn writes_local(e: &Expr, n: &str) -> bool {
+    let rooted = |x: &Expr| {
+        let mut b = strip_paren(x);
+        loop {
+            match b {
+                Expr::Unary(op, i, _) if op == "*" => b = strip_paren(i),
+                Expr::Field(i, _, _) | Expr::Index(i, _, _) => b = strip_paren(i),
+                _ => break,
+            }
+        }
+        matches!(b, Expr::Path(None, p) if ident_of(p) == Some(n))
+    };
+    match e {
+        Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) if rooted(l) => return true,
+        Expr::Ref(true, x) | Expr::RawRef(true, x) if rooted(x) => return true,
+        _ => {}
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| {
+        if !found && writes_local(c, n) {
+            found = true;
+        }
+    });
+    found
+}
+
 /// `let name = init;`
 fn let_stmt(name: &str, init: Expr) -> Stmt {
     Stmt::Let(Pat::Ident(false, false, name.to_string(), None), None, Some(init), None, Default::default())
@@ -5530,9 +5557,9 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         }
         let Some(v) = v else { return Ok((None, Ty::Never)) };
-        // (a `&mut` receiver whose arguments name it (`r.abs({ *r = 5; })`): its loan lasts while they are evaluated,
-        // as the blanket lowering's does)
-        if self.bk_on() && matches!(vt, Ty::Ref(true, _)) && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| borrowck::mentions(a, n))) {
+        // (a `&mut` receiver whose arguments write it (`r.abs({ *r = 5; })`, E0506): its loan lasts while they are
+        // evaluated. One that only reads it (`n.abs(n)`) is the two-phase borrow's, whose reservation is shared)
+        if self.bk_on() && matches!(vt, Ty::Ref(true, _)) && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| writes_local(a, n))) {
             if let Some(ln) = (l0..self.bk.loans.len()).rev().find(|&i| self.bk.loans[i].mutable) {
                 self.bk_call_temp(&[borrowck::Src::Loan(ln as u32)], true);
             }
