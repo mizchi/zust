@@ -263,6 +263,9 @@ struct Inf<'p> {
     clo_depth: u32,
     /// the receiver ref_impl_method inferred, for the lookup that takes the call over (not inferred twice)
     pre_recv: Option<(usize, u32)>,
+    /// #360: prim_probe took the type's own method for the call method_call_rest is given next, so no impl of the
+    /// program's traits (prim_method) takes it
+    prim_own: bool,
     /// (method, trait) of a path call `Tr::m(x)` the method call it becomes keeps to (the code generator's
     /// explicit_traits)
     named_trait: Option<(String, String)>,
@@ -369,6 +372,7 @@ pub fn infer_ctx_margs(
         gen_vars: vec![],
         clo_depth: 0,
         pre_recv: None,
+        prim_own: false,
         named_trait: None,
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
@@ -2348,6 +2352,9 @@ impl Inf<'_> {
         for a in args {
             avs.push(self.expr(a));
         }
+        // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
+        // the argument's type)
+        let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
         if let Expr::Path(None, p) = f {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 1].name == "new" && p.segs[n - 2].name == "Box" && avs.len() == 1 {
@@ -2526,6 +2533,46 @@ impl Inf<'_> {
         self.with(Shape::Clo(st, n))
     }
 
+    /// Of the impls of one trait with different arguments for one type (`impl IpSub<Ipv4Addr> for Ipv4Addr` / `impl
+    /// IpSub<u32> for Ipv4Addr`, `impl TryFrom<&str> for N` / `impl TryFrom<&[u8]> for N`), the one whose parameters
+    /// after the first `skip` (a method call's receiver) take the arguments' types `avs`, when only one does; `id`
+    /// otherwise. Not the group's first, whose result type the lowering would then expect
+    fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
+        let prog = self.prog;
+        let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+        let s0 = &prog.sigs[id as usize];
+        let same = |c: &u32| {
+            let s = &prog.sigs[*c as usize];
+            s.has_self == s0.has_self && s.self_ty == s0.self_ty && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
+        };
+        let Some(cands) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1 && c.iter().all(same)) else {
+            return id;
+        };
+        // (an integer literal not known yet, `r.end.saturating_sub(2)`: `{integer}`, which an integer parameter takes)
+        let ats: Vec<(Option<Ty>, bool)> = avs
+            .iter()
+            .map(|&a| {
+                let r = self.find(a);
+                let lit = self.shape[r as usize].is_none() && self.int_lit[r as usize];
+                (if lit { None } else { self.resolve(a) }, lit)
+            })
+            .collect();
+        let takes = |c: u32| {
+            let sig = &prog.sigs[c as usize];
+            let mut sol = vec![None; sig.generics.len()];
+            sig.params.iter().skip(skip).zip(&ats).all(|(&pt, &(a, lit))| match a {
+                _ if lit => pt.is_int() || prog.has_param(pt),
+                Some(t) => prog.has_param(t) || prog.match_ty(pt, t, &mut sol),
+                None => true,
+            })
+        };
+        let mut fit = cands.iter().copied().filter(|&c| takes(c));
+        match (fit.next(), fit.next()) {
+            (Some(one), None) => one,
+            _ => id,
+        }
+    }
+
     /// Of the inherent methods with `self` overloading `id` (Program's overloads: impls for other instances of the
     /// type), the one whose self type the receiver `rv` fits; `id` when it has none, None when the receiver does not
     /// tell them apart yet
@@ -2636,6 +2683,55 @@ impl Inf<'_> {
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
+        // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
+        let of_param = |this: &Self| {
+            let mut g = if this.clo_depth == 0 { this.gen_ty(recv, 0) } else { None };
+            while let Some(Ty::Ref(_, i)) = g {
+                g = Some(*i);
+            }
+            matches!(g, Some(Ty::Param(_)))
+        };
+        if self.user && self.prog.trait_scopes.is_empty() && !self.prog.user_trait_methods(n).is_empty() && !of_param(self) {
+            let r = self.expr(recv);
+            self.pre_recv = Some((recv as *const Expr as usize, r));
+            // (the receiver's shape under its references, before resolving it whole: only a number's, a char's, a bool's,
+            // a str's, a slice's or an array's (an integer or float literal's too) can be prim_probe's)
+            let prim_like = |s: &mut Solver<'_>| {
+                let mut v = s.find(r);
+                for _ in 0..16 {
+                    match s.shape[v as usize] {
+                        Some(Shape::Ref(_, i)) => v = s.find(i),
+                        Some(Shape::Known(mut t)) => {
+                            while let Ty::Ref(_, i) = t {
+                                t = *i;
+                            }
+                            return t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..));
+                        }
+                        Some(Shape::Arr(..) | Shape::Slc(_)) => return true,
+                        None => return s.int_lit[v as usize] || s.float_lit[v as usize],
+                        _ => return false,
+                    }
+                }
+                false
+            };
+            if let Some(t) = if prim_like(&mut self.s) { self.resolve(r) } else { None }.filter(|t| !self.prog.has_param(*t)) {
+                match self.prog.prim_probe(t, n, named.as_deref()) {
+                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => {
+                        if let Some(v) = self.apply_pick(t, f, derefs, autoref, tf, args) {
+                            return v;
+                        }
+                    }
+                    Some(crate::program::PrimPick::Own) => {
+                        self.prim_own = true;
+                        let v = self.method_call_rest(recv, n, tf, args);
+                        self.pre_recv = None;
+                        return v;
+                    }
+                    None => {}
+                }
+            }
+        }
         // (a method of an impl for references to a type parameter that rustc's probe takes: that impl's fn, or the
         // trait's default with Self the reference, as the code generator's ref_impl_pick (#144))
         if !self.prog.ref_dispatch.is_empty() && self.prog.ref_dispatch.contains_key(n) {
@@ -2678,6 +2774,13 @@ impl Inf<'_> {
         }
         let gens = self.gen_root.and_then(|r| prog.sigs.get(r as usize)).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let (f, derefs, autoref) = prog.ref_impl_walk(all, t, n, param, k, gens, named, &|x| prog.ref_own_method(x, n))?;
+        self.apply_pick(t, f, derefs, autoref, tf, args)
+    }
+
+    /// The call of fn f the probe took for a receiver of type t (inferred, in pre_recv), through its derefs and the
+    /// autoref: its arguments inferred against f's signature, with Self what the adjusted receiver makes it
+    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr]) -> Option<u32> {
+        let prog = self.prog;
         // (Self: the receiver through its derefs and the autoref, or what that points to for a `&self` / `&mut self`)
         let mut st = t;
         for _ in 0..derefs {
@@ -2764,6 +2867,8 @@ impl Inf<'_> {
     }
 
     fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+        // (this call's, not one in its receiver or arguments)
+        let prim_own = std::mem::take(&mut self.prim_own);
         // (a Vec's `as_ref()` / `as_mut()`: `&[T]` / `&mut [T]` where the bounds in scope ask for slices alone, as the
         // code generator's (a Vec is AsRef<Vec<T>> / AsMut<Vec<T>> too))
         if matches!(n, "as_ref" | "as_mut") && args.is_empty() {
@@ -2857,7 +2962,7 @@ impl Inf<'_> {
             if let Some(id) = sid.and_then(|s| self.prog.self_method(s, n)) {
                 // (a method of the program's own type that has a scalar method's name (`checked_add`): its overloads too,
                 // as below)
-                let id = self.pick_inherent_overload(id, rv);
+                let id = self.pick_inherent_overload(id, rv).map(|id| self.pick_by_trait_args(id, &avs, 1));
                 return self.apply_recv(id, avs, rv);
             }
             return self.scalar_method(n, tf, args, r, rv, avs);
@@ -3199,7 +3304,7 @@ impl Inf<'_> {
                         rr = self.find(i) as usize;
                     }
                 }
-                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
+                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     return self.apply_recv(Some(id), avs, rv);
                 }
             }
@@ -3279,6 +3384,7 @@ impl Inf<'_> {
                 }
             }
         }
+        let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;

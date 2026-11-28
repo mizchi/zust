@@ -3275,6 +3275,17 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     if named.iter().any(|l| l != "'_" && !own.contains(&l.as_str())) {
         sm.alias_fixed_lts.push(n.clone());
     }
+    // (the region codes of a body with a fn pointer type in it, of an alias without parameters: a use of it written
+    // without lifetimes stands for them. Not one with a trait object (its default lifetime is the alias's own) or a
+    // type the codes do not follow)
+    if g.params.is_empty() && crate::regions::has_fn_ptr(t, 0) {
+        let mut s = crate::regions::Slots::new(g, None, &[]);
+        let mut codes = vec![];
+        s.slots(t, false, &mut codes);
+        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_DYN_ARGS || c == crate::types::R_ELIDED) {
+            sm.alias_rcodes.push((n.clone(), codes));
+        }
+    }
     Ok(())
 }
 
@@ -3590,10 +3601,20 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     let PTy::Path(None, tp) = self_path else {
         return err("unsupported impl self type");
     };
+    // (`impl From<Domain> for c_int` / `for core::ffi::c_int`: a C type of core::ffi is its primitive, as in a
+    // signature (socket2))
+    let self_syn = tysyn(self_path, None)?;
+    if let TySyn::Prim(t) = &self_syn
+        && (tp.segs.len() != 1 || crate::ast_types::ffi_alias(&tp.segs[0].name).is_some())
+    {
+        sm.impl_self = Some(format!("{t:?}").to_lowercase());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
+        return Ok(());
+    }
     if tp.segs.len() != 1 {
         // (`impl foo::Point` / `impl Tr for std::result::Result<O, E>`: the type the path names, as in a
         // signature)
-        let (TySyn::Named(n) | TySyn::App(n, _)) = tysyn(self_path, None)? else {
+        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn else {
             return err("unsupported impl self type");
         };
         sm.impl_self = Some(n);

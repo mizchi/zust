@@ -532,6 +532,10 @@ pub struct Summary {
     /// The aliases whose definitions name a lifetime that is not their own (`type S = &'static u8;`): TySyn keeps no
     /// lifetimes, so a use of one written without lifetimes cannot be told from an elided one
     pub alias_fixed_lts: Vec<String>,
+    /// The region codes of the body of an alias without parameters that has a fn pointer type in it (`type F =
+    /// for<'a> fn(fn(&'a ()))`, `type G = fn(&'static ())`): what its regions are (bound by the fn pointer type,
+    /// `'static`), which a use written without lifetimes (`f: F`) stands for (Program::splice_alias_codes)
+    pub alias_rcodes: Vec<(String, Vec<u8>)>,
     /// An impl's constants whose types name its lifetimes (`impl<'a> Foo<'a> { const C: &'a u32 }`): the region codes of
     /// the type against the impl's lifetimes (a use instantiates them with those its path writes: `<Foo<'a>>::C`)
     pub const_regions: Vec<(String, Vec<u8>)>,
