@@ -4080,6 +4080,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| i.1.as_slice()))
             .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| i.2.as_slice()))
             .collect();
+        // (asked of every parameter and `let` of every fn, and there may be hundreds of renamed names: by first byte and
+        // length, one or two comparisons each)
+        let rn_key = |w: &[u8]| (w[0] as usize).wrapping_mul(31).wrapping_add(w.len()) & 255;
+        let mut rn_buckets: Vec<Vec<&[u8]>> = vec![vec![]; if renamed_names.is_empty() { 0 } else { 256 }];
+        for &n in renamed_names.iter().filter(|n| !n.is_empty()) {
+            rn_buckets[rn_key(n)].push(n);
+        }
+        let is_renamed = |w: &[u8]| !w.is_empty() && !rn_buckets.is_empty() && rn_buckets[rn_key(w)].iter().any(|n| *n == w);
         // (the names a generic parameter list `<..>` at g declares, of those, and the index of its `>`: `<C, const N:
         // usize, T: Tr<C>>` declares C, N and T)
         let generics = |g: usize| -> (Vec<&[u8]>, usize) {
@@ -4099,7 +4107,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     q = close[q];
                 // (not a lifetime's name: `fn union<'union>()` binds no type `union`, which the item's `&'union union`
                 // still names)
-                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && renamed_names.contains(&tok(q))
+                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && is_renamed(tok(q))
                     && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
                 {
                     names.push(tok(q));
@@ -4185,7 +4193,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
             let pe = close[p];
             for q in p + 1..pe {
-                if toks[q].0 == 0 && q + 2 <= pe && is_sym(q + 1, b':') && !is_sym(q + 2, b':') && renamed_names.contains(&tok(q)) {
+                if toks[q].0 == 0 && q + 2 <= pe && is_sym(q + 1, b':') && !is_sym(q + 2, b':') && is_renamed(tok(q)) {
                     bound.push((tok(q), p + 1, usize::MAX));
                 }
             }
@@ -4201,7 +4209,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
                     let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
-                    if n < be && toks[n].0 == 0 && plain && renamed_names.contains(&tok(n)) {
+                    if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
                         let mut o = q;
@@ -4257,6 +4265,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         }
                         c += 1;
                     }
+                    // (most closures' parameters have no such name: nothing more to read of them)
+                    if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                        continue;
+                    }
                     // (only a parameter's pattern binds, not its type: `|x: (N,)|` names the import N, `|(a, b): (T, U)|`
                     // binds a and b. A type runs from the pattern's `:` to the next `,` outside brackets, `<..>` too)
                     let mut in_type = vec![false; c.saturating_sub(q)];
@@ -4284,7 +4296,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         .filter(|&j| {
                             toks[j].0 == 0
                                 && !in_type[j - q]
-                                && renamed_names.contains(&tok(j))
+                                && is_renamed(tok(j))
                                 && (is_sym(j - 1, b'|') || is_sym(j - 1, b',') || is_sym(j - 1, b'(') || is_sym(j - 1, b'&') || is_id(j - 1, b"mut") || is_id(j - 1, b"ref"))
                                 && (is_sym(j + 1, b':') && !is_sym(j + 2, b':') || is_sym(j + 1, b',') || is_sym(j + 1, b'|') || is_sym(j + 1, b')'))
                         })
