@@ -4367,4 +4367,7 @@ fn bounds_imports_and_macro_error_places() {
     assert_eq!(first(src).map(|d| (d.0, d.1)), Some((1, 42)), "{src}");
     let src = "macro_rules! m { () => { let y = 0; } }\nmacro_rules! m { () => { let x = ; } }\nfn main() { m!{} }\n";
     assert_eq!(first(src).map(|d| (d.0, d.1)), Some((3, 25)), "{src}");
+    // (a `;` in a block comment of the transcriber is no token of it)
+    let src = "macro_rules! bad { () => { /* ; */ let x = ; } }\nfn main() { bad!{} }\n";
+    assert_eq!(first(src).map(|d| (d.0, d.1)), Some((1, 44)), "{src}");
 }

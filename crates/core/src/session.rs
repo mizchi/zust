@@ -13096,6 +13096,25 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
                 k = eol(k);
                 continue;
             }
+            // (a block comment, nested ones in it too: `/* ; */` holds no token)
+            if sb[k..].starts_with(b"/*") {
+                let mut n = 0i32;
+                while k < to {
+                    if sb[k..].starts_with(b"/*") {
+                        n += 1;
+                        k += 2;
+                    } else if sb[k..].starts_with(b"*/") {
+                        n -= 1;
+                        k += 2;
+                        if n == 0 {
+                            break;
+                        }
+                    } else {
+                        k += 1;
+                    }
+                }
+                continue;
+            }
             if k + tb.len() <= to && sb[k..].starts_with(tb) {
                 let (p, q) = (k.checked_sub(1).map(|j| sb[j]), sb.get(k + tb.len()).copied());
                 let whole = if id(tb[0]) {

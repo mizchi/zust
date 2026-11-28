@@ -1599,8 +1599,16 @@ impl Inf<'_> {
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
                             Some(t) if segs.len() == 2 => self.known(t),
-                            // (a float's constants: `x == f32::NAN` makes `let x = 42.0;` an f32)
-                            None if segs.len() == 2 && matches!(segs[0], "f32" | "f64") && segs[1].starts_with(|c: char| c.is_ascii_uppercase()) => {
+                            // (a float's constants: `x == f32::NAN` makes `let x = 42.0;` an f32. std's only: a trait's
+                            // `const TAG: f64` for f32 is read as declared)
+                            None if segs.len() == 2
+                                && matches!(segs[0], "f32" | "f64")
+                                && matches!(
+                                    segs[1],
+                                    "NAN" | "INFINITY" | "NEG_INFINITY" | "EPSILON" | "MIN" | "MAX" | "MIN_POSITIVE" | "RADIX" | "MANTISSA_DIGITS"
+                                        | "DIGITS" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP"
+                                ) =>
+                            {
                                 let f = if segs[0] == "f32" { Ty::F32 } else { Ty::F64 };
                                 self.known(match segs[1] {
                                     "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Ty::U32,

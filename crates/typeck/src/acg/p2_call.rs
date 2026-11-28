@@ -2836,6 +2836,12 @@ impl Cx<'_> {
         if self.prog.method(sid, method).is_some() || !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) {
             return Ok(None);
         }
+        // (nor a call that names another trait, `Other::eq(&a, &b)`, nor one a trait of the program's default method of
+        // the name may take, `trait Other { fn eq(self, _: &Self) -> bool { false } }` with `impl Other for S {}`)
+        let named_other = self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == method && tr.rsplit("::").next() != Some(want));
+        if named_other || self.prog.self_default_method(sid, method).is_some() {
+            return Ok(None);
+        }
         let op = match method {
             "eq" => "==",
             "ne" => "!=",
@@ -2943,10 +2949,14 @@ impl Cx<'_> {
             }
         }
         // `impl Tr for &[T]` のメソッド (`__slice::__ref_m`、self は &[T]): 受け手の型が &[T] のとき
-        // (not one of a name the slice has a method of its own: `s.iter()` is the slice's, as rustc picks it first)
+        // (not one of a name the slice has a `&self` method of its own: `s.iter()` is the slice's, as rustc picks it
+        // first. One with `&mut self`, `s.reverse()`, is reached only by the `&mut` autoref, after the trait's method,
+        // whose self is the receiver as it is)
         if let Ty::Ref(false, Ty::Slice(_)) = t {
             let f = format!("__slice::__ref_{method}");
-            if let Some(&id) = self.prog.index.get(&f).filter(|_| !crate::program::Program::std_inherent(self.strip_refs(t), method)) {
+            let st = self.strip_refs(t);
+            let inherent_first = crate::program::Program::std_inherent(st, method) && !crate::program::Program::mut_self_inherent(st, method);
+            if let Some(&id) = self.prog.index.get(&f).filter(|_| !inherent_first) {
                 let a0 = match self.prog.sigs[id as usize].params.first() {
                     Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),
                     _ => recv.clone(),

@@ -38,7 +38,52 @@ impl Mark for u8 {
         8
     }
 }
+// (and a trait's `reverse(self)` for `&[u8]`: the receiver as it is reaches it before the slice's `&mut self` one; a
+// trait's `const TAG: f64` for f32 is an f64; a trait's by-value default `eq` is no `==`; `Vec::from(&array)` clones
+// the items whatever `to_vec` a trait gives the array)
+trait Read {
+    fn reverse(self) -> usize;
+}
+impl Read for &[u8] {
+    fn reverse(self) -> usize {
+        self.len() + 100
+    }
+}
+trait Tagged {
+    const TAG: f64;
+}
+impl Tagged for f32 {
+    const TAG: f64 = 1.0;
+}
+#[derive(PartialEq, Clone, Copy)]
+struct Q;
+trait Other {
+    fn eq(self, _: &Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+}
+impl Other for Q {}
+trait ToV {
+    fn to_vec(&self) -> Vec<i32>;
+}
+impl ToV for [i32; 2] {
+    fn to_vec(&self) -> Vec<i32> {
+        vec![99]
+    }
+}
 fn main() {
+    let v = vec![1u8, 2, 3];
+    let s: &[u8] = &v;
+    println!("{} {:?}", s.reverse(), v);
+    let x = 1.0;
+    let b = x == f32::TAG;
+    let y: f64 = x;
+    println!("{} {} {}", b, y, Q.eq(&Q));
+    let w: Vec<i32> = Vec::from(&[1i32, 2]);
+    println!("{:?} {:?}", w, [1i32, 2].to_vec());
     let r = true.saturating_mul(3);
     let z: u16 = r;
     println!("{} {}", z, false.saturating_mul(3));

@@ -2411,7 +2411,9 @@ impl Cx<'_> {
                 }
                 return Ok(Some(ne));
             }
-            Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)) => m(x, "to_vec"),
+            // (std's clone of the items, by the prelude's helper: not a `to_vec` method, which a trait of the
+            // program's for `[T; N]` may have, `Vec::from(&[1, 2])` beside `impl T for [i32; 2] { fn to_vec(..) }`)
+            Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)) => Expr::Call(Box::new(path_expr("__exr_slice_to_vec")), vec![x]),
             // (a call, not `.to_vec()`: the method would look up the type inference gave the receiver, which it never saw)
             Ty::Ref(_, Ty::Str) => Expr::Call(Box::new(path_expr("__exr_slice_to_vec")), vec![m(x, "as_bytes")]),
             t if named(t, "String") => m(x, "into_bytes"),

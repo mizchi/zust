@@ -210,7 +210,8 @@ impl Cx<'_> {
             let mut groups: Vec<u32> = vec![];
             let mut changed = false;
             for (ai, a) in arms.iter().enumerate() {
-                let alts = if per_alt(a) { or_alts(&a.pat) } else { vec![] };
+                // (counted before they are made: a tuple of `true | false` fields in tuples of them is 2^n alternatives)
+                let alts = if per_alt(a) && (2..=32).contains(&alt_count(&a.pat)) { or_alts(&a.pat) } else { vec![] };
                 if alts.len() < 2 || alts.len() > 32 {
                     out.push(a.clone());
                     groups.push(u32::MAX);
@@ -349,7 +350,12 @@ impl Cx<'_> {
         // (the arms one or-pattern's alternatives became: the names the first of each bound, and their types)
         let groups = self.or_groups.remove(&(m as *const Expr as usize)).unwrap_or_default();
         let mut group_tys: crate::fxhash::FxMap<u32, Vec<(String, Ty)>> = Default::default();
+        // (what is known of the locals' variants: each arm starts from what held before the match (a match in an
+        // earlier arm found its variant on that arm's path only); after it, what every arm that goes on knows)
+        let kv0 = self.known_var.clone();
+        let mut kv_out: Option<Vec<(StackSlot, u32, usize)>> = None;
         for (ai, arm) in arms.iter().enumerate() {
+            self.known_var.clone_from(&kv0);
             let next = self.b.create_block();
             // (after a guard that failed, the next arm tests the scrutinee again: what the guard moved out of it is
             // used (E0382, at the match, as rustc reports it))
@@ -535,6 +541,12 @@ impl Cx<'_> {
             if let Some(i) = kept {
                 self.known_var.remove(i);
             }
+            if t != Ty::Never {
+                kv_out = Some(match kv_out.take() {
+                    None => self.known_var.clone(),
+                    Some(prev) => prev.into_iter().filter(|k| self.known_var.contains(k)).collect(),
+                });
+            }
             if track && t != Ty::Never {
                 let var = kept.and_then(|_| self.pat_variant(&arm.pat, place.ty()));
                 on_vars = match on_vars {
@@ -561,6 +573,7 @@ impl Cx<'_> {
         // どの arm にも合わない (rustc が網羅性を保証するので到達しない)
         self.b.ins().trap(TrapCode::unwrap_user(2));
         self.b.switch_to_block(merge);
+        self.known_var = kv_out.unwrap_or(kv0);
         if let Some(Some((sid, vi))) = on_vars {
             if let Some((_, _, f)) = self.moved_root(scrut) {
                 self.known_var.retain(|k| k.0 != f);
@@ -580,6 +593,18 @@ impl Cx<'_> {
         let Expr::Let(lpat, lexpr) = l else {
             return err(SP, "internal: if_let without `let`");
         };
+        // (an or-pattern whose alternatives move out of a local's place, `if let (E::A(x, _), _, 0) | (_, x, 1) = p`:
+        // the `match` of it, whose arms take each alternative apart (match_), so that only the alternative that matched
+        // moves out and names its variant)
+        let place_scrut = matches!(strip_paren(lexpr), Expr::Path(..) | Expr::Field(..));
+        if place_scrut && has_or(lpat) && binds_by_value(lpat) && !binds_by_ref(lpat) && self.peek(lexpr).is_some_and(|t| !matches!(t, Ty::Ref(..)) && self.needs_drop(t)) {
+            let arms = vec![
+                crate::parse::Arm { pat: (**lpat).clone(), pos: Default::default(), guard: None, body: Expr::Block(None, false, then_branch.clone()) },
+                crate::parse::Arm { pat: Pat::Wild, pos: Default::default(), guard: None, body: else_branch.as_deref().cloned().unwrap_or(Expr::Tuple(vec![])) },
+            ];
+            let m = self.keep_expr(Expr::Match(lexpr.clone(), arms));
+            return self.expr(m, expected);
+        }
         let t0 = self.temps.len();
         let Some(place) = ({ let ex = self.bare_none_ty(lexpr, &[&**lpat])?; self.scrut_place(lexpr, ex, &[&**lpat])? }) else {
             return Ok((None, Ty::Never));
@@ -2991,6 +3016,29 @@ impl Cx<'_> {
 
     /// The offset and type of the place e (a local, or its fields `x.a.b`) in the local of type t, and whether it is
     /// the local itself. None through anything else (`*b`, an index)
+    /// The part of a local that a field path reaches inline (its offset and type), before what a part points to: for
+    /// `x.0.s` with x.0 a Box, x.0. None when the path reaches no field inline
+    fn inline_prefix(&self, e: &Expr, t: Ty) -> Option<(i32, Ty)> {
+        let mut names = vec![];
+        let mut cur = strip_paren(e);
+        while let Expr::Field(b, n, _) = cur {
+            names.push(n.as_str());
+            cur = strip_paren(b);
+        }
+        let (mut off, mut pt, mut any) = (0i32, t, false);
+        for n in names.iter().rev() {
+            let Ty::Struct(sid) = pt else { break };
+            if self.prog.structs[sid as usize].is_enum {
+                break;
+            }
+            let Some((ft, fo)) = self.prog.field(sid, n) else { break };
+            off += fo as i32;
+            pt = ft;
+            any = true;
+        }
+        any.then_some((off, pt))
+    }
+
     fn local_part(&self, e: &Expr, t: Ty) -> Option<(i32, Ty, bool)> {
         let mut names = vec![];
         let mut cur = strip_paren(e);
@@ -3450,10 +3498,21 @@ impl Cx<'_> {
         // (a field of a local: dropped only while the local's flag says it is all there. A move out of it in a loop it
         // outlives (split_moved) cleared the flag, and the moved field is not dropped again; the rest leaks)
         if let (Expr::Field(..), Place::Mem(a, o, t)) = (strip_paren(left), p) {
-            if let Some((Loc::Slot(_) | Loc::Ptr(_), _, f)) = self.moved_root(left) {
+            if let Some((Loc::Slot(_) | Loc::Ptr(_), rt, f)) = self.moved_root(left) {
                 if self.needs_drop(t) {
                     let addr = self.addr_plus(a, o);
-                    let x = self.b.ins().stack_load(types::I8, f, 0);
+                    let mut x = self.b.ins().stack_load(types::I8, f, 0);
+                    // (or the flag of a part a move split out that holds the field, through what the part points to:
+                    // `x.0.s = ..` of `x = (Box::new(W { s }), S(2))` after `drop(x.1)`, where x.0's flag owns the Box)
+                    if let Some((po, pty)) = self.inline_prefix(left, rt) {
+                        let size = self.prog.size_align(pty).0 as i32;
+                        let owners: Vec<StackSlot> =
+                            self.parts.iter().filter(|q| q.0 == f && q.1 <= po && po + size <= q.1 + self.prog.size_align(q.2).0 as i32).map(|q| q.3).collect();
+                        for q in owners {
+                            let y = self.b.ins().stack_load(types::I8, q, 0);
+                            x = self.b.ins().bor(x, y);
+                        }
+                    }
                     let yes = self.b.create_block();
                     let done = self.b.create_block();
                     self.b.ins().brif(x, yes, &[], done, &[]);
@@ -3508,11 +3567,16 @@ impl Cx<'_> {
                 .filter(|p| p.0 == f && p.1 <= off && off + size <= p.1 + self.prog.size_align(p.2).0 as i32 && !(p.1 == off && p.2 == pt))
                 .min_by_key(|p| self.prog.size_align(p.2).0)
                 .map(|p| p.3)?;
+            // (whichever owns the part on this path: the part's flag after a split, the root's where none happened
+            // (`if c { drop(x.1); } x.0.s = ..`). The flags stay as they are: the copy is what the caller sets after
+            // the write)
             let copy = self.b.create_stack_slot(1, 1);
-            let v = self.b.ins().stack_load(types::I8, enclosing, 0);
+            let a = self.b.ins().stack_load(types::I8, enclosing, 0);
+            let r = self.b.ins().stack_load(types::I8, f, 0);
+            let v = self.b.ins().bor(a, r);
             self.b.ins().stack_store(v, copy, 0);
             self.emit_owned_drop(Owned { loc, ty: pt, flag: copy, depth: 0, off });
-            return Some(enclosing);
+            return Some(copy);
         }
         // (in a loop the local outlives, only parts whose flags are there from before it: no flag is made there
         // (split_moved))
@@ -3940,6 +4004,17 @@ fn has_or(p: &Pat) -> bool {
 }
 
 /// The alternatives of a pattern with or-patterns inside, left to right (`(a | b, c | d)`: `(a, c)`, `(a, d)`, ..)
+/// How many alternatives or_alts makes of a pattern (saturating), without making them
+fn alt_count(p: &Pat) -> usize {
+    match p {
+        Pat::Or(v, _) => v.iter().map(alt_count).fold(0, usize::saturating_add),
+        Pat::Ident(_, _, _, Some(q)) | Pat::Ref(_, q) => alt_count(q),
+        Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) => v.iter().map(alt_count).fold(1, usize::saturating_mul),
+        Pat::Struct(_, fs, _) => fs.iter().map(|f| alt_count(&f.1)).fold(1, usize::saturating_mul),
+        _ => 1,
+    }
+}
+
 fn or_alts(p: &Pat) -> Vec<Pat> {
     // (the product of the parts' alternatives, the first part varying slowest)
     fn product(parts: &[Pat]) -> Vec<Vec<Pat>> {

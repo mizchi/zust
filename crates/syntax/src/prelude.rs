@@ -922,6 +922,10 @@ fn vec_path_before(b: &[u8], a: usize) -> bool {
         while i > 0 {
             i -= 1;
             match b[i] {
+                // (a char or byte literal, read back to its opening quote: `b'>'`, `'\''` close nothing. A lifetime has
+                // no closing quote)
+                b'\'' if i >= 3 && b[i - 2] == b'\\' && b[i - 3] == b'\'' => i -= 3,
+                b'\'' if i >= 2 && b[i - 2] == b'\'' => i -= 2,
                 // (`->` in a `fn` type is not a closing `>`)
                 b'>' if !(i > 0 && b[i - 1] == b'-') => d += 1,
                 b'<' => {
