@@ -1283,24 +1283,34 @@ impl Solver<'_> {
     /// self type, as rustc selects it (`L: Read` of an `Either<Cursor<[_; 0]>, ..>`: the `Cursor<[u8; N]>` impl, so
     /// the empty array is a `[u8; 0]`), and that impl's own bounds after it
     pub fn finish_bound_hints(&mut self) {
-        let hs = std::mem::take(&mut self.bound_hints);
+        // (each bound on a type not known yet, retried while a pass picks some impl: one bound's pick can make
+        // another's type fit one impl alone, whichever comes first)
         let prog = self.prog;
-        for (id, pv) in hs {
+        let mut pending: Vec<(u32, &str)> = vec![];
+        for (id, pv) in std::mem::take(&mut self.bound_hints) {
             for (g, (_, bounds)) in prog.sigs[id as usize].generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
-                    self.hint_impl(v, b.split('<').next().unwrap_or(b).trim(), 0);
+                    pending.push((v, b.split('<').next().unwrap_or(b).trim()));
                 }
+            }
+        }
+        for _ in 0..4 {
+            let before = pending.len();
+            pending.retain(|&(v, tr)| !self.hint_impl(v, tr, 0));
+            if pending.len() == before {
+                break;
             }
         }
     }
 
-    fn hint_impl(&mut self, v: u32, tr: &str, depth: u32) {
+    /// Whether it picked an impl (and unified v with its self type)
+    fn hint_impl(&mut self, v: u32, tr: &str, depth: u32) -> bool {
         if depth > 4 || self.resolve(v).is_some() {
-            return;
+            return false;
         }
         let r = self.find(v);
-        let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return };
+        let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return false };
         let prog = self.prog;
         // (the impls of tr for that type: their self types, each once, with the impl's generics and bounds)
         let mut cands: Vec<(Ty, usize)> = vec![];
@@ -1313,7 +1323,7 @@ impl Solver<'_> {
                 cands.push((st, i));
             }
         }
-        let [(st, i)] = cands[..] else { return };
+        let [(st, i)] = cands[..] else { return false };
         let gs = &prog.sigs[i].generics;
         let mut pv: Vec<Option<u32>> = vec![None; gs.len()];
         self.unify_pat(r, st, &mut pv, 0);
@@ -1323,6 +1333,7 @@ impl Solver<'_> {
                 self.hint_impl(gv, b.split('<').next().unwrap_or(b).trim(), depth + 1);
             }
         }
+        true
     }
 
     /// v made the instance of pat that it fits (fits): pat's concrete parts unified, its type parameters bound to what
@@ -1355,16 +1366,38 @@ impl Solver<'_> {
         }
     }
 
-    /// Whether type variable v may be an instance of pat (its type parameters and const lengths any): what is not
-    /// known yet fits
+    /// Whether type variable v may be an instance of pat (its type parameters and const lengths any, each parameter
+    /// one type throughout: `W<T, T>` fits `W<u8, u8>`, not `W<u8, u16>`): what is not known yet fits
     pub fn fits(&mut self, v: u32, pat: Ty, depth: u32) -> bool {
+        let mut sol: Vec<Option<u32>> = vec![];
+        self.fits_in(v, pat, depth, &mut sol)
+    }
+
+    fn fits_in(&mut self, v: u32, pat: Ty, depth: u32, sol: &mut Vec<Option<u32>>) -> bool {
         if depth > 8 {
             return true;
         }
         let r = self.find(v);
         let prog = self.prog;
+        if let Ty::Param(g) = pat {
+            let g = g as usize;
+            if sol.len() <= g {
+                sol.resize(g + 1, None);
+            }
+            return match sol[g] {
+                None => {
+                    sol[g] = Some(r);
+                    true
+                }
+                // (bound before: the same variable, or two that are not known to differ)
+                Some(p) => {
+                    let p = self.find(p);
+                    p == r || !matches!((self.resolve(p), self.resolve(r)), (Some(a), Some(b)) if a != b)
+                }
+            };
+        }
         match (self.shape[r as usize], pat) {
-            (_, Ty::Param(_)) | (None, _) => true,
+            (None, _) => true,
             (Some(Shape::Known(t)), p) => prog.match_ty(p, t, &mut vec![None; 64]),
             (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) => {
                 if prog.base_of(sid) != b {
@@ -1372,11 +1405,11 @@ impl Solver<'_> {
                 }
                 let args = prog.structs[sid as usize].args.clone();
                 let vars = self.adt_vars_of(st, l);
-                args.len() == vars.len() && vars.into_iter().zip(args).all(|(x, a)| self.fits(x, a, depth + 1))
+                args.len() == vars.len() && vars.into_iter().zip(args).all(|(x, a)| self.fits_in(x, a, depth + 1, sol))
             }
-            (Some(Shape::Arr(x, n)), Ty::Array(e, m)) => (m >= crate::types::CONST_LEN_BASE || n == m) && self.fits(x, *e, depth + 1),
-            (Some(Shape::Slc(x)), Ty::Slice(e)) | (Some(Shape::Bx(x)), Ty::Box(e)) => self.fits(x, *e, depth + 1),
-            (Some(Shape::Ref(m, x)), Ty::Ref(n, e)) | (Some(Shape::Ptr(m, x)), Ty::Ptr(n, e)) => m == n && self.fits(x, *e, depth + 1),
+            (Some(Shape::Arr(x, n)), Ty::Array(e, m)) => (m >= crate::types::CONST_LEN_BASE || n == m) && self.fits_in(x, *e, depth + 1, sol),
+            (Some(Shape::Slc(x)), Ty::Slice(e)) | (Some(Shape::Bx(x)), Ty::Box(e)) => self.fits_in(x, *e, depth + 1, sol),
+            (Some(Shape::Ref(m, x)), Ty::Ref(n, e)) | (Some(Shape::Ptr(m, x)), Ty::Ptr(n, e)) => m == n && self.fits_in(x, *e, depth + 1, sol),
             _ => false,
         }
     }

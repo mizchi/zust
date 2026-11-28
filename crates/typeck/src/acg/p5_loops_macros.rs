@@ -1545,8 +1545,8 @@ impl Cx<'_> {
                 let (a, b) = (&args[0], &args[1]);
                 // (a range index, `mockdata[..n]`, as it is: `&(mockdata[..n])` would take the unsized slice by value; `&mockdata[..n]`
                 // borrows it, as std's `match (&$left, &$right)` does)
-                let paren = |x: &Expr| match x {
-                    Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..)) => x.clone(),
+                let paren = |x: &Expr| match strip_paren(x) {
+                    i @ Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..)) => i.clone(),
                     _ => Expr::Paren(Box::new(x.clone())),
                 };
                 // With formatting available, also prints the left / right values ({:?}) as rustc does (a, b evaluated once)
@@ -1555,7 +1555,7 @@ impl Cx<'_> {
                     let (l, c) = if self.caller_loc { (0u32, 0u32) } else { self.loc(self.mstart) };
                     // (the references compared where one side is a range index, an unsized slice: `&[u8; 16] == &[u8]`, as
                     // std's `*left_val == *right_val` compares the unsized places)
-                    let range_ix = |x: &Expr| matches!(x, Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..)));
+                    let range_ix = |x: &Expr| matches!(strip_paren(x), Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..)));
                     let by_ref = range_ix(a) || range_ix(b);
                     let deref = |n: &str| if by_ref { path_expr(n) } else { Expr::Unary("*".into(), Box::new(path_expr(n)), crate::parse::Span::default()) };
                     let cmp = Expr::Binary(op.to_string(), Box::new(deref("__exr_l")), Box::new(deref("__exr_r")), crate::parse::Span::default());
