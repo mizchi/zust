@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795887175847,
+  "lastUpdate": 1795887178339,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -135256,6 +135256,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/31c97a38c4c06318d3aa9df022c96c689a9322aa"
         },
         "date": 1795886665281,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 69.697,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.134,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d32397854211862fb1b485c8d5f318cbdb1d35b2",
+          "message": "Region check part 48: fn pointer types written through type aliases (higher-ranked bounds, 6) (#381)\n\nRegion check part 48: fn pointer types written through type aliases (higher-ranked bounds, 6)",
+          "timestamp": "2026-11-29T02:27:25+09:00",
+          "tree_id": "3f2dc850c49348d353d92e05e0dc30a58103c14b",
+          "url": "https://github.com/mizchi/zust/commit/d32397854211862fb1b485c8d5f318cbdb1d35b2"
+        },
+        "date": 1795887177921,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
