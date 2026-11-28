@@ -4810,6 +4810,12 @@ impl Program {
             };
             return self.trait_fn_for(tr, m, st).map(|f| PrimPick::Fn(f, derefs, adj));
         }
+        // (a name no primitive has a method of, `r.touch(..)`: no builtin to come first, the lookup's, as before)
+        let u8s = intern(Ty::U8);
+        let builtin_named = [Ty::I64, Ty::U8, Ty::F64, Ty::Bool, Ty::Char, Ty::Str, Ty::Slice(u8s), Ty::Array(u8s, 1)].into_iter().any(|t| self.builtin_method(t, m).is_some());
+        if !builtin_named {
+            return None;
+        }
         let (mut cur, mut steps) = (rt, 0usize);
         loop {
             for adj in [None, Some(false), Some(true)] {
