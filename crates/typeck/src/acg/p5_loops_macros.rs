@@ -1894,9 +1894,12 @@ impl Cx<'_> {
                 return err(SP, format!("the `?` operator cannot be applied to type `{}`", self.prog.tn(place.ty())));
             }
         };
-        let vpos = |this: &Self, sid: u32, n: &str| this.prog.structs[sid as usize].variants.iter().position(|v| v.name == n).unwrap();
-        let ok_vi = vpos(self, inst, okn);
-        let err_vi = vpos(self, inst, errn);
+        let vpos = |this: &Self, sid: u32, n: &str| this.prog.structs[sid as usize].variants.iter().position(|v| v.name == n);
+        // (an instance with no variants laid out: its argument is the opaque type of a fn still being inferred, the
+        //  recursive `self.build(further?)` of a fn returning `Option<impl Iterator>`. An error, not a panic)
+        let (Some(ok_vi), Some(err_vi)) = (vpos(self, inst, okn), vpos(self, inst, errn)) else {
+            return err(SP, format!("the `?` operator cannot be applied to type `{}` here: its type is not known yet (a recursive `impl Trait` result)", self.prog.tn(place.ty())));
+        };
         let fail = self.b.create_block();
         self.test_variant(place, inst, ok_vi, SP, fail)?;
         let (_, oty, ooff) = self.prog.structs[inst as usize].variants[ok_vi].fields[0];
@@ -1917,8 +1920,10 @@ impl Cx<'_> {
                 return err(SP, format!("the `?` operator can only be used in a function that returns `{family}` (returns `{}`)", self.prog.tn(ret)));
             }
         };
+        let Some(r_err) = vpos(self, rinst, errn) else {
+            return err(SP, format!("the `?` operator cannot return from this function here: its result `{}` is not known yet (a recursive `impl Trait` result)", self.prog.tn(ret)));
+        };
         let a = self.temp(ret);
-        let r_err = vpos(self, rinst, errn);
         self.store_tag(a, rinst, r_err);
         if family == "Result" {
             let (_, ety, eoff) = self.prog.structs[inst as usize].variants[err_vi].fields[0];
