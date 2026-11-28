@@ -145,3 +145,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-28 | [Region (lifetime) checking, part 45: the subtyping of higher-ranked fn pointer types (higher-ranked bounds, 3)](2026-11-28-04-region-check-45.md) |
 | 2026-11-28 | [Region (lifetime) checking, part 46: higher-ranked bounds in generic bodies, an impl's `T: 'a` under a binder, and shorthand projections of higher-ranked bounds (higher-ranked bounds, 4)](2026-11-28-05-region-check-46.md) |
 | 2026-11-28 | [Region (lifetime) checking, part 47: the binders of bounds: `impl` types that capture a binder's lifetime, nested quantification and the binder's place (higher-ranked bounds, 5)](2026-11-28-06-region-check-47.md) |
+| 2026-11-28 | [Region (lifetime) checking, part 48: fn pointer types written through type aliases (higher-ranked bounds, 6)](2026-11-28-07-region-check-48.md) |

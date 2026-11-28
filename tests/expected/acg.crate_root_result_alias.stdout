@@ -1,0 +1,2 @@
+Err("std") Err(Error(2)) Err(Error(0)) Ok(6) Ok(())
+Ok(2) 2

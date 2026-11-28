@@ -504,6 +504,14 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("Result".into(), vec![tysyn(a, self_ty)?, io_err]));
     }
+    // `vec::Drain<'a, T>` (what `Vec::drain` gives: its elements moved out, the prelude's IntoIter. Not the program's
+    // own `Drain`, slab's, whose field is one)
+    if n >= 2 && p.segs[n - 2].name == "vec" && last.name == "Drain" {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err("`vec::Drain` needs a type argument".to_string());
+        };
+        return Ok(TySyn::App("IntoIter".into(), vec![tysyn(a, self_ty)?]));
+    }
     // `thread::Result<T>` (a join's result: Err is the panic's payload, the prelude's __ThreadPanic)
     if n >= 2 && p.segs[n - 2].name == "thread" && last.name == "Result" {
         let Some(GArg::Ty(a)) = last.args.first() else {
@@ -511,13 +519,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("Result".into(), vec![tysyn(a, self_ty)?, TySyn::Named("__ThreadPanic".into())]));
     }
-    // (`Result<T>` with one argument: `std::io::Result` imported by name (`use std::io::{self, Result};`), which is
-    // the only way a one-argument `Result` names a type)
-    if n == 1 && last.name == "Result" && last.args.len() == 1 {
-        if let Some(GArg::Ty(a)) = last.args.first() {
-            return Ok(TySyn::App("Result".into(), vec![tysyn(a, self_ty)?, TySyn::Named("IoError".into())]));
-        }
-    }
+    // (`Result<T>` with one argument stays so: the program's own `type Result<T> = ..` at the crate root, or else
+    // `std::io::Result` imported by name (`use std::io::{self, Result};`), which the resolution tells apart)
     // `path::Display<'a>` (what `Path::display` returns): a Path is a str here, and its display the &str
     if n >= 2 && p.segs[n - 2].name == "path" && last.name == "Display" {
         return Ok(TySyn::Ref(false, Box::new(TySyn::Str)));
