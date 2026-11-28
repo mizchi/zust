@@ -4267,6 +4267,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                                 e += 1;
                             }
                         }
+                        // (the body, after the parameters and the result type: their types are not in the binding's
+                        // scope, `|N: N| 42` names the import N in its type)
+                        let body_from = e;
                         let until = if e < be && is_sym(e, b'{') && close[e] != usize::MAX {
                             close[e]
                         } else {
@@ -4280,7 +4283,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                             e
                         };
                         for j in names {
-                            bound.push((tok(j), j, until));
+                            bound.push((tok(j), j, j));
+                            bound.push((tok(j), body_from, until));
                         }
                     }
                 }
