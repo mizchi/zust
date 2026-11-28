@@ -1,6 +1,8 @@
-//! The library side of zust-fuzz: the mutations, the targets, and running one input with its panic caught. The
+//! The library side of zust-fuzz: the mutations, the targets, and running one input with its panic caught, and the
+//! differential tester against rustc (difftest.rs). The
 //! binary (main.rs) is the fuzz loop; tests/regressions.rs replays the findings kept in tests/fuzz/.
 
+pub mod difftest;
 pub mod mutate;
 pub mod rng;
 pub mod targets;

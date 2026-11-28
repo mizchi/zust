@@ -1,7 +1,7 @@
 # zust-fuzz
 
-Mutation-based fuzzing of zustc's front end and checker. It uses std only (no libFuzzer, no nightly), so it runs
-anywhere cargo does, CI included.
+Mutation-based fuzzing of zustc's front end and checker, and differential testing of generated programs against
+rustc (`diff`, below). It uses std only (no libFuzzer, no nightly), so it runs anywhere cargo does, CI included.
 
 ```bash
 cargo build --release -p zust-fuzz
@@ -45,6 +45,45 @@ abort, which kill the worker process).
 - `--seed` makes a run reproducible. `fuzz` exits 1 when it found a panic, a hang or a crash. An `expand-diff`
   mismatch is saved and printed, and fails the run only with `--strict-diff`: random inputs are mostly invalid Rust,
   where the two expanders may tokenize differently without either being wrong.
+
+## Differential testing against rustc (`diff`)
+
+```bash
+cargo build --release -p zust-fuzz -p zustc       # zust-fuzz and target/release/zustc
+target/release/zust-fuzz diff --time 300              # 5 minutes on every core
+target/release/zust-fuzz diff --time 60 --seed 7 --jobs 4 --out out/diff
+```
+
+Where the targets above look for panics in mostly invalid inputs, `diff` generates valid programs from a model
+(`src/difftest.rs`), builds each with rustc and with zustc (`--zustc`, default `target/release/zustc`), runs both and
+compares what they print. The model is method resolution, where zustc's bugs have been densest:
+
+- one trait whose method is named like a builtin of str, slices, numbers or char (`len`, `abs`, `is_ascii`,
+  `count_ones`, `sqrt`, `trim`, `to_string`, ..) or not, taking `self`, `&self` or `&mut self`, with or without a
+  default
+- impls of it for a struct, for the numbers, str, slices and arrays, for references to them, for references to a type
+  parameter (`impl<T: [Tr +] [?Sized]> Tr for &T` / `&mut T`) and for every type (`impl<T> Tr for T`), and an inherent
+  method of the name
+- calls on receivers of several forms: `v`, `&v`, `&&v`, `&mut v`, `&&mut v`, `(*v)`, through a generic fn's bound
+  (`g(v)`, `g(&v)`, `h(&v)`) and as path calls (`Tr::m(v)`, `Tr::m(&v)`, `Tr::m(&mut v)`). Each impl returns its own
+  number, so the output tells which one ran.
+
+A program rustc rejects (overlapping impls, an ambiguous call, a borrow of an immutable value) is repaired by leaving
+out what its errors point at, and skipped when it cannot be. What zustc does with the rest:
+
+| finding | what | saved in | fails the run |
+|---|---|---|---|
+| `wrong` | zustc's binary prints something else, or exits otherwise | `<out>/wrong/` | yes |
+| `crash` | zustc's build panics, is killed, or hangs | `<out>/crash/` | yes |
+| `reject` | zustc rejects a program rustc builds | `<out>/reject/`, once per first error message | no |
+
+A finding is shrunk before it is saved, as property-based testing shrinks a counterexample: the calls, the impls,
+the inherent method and the default are left out one at a time while rustc still builds it and zustc still gets it
+wrong in the same way. The file holds the program, then the seed, the case number and both outputs in a comment.
+Each case is generated from `--seed` and its number alone, so a run is reproducible.
+
+After a fix, put the program in `tests/probe/` (it compares zustc with rustc there) with its expected output in
+`tests/expected/`.
 
 ## After a fix
 
