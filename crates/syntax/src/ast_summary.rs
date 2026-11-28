@@ -3379,6 +3379,19 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     if !self_outlives.is_empty() {
         sm.trait_generics.push((crate::types::SELF_OUTLIVES.to_string(), self_outlives));
     }
+    // (the supertraits with their lifetimes, for what a type parameter bounded by the trait has of a higher-ranked
+    // bound (TraitDb::hr_env_lacks): `trait Qux: Bar<'static>` gives `Bar<'static>`, not `for<'ccx> Bar<'ccx>`)
+    {
+        let self_where: Vec<&Bound> = g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self")).flat_map(|(_, bs)| bs).collect();
+        let lts: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        let all: Vec<Bound> = supers.iter().chain(self_where.iter().copied()).filter(|b| matches!(b, Bound::Trait(false, _))).cloned().collect();
+        let texts = bound_names(&all)?;
+        if !texts.is_empty() && (!lts.is_empty() || !self_where.is_empty() || texts.iter().any(|t| t.contains('\''))) {
+            let mut v = vec![lts.join(",")];
+            v.extend(texts);
+            sm.trait_generics.push((crate::types::LT_SUPERS.to_string(), v));
+        }
+    }
     sm.trait_decl = Some(n.clone());
     Ok(())
 }

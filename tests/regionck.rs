@@ -6391,3 +6391,86 @@ fn h<'a>(f: fn(&'a u8), g: for<'b> fn(&'b u8)) -> fn(&'a u8) {
 fn main() { h(|_| {}, |_| {}); }
 "#, &[], "ok");
 }
+
+#[test]
+fn part46_higher_ranked_bounds_of_generic_bodies_and_the_impls_type_outlives() {
+    // (each checked with rustc 1.97. A higher-ranked bound of a call in a generic body, of a type parameter that has
+    // the trait by its bounds and their supertraits for some lifetime only: E0277)
+    errors_at(r#"trait Foo<'tcx> {}
+trait Bar<'ccx>: for<'tcx> Foo<'tcx> {}
+trait Qux: Bar<'static> {}
+fn want_foo<F: for<'tcx> Foo<'tcx>>(_: &F) {}
+fn want_bar<B>(_: &B) where B: for<'ccx> Bar<'ccx> {}
+fn some<'x, F: Foo<'x>>(f: &'x F) { want_foo(f); }
+fn qux<B: Qux>(b: &B) { want_foo(b); want_bar(b); }
+fn st<F: Foo<'static>>(f: &F) { want_foo(f); }
+fn main() {}
+"#, &[(6, "the trait bound `for<'tcx> F: Foo<'tcx>` is not satisfied"), (7, "the trait bound `for<'ccx> B: Bar<'ccx>` is not satisfied"), (8, "the trait bound `for<'tcx> F: Foo<'tcx>` is not satisfied")], "env");
+    errors_at(r#"trait Two<'a, 'b> {}
+fn want<F: for<'a, 'b> Two<'a, 'b>>(_: &F) {}
+fn same<F: for<'p> Two<'p, 'p>>(f: &F) { want(f); }
+fn main() {}
+"#, &[(3, "the trait bound `for<'a, 'b> F: Two<'a, 'b>` is not satisfied")], "two");
+    // (a bound as general, a supertrait that is, a callee's own lifetime, a blanket impl: fine)
+    errors_at(r#"trait Foo<'tcx> {}
+trait Bar<'c>: Foo<'c> {}
+trait Baz where Self: for<'a> Foo<'a> {}
+trait Two<'a, 'b> {}
+fn want_foo<F: for<'tcx> Foo<'tcx>>(_: &F) {}
+fn want_two<'c, F: for<'a> Two<'a, 'c>>(_: &'c F) {}
+fn a<F: for<'a> Foo<'a>>(f: &F) { want_foo(f); }
+fn b<F: for<'z> Bar<'z>>(f: &F) { want_foo(f); }
+fn c<F: Baz>(f: &F) { want_foo(f); }
+fn d<'x, F: for<'p> Two<'p, 'x>>(f: &'x F) { want_two(f); }
+fn e<F: for<'p, 'q> Two<'p, 'q>>(f: &F) { want_two(f); }
+trait All<'t> {}
+impl<'a, T> All<'a> for T {}
+fn want_all<F: for<'t> All<'t>>(_: &F) {}
+fn g<'x, F: All<'x>>(f: &'x F) { want_all(f); }
+fn main() {}
+"#, &[], "env ok");
+    // (an impl's `T: 'a` where 'a is a placeholder of the call: T's regions outlive every lifetime, so a borrow of a
+    // local does not live long enough)
+    errors_at(r#"pub trait Outlives<'this> {}
+impl<'this, T> Outlives<'this> for T where T: 'this {}
+fn hr<G>(_: G) where for<'a> G: Outlives<'a> {}
+fn one<'a, G: Outlives<'a>>(_: G) {}
+static S: i32 = 0;
+fn main() {
+    hr(&S);
+    hr(5u8);
+    let s = String::new();
+    hr(s);
+    let local = 1;
+    one(&local);
+    hr(&local);
+}
+"#, &[(13, "`local` does not live long enough")], "ty outlives");
+    errors_at(r#"pub trait Tr<'a> {}
+struct W<T>(T);
+impl<'a, T: 'a> Tr<'a> for W<T> {}
+fn hr<G>(_: G) where for<'a> G: Tr<'a> {}
+fn main() { hr(W(1)); let local = 1; hr(W(&local)); }
+"#, &[(5, "`local` does not live long enough")], "ty outlives W");
+    // (E0212: an associated type by its parameter's name alone in a signature, of a bound whose binder its trait's
+    // arguments name. Not in a body, a qualified path, a bound without one, or one whose supertrait declares it)
+    errors_at("trait Foo<T> { type A; }\nfn f<I: for<'x> Foo<&'x isize>>(\n    x: I::A) {}\nfn main() {}\n", &[(3, "(E0212)")], "E0212 fn");
+    errors_at("trait Banana<'a> { type Assoc: Default; }\nstruct P<X>(X);\nimpl<X: for<'a> Banana<'a>> P<X> {\n    fn mango(&self) -> X::Assoc { Default::default() }\n}\nfn main() {}\n", &[(4, "(E0212)")], "E0212 impl");
+    errors_at("trait Foo<'a> { type A; }\nfn f<I>(x: I::A) where I: for<'a> Foo<'a> {}\nfn main() {}\n", &[(2, "(E0212)")], "E0212 where");
+    errors_at(r#"pub trait Foo<T> { type A; }
+fn a<I: for<'x> Foo<&'x isize>>(_: <I as Foo<&isize>>::A) {}
+fn b<'a, I: for<'x> Foo<&'x isize>>(x: <I as Foo<&'a isize>>::A) { let _y: I::A = x; }
+fn c<'a, I: Foo<&'a isize>>(_: I::A) {}
+trait Tr<'a, I: Foo<&'a isize>> { fn m(&self, x: I::A); }
+trait Base { type B; }
+trait Sub<'a>: Base {}
+fn d<I: for<'a> Sub<'a>>(_: I::B) {}
+fn e<I: Foo<for<'x> fn(&'x u8)>>(_: I::A) {}
+trait Plain { type C; }
+fn g<I: for<'a> Plain>(_: I::C) {}
+trait Fun { type F<'a>; }
+impl<T> Fun for T { type F<'a> = Self; }
+fn h<'a, T: for<'b> Fun<F<'b> = T>>(t: T) -> T::F<'a> { t }
+fn main() {}
+"#, &[], "E0212 ok");
+}

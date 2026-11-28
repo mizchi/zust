@@ -775,6 +775,8 @@ pub struct Program {
     pub trait_supers: FxMap<String, Vec<String>>,
     /// trait → its supertraits Copy / Clone (`trait Num: Copy`), which trait_supers leaves out
     pub trait_marker_supers: FxMap<String, Vec<String>>,
+    /// A trait's lifetime parameters and its supertraits as written, with their lifetimes (crate::types::LT_SUPERS)
+    pub trait_lt_supers: FxMap<String, (Vec<String>, Vec<String>)>,
     /// What a trait's `Self` must outlive (`trait Tr<'a>: 'a`): "static", or the index of the trait's lifetime parameter
     pub trait_self_outlives: FxMap<String, Vec<String>>,
     /// The program (not the prelude) has a static not declared `mut`: an assignment is checked against it
@@ -1232,6 +1234,15 @@ impl Insts {
                         }
                     }
                 }
+                // (a higher-ranked bound of a trait of the program's (`F: for<'tcx> Foo<'tcx>`) of a type parameter's
+                // placeholder that has the trait by its bounds for some lifetime only (`F: Foo<'x>`): it holds whatever
+                // the caller's parameters are, so it is reported from a placeholder instance)
+                if own && tr.contains('\'') && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) {
+                    let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
+                    if let Some(goal) = prog.tdb.hr_env_lacks(prog, t, tr, lts) {
+                        return Err(format!("the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
+                    }
+                }
                 // (the solver's answer, asked once: the check below asks the same goal again)
                 let mut held: Option<crate::traits::Ans> = None;
                 if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
@@ -1629,6 +1640,7 @@ impl Program {
             overflow_checks: false,
             trait_supers: FxMap::default(),
             trait_marker_supers: FxMap::default(),
+            trait_lt_supers: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             any_immutable_static: false,
             static_copy: FxSet::default(),
@@ -2593,6 +2605,12 @@ impl Program {
                 }
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
+                }
+                if let Some((_, ls)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::LT_SUPERS) {
+                    if let Some((lts, sups)) = ls.split_first() {
+                        let lts: Vec<String> = lts.split(',').filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+                        p.trait_lt_supers.insert(tr.clone(), (lts, sups.to_vec()));
+                    }
                 }
                 if let Some((_, so)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::SELF_OUTLIVES) {
                     p.trait_self_outlives.insert(tr.clone(), so.clone());
@@ -6074,6 +6092,11 @@ impl Program {
         g.insert((id, k), s);
         self.structs.any_placeholder.store(true, std::sync::atomic::Ordering::Relaxed);
         s
+    }
+
+    /// The (fn, index of its type parameter) a placeholder was made for (Program::placeholder)
+    pub fn placeholder_owner(&self, sid: u32) -> Option<(u32, u32)> {
+        self.structs.placeholders.lock().unwrap().iter().find(|x| *x.1 == sid).map(|x| *x.0)
     }
 
     /// A placeholder's associated type (`<T# as MyTrait>::Output` with `T: MyTrait` and `trait MyTrait { type Output;

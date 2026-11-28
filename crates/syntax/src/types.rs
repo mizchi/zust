@@ -393,6 +393,8 @@ pub struct RHeadSyn {
     pub trait_args: Vec<Vec<u8>>,
     /// Declared `'a: 'b`, inline or in the where clause
     pub outlives: Vec<(u8, u8)>,
+    /// Declared `T: 'a` of the impl's type parameters (the parameter's index among them, the lifetime's code)
+    pub ty_outlives: Vec<(u8, u8)>,
 }
 
 /// The regions of a struct / enum definition
@@ -553,6 +555,10 @@ pub struct Summary {
 /// A trait's declaration: the lifetimes Self must outlive (`trait Wedding<'t>: 't`) are the item `#outlives` of
 /// Summary::trait_generics, as the indices of its lifetime parameters (`static`: 'static)
 pub const SELF_OUTLIVES: &str = "#outlives";
+/// The mark of a trait's supertraits as written, with their lifetimes (`trait Bar<'ccx>: for<'tcx> Foo<'tcx>`): its
+/// lifetime parameters joined by commas, then each supertrait's text (those of a `where Self:` clause too). Made
+/// for a trait with lifetime parameters, a supertrait that names a lifetime, or a `where Self:` supertrait
+pub const LT_SUPERS: &str = "#lt_supers";
 
 /// A type that must outlive what a trait's declaration requires of Self: the self type of `impl Tr<'x> for S<'a, T>`,
 /// or a trait object `dyn Tr<'x> + 'r`
