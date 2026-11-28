@@ -22,7 +22,7 @@ use crate::toml;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zustc::session::{CrateSpec, Options, Session};
+use zust_core::session::{CrateSpec, Options, Session};
 
 type R<T> = Result<T, String>;
 
@@ -338,7 +338,8 @@ impl<'a> Runner<'a> {
             test: false,
         });
         let zd = dir.join("zust");
-        let mut opts = Options { backend: Some(zustc::clif_backend::compile), ..Options::default() };
+        // (Cranelift with the `backends` feature, as the zustc binary; without it minclif, the backend zust-core has)
+        let mut opts = Options { backend: crate::compile::native_backend(), ..Options::default() };
         if let Some(j) = self.jobs {
             opts.jobs = j;
         }

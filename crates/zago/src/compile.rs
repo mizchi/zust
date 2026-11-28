@@ -14,7 +14,7 @@ use crate::platform::Target;
 use crate::resolve::{self, Graph, Mode, Node, Opts};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use zustc::session::{CrateCheck, CrateSpec, Options, Session};
+use zust_core::session::{CrateCheck, CrateSpec, Options, Session};
 
 type R<T> = Result<T, String>;
 
@@ -213,7 +213,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     // (the proc macros of each stub, checked against the crates once they are all planned)
     let mut pm_macros: Vec<(usize, proc_macro_stub::Macros)> = vec![];
     if !pms.is_empty() {
-        let run_pm = zustc::pm::server_path().is_some();
+        let run_pm = zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
         for &pn in &pms {
@@ -247,8 +247,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 }
             };
             // (its root with its features: `#[cfg_attr(feature = "x", proc_macro_attribute)]`)
-            let cfg = zustc::cfg::CfgSet { features: r.nodes[&pn].features.iter().cloned().collect(), debug_assertions: !o.release, ..Default::default() };
-            let m = proc_macro_stub::macros_of(&zustc::cfg::strip(&src, &cfg).unwrap_or(src));
+            let cfg = zust_core::cfg::CfgSet { features: r.nodes[&pn].features.iter().cloned().collect(), debug_assertions: !o.release, ..Default::default() };
+            let m = proc_macro_stub::macros_of(&zust_core::cfg::strip(&src, &cfg).unwrap_or(src));
             let stub = stub_dir.join(format!("{}.rs", lib.name));
             // (its macros run when rustc builds it and the toolchain's proc-macro server is there: zustc asks the
             //  server. Otherwise its uses are errors, below)
@@ -509,8 +509,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             if c.test && !cfgs.iter().any(|x| x.0 == "test" && x.1.is_none()) {
                 cfgs.push(("test".to_string(), None));
             }
-            let cfg = zustc::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, wasm, cfgs, env: c.env.clone(), ..Default::default() };
-            let text = match zustc::srcmap::load_crate(&c.root, &c.display, &cfg) {
+            let cfg = zust_core::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, wasm, cfgs, env: c.env.clone(), ..Default::default() };
+            let text = match zust_core::srcmap::load_crate(&c.root, &c.display, &cfg) {
                 Ok((t, _)) => t,
                 Err(e) => match errs.as_mut() {
                     Some(v) => {
@@ -620,7 +620,7 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
             Some(e) if *e != c.name => format!(" exe={e}"),
             _ => String::new(),
         };
-        let esc = zustc::session::ws_escape;
+        let esc = zust_core::session::ws_escape;
         for (k, v) in &c.cfgs {
             match v {
                 Some(v) => e.push_str(&format!(" cfg={}={}", esc(k), esc(v))),
@@ -650,6 +650,16 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
     s
 }
 
+/// The backend for native code: Cranelift with the `backends` feature (the zago binary, as the zustc binary), else
+/// `None`, which is minclif, the backend zust-core has (a library user such as zust-analyzer, which does not link
+/// Cranelift)
+pub fn native_backend() -> Option<zust_core::session::Backend> {
+    #[cfg(feature = "backends")]
+    return Some(zustc::clif_backend::compile);
+    #[cfg(not(feature = "backends"))]
+    None
+}
+
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
 fn session_opts(o: &BuildOpts) -> R<Options> {
     let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, ..Options::default() };
@@ -657,11 +667,14 @@ fn session_opts(o: &BuildOpts) -> R<Options> {
         opts.jobs = j;
     }
     match o.target.as_deref() {
-        None | Some("x86_64-unknown-linux-gnu") => opts.backend = Some(zustc::clif_backend::compile),
+        None | Some("x86_64-unknown-linux-gnu") => opts.backend = native_backend(),
+        #[cfg(feature = "backends")]
         Some("wasm32-unknown-unknown") => {
             opts.backend = Some(zustc::wasm_backend::compile);
             opts.module_writer = Some(zustc::wasm_backend::write_module);
         }
+        #[cfg(not(feature = "backends"))]
+        Some("wasm32-unknown-unknown") => return Err("the target `wasm32-unknown-unknown` needs zago's `backends` feature".to_string()),
         Some(t) => return Err(format!("unknown target `{t}`")),
     }
     Ok(opts)

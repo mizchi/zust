@@ -709,3 +709,55 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// check_workspace_with, as an editor uses it: an unsaved document (the overlay) is read in place of its file, a
+/// module's too; only the crates named are checked and reported (a dependency with an error in a fn body is read for
+/// its interface, and its error is not reported); and the same Session checks again after another edit
+#[test]
+fn check_workspace_with_overlay_and_only() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_overlay_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put("dep/lib.rs", "pub fn three() -> u32 {\n    let s: u32 = \"not a number\";\n    3\n}\n");
+    put("app/main.rs", "mod a;\nfn main() {\n    println!(\"{}\", a::f() + dep::three());\n}\n");
+    put("app/a.rs", "pub fn f() -> u32 {\n    1\n}\n");
+    let spec = |name: &str, root: &str, lib: bool, deps: &[&str]| zustc::session::CrateSpec {
+        name: name.to_string(),
+        root: dir.join(root),
+        display: root.to_string(),
+        lib,
+        deps: deps.iter().map(|d| d.to_string()).collect(),
+        aliases: vec![],
+        features: vec![],
+        exe: (!lib).then(|| name.to_string()),
+        cfgs: vec![],
+        env: vec![],
+        proc_macro: None,
+        test: false,
+    };
+    let crates = [spec("dep", "dep/lib.rs", true, &[]), spec("app", "app/main.rs", false, &["dep"])];
+    let out = dir.join("t");
+    let only = ["app".to_string()];
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    // (on disk: no errors in app; dep's is not reported)
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &[]).unwrap();
+    assert_eq!(r.iter().map(|c| (c.name.as_str(), c.errors.len())).collect::<Vec<_>>(), [("app", 0)], "{:?}", r.iter().map(|c| &c.errors).collect::<Vec<_>>());
+    // (an unsaved a.rs with an error: at its own line in a.rs)
+    let ov = [(dir.join("app/a.rs"), "pub fn f() -> u32 {\n    let x: u32 = 'c';\n    x\n}\n".to_string())];
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &ov).unwrap();
+    assert_eq!(r.len(), 1);
+    assert!(r[0].errors.len() == 1 && r[0].errors[0].starts_with("app/a.rs:2:18: mismatched types"), "{:?}", r[0].errors);
+    // (the overlay fixed again: no errors; the file on disk was never written)
+    let ov = [(dir.join("app/a.rs"), "pub fn f() -> u32 {\n    2\n}\n".to_string())];
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &ov).unwrap();
+    assert!(r[0].errors.is_empty(), "{:?}", r[0].errors);
+    assert_eq!(std::fs::read_to_string(dir.join("app/a.rs")).unwrap(), "pub fn f() -> u32 {\n    1\n}\n");
+    // (without `only`: dep's error is reported too)
+    let r = s.check_workspace(&crates, &out, vec![]).unwrap();
+    assert!(r.iter().any(|c| c.name == "dep" && c.errors.iter().any(|e| e.contains("dep/lib.rs:2:18: mismatched types"))), "{:?}", r.iter().map(|c| (&c.name, &c.errors)).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}

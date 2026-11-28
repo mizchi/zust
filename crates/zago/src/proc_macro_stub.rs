@@ -23,7 +23,7 @@ struct Toks<'a> {
 
 impl<'a> Toks<'a> {
     fn new(src: &'a str) -> Toks<'a> {
-        Toks { s: src.as_bytes(), t: zustc::lexer::tokenize(src.as_bytes()) }
+        Toks { s: src.as_bytes(), t: zust_core::lexer::tokenize(src.as_bytes()) }
     }
     fn text(&self, k: usize) -> &str {
         match self.t.get(k) {
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(uses_in(&format!("#[macro_export]\n#[doc(hidden)]\n{tmpl}")).hit(&m).as_deref(), Some("the attribute `#[route]`"));
         // (a declaration under `cfg_attr`: macros_of reads the root with its cfgs evaluated)
         let gated = "#[cfg_attr(feature = \"on\", proc_macro_attribute)]\npub fn gated(a: TokenStream, i: TokenStream) -> TokenStream { i }\n#[cfg_attr(feature = \"off\", proc_macro_attribute)]\npub fn hidden(a: TokenStream, i: TokenStream) -> TokenStream { i }\n";
-        let c = zustc::cfg::CfgSet { features: vec!["on".into()], ..Default::default() };
-        assert_eq!(macros_of(&zustc::cfg::strip(gated, &c).unwrap()).attributes, ["gated"]);
+        let c = zust_core::cfg::CfgSet { features: vec!["on".into()], ..Default::default() };
+        assert_eq!(macros_of(&zust_core::cfg::strip(gated, &c).unwrap()).attributes, ["gated"]);
     }
 }
