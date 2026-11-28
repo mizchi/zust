@@ -3836,7 +3836,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
             //  path, so a bare `from_ref(r)` is slice's, not ptr's)
             let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()), (Some(b"slice"), b"from_ref" | b"from_mut"));
-            let renames = (local != name[0] || by_path) && !(own && in_block.is_some());
+            // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
+            //  every namespace)
+            let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);
             // (and one under its own name that std_shadows names, `use core::fmt::Result;`, in that item's namespaces:
             //  beside the scope's own item of another namespace (a `fn Result`), and in a block beside the module's
             //  `type Result<T>` too, which it shadows there (at a module's level the two are an E0255))
@@ -3854,7 +3856,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 // (a `self` entry, `use std::io::{self as sio};`, the module only: no macro)
                 let ns = if shadows {
                     shadow_ns
-                } else if own {
+                } else if own && !by_path {
                     NS_MACRO
                 } else {
                     NS_ANY | NS_MACRO
@@ -4109,6 +4111,17 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 }
             }
         }
+        // (whether the `|` at q opens a closure's parameters: after a `(` / `,` / `=` / `{` / `;` / `[` / `=>` / a field's
+        // `:`, or `move` / `return`; not an operator's or a pattern's `|`, which follows an operand)
+        let closure_opens = |q: usize| {
+            q >= 1
+                && (is_sym(q - 1, b'(') || is_sym(q - 1, b',') || is_sym(q - 1, b'{') || is_sym(q - 1, b';') || is_sym(q - 1, b'[')
+                    || (is_sym(q - 1, b'=') && !(q >= 2 && matches!(s[toks[q - 2].1], b'=' | b'!' | b'<' | b'>') && toks[q - 2].2 == toks[q - 1].1))
+                    || (is_sym(q - 1, b'>') && q >= 2 && is_sym(q - 2, b'=') && toks[q - 2].2 == toks[q - 1].1)
+                    || (is_sym(q - 1, b':') && !(q >= 2 && is_sym(q - 2, b':')))
+                    || is_id(q - 1, b"move")
+                    || is_id(q - 1, b"return"))
+        };
         // (no name to bind: nothing for a function to make local)
         let mut fi = if renamed_names.is_empty() { fns.len() } else { 0 };
         let mut k = 0;
@@ -4204,6 +4217,47 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
                         bound.push((tok(n), n, n));
                         bound.push((tok(n), j, until));
+                    }
+                } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
+                    // (a closure's parameters, `|from_ref: &u8| *from_ref`: in its body, to the end of the expression
+                    // (or of its block))
+                    let mut c = q + 1;
+                    while c < be && !is_sym(c, b'|') {
+                        if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
+                            c = close[c];
+                        }
+                        c += 1;
+                    }
+                    let names: Vec<usize> = (q + 1..c)
+                        .filter(|&j| {
+                            toks[j].0 == 0
+                                && renamed_names.contains(&tok(j))
+                                && (is_sym(j - 1, b'|') || is_sym(j - 1, b',') || is_sym(j - 1, b'(') || is_sym(j - 1, b'&') || is_id(j - 1, b"mut") || is_id(j - 1, b"ref"))
+                                && (is_sym(j + 1, b':') && !is_sym(j + 2, b':') || is_sym(j + 1, b',') || is_sym(j + 1, b'|') || is_sym(j + 1, b')'))
+                        })
+                        .collect();
+                    if !names.is_empty() && c < be {
+                        let mut e = c + 1;
+                        if e + 1 < be && is_sym(e, b'-') && is_sym(e + 1, b'>') {
+                            while e < be && !is_sym(e, b'{') {
+                                e += 1;
+                            }
+                        }
+                        let until = if e < be && is_sym(e, b'{') && close[e] != usize::MAX {
+                            close[e]
+                        } else {
+                            // (an expression: to the `,` / `;` or the closing bracket it ends at)
+                            while e < be && !is_sym(e, b',') && !is_sym(e, b';') && !is_sym(e, b')') && !is_sym(e, b']') && !is_sym(e, b'}') {
+                                if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                            e
+                        };
+                        for j in names {
+                            bound.push((tok(j), j, until));
+                        }
                     }
                 }
             }

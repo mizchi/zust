@@ -2031,6 +2031,11 @@ impl Cx<'_> {
                         let added = if ws && !gs { "Send" } else { "Sync" };
                         return err(SP, format!("cannot add auto trait `{added}` to dyn bound via pointer cast (E0804)"));
                     }
+                    // (a thin raw pointer as a slice's or str's: no length to make it of, E0607 as rustc. `p as *const _`
+                    // where a `*const [u8]` is expected takes that pointee; an array's pointer is the arm above)
+                    (Ty::Ptr(_, a), Ty::Ptr(_, b)) if !a.is_unsized() && !has_hole(self.prog, *a) && matches!(*b, Ty::Slice(_) | Ty::Str) => {
+                        return err(SP, format!("cannot cast thin pointer `{}` to wide pointer `{}` (E0607)", self.prog.tn(from), self.prog.tn(to)));
+                    }
                     (Ty::Ptr(..), Ty::Ptr(..)) => return Ok((v, to)),
                     // (a fn pointer as a raw pointer: the same address)
                     (Ty::Fn(_), Ty::Ptr(..)) => return Ok((v, to)),
