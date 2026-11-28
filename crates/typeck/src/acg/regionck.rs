@@ -225,6 +225,12 @@ pub struct RgSt {
     /// Trait obligations whose impl is not general enough as their types show (a fn pointer type's binder against
     /// a region of the impl's that is not bound there): where, and the message
     pub hr_errs: Vec<(Sp, String)>,
+    /// How deep rel is in fn pointer types (rel_fn)
+    pub fn_depth: u32,
+    /// The variables of callees' lifetimes made at calls: regions a fn pointer type that names them does not bind
+    pub call_lts: Vec<u32>,
+    /// The universal regions that stand for a region a fn pointer type binds (rg_call's bound_ph, a `let`'s fn item)
+    pub bound_univs: Vec<u32>,
     /// Rg::wf: imp's relations are required, at this span (not those of the fields: wf_declared)
     pub wf_sp: Option<Sp>,
     pub wf_no_fields: bool,
@@ -1731,6 +1737,9 @@ impl RgSt {
         }
         match t {
             Ty::Ref(m, i) => {
+                if self.fn_depth > 0 {
+                    self.rel_fn(sub[*k], sup[*k], v, sp);
+                }
                 self.constrain(sub[*k], sup[*k], v, sp);
                 *k += 1;
                 self.rel(prog, *i, sub, sup, k, if m { v.then(Var::Inv) } else { v }, sp, depth + 1);
@@ -1770,12 +1779,34 @@ impl RgSt {
             }
             // (contravariant in its parameters, covariant in its result)
             Ty::Fn(ft) => {
+                self.fn_depth += 1;
                 for &p in &ft.params {
                     self.rel(prog, p, sub, sup, k, v.then(Var::Contra), sp, depth + 1);
                 }
                 self.rel(prog, ft.ret, sub, sup, k, v, sp, depth + 1);
+                self.fn_depth -= 1;
             }
             _ => {}
+        }
+    }
+
+    /// Within fn pointer types related with variance v (a of the value's, b of the place's): a region the place's
+    /// type binds (a placeholder of the subtyping) is none of the value's regions it does not bind but itself
+    /// ('static aside, which may outlive it). A region the value's type names that the check knows (a universal one,
+    /// 'static, a callee's lifetime at a call) is not one the place's binds: `let _: for<'b> fn(&'b u32) = foo();`
+    /// with `fn foo<'a>() -> fn(&'a u32)` is "one type is more general than the other" (E0308). One inference made
+    /// may be either, so it is not taken
+    fn rel_fn(&mut self, a: u32, b: u32, v: Var, sp: Sp) {
+        let lb = |x: u32| self.late_bound.contains(&x);
+        let free = |x: u32| x == STATIC || self.call_lts.contains(&x) || (self.univ.iter().any(|u| u.0 == x) && !self.bound_univs.contains(&x));
+        let bad = match v {
+            Var::Co => lb(b) && !lb(a) && free(a) && a != STATIC,
+            Var::Contra => lb(b) && !lb(a) && free(a),
+            Var::Inv => (lb(b) && !lb(a) && free(a)) || (lb(a) && !lb(b) && free(b)),
+            Var::Bi => false,
+        };
+        if bad {
+            self.hr_errs.push((sp, "mismatched types: one type is more general than the other (E0308)".to_string()));
         }
     }
 
@@ -3078,6 +3109,7 @@ impl Cx<'_> {
                 let u = self.rg.var();
                 self.rg.univ.push((u, "'_".to_string()));
                 self.rg.bound_univ = Some(u);
+                self.rg.bound_univs.push(u);
                 let lts = self.rg.lts.clone();
                 let ph = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
                 self.rg.bound_univ = None;
@@ -4232,6 +4264,7 @@ impl Cx<'_> {
             .collect();
         let rg = &mut self.rg;
         let mut lts: Vec<u32> = rs.as_deref().map(|r| r.lts.iter().map(|_| rg.var()).collect()).unwrap_or_default();
+        rg.call_lts.extend(lts.iter().copied());
         // (the lifetimes the path writes on the impl's self type: `A::<'a>::new` with `impl<'a> A<'a>` is the impl's
         // `'a`. The self type's first slots are its lifetime parameters')
         // (a call in the arguments, one level deeper, leaves them: it is made before this call's check)
@@ -4413,6 +4446,7 @@ impl Cx<'_> {
                 let u = rg.var();
                 rg.univ.push((u, "'_".to_string()));
                 rg.bound_univ = Some(u);
+                rg.bound_univs.push(u);
             }
             let tr = rg.instantiate(prog, pt, codes(i), &lts, &targs, &mut |me| match shared {
                 Some(b) => {
