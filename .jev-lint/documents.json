@@ -17,6 +17,14 @@
       "path": "docs/ja/architecture.md",
       "role": "document"
     },
+    "docs_blog_zust-first-10-days.en": {
+      "path": "docs/blog/zust-first-10-days.md",
+      "role": "document"
+    },
+    "docs_blog_zust-first-10-days.ja": {
+      "path": "docs/ja/blog/zust-first-10-days.md",
+      "role": "document"
+    },
     "docs_language.en": {
       "path": "docs/language.md",
       "role": "document"
@@ -63,6 +71,17 @@
       },
       "target": {
         "source": "docs_architecture.ja"
+      }
+    },
+    {
+      "id": "docs_blog_zust-first-10-days",
+      "topic": "The Japanese file docs/ja/blog/zust-first-10-days.md is a faithful translation of docs/blog/zust-first-10-days.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_blog_zust-first-10-days.en"
+      },
+      "target": {
+        "source": "docs_blog_zust-first-10-days.ja"
       }
     },
     {
