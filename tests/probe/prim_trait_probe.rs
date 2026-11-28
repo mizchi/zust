@@ -1,0 +1,35 @@
+// A program's trait method named like a builtin of numbers / char / str / slices (#360, from zust-fuzz diff): rustc's
+// probe takes the type's own method only where the type has one and the try's receiver is the one it takes; else the
+// trait's impl at the step whose Self it makes (char has no `leading_zeros`, u8 no `abs`, i32 no `is_ascii`, u32 no
+// `signum`), and the number's own method first where it has one (`n.count_ones()` beside a blanket impl)
+trait Lz { fn leading_zeros(self) -> u32; }
+impl Lz for char { fn leading_zeros(self) -> u32 { 2 } }
+trait Ab { fn abs(&self) -> u32; }
+impl Ab for u8 { fn abs(&self) -> u32 { 3 } }
+trait Asc { fn is_ascii(&self) -> u32; }
+impl<T> Asc for T { fn is_ascii(&self) -> u32 { 1 } }
+trait Co { fn count_ones(&self) -> u32; }
+impl<T> Co for T { fn count_ones(&self) -> u32 { 1 } }
+trait Sg { fn signum(self) -> u32; }
+impl<T> Sg for &T { fn signum(self) -> u32 { 9 } }
+trait Fl { fn floor(&self) -> u32; }
+impl Fl for f64 { fn floor(&self) -> u32 { 4 } }
+trait Fi { fn first(&self) -> u32; }
+impl Fi for [i32; 3] { fn first(&self) -> u32 { 1 } }
+impl<T: Fi> Fi for &T { fn first(&self) -> u32 { 2 } }
+fn main() {
+    let c = 'a';
+    println!("{:?} {:?}", (&&c).leading_zeros(), c.leading_zeros());
+    let b = 65u8;
+    println!("{:?}", (&b).abs());
+    let mut i = -3i32;
+    println!("{:?} {:?}", (&&mut i).is_ascii(), b.is_ascii());
+    let n = 5u32;
+    println!("{:?} {:?}", n.count_ones(), (&&n).count_ones());
+    let mut m = 5u32;
+    println!("{:?}", (&mut m).signum());
+    let f = 4.5f64;
+    println!("{:?} {:?}", (&f).floor(), f.floor());
+    let ar = [1, 2, 3];
+    println!("{:?} {:?}", (&&ar).first(), ar.first());
+}
