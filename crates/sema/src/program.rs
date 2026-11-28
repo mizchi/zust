@@ -2151,9 +2151,11 @@ impl Program {
         }
         // Generic definitions first (this only resolves their field types with Param; layout is per instance)
         let mut state = vec![0u8; sdefs.len()]; // 0 not done, 1 in progress, 2 done
+        // (what each generic struct holds by value, for all the layouts)
+        let mut held = HeldMemo::default();
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
-                p.layout(id, &sdefs, items, &mut state)?;
+                p.layout(id, &sdefs, items, &mut state, &mut held)?;
             }
         }
         // (then the associated types whose definitions name a generic struct (`impl<R: D> A<R> for AT { type AS =
@@ -2186,7 +2188,7 @@ impl Program {
             }
         }
         for id in 0..sdefs.len() {
-            p.layout(id, &sdefs, items, &mut state)?;
+            p.layout(id, &sdefs, items, &mut state, &mut held)?;
         }
         // Instances made midway through layout (`RefCell<Node>` in `Node`) were computed with types whose size was
         // not settled yet, so they are redone once everything is settled
@@ -8212,6 +8214,7 @@ impl Program {
         sdefs: &[(usize, String, AdtShape, Vec<String>)],
         items: &[SrcItem],
         state: &mut [u8],
+        held: &mut HeldMemo,
     ) -> R<()> {
         match state[id] {
             2 => return Ok(()),
@@ -8245,7 +8248,7 @@ impl Program {
                 TySyn::Named(n) if !gs.contains(&n) => {
                     if let Some(&sid) = self.struct_index.get(&n) {
                         if sdefs[sid as usize].3.is_empty() {
-                            self.layout(sid as usize, sdefs, items, state)?;
+                            self.layout(sid as usize, sdefs, items, state, held)?;
                         }
                     }
                 }
@@ -8275,11 +8278,15 @@ impl Program {
                         let bg = sdefs[sid as usize].3.clone();
                         let fs = fields_of(&sdefs[sid as usize].2);
                         if bg.len() == args.len() {
-                            // (a struct's parameters and field types, for what its fields hold by value)
+                            // (a struct of the build and its number of parameters by its name; its parameters and field
+                            // types by its index: for what its fields hold by value)
                             let index = &self.struct_index;
-                            let defs = |m: &str| index.get(m).map(|&d| (sdefs[d as usize].3.clone(), fields_of(&sdefs[d as usize].2)));
-                            for (k, g) in bg.iter().enumerate() {
-                                by_value[k] = fs.iter().any(|f| syn_holds_by_value(f, g, &defs, 0));
+                            let defs = HeldDefs {
+                                sid_of: &|m: &str| index.get(m).map(|&d| (d, sdefs[d as usize].3.len())),
+                                def_of: &|d: u32| (sdefs[d as usize].3.clone(), fields_of(&sdefs[d as usize].2)),
+                            };
+                            for (k, v) in by_value.iter_mut().enumerate() {
+                                *v = struct_holds_param(sid, k, &defs, 0, held);
                             }
                         }
                         if visited_bases.insert(sid) {
@@ -9615,22 +9622,43 @@ fn syn_has_app(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> bool
     }
 }
 
-/// Whether t holds type parameter g by value (not behind a reference, pointer or Box; assumed in other types' args)
+/// The structs of the build, for what they hold by value: a struct's index and number of parameters by its name, and its
+/// parameters and field types by its index
+struct HeldDefs<'a> {
+    sid_of: &'a dyn Fn(&str) -> Option<(u32, usize)>,
+    def_of: &'a dyn Fn(u32) -> (Vec<String>, Vec<TySyn>),
+}
+
+/// Whether a struct holds its k-th parameter by value, from a depth on: (struct, k, depth) → the answer. Without it, n
+/// fields of one wrapper each walk the wrapper below again, n^depth times (#388's review)
+type HeldMemo = HashMap<(u32, usize, u32), bool>;
+
+/// Whether struct sid holds its k-th parameter by value: one of its fields does, from depth on (memoized in held)
+fn struct_holds_param(sid: u32, k: usize, defs: &HeldDefs, depth: u32, held: &mut HeldMemo) -> bool {
+    if let Some(&b) = held.get(&(sid, k, depth)) {
+        return b;
+    }
+    let (ps, fs) = (defs.def_of)(sid);
+    let b = ps.get(k).is_some_and(|p| fs.iter().any(|f| syn_holds_by_value(f, p, defs, depth, held)));
+    held.insert((sid, k, depth), b);
+    b
+}
+
 /// Whether t holds the type parameter g by value, in its layout rather than behind a pointer: g itself, in a tuple or an
-/// array, or an argument of a generic struct that holds that parameter by value, read from the struct's own fields
-/// (`defs`: a struct's parameters and field types). `Option<T>` holds its T; `Vec<T>` and `Rc<Vec<T>>` do not, whose T
-/// is behind a pointer (proc-macro2's `TokenStream { inner: RcVec<TokenTree> }`, `RcVec<T> { inner: Rc<Vec<T>> }`). A
-/// name that is no struct of the build (an alias, a projection), or one past the depth, is taken to hold its arguments
-fn syn_holds_by_value(t: &TySyn, g: &str, defs: &dyn Fn(&str) -> Option<(Vec<String>, Vec<TySyn>)>, depth: u32) -> bool {
+/// array, or an argument of a generic struct that holds that parameter by value, read from the struct's own fields.
+/// `Option<T>` holds its T; `Vec<T>` and `Rc<Vec<T>>` do not, whose T is behind a pointer (proc-macro2's
+/// `TokenStream { inner: RcVec<TokenTree> }`, `RcVec<T> { inner: Rc<Vec<T>> }`). A name that is no struct of the build
+/// (an alias, a projection), or one past the depth, is taken to hold its arguments
+fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mut HeldMemo) -> bool {
     match t {
         TySyn::Named(n) => n == g,
         TySyn::App(n, _) if n == "Box" => false,
-        TySyn::App(n, args) => match defs(n).filter(|(ps, _)| ps.len() == args.len() && depth < 8) {
-            Some((ps, fs)) => args.iter().zip(&ps).any(|(a, p)| syn_holds_by_value(a, g, defs, depth + 1) && fs.iter().any(|f| syn_holds_by_value(f, p, defs, depth + 1))),
-            None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1)),
+        TySyn::App(n, args) => match (defs.sid_of)(n).filter(|&(_, np)| np == args.len() && depth < 8) {
+            Some((sid, _)) => args.iter().enumerate().any(|(k, a)| syn_holds_by_value(a, g, defs, depth + 1, held) && struct_holds_param(sid, k, defs, depth + 1, held)),
+            None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1, held)),
         },
-        TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g, defs, depth)),
-        TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth),
+        TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g, defs, depth, held)),
+        TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth, held),
         _ => false,
     }
 }
