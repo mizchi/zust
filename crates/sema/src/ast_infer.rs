@@ -3603,6 +3603,24 @@ impl Inf<'_> {
                     }
                 },
                 "is_null" => self.known(Ty::Bool),
+                // (the same pointer, of the other mutability)
+                "cast_mut" => self.known(Ty::Ptr(true, e)),
+                "cast_const" => self.known(Ty::Ptr(false, e)),
+                // (`p.align_offset(a)`: a usize of a usize; `p.write_bytes(val, count)`: a u8 and a usize)
+                "align_offset" => {
+                    let k = self.known(Ty::Usize);
+                    for a in avs {
+                        self.unify(a, k);
+                    }
+                    self.known(Ty::Usize)
+                }
+                "write_bytes" if avs.len() == 2 => {
+                    let b = self.known(Ty::U8);
+                    let k = self.known(Ty::Usize);
+                    self.unify(avs[0], b);
+                    self.unify(avs[1], k);
+                    self.known(Ty::Unit)
+                }
                 // (the argument may be a `*mut` of a `*const` receiver, or the other way: not unified with it)
                 "offset_from" => self.known(Ty::Isize),
                 "read" | "read_volatile" | "read_unaligned" => self.known(*e),

@@ -352,6 +352,7 @@ run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
 compile-fail	associated-types/issue-64855.rs
 check-pass	associated-types/issue-69398.rs
+check-pass	associated-types/issue-71113.rs
 compile-fail	associated-types/issue-72806.rs
 check-pass	associated-types/issue-91069.rs
 run-pass	associated-types/method-on-impl-with-assoc-type-projection.rs
@@ -3552,6 +3553,7 @@ run-pass	impl-trait/closure-in-impl-trait-arg.rs
 check-pass	impl-trait/closure-in-type.rs
 compile-fail	impl-trait/confusing-lifetime-error-issue-79033.rs
 build-pass	impl-trait/defined-by-trait-resolution.rs
+check-pass	impl-trait/defining-use-uncaptured-non-universal-region-2.rs
 compile-fail	impl-trait/diagnostics/fully-qualified-path-impl-trait.rs
 check-pass	impl-trait/different_where_bounds.rs
 check-pass	impl-trait/divergence.rs
