@@ -5,6 +5,8 @@
 //! zust-fuzz replay [--target T] [--edition E] FILE..   run files once; exit 1 when one panics or mismatches
 //! zust-fuzz minimize [--target T] [--edition E] FILE   the smallest source that still fails the same way
 //! zust-fuzz show-expand FILE..                         both macro expanders' outputs, for an expand-diff mismatch
+//! zust-fuzz diff [--time SECS] [--seed N] [--jobs N] [--zustc PATH] [--rustc PATH] [--out DIR] [--cases N]
+//!                                                      generated programs built by rustc and zustc, outputs compared
 //! ```
 //!
 //! Targets (`--target`, default `check`): lex, parse, expand, expand-diff, prep, check (see targets.rs), several
@@ -335,10 +337,13 @@ fn supervise(a: &Args, raw: &[String]) -> i32 {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = argv.first().cloned() else {
-        eprintln!("usage: zust-fuzz fuzz|replay|minimize [options] (see crates/fuzz/README.md)");
+        eprintln!("usage: zust-fuzz fuzz|replay|minimize|diff [options] (see crates/fuzz/README.md)");
         std::process::exit(2);
     };
     let mut rest = argv[1..].to_vec();
+    if cmd == "diff" {
+        std::process::exit(diff_main(&rest));
+    }
     // (the worker's own arguments, which the supervisor appends)
     let mut deadline = 0;
     if let Some(k) = rest.iter().position(|s| s == "--deadline") {
@@ -386,5 +391,166 @@ fn main() {
             eprintln!("zust-fuzz: unknown command {cmd}");
             std::process::exit(2)
         }
+    }
+}
+
+/// `zust-fuzz diff`: generated programs (difftest.rs) built by rustc and by zustc, their outputs compared, on
+/// `--jobs` threads until `--time` seconds or `--cases` cases have run. A wrong output or a crash is saved shrunk under
+/// `<out>/wrong/` / `<out>/crash/` and fails the run (exit 1); a program zustc rejects is saved under `<out>/reject/`,
+/// once per first error message, without failing it
+fn diff_main(args: &[String]) -> i32 {
+    use zust_fuzz::difftest::{self, Tools, Verdict};
+    let mut time = 60u64;
+    let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs());
+    let mut jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let mut zustc = PathBuf::from("target/release/zustc");
+    let mut rustc = PathBuf::from("rustc");
+    let mut out = PathBuf::from("out/diff");
+    let mut cases = u64::MAX;
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        let num = |v: &str| v.parse::<u64>().map_err(|e| format!("{}: {e}", args[i]));
+        let r: Result<(), String> = match args[i].as_str() {
+            "--time" => num(&v).map(|n| time = n),
+            "--seed" => num(&v).map(|n| seed = n),
+            "--jobs" => num(&v).map(|n| jobs = n.max(1) as usize),
+            "--cases" => num(&v).map(|n| cases = n),
+            "--zustc" => Ok(zustc = PathBuf::from(&v)),
+            "--rustc" => Ok(rustc = PathBuf::from(&v)),
+            "--out" => Ok(out = PathBuf::from(&v)),
+            s => Err(format!("unknown option {s}")),
+        };
+        if let Err(e) = r {
+            eprintln!("zust-fuzz diff: {e}");
+            return 2;
+        }
+        i += 2;
+    }
+    if !zustc.exists() {
+        eprintln!("zust-fuzz diff: no zustc at {} (cargo build --release first, or --zustc)", zustc.display());
+        return 2;
+    }
+    // (a compiler that does not run would make every case one it cannot build: a run comparing nothing)
+    let probe = Tools { rustc: rustc.clone(), zustc: zustc.clone(), work: out.join("work").join("check"), timeout: Duration::from_secs(60) };
+    if let Err(e) = probe.check() {
+        eprintln!("zust-fuzz diff: {e}");
+        return 2;
+    }
+    let zustc = std::fs::canonicalize(&zustc).unwrap_or(zustc);
+    let deadline = Instant::now() + Duration::from_secs(time);
+    #[derive(Default)]
+    struct Stats {
+        run: u64,
+        invalid: u64,
+        same: u64,
+        wrong: u64,
+        crash: u64,
+        reject: u64,
+        rejects_seen: HashSet<String>,
+    }
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    let next = Arc::new(Mutex::new(0u64));
+    let mut hs = vec![];
+    for k in 0..jobs {
+        let (stats, next, out) = (stats.clone(), next.clone(), out.clone());
+        let tools = Tools { rustc: rustc.clone(), zustc: zustc.clone(), work: out.join("work").join(k.to_string()), timeout: Duration::from_secs(20) };
+        hs.push(std::thread::spawn(move || {
+            loop {
+                if Instant::now() > deadline {
+                    return;
+                }
+                let n = {
+                    let mut g = next.lock().unwrap();
+                    if *g >= cases {
+                        return;
+                    }
+                    *g += 1;
+                    *g - 1
+                };
+                // (each case from its own seed, so one is regenerated from the seed and its number alone)
+                let mut rng = rng::Rng::new(seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let case = difftest::generate(&mut rng);
+                let name = format!("c{k}");
+                let Some((case, expected)) = difftest::repair(&tools, &case, &name) else {
+                    let mut s = stats.lock().unwrap();
+                    s.run += 1;
+                    s.invalid += 1;
+                    continue;
+                };
+                let v = difftest::judge(&tools, &case, &expected, &name);
+                let kind = match &v {
+                    Verdict::Same | Verdict::Invalid => {
+                        let mut s = stats.lock().unwrap();
+                        s.run += 1;
+                        s.same += 1;
+                        continue;
+                    }
+                    Verdict::Wrong(_) => "wrong",
+                    Verdict::Crash(_) => "crash",
+                    Verdict::Reject(e) => {
+                        // (one of each first error message: most are one gap, met again and again)
+                        let key = difftest::first_error(e);
+                        let mut s = stats.lock().unwrap();
+                        s.run += 1;
+                        s.reject += 1;
+                        if !s.rejects_seen.insert(key) {
+                            continue;
+                        }
+                        "reject"
+                    }
+                };
+                let (small, sv) = difftest::shrink(&tools, &case, &v, &name, Instant::now() + Duration::from_secs(60));
+                let r = difftest::render(&small);
+                let detail = match &sv {
+                    Verdict::Reject(e) | Verdict::Crash(e) => format!("seed {seed} case {n}\nzustc: {}", e.lines().take(6).collect::<Vec<_>>().join("\n")),
+                    _ => {
+                        let want = match tools_out(&tools, true, &r.src, &name) {
+                            Some(o) => o,
+                            None => String::new(),
+                        };
+                        let got = tools_out(&tools, false, &r.src, &name).unwrap_or_default();
+                        format!("seed {seed} case {n}\nrustc:\n{want}zustc:\n{got}")
+                    }
+                };
+                let saved = difftest::save(&out, kind, &small, &detail);
+                let mut s = stats.lock().unwrap();
+                if kind != "reject" {
+                    s.run += 1;
+                }
+                match kind {
+                    "wrong" => s.wrong += 1,
+                    "crash" => s.crash += 1,
+                    _ => {}
+                }
+                if let Some(p) = saved {
+                    eprintln!("zust-fuzz diff: {kind}: {}", p.display());
+                }
+            }
+        }));
+    }
+    for h in hs {
+        let _ = h.join();
+    }
+    let s = stats.lock().unwrap();
+    eprintln!(
+        "zust-fuzz diff: {} cases (seed {seed}): {} same, {} wrong, {} crash, {} rejected by zustc ({} distinct), {} not built by rustc",
+        s.run,
+        s.same,
+        s.wrong,
+        s.crash,
+        s.reject,
+        s.rejects_seen.len(),
+        s.invalid
+    );
+    if s.wrong + s.crash > 0 { 1 } else { 0 }
+}
+
+/// What a program prints, built by rustc (or zustc), for a finding's note
+fn tools_out(t: &zust_fuzz::difftest::Tools, rustc: bool, src: &str, name: &str) -> Option<String> {
+    match t.build_run_pub(rustc, src, name) {
+        zust_fuzz::difftest::Run::Ran { out, .. } => Some(out),
+        zust_fuzz::difftest::Run::Rejected(e) | zust_fuzz::difftest::Run::Crashed(e) => Some(format!("(build failed) {}\n", e.lines().next().unwrap_or(""))),
+        zust_fuzz::difftest::Run::ToolMissing => Some("(the compiler could not be started)\n".into()),
     }
 }
