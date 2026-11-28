@@ -2816,6 +2816,7 @@ compile-fail	error-codes/E0624.rs
 compile-fail	error-codes/E0637.rs
 compile-fail	error-codes/E0646.rs
 compile-fail	error-codes/E0648.rs
+compile-fail	error-codes/E0657.rs
 compile-fail	error-codes/E0658.rs
 compile-fail	error-codes/E0659.rs
 compile-fail	error-codes/E0746.rs
@@ -3634,6 +3635,7 @@ check-pass	impl-trait/issues/issue-57464-unexpected-regions.rs
 compile-fail	impl-trait/issues/issue-58956.rs
 compile-fail	impl-trait/issues/issue-62742.rs
 check-pass	impl-trait/issues/issue-65581.rs
+compile-fail	impl-trait/issues/issue-67830.rs
 check-pass	impl-trait/issues/issue-68532.rs
 compile-fail	impl-trait/issues/issue-70971.rs
 compile-fail	impl-trait/issues/issue-72911.rs
@@ -3642,6 +3644,8 @@ compile-fail	impl-trait/issues/issue-84073.rs
 compile-fail	impl-trait/issues/issue-84919.rs
 compile-fail	impl-trait/issues/issue-86642.rs
 compile-fail	impl-trait/issues/issue-87295.rs
+compile-fail	impl-trait/issues/issue-88236-2.rs
+compile-fail	impl-trait/issues/issue-88236.rs
 check-pass	impl-trait/issues/issue-93788.rs
 compile-fail	impl-trait/issues/issue-99073-2.rs
 compile-fail	impl-trait/issues/issue-99073.rs
@@ -3656,6 +3660,7 @@ compile-fail	impl-trait/must_outlive_least_region_or_bound.rs
 check-pass	impl-trait/needs_least_region_or_bound.rs
 check-pass	impl-trait/nested-return-type.rs
 check-pass	impl-trait/nested-return-type3.rs
+compile-fail	impl-trait/nested-rpit-hrtb.rs
 check-pass	impl-trait/nested-rpit-with-anonymous-lifetimes.rs
 compile-fail	impl-trait/no-trait.rs
 run-pass	impl-trait/not_general_enough_regression_106630.rs
@@ -3701,6 +3706,7 @@ run-pass	impl-trait/universal_in_adt_in_parameters.rs
 run-pass	impl-trait/universal_in_trait_defn_parameters.rs
 run-pass	impl-trait/universal_multiple_bounds.rs
 compile-fail	impl-trait/universal_wrong_bounds.rs
+compile-fail	impl-trait/universal_wrong_hrtb.rs
 check-pass	impl-trait/wf-eval-order.rs
 compile-fail	impl-trait/where-allowed-2.rs
 check-pass	implied-bounds/gluon_salsa.rs
@@ -8189,6 +8195,7 @@ compile-fail	trait-bounds/argument-with-unnecessary-method-call.rs
 compile-fail	trait-bounds/deep-level-send-bound-check-issue-40827.rs
 compile-fail	trait-bounds/false-span-in-trait-bound-label.rs
 compile-fail	trait-bounds/fix-dyn-sized-fn-param-sugg.rs
+compile-fail	trait-bounds/for-binder-placement-error-39089.rs
 compile-fail	trait-bounds/impl-missing-where-clause-lifetimes-from-trait.rs
 compile-fail	trait-bounds/issue-119530-sugg-from-fn.rs
 check-pass	trait-bounds/issue-75961.rs
@@ -9152,6 +9159,7 @@ run-pass	where-clauses/where-clauses-method.rs
 run-pass	where-clauses/where-clauses-unboxed-closures.rs
 run-pass	where-clauses/where-clauses.rs
 compile-fail	where-clauses/where-for-self-2.rs
+compile-fail	where-clauses/where-for-self.rs
 run-pass	whitespace/ascii_whitespace_excludes_vertical_tab.rs
 run-pass	whitespace/vertical_tab_lexer.rs
 run-pass	windows-subsystem/console.rs

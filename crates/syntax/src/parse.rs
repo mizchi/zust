@@ -768,6 +768,16 @@ pub struct Parser {
     /// E0416 is checked where a pattern is parsed; off while a fn parameter may still turn out to be a 2015 anonymous
     /// one (`fn f((u8, u8));`, a type)
     no_dup_check: bool,
+    /// The bounds being read are of an `impl` type (1) or a `dyn` type (2), not of a parameter or a where clause (0)
+    outer_bounds: u8,
+    /// Reading a fn's parameters (an `impl` type there is an argument's, not the result's)
+    in_params: bool,
+    /// The binders of the higher-ranked bounds of `impl` / `dyn` types being read, innermost last: (their lifetimes,
+    /// outer_bounds, in_params). An `impl` type in their arguments that names one is E0657
+    hr_frames: Vec<(Vec<String>, u8, bool)>,
+    /// Reading the bounds of a where clause's predicate that has a binder of its own (`for<'a> &'a T: ..`): a bound
+    /// with another is E0316
+    pred_binder: bool,
 }
 
 type R<T> = Result<T, String>;
@@ -855,7 +865,7 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 
 pub fn parse_file(src: &str) -> R<File> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new() };
+    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -891,7 +901,7 @@ pub fn parse_expr(src: &str) -> R<Expr> {
 /// Parses an expression. Positions are made relative to base (the source position of the start of src)
 pub fn parse_expr_at(src: &str, base: Pos) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new() };
+    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(true)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -906,7 +916,7 @@ pub fn parse_pat_guard(src: &str) -> Option<(Pat, Option<Expr>)> {
 
 pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new() };
+    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
@@ -1441,31 +1451,59 @@ impl Parser {
         } else if self.is_open("(") {
             self.i += 1;
             let q = self.eat_punct("?");
-            let mut binder = vec![];
-            if self.eat_ident("for") {
-                self.expect_punct("<")?;
-                binder = self.generic_args()?;
-            }
+            let binder = self.bound_binder(q)?;
             let at = self.i;
-            let p = self.path(true)?;
+            let p = self.hr_path(&binder)?;
             self.hr_output_check(&binder, &p, at, None)?;
             v.push(Bound::Trait(q, p));
             self.expect_close(")")?;
         } else {
             let q = self.eat_punct("?");
-            let mut binder = vec![];
-            if self.eat_ident("for") {
-                self.expect_punct("<")?;
-                binder = self.generic_args()?;
-            }
+            let binder = self.bound_binder(q)?;
             if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) || self.is_punct("::") {
                 let at = self.i;
-                let p = self.path(true)?;
+                let p = self.hr_path(&binder)?;
                 self.hr_output_check(&binder, &p, at, None)?;
                 v.push(Bound::Trait(q, p));
             }
         }
         Ok(v)
+    }
+
+    /// A bound's binder (`for<'a>`), after its modifier (`?`) if any: rustc's parser wants the binder first, and a where
+    /// clause's predicate with a binder of its own takes none in its bounds (E0316)
+    fn bound_binder(&mut self, modifier: bool) -> R<Vec<GArg>> {
+        if !self.is_ident("for") {
+            return Ok(vec![]);
+        }
+        if modifier {
+            return Err(self.err_plain("`for<...>` binder should be placed before trait bound modifiers"));
+        }
+        if self.pred_binder {
+            return Err(self.err_plain("nested quantification of lifetimes (E0316)"));
+        }
+        self.i += 1;
+        self.expect_punct("<")?;
+        self.generic_args()
+    }
+
+    /// A bound's path, with its binder's lifetimes a frame of `hr_frames` while its arguments are read when the bound
+    /// is an `impl` / `dyn` type's
+    /// (the bounds in its arguments, `Item: for<'c> B<'c>`, are not the where clause's predicate's: pred_binder is off
+    /// there)
+    fn hr_path(&mut self, binder: &[GArg]) -> R<Path> {
+        let pb = std::mem::replace(&mut self.pred_binder, false);
+        let lts: Vec<String> = binder.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
+        let framed = !lts.is_empty() && self.outer_bounds != 0;
+        if framed {
+            self.hr_frames.push((lts, self.outer_bounds, self.in_params));
+        }
+        let r = self.path(true);
+        if framed {
+            self.hr_frames.pop();
+        }
+        self.pred_binder = pb;
+        r
     }
 
     pub fn ty(&mut self) -> R<Ty> {
@@ -1577,8 +1615,30 @@ impl Parser {
             return Ok(Ty::Infer);
         }
         if self.is_ident("impl") {
+            let at = self.i;
             self.i += 1;
-            let bs = self.bounds()?;
+            let saved = (std::mem::replace(&mut self.outer_bounds, 1), std::mem::replace(&mut self.pred_binder, false));
+            let bs = self.bounds();
+            self.outer_bounds = saved.0;
+            self.pred_binder = saved.1;
+            let bs = bs?;
+            // (E0657: an `impl` type in the arguments of an outer `impl` / `dyn` type's higher-ranked bound that names
+            // its binder's lifetime (`impl for<'a> Foo<'a, Assoc = impl Sized + 'a>`): the hidden type cannot capture
+            // a lifetime that is a different one for each use of the bound. In an argument's `impl` type, rustc says
+            // the lifetimes it may name are the fn's or the impl's)
+            if self.deferred.is_none() {
+                let hit = self.hr_frames.iter().rev().find(|(lts, _, _)| lts.iter().any(|l| crate::regions::mentions_lt(&Ty::Impl(bs.clone()), l)));
+                if let Some(&(_, outer, params)) = hit {
+                    let msg = match (outer, params) {
+                        (2, _) => "`impl Trait` cannot capture higher-ranked lifetime from `dyn` type (E0657)",
+                        (_, true) => "`impl Trait` can only mention lifetimes from an fn or impl",
+                        _ => "`impl Trait` cannot capture higher-ranked lifetime from outer `impl Trait` (E0657)",
+                    };
+                    if let Some(t) = self.toks.get(at) {
+                        self.deferred = Some(format!("{}:{}: {msg}", t.line, t.col + 1));
+                    }
+                }
+            }
             // (`impl Future<Output = T>`: futures run at once (see `async`), so the type is T)
             let out = bs.iter().find_map(|b| match b {
                 Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.name == "Future" || s.name == "IntoFuture") => {
@@ -1596,16 +1656,23 @@ impl Parser {
         }
         if self.is_ident("dyn") {
             self.i += 1;
+            let saved = (std::mem::replace(&mut self.outer_bounds, 2), std::mem::replace(&mut self.pred_binder, false));
             let bs = if plus || self.is_ident("for") || self.is_open("(") {
                 // (`&dyn for<'a> Fn(&'a u8)` / `&dyn (Tr)`: one bound, `+` is not taken without `plus`)
-                let mut bs = self.bounds_one()?;
-                if plus && self.eat_punct("+") {
-                    bs.extend(self.bounds()?);
+                let mut bs = self.bounds_one();
+                if plus && bs.is_ok() && self.eat_punct("+") {
+                    bs = bs.and_then(|mut v| {
+                        v.extend(self.bounds()?);
+                        Ok(v)
+                    });
                 }
                 bs
             } else {
-                vec![Bound::Trait(false, self.path(true)?)]
+                self.path(true).map(|p| vec![Bound::Trait(false, p)])
             };
+            self.outer_bounds = saved.0;
+            self.pred_binder = saved.1;
+            let bs = bs?;
             // (`dyn Tr<Item: Bound>`)
             if !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
@@ -3081,7 +3148,10 @@ impl Parser {
                 }
                 self.expect_punct(":")?;
                 let at = self.i;
-                let mut bs = self.bounds()?;
+                let pb = std::mem::replace(&mut self.pred_binder, !binder.is_empty());
+                let bs = self.bounds();
+                self.pred_binder = pb;
+                let mut bs = bs?;
                 for b in &bs {
                     if let Bound::Trait(_, p) = b {
                         self.hr_output_check(&binder, p, at, Some(&t))?;
@@ -3178,6 +3248,7 @@ impl Parser {
         let mut recv_ty: Option<Ty> = None;
         let mut params = Vec::new();
         let mut first = true;
+        let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
             if first {
@@ -3279,6 +3350,7 @@ impl Parser {
                 break;
             }
         }
+        self.in_params = in_params;
         self.expect_close(")")?;
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
         if ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer) {
