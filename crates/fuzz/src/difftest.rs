@@ -402,8 +402,9 @@ impl Tools {
             c.args(["--edition", "2024", "-o"]).arg(&exe).arg(&file);
             c
         } else {
+            // (no build cache: every case is written to the same path, which the cache would take as the same input)
             let mut c = Command::new(&self.zustc);
-            c.arg(&file).arg("-o").arg(&exe);
+            c.arg(&file).arg("-o").arg(&exe).arg("--no-cache");
             c
         };
         let Some(out) = run_timed(&mut cmd, self.timeout) else { return Run::Crashed("the build hung".into()) };
