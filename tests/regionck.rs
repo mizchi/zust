@@ -6510,3 +6510,43 @@ fn i<F>() where for<'b> F: Iterator<Item: for<'c> Qux<'c>> {}
 fn main() {}
 "#, &[], "ok");
 }
+
+#[test]
+fn part48_fn_pointer_types_written_through_type_aliases() {
+    // (each checked with rustc 1.97. An alias without parameters of a fn pointer type has the region codes of its
+    // body: where a signature or a `let`'s annotation writes it, part 45's rules apply as to the type written out)
+    errors_at("type F1 = fn(fn(&'static ()));\ntype F2 = for<'a> fn(fn(&'a ()));\nfn issue_134410(a: &mut F1) {\n    let _: &mut F2 = a;\n}\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "let");
+    errors_at("use std::cell::Cell;\ntype Ty = for<'r> fn(Cell<(&'r i32, &'r i32)>);\nfn f<'r>(f: fn(Cell<(&'r i32, &i32)>)) -> Ty {\n    f\n}\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "ret");
+    errors_at("use std::marker::PhantomData;\ntype Sup = fn(&'static ());\ntype Sub = for<'a> fn(&'a ());\nstruct Thing<S>(PhantomData<S>);\nfn foo(x: &mut Thing<Sub>) -> &mut Thing<Sup> {\n    x\n}\nfn main() {}\n", &[(6, "one type is more general than the other (E0308)")], "invariant");
+    errors_at("struct S;\ntype G = for<'cx> fn(&'cx S) -> &'static S;\nfn want_g(_f: G) {}\nfn foo(_x: &S) -> &'static S { panic!() }\nfn baz(_x: &S) -> &S { panic!() }\nfn main() {\n    want_g(foo);\n    want_g(baz);\n}\n", &[(8, "")], "no regions");
+    // (the same aliases where what flows is as general: fine)
+    errors_at(r#"type Cb = fn(&str) -> &str;
+type St = fn(&'static str);
+type Gen = for<'a> fn(&'a str);
+type Hr = for<'a> fn(&'a u8) -> &'a u8;
+struct S { f: Cb, v: Vec<Hr> }
+impl S {
+    fn new(f: Cb) -> S { S { f, v: vec![] } }
+    fn call<'a>(&self, x: &'a str) -> &'a str { (self.f)(x) }
+    fn get(&self) -> Cb { self.f }
+    fn set(&mut self, f: Cb) { self.f = f; }
+}
+fn id(x: &str) -> &str { x }
+fn idu(x: &u8) -> &u8 { x }
+fn gen(_: &str) {}
+fn want_st(_f: St) {}
+fn conv(f: Gen) -> St { f }
+fn main() {
+    let mut s = S::new(id);
+    let a = String::from("hi");
+    let _ = s.call(&a);
+    s.set(s.get());
+    want_st(gen);
+    let g: Gen = gen;
+    let _s: St = g;
+    let _ = conv(gen);
+    let h: Hr = idu;
+    s.v.push(h);
+}
+"#, &[], "ok");
+}

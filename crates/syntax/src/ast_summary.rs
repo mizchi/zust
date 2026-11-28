@@ -3275,6 +3275,17 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     if named.iter().any(|l| l != "'_" && !own.contains(&l.as_str())) {
         sm.alias_fixed_lts.push(n.clone());
     }
+    // (the region codes of a body with a fn pointer type in it, of an alias without parameters: a use of it written
+    // without lifetimes stands for them. Not one with a trait object (its default lifetime is the alias's own) or a
+    // type the codes do not follow)
+    if g.params.is_empty() && crate::regions::has_fn_ptr(t, 0) {
+        let mut s = crate::regions::Slots::new(g, None, &[]);
+        let mut codes = vec![];
+        s.slots(t, false, &mut codes);
+        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_DYN_ARGS || c == crate::types::R_ELIDED) {
+            sm.alias_rcodes.push((n.clone(), codes));
+        }
+    }
     Ok(())
 }
 

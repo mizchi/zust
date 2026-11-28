@@ -793,6 +793,9 @@ pub struct Program {
     /// An alias of the program's names a lifetime that is not its own (`type S = &'static u8;`): see
     /// Summary::alias_fixed_lts
     pub alias_fixed_lt: bool,
+    /// Summary::alias_rcodes: an alias without parameters → the region codes of its body (those of the aliases in it
+    /// spliced in)
+    pub alias_rcodes: FxMap<String, Vec<u8>>,
     /// the generics a method of the trait starts with: Self and the trait's own parameters
     pub trait_ngen: FxMap<String, usize>,
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
@@ -1680,6 +1683,7 @@ impl Program {
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
             alias_fixed_lt: false,
+            alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
             impl_targs: FxMap::default(),
             impl_targ_bounds: FxMap::default(),
@@ -1816,6 +1820,9 @@ impl Program {
                 }
             }
             p.alias_fixed_lt |= !sm.alias_fixed_lts.is_empty();
+            for (n, c) in &sm.alias_rcodes {
+                p.alias_rcodes.insert(n.clone(), c.clone());
+            }
             for (n, g, t) in &sm.aliases {
                 // (the program's `type Result<T> = core::result::Result<T, Error>;` at the crate root, beside the
                 // prelude's enum: a use's arguments tell the two apart, as a one-parameter alias given two can only be
@@ -2567,8 +2574,8 @@ impl Program {
                     panic_handler: ss.panic_handler,
                     ret_from: ss.ret_from,
                     is_unsafe: ss.is_unsafe,
-                    regions: ss.regions.as_deref().map(|r| {
-                        let mut r = r.clone();
+                    regions: p.alias_spliced(&ss).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
+                        let mut r = r;
                         // (what bounds on types imply of their parts, where no path the part is in is a type alias
                         // (`Erased<'a>: 'static` with `type Erased<'a> = ();` says nothing of 'a))
                         if !r.derived.is_empty() || !r.derived_ty.is_empty() {
@@ -6448,6 +6455,141 @@ impl Program {
         g.insert((id, k), s);
         self.structs.any_placeholder.store(true, std::sync::atomic::Ordering::Relaxed);
         s
+    }
+
+    /// A signature that writes an alias of alias_rcodes without lifetimes (`f: F`, `x: &mut Thing<Sub>`): its region
+    /// codes with the alias's spliced in where the summary has the one mark of a path written without lifetimes
+    /// (R_ELIDED_ADT). A signature with no regions (`fn want_g(f: G)`) gets codes then, elided ones but for the
+    /// alias's. None where no alias of them is written, or where a type the walk does not follow comes first
+    pub fn alias_spliced(&self, ss: &SigSyn) -> Option<RSigSyn> {
+        if self.alias_rcodes.is_empty() {
+            return None;
+        }
+        fn names(p: &Program, t: &TySyn, depth: u32) -> bool {
+            depth < 16
+                && match t {
+                    TySyn::Named(n) => p.alias_rcodes.contains_key(n),
+                    TySyn::App(n, a) => p.alias_rcodes.contains_key(n) || a.iter().any(|x| names(p, x, depth + 1)),
+                    TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(p, i, depth + 1),
+                    TySyn::Tuple(ts) | TySyn::FnPtr(ts) => ts.iter().any(|x| names(p, x, depth + 1)),
+                    _ => false,
+                }
+        }
+        let tys: Vec<&TySyn> = ss.params.iter().chain([&ss.ret]).collect();
+        if !tys.iter().any(|t| names(self, t, 0)) {
+            return None;
+        }
+        let tps: Vec<&str> = ss.generics.iter().map(|g| g.0.as_str()).collect();
+        let mut r = ss.regions.as_deref().cloned().unwrap_or_default();
+        if ss.regions.is_some() && r.slots.len() != tys.len() {
+            return None;
+        }
+        let mut slots = vec![];
+        for (i, t) in tys.iter().enumerate() {
+            let codes = ss.regions.as_ref().map(|_| r.slots[i].as_slice());
+            let mut pos = 0;
+            let mut out = vec![];
+            if !self.splice_alias_codes(t, codes, &mut pos, &mut out, &tps, false, 0) || codes.is_some_and(|c| pos != c.len()) {
+                // (as the summary has them; none (every region elided) for a signature with no regions)
+                match codes {
+                    Some(c) => out = c.to_vec(),
+                    None => return None,
+                }
+            }
+            slots.push(out);
+        }
+        r.slots = slots;
+        Some(r)
+    }
+
+    /// The region codes of t (those `codes` has from pos, or elided ones where None) with each alias of alias_rcodes
+    /// written without lifetimes replaced by its own, as crate::regions::Slots walks a type: false where the walk
+    /// does not follow t (`Self`, a type it does not know the lifetime parameters of)
+    #[allow(clippy::too_many_arguments)]
+    pub fn splice_alias_codes(&self, t: &TySyn, codes: Option<&[u8]>, pos: &mut usize, out: &mut Vec<u8>, tps: &[&str], in_fn: bool, depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        // (one code as the summary has it, or the elided one)
+        let mut take = |pos: &mut usize, out: &mut Vec<u8>, elided: u8| -> bool {
+            match codes {
+                Some(c) => match c.get(*pos) {
+                    Some(&x) => {
+                        out.push(x);
+                        *pos += 1;
+                        true
+                    }
+                    None => false,
+                },
+                None => {
+                    out.push(elided);
+                    true
+                }
+            }
+        };
+        let next = |pos: &usize| codes.map(|c| c.get(*pos).copied());
+        let elided = if in_fn { R_BOUND } else { R_ELIDED };
+        match t {
+            TySyn::Prim(_) | TySyn::Str => true,
+            TySyn::Ref(_, i) => take(pos, out, elided) && self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
+            TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
+            TySyn::Tuple(ts) => ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, in_fn, depth + 1)),
+            TySyn::FnPtr(ts) => take(pos, out, R_FN) && ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, true, depth + 1)),
+            TySyn::Named(n) | TySyn::App(n, _) => {
+                let args: &[TySyn] = if let TySyn::App(_, a) = t { a } else { &[] };
+                if n == "Self" {
+                    return false;
+                }
+                if args.is_empty() && tps.contains(&n.as_str()) {
+                    return true;
+                }
+                if let (Some(ac), true) = (self.alias_rcodes.get(n), args.is_empty()) {
+                    // (the alias written without lifetimes: its one mark, its own codes for it)
+                    if next(pos).is_some_and(|x| x != Some(R_ELIDED_ADT)) {
+                        return false;
+                    }
+                    if codes.is_some() {
+                        *pos += 1;
+                    }
+                    out.extend_from_slice(ac);
+                    return true;
+                }
+                // (a struct / enum: its one mark, or a code for each of its lifetime parameters)
+                match next(pos) {
+                    Some(Some(R_ELIDED_ADT)) | None => {
+                        if !take(pos, out, R_ELIDED_ADT) {
+                            return false;
+                        }
+                    }
+                    Some(_) => {
+                        let Some(k) = self.struct_index.get(n).and_then(|&sid| self.adt_regions.get(&sid)).map(|r| r.lts.len()) else { return false };
+                        for _ in 0..k {
+                            if !take(pos, out, elided) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                args.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, in_fn, depth + 1))
+            }
+            // (a trait object: its code, and the lifetimes its trait's arguments name)
+            TySyn::Dyn(_) => {
+                if !take(pos, out, R_DYN_DEFAULT) {
+                    return false;
+                }
+                if let Some(c) = codes {
+                    if c.get(*pos) == Some(&R_DYN_ARGS) {
+                        let n = c.get(*pos + 1).copied().unwrap_or(0) as usize;
+                        let end = (*pos + 2 + n).min(c.len());
+                        out.extend_from_slice(&c[*pos..end]);
+                        *pos = end;
+                    }
+                }
+                true
+            }
+            // (a projection, `_`: one code, which the check does not follow)
+            TySyn::Assoc(..) | TySyn::Infer => take(pos, out, R_UNKNOWN),
+        }
     }
 
     /// The (fn, index of its type parameter) a placeholder was made for (Program::placeholder)
