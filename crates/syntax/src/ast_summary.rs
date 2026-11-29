@@ -4042,7 +4042,14 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
                     sig.ret = TySyn::Named(OPAQUE_RET.into());
                 }
                 let mut sm = Summary::default();
-                sm.fns.push((format!("{}::{}", ow.base, fs.name), sig));
+                let name = format!("{}::{}", ow.base, fs.name);
+                // (the closures in a default method's body, as an impl's method's: each its own fn and struct, with the
+                // trait's `Self` among their generics (proc-macro2's `FromStr2::from_str_checked` calls
+                // `panic::catch_unwind(|| Self::from_str(src))`))
+                if let Some(body) = body {
+                    lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), &mut sm)?;
+                }
+                sm.fns.push((name, sig));
                 where_types(item, Some(ow), &mut sm.where_types);
                 return Ok(sm);
             }
