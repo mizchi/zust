@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795962824027,
+  "lastUpdate": 1795962826574,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -148764,6 +148764,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/61a9a0bd2e2f80b3cb4e225e30c50c70f4772c97"
         },
         "date": 1795962401687,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 67.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.769,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.798,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eab1a64437f4820b353a9baa8f6b0c813218343a",
+          "message": "quote, part 1: const bool trait args, `Display::fmt(&s[..], f)`, &CString as &CStr, `x.into()` by its bound, Extend overloads by a Map's Item (#434)\n\n* quote, part 1: const bool trait args, `Display::fmt(&s[..], f)`, &CString as &CStr, `x.into()` by its bound, Extend overloads by a Map's Item\n\nThe quote crate stopped at runtime.rs:65; each of these was the next error in it (or in proc-macro2 under it):\n\n- `impl CheckHasIterator<true> for HasIterator<true>`: a `true` / `false` in an impl's trait arguments, which the\n  parser reads as a type path, is a const argument (bool_arg), as in a type's (\"cannot find type `true`\")\n- `fmt::Display::fmt(&id[..], f)`: the path call made a method call keeps the `&` of a range index, an unsized place\n  (\"range indexing needs a reference\")\n- `Literal::c_string(self)` with `self: &CString`: the deref coercion to `&CStr` (CString's `as_c_str`, selected\n  with both types)\n- `self.extend(iter::once(token.into()))` with `U: Into<TokenTree>`: inference types `token.into()` by the bound of\n  the parameter's type (it was `bool`, or a parameter not solved)\n- `streams.into_iter()` of an iterator (`I = Once<T>`): itself, std's `impl<I: Iterator> IntoIterator for I`; and\n  `S::f` as a value (a path of two segments) a fn pointer of its signature: `.map(TokenStream::unwrap_stable)` tells\n  its Item, so of `Extend<TokenTree>` / `Extend<TokenStream>` the call takes the one its Item is\n\ntests/acg/quote_shapes.rs, against rustc. quote now stops at fallback.rs:310 (`.flatten()` of an iterator of a type\nof the program's that is IntoIterator).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Inference: look for `Into<X>` bounds only in fns whose bounds name Into (traits check KPI)\n\nThe scan of every parameter's bounds allocated a squeezed copy of each bound in every fn inferred: traits check\n+0.19%. Now a fn none of whose bounds mention Into skips it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:24:07+09:00",
+          "tree_id": "02eaa5824a25b41020f37f2995a1d8f38f6c6d95",
+          "url": "https://github.com/mizchi/zust/commit/eab1a64437f4820b353a9baa8f6b0c813218343a"
+        },
+        "date": 1795962826268,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
