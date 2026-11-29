@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795959590218,
+  "lastUpdate": 1795959593571,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -177469,6 +177469,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d4671c0717b0bc9c81364445003ab5b648ac267a"
         },
         "date": 1795959134964,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1990,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1599,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.32,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5563,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb0ed77e394081a004423a812ff7ec219976dedc",
+          "message": "assert!(c, \"{} over {}\", a, b): the formatted message, at the assert's place (#428)\n\nA message to format (more arguments, or braces in the literal: `\"{n} over\"`, `\"{{}}\"`) printed\n\"assertion failed: c\". Such an assert! is lowered as `if !(c) { panic!(..) }`, the panic! at the\nassert's place, which formats it as std does (and calls a #[panic_handler] in a no_std program).\nA literal without braces keeps the trap with its message.\n\ntests/probe/assert_fmt.rs: positional, inline (`{name}`), `{:?}`, escaped braces, a trailing comma, a\npassing assert, a plain message; checked against rustc (edition 2021), also under -O.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:25:33+09:00",
+          "tree_id": "72602331f523c04113b5c180c4ccfa1214a219df",
+          "url": "https://github.com/mizchi/zust/commit/eb0ed77e394081a004423a812ff7ec219976dedc"
+        },
+        "date": 1795959593070,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
