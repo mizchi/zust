@@ -1,0 +1,2 @@
+{"schema":"jev-lint-ledger-1","namespace":"jev-lint-documents-judgments-1","written":"2026-11-29T10:25:46.296Z","model":"jev-1.14.0"}
+{"key":"b65edc99bdf1601a15c2b2a4778d5e7bc9a3fed521f2183862b516f59b030973","at":"2026-11-29T10:25:46.285Z","value":{"judgment":{"choice":"supports","confidence":0.97,"probabilities":{"supports":0.98,"contradicts":0.02,"unrelated":0,"insufficient_context":0}},"comparisonId":"docs_architecture","target":"docs/ja/architecture.md"}}
