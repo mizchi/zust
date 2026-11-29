@@ -2846,6 +2846,14 @@ impl Cx<'_> {
         if q.is_none() && segs.len() >= 2 && matches!(segs[0].as_str(), "std" | "core" | "alloc") {
             let k = (1..segs.len()).find(|&k| segs[k].starts_with(|c: char| c.is_ascii_uppercase())).unwrap_or(segs.len() - 1);
             let np = Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+            // (a constant by its own name, `std::time::UNIX_EPOCH`: the prelude's, never a local of that name, which
+            // the shorter path alone would read)
+            if let [one] = &np.segs[..] {
+                if let Some(&ci) = self.prog.const_index.get(one.name.as_str()) {
+                    let e: &Expr = self.keep_expr(Expr::Path(None, np));
+                    return self.const_value(e, ci);
+                }
+            }
             let e: &Expr = self.keep_expr(Expr::Path(None, np));
             // (a path the shorter one does not answer either is reported as written)
             return match self.expr(e, _expected) {
