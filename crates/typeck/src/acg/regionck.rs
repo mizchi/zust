@@ -5577,6 +5577,23 @@ impl Cx<'_> {
     }
 
     /// An array literal of type t: every element flows into the element's tree
+    /// `[x; n]` with two or more copies of a value that is no constant: its type must be Copy, which the program's
+    /// impl may be for 'static lifetimes only (`impl Copy for Foo<'static>`, Program::static_copy): `[mk_foo::<'a>();
+    /// 100]` needs `'a` to be `'static`
+    pub(crate) fn rg_repeat_copy(&mut self, x: &Expr) {
+        if !self.rg_on() || self.prog.static_copy.is_empty() {
+            return;
+        }
+        let Some((Ty::Struct(sid), xt)) = self.rt_expr(x) else { return };
+        if !self.prog.static_copy.contains(&self.prog.base_of(sid)) {
+            return;
+        }
+        let sp = super::borrowck::pos(x);
+        for &r in &xt {
+            self.rg.edge(r, STATIC, sp);
+        }
+    }
+
     pub(crate) fn rg_array(&mut self, e: &Expr, t: Ty) {
         if !self.rg_on() {
             return;

@@ -6877,4 +6877,16 @@ fn ok<'a, 'lower>() where 'a: 'lower {
 }
 fn main() {}
 "#, &[(3, "lifetime may not live long enough")], "region");
+    // (copies of a value whose type is Copy for 'static lifetimes only: `[mk_foo::<'a>(); 100]` needs 'a to be 'static)
+    errors_at(r#"#[derive(Clone)]
+struct Foo<'a>(fn(&'a ()) -> &'a ());
+impl Copy for Foo<'static> {}
+fn mk_foo<'a>() -> Foo<'a> { Foo(|x| x) }
+fn foo<'a>() -> [Foo<'a>; 100] {
+    [mk_foo::<'a>(); 100]
+}
+fn foo2() -> [Foo<'static>; 100] { [mk_foo::<'static>(); 100] }
+fn foo3<'a>() -> [Foo<'a>; 1] { [mk_foo::<'a>(); 1] }
+fn main() { foo(); foo2(); foo3(); }
+"#, &[(6, "lifetime may not live long enough")], "repeat");
 }

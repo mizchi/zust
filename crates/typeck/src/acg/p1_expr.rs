@@ -5205,7 +5205,10 @@ impl Cx<'_> {
         let mut fn_written = None;
         if let Expr::Path(_, p) = &**func {
             let ls: Vec<String> = p.segs.last().map(|s| s.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect()).unwrap_or_default();
-            if !ls.is_empty() && !crate::program::lifetime_params(&self.prog.sigs[id as usize]).1 {
+            // (not when a type argument is a projection (`outlives::<'a, T::Assoc>()`): what it outlives may be implied
+            // by bounds zustc does not read, a supertrait's projection of an object in the parameters)
+            let proj = p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if self.parse_ty(t).is_ok_and(|t| mentions_assoc(self.prog, t, 0)))));
+            if !ls.is_empty() && !proj && !crate::program::lifetime_params(&self.prog.sigs[id as usize]).1 {
                 fn_written = Some((self.rg.depth + 1, id, ls));
             }
         }
@@ -5302,6 +5305,21 @@ pub fn dyn_incompatible(prog: &crate::program::Program, tr: &str, decls: &[u32],
         }
     }
     None
+}
+
+/// t names an associated type (a projection) somewhere in it
+fn mentions_assoc(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match t {
+        Ty::Assoc(_) => true,
+        Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Array(x, _) | Ty::Slice(x) | Ty::Box(x) => mentions_assoc(prog, *x, depth + 1),
+        // (a projection's placeholder in a generic body: `<T as Trait>::Assoc#`)
+        Ty::Struct(sid) => prog.structs[sid as usize].name.starts_with('<') || prog.structs[sid as usize].args.iter().any(|&a| mentions_assoc(prog, a, depth + 1)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| mentions_assoc(prog, a, depth + 1)),
+        _ => false,
+    }
 }
 
 fn mentions_self(prog: &crate::program::Program, t: Ty) -> bool {
