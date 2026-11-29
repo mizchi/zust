@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795978460338,
+  "lastUpdate": 1795978463383,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -183054,6 +183054,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1602,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5572,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e5c3e67e7b9ec0e4cb4336f6fe8cabda3444de3c",
+          "message": "std's iterator adapters, io::Bytes and str's iterators named with std's type parameters (#266) (#436)\n\n* std's iterator adapters named with std's type parameters; io::Bytes<R>, map_while (#266)\n\nThe prelude declares Map, FilterMap, Scan, FlatMap, Flatten, Peekable, Copied and Cloned with the item type besides\nstd's parameters (its impls cannot solve it from F's bound, as std's do), and str's Split / MatchIndices and Bytes with\nnone, so a crate that names them as std declares them got E0107. A struct of these named with std's arguments now gets\nthe extra one where it is named (Program::std_adapter_args): B from what an `fn` pointer returns, the item from I's\nItem (a projection when I is a parameter), `<I::Item as Deref>::Target` for Copied / Cloned. `FlatMap<I, U, F>` is\nreordered to the prelude's `FlatMap<I, F, U, B>`, and a Flatten over references to sequences is the FlattenRef\n`flatten()` makes of them. `Split<'a, char>` / `Split<'a, &str>` / `MatchIndices<'a, &str>` are the prelude's\niterators of that pattern. Only the prelude's structs are read so (Program::std_items_from), never a crate's own.\n\n- io's `Bytes<R>` is a new IoBytes (std's: a byte at a time, Interrupted read again) with Read's `bytes()`; its\n  impl is attached only with IoBytes, and IoBytes only with Read's `bytes` or a `Bytes` written beside `io::`.\n- MapWhile and Iterator's `map_while`, not fused as std's, declared as Map is and attached only when used.\n- Not `MatchIndices<'a, char>`: match_indices passes a char pattern as a &str in the caller's frame, which an iterator\n  returned from there outlives (wrong output on main too, with `-> impl Iterator`).\n\nAn adapter whose F is a type parameter (`struct S<I, F> { m: Map<I, F> }`) still gets E0107: what F returns is only\nin a bound.\n\nfixedbitset, unicode-segmentation, sharded-slab, convert_case, winnow, toml, prettyplease and serde_json get past the\nerror.\n\nFixes #266\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* str's `Split<'a, P>` of a function pattern is the prelude's SplitFn<P> (#266)\n\nSince #409 `split` takes the `_fn` version by the pattern's type (an `fn(char) -> bool`, a `P: FnMut(char) ->\nbool`), so `Split<'a, fn(char) -> bool>` / `Split<'a, P>` name its SplitFn.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* rust_ui baseline: two tests/ui tests that name std's Cloned with std's parameters pass (#266)\n\nassociated-types/issue-50301.rs (check-pass) and closures/region-obligations-closure-and-projection.rs (run-pass) name\n`std::iter::Cloned<std::slice::Iter<'a, u32>>` / `Fuse<Cloned<Iter<u8>>>`; the ratchet is raised by one for each kind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* Adapter arity: nothing on the way of every build (#266)\n\n- io's Bytes and Read's `bytes()`: by the identifiers alone, a `bytes` call (the mark BYTES_CALL, taken where the\n  program's identifiers are read) or a `Bytes` beside `Read`, not two searches of the source, which a program with a\n  field named `bytes` and a variant named `Read` (bench/gen_patterns.py's) paid for.\n- `map_while` is not in ITER_NAMES: each identifier is compared with every name there.\n- A type application looks at std_adapter_args only for the adapters' names, before the struct table (a lock).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* std_adapter_args: an adapter's item is the Iterator impl's Item (#266)\n\nA type whose impls of two traits give it an `Item` (`impl Other for Counter { type Item = u16; }` beside its\nIterator impl) took the first impl's, so `Copied<Counter>` got E0107. Iterator's is asked for first\n(assoc_of_trait), then any impl's when only one trait gives one. From CodeRabbit's review of #436.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T18:45:50Z",
+          "tree_id": "ed25d4fc710e49300fa5a4bf8d7275eb5de67e09",
+          "url": "https://github.com/mizchi/zust/commit/e5c3e67e7b9ec0e4cb4336f6fe8cabda3444de3c"
+        },
+        "date": 1795978462934,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1997,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.42,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1603,
             "unit": "tests"
           },
           {
