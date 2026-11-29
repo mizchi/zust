@@ -4371,3 +4371,16 @@ fn bounds_imports_and_macro_error_places() {
     let src = "macro_rules! bad { () => { /* ; */ let x = ; } }\nfn main() { bad!{} }\n";
     assert_eq!(first(src).map(|d| (d.0, d.1)), Some((1, 44)), "{src}");
 }
+
+/// An array or tuple literal whose suffixed element is of another integer type than the annotation is a mismatch, as
+/// rustc reports it (E0308); it was accepted and its values truncated (#458)
+#[test]
+fn suffixed_literal_element_of_another_int_type_in_array_or_tuple_is_mismatched() {
+    let first = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    assert_eq!(first("fn main() {\n    let x: &[u8; 2] = &[1000u16, 7u16];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
+    assert_eq!(first("fn main() {\n    let x: &(u8, u8) = &(300u16, 1u8);\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
+    assert_eq!(first("fn main() {\n    let x: &[[u8; 2]; 1] = &[[1000u16, 7u16]];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
+}

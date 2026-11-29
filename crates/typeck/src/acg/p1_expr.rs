@@ -2285,6 +2285,22 @@ impl Cx<'_> {
         }
     }
 
+    /// whether an array or tuple literal holds, at any depth, a suffixed integer literal of another type than the one
+    /// its position expects (#458)
+    fn has_mismatched_elem(&self, e: &Expr, want: Ty) -> bool {
+        let suffixed_other = |x: &Expr, want: Ty| {
+            matches!(strip_paren(x), Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Int(i)) if Ty::from_suffix(i.suffix()).is_some_and(|s| s != want)))
+        };
+        match (strip_paren(e), want) {
+            (Expr::Array(xs), Ty::Array(et, _)) => xs.iter().any(|x| suffixed_other(x, *et) || self.has_mismatched_elem(x, *et)),
+            (Expr::Tuple(xs), Ty::Struct(sid)) if self.prog.is_tuple(sid) => {
+                let args = &self.prog.structs[sid as usize].args;
+                xs.iter().zip(args.iter()).any(|(x, &a)| suffixed_other(x, a) || self.has_mismatched_elem(x, a))
+            }
+            _ => false,
+        }
+    }
+
     /// a constant expression's value as static data: a reference to it
     fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
@@ -2298,6 +2314,11 @@ impl Cx<'_> {
         };
         let t = own.or_else(|| inner_exp.filter(|t| !matches!(t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))).or_else(|| self.peek(rexpr));
         let t = t.filter(|&t| !self.needs_drop(t) && !self.prog.has_param(t) && !self.interior_mut(t, 0))?;
+        // (an element, at any depth, that is a suffixed literal of another type than the expected one is a mismatch
+        // (#458), not a value to truncate: no promotion, so the checked literal reports it)
+        if self.has_mismatched_elem(rexpr, t) {
+            return None;
+        }
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
         if !dv.relocs.is_empty() || dv.bytes.is_empty() {
             return None;
