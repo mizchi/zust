@@ -1685,6 +1685,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
+    // program may never name)
+    if sc.has("RangeBounds") {
+        need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
+    }
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
     }
