@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795949576197,
+  "lastUpdate": 1795949579419,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -106408,6 +106408,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 167.48,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "837822b7c1a3dfe4231e2b60a5bc81c2dd3f5acc",
+          "message": "format_args! makes an fmt::Arguments (proc-macro2's Literal Debug) (#413)\n\nproc-macro2's `impl Debug for Literal` writes `debug.field(\"lit\", &format_args!(\"{}\", self.repr))`, which rustc prints as `Literal { lit: \"a\\\"b\\n\" }`: an Arguments' Debug is its text, as its Display. zustc made `format_args!(..)` a String, whose Debug quotes and escapes the text again (`Literal { lit: \"\\\"a\\\\\\\"b\\\\n\\\"\" }`).\n\n`format_args!(..)` is now the prelude's Arguments of the formatted text (`__exr_fmt_arguments`, taken when the program writes `format_args`), in the code generator and in inference. Its Display serves `{}`, `fmt::Write::write_fmt` and `.to_string()` as the String did, and a fn taking `fmt::Arguments` takes it.\n\ntests/acg/format_args_arguments.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:36:05+09:00",
+          "tree_id": "c2fcf2092fcbfbc314ab62f81dbcf279200c1264",
+          "url": "https://github.com/mizchi/zust/commit/837822b7c1a3dfe4231e2b60a5bc81c2dd3f5acc"
+        },
+        "date": 1795949578833,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.208,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.881,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.941,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 13.281,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.212,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.383,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.426,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 244.422,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 167.363,
             "unit": "MiB"
           }
         ]
