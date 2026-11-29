@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795981899216,
+  "lastUpdate": 1795981902831,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -113932,6 +113932,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 171.086,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ab1e00452432e2c5ef8ed6a5008611fbf6561724",
+          "message": "hashbrown, part 3: calls of its generic code from a program (#454)\n\n* hashbrown, part 3: calls of its generic code from a program\n\nA program using hashbrown 0.17.2's HashMap / HashSet no longer stops at `cannot infer type parameter K / Q` or\n`no method named borrow`:\n\n- solver::callable of a generic fn's closure whose parameters are still variables (`fn equivalent_key<Q, K, V>(k:\n  &Q) -> impl Fn(&(K, V)) -> bool` passed to `impl FnMut(&T) -> bool`): the closure's call signature with the\n  struct's variables, so the callee's Fn bound gives K and V (and `make_hasher::<_, V, S>(..)` its `_`).\n- bound_method_call: `q.equivalent(k)` of `q: &Q` with Q a struct (`String`) that has no method of the name, by\n  equivalent's blanket `impl<Q: ?Sized, K: ?Sized> Equivalent<K> for Q where K: Borrow<Q>`: Self is Q, as for str\n  before, not the `&String`, whose `K: Borrow<&String>` does not hold.\n- generic_args of a closure's body: its captures that are root's parameters declared as type parameters (`move |x|\n  k.equivalent(&x.0)` with `k: &Q`), for bound_method_call and borrow_rewrite.\n- An integer literal's Q selected by `K: Borrow<Q>` with K an integer, or by `Q: Tr<K>` of a program's trait\n  (`map.get(&49)` of a `HashMap<u64, _>`, `Q: Equivalent<K>`): K, not the i32 default.\n\nTest: tests/acg/hashbrown_generic_calls.rs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 3: `Self` in a dyn Fn type is the impl's, where the type is written\n\n`hasher: &dyn Fn(&mut Self, usize) -> u64` of a `RawTableInner` method: the word `Self` in the dyn's text is the\nimpl's self type when it is a plain name, so a caller in another impl (`RawTable<T, A>`'s `&|table, index| ..`)\ndoes not read it as its own Self. (Not yet built or tested: the suite runs on the commit before.)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 3: the inliner gives a closure body its captures' type parameters too\n\n`-O` inlines equivalent's closures: generic_args of an inlined closure body include its captures that are root's\nparameters (capture_generic_args), as the body's own codegen has them (opt_inline's hashbrown_generic_calls).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 3: NonNull<[T]>::len / is_empty\n\nThe length of what hashbrown's allocator gives (`block.len()` of a `NonNull<[u8]>`), from the pointer's pair.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 3: int_lit_by_borrow only where a parameter is an integer literal's\n\nIt read every bound's text at every generic call: the traits check KPI took +0.4%. Now it returns at once unless\none of the call's parameters is an integer literal's variable still (traits check +0.04% against part 2).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T04:45:15+09:00",
+          "tree_id": "3443a132f84aa736b433e9225c37844e7f50b7b1",
+          "url": "https://github.com/mizchi/zust/commit/ab1e00452432e2c5ef8ed6a5008611fbf6561724"
+        },
+        "date": 1795981902198,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.325,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.07,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.131,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 12.72,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.448,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.671,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.668,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 247.303,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 168.863,
             "unit": "MiB"
           }
         ]
