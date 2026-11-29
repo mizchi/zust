@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795959593571,
+  "lastUpdate": 1795960556255,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -76319,6 +76319,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 49.83,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8283dd810a807c2daf245ddeb71847df62d55ecb",
+          "message": "str patterns: std's char predicates (`char::is_numeric`), and closures for contains / rfind / split_once / replace (#429)\n\n- a path `char::is_alphabetic` / is_numeric / is_whitespace / .. (the char methods that take the char by value)\n  is a fn pattern (`s.split(char::is_numeric)`, `s.trim_start_matches(char::is_alphabetic)`); it was taken\n  for a &str and left the string as it was\n- __exr_str_contains_fn / rfind_fn / split_once_fn / replace_fn: `s.contains(|c: char| ..)` was \"no method\n  `contains` on `&str`\"\n- the `_fn` helpers decode the chars in place (__exr_decode_at) instead of `s.chars()`: a `.chars()` in the\n  prelude does not select `__exr_str_chars`, so a program that never wrote `.chars` failed with \"internal:\n  `__exr_str_chars` is missing from the prelude\"\n- tests/acg/str_fn_patterns.rs, str_fn_patterns_bare.rs (no `.chars` in the program), against rustc\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:48:41+09:00",
+          "tree_id": "df18e3e97f9948b345a5fbd7122ec922162ed712",
+          "url": "https://github.com/mizchi/zust/commit/8283dd810a807c2daf245ddeb71847df62d55ecb"
+        },
+        "date": 1795960555018,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 183.261,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.014,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 24.991,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 61.881,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.727,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.885,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.357,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 825.025,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.978,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 90.611,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 280.777,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.711,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.288,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.564,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 70.403,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 116.948,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 53.518,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 70.113,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 129.181,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 196.597,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 52.102,
             "unit": "ms"
           }
         ]
