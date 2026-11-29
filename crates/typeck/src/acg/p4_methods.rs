@@ -726,7 +726,7 @@ impl Cx<'_> {
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
-        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place") {
+        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
                 self.check_unsafe_op(mc_name, msp.at)?;
             }
@@ -846,6 +846,31 @@ impl Cx<'_> {
                     self.b.ins().select(whole, q, max)
                 };
                 (Some(v), Ty::Usize)
+            }
+            // (`p.addr()`: the address as a usize; `p.is_aligned()`: whether it is a multiple of the pointee's alignment)
+            "addr" if args.is_empty() => (Some(p), Ty::Usize),
+            "is_aligned" if args.is_empty() => {
+                let (_, al) = self.prog.size_align(elem);
+                let mask = self.b.ins().iconst(PTR, al.max(1) as i64 - 1);
+                let low = self.b.ins().band(p, mask);
+                (Some(self.b.ins().icmp_imm(IntCC::Equal, low, 0)), Ty::Bool)
+            }
+            // (`p.copy_to(dst, n)` / `p.copy_from(src, n)`: `n * size_of::<T>()` bytes, as `ptr::copy` (memmove);
+            //  `_nonoverlapping`, as `ptr::copy_nonoverlapping` (memcpy). hashbrown's `self.ctrl(0).copy_to(..)`)
+            "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping" if args.len() == 2 => {
+                let (q, qt) = self.expr(args[0], Some(pt))?;
+                if !matches!(qt, Ty::Ptr(_, i) if *i == elem) {
+                    self.same(SP, qt, pt)?;
+                }
+                let (n, nt) = self.expr(args[1], Some(Ty::Usize))?;
+                self.same(SP, nt, Ty::Usize)?;
+                let (size, _) = self.prog.size_align(elem);
+                let sz = self.b.ins().iconst(PTR, size as i64);
+                let bytes = self.b.ins().imul(n.unwrap(), sz);
+                let (dst, src) = if name.starts_with("copy_to") { (q.unwrap(), p) } else { (p, q.unwrap()) };
+                let f = if name.ends_with("_nonoverlapping") { "memcpy" } else { "memmove" };
+                self.libc_call(f, &[dst, src, bytes]);
+                (None, Ty::Unit)
             }
             // (`p.drop_in_place()`, as `ptr::drop_in_place(p)`: the drop glue of what p points to; a sized pointee)
             "drop_in_place" if !matches!(elem, Ty::Slice(_) | Ty::Str) && !elem.is_fat() => {
