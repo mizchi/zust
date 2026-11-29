@@ -2302,7 +2302,11 @@ impl Cx<'_> {
             }
             return Ok(Some((Some(fat), Ty::Ref(m, intern(Ty::Slice(e))))));
         }
-        if !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_int_kind" | "zeroed") {
+        // (`ptr::without_provenance(n)` / `_mut`: the address n as a pointer; `ptr::dangling()` / `_mut`: the pointee's
+        // alignment, as std's. Of `ptr` (or imported); the pointee from the turbofish or the use)
+        let provenance = matches!(name.as_str(), "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")
+            && (p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "ptr");
+        if !provenance && !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_int_kind" | "zeroed") {
             return Ok(None);
         }
         // If the user defined a function of the same name, that one
@@ -2393,9 +2397,28 @@ impl Cx<'_> {
                 let elem = match (targ, expected) {
                     (Some(t), _) => t,
                     (None, Some(Ty::Ptr(_, t))) => *t,
-                    _ => Ty::U8,
+                    // (the type inference's, `let p = if .. { ptr::without_provenance_mut(1) } else { q };`)
+                    _ => match self.peek(c) {
+                        Some(Ty::Ptr(_, t)) if provenance && !self.prog.has_param(*t) => *t,
+                        _ => Ty::U8,
+                    },
                 };
-                (Some(self.b.ins().iconst(PTR, 0)), Ty::Ptr(name == "null_mut", intern(elem)))
+                let v = match name.as_str() {
+                    "without_provenance" | "without_provenance_mut" => {
+                        if cargs.len() != 1 {
+                            return err(SP, format!("`{name}` takes 1 argument"));
+                        }
+                        let (a, at) = self.expr(&cargs[0], Some(Ty::Usize))?;
+                        self.same(SP, at, Ty::Usize)?;
+                        a.unwrap()
+                    }
+                    "dangling" | "dangling_mut" => {
+                        let (_, al) = self.prog.size_align(elem);
+                        self.b.ins().iconst(PTR, al.max(1) as i64)
+                    }
+                    _ => self.b.ins().iconst(PTR, 0),
+                };
+                (Some(v), Ty::Ptr(name.ends_with("_mut"), intern(elem)))
             }
         }))
     }
