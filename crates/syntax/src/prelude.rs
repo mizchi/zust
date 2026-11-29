@@ -1779,7 +1779,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let iter_helper = found.iter().any(|f| {
         matches!(
             *f,
-            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default"
+            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
         )
     });
     // (codegen turns a char passed for a helper's &str argument into UTF-8)
