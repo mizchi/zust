@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795963603399,
+  "lastUpdate": 1795963606307,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -180066,6 +180066,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/88d7f91815efa6afabe13f5f143935ac4aa1c6ef"
         },
         "date": 1795963241210,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1992,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1601,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5565,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a5a1ce13d2a11606b40e30b5ccae81995138593a",
+          "message": "quote, part 2: `.flatten()` of an iterator of the program's IntoIterator values (#437)\n\n`it.flatten()` whose Item is a type of the program's that is IntoIterator and not an iterator (proc-macro2's\n`streams.into_iter().flatten()` of its fallback TokenStreams, which quote calls) was \"the trait bound\n`TokenStream: __Flat<Item = B>` is not satisfied\": the prelude's Flatten keeps its Item and steps it, which a Vec /\nan Option / an iterator can be, not such a type. Inference and the code generator now take it as\n`it.map(S::into_iter).flatten()` (ast_infer::flatten_into_iter, one expression for both), whose Item is the type's\niterator; the prelude selects map / Map for a program with flatten and an IntoIterator impl. The receiver is\ninferred once where nothing is rewritten (pre_recv).\n\nWith it the quote crate compiles; the next error is the expansion of `quote!` in the program.\n\ntests/acg/flatten_into_iter.rs, against rustc (also a generic `I: IntoIterator<Item = Bag>` and `iter::once`).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:35:26+09:00",
+          "tree_id": "db80bb211fb52652402c834a3beecdda9ce47f10",
+          "url": "https://github.com/mizchi/zust/commit/a5a1ce13d2a11606b40e30b5ccae81995138593a"
+        },
+        "date": 1795963605747,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
