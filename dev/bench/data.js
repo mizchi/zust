@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795936810469,
+  "lastUpdate": 1795936813869,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -103216,6 +103216,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 164.062,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4d7df3d711795b3bff0d1770c9b25dfe32df353c",
+          "message": "Inliner: share the inferred callee's kept expressions, not a copy (#396)\n\nWith -O, the inliner cached each callee's inference result and gave each expansion a clone of the expressions inference kept. The cached type records key those expressions by address, so they pointed at freed memory; a later allocation could land on one and read a stale type, at random. That made about one -O build in 600 of tests/probe/blanket_equivalent.rs fail with \"no method `as_str` on `&str`\" (the opt_inline / cranelift_backend failures in CI).\n\nThe cache and Cx::margs now share the kept expressions behind an Arc, alive as long as the build's Inline; an entry another thread inserted first is the one used.\n\nIn-process probes: 0/2000 failures alone (was 1/600), 0 in 1149 builds interleaved with every tests/acg and tests/probe program (was 2 in 383).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:11:26+09:00",
+          "tree_id": "2a43f61aa055733b858baabc528b1eebdfbee54b",
+          "url": "https://github.com/mizchi/zust/commit/4d7df3d711795b3bff0d1770c9b25dfe32df353c"
+        },
+        "date": 1795936813081,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.418,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.111,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.709,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 16.571,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.638,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.622,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.706,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 496.013,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.328,
             "unit": "MiB"
           }
         ]
