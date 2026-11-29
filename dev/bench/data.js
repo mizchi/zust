@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795961327268,
+  "lastUpdate": 1795961795801,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -76637,6 +76637,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 78.632,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c8df0a7b8e0ef256e3e1dc5a5193075f65ceb366",
+          "message": "fits: compare an impl parameter's bindings part by part (`Vec<(u8, _)>` is no `Vec<(u16, _)>`) (#383)\n\n* Deref coercion through a program's Deref; std's Deref of String / Vec / references\n\n- `&W` where a `&Target` is expected (an argument, a typed let, a return\n  value) goes through W's `deref` (`deref_mut` for a `&mut`), as many as\n  reach the type, and on to a String's str / a Vec's slice: either's\n  `is_str(&value)` of an `Either<String, &str>`. A program's types only:\n  the prelude's (PathBuf, Rc) are not coerced here, as rustc's E0277 of\n  `ToolA::from(&path_buf)` with two From impls has it\n- String / Vec / references implement Deref (Target str / [T] / T) for\n  bounds such as either's `L: Deref, R: Deref<Target = L::Target>`\n- `x.m()` through a Deref whose target is a str / slice by the receiver's\n  instance (`type Target = L::Target`) finds str's / the slice's methods\n- probes deref_coerce_user, deref_either; tests/ui\n  issue-56556.rs passes (baseline)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* bench: one ratchet line per kind after merging main\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* bench: one ratchet line per kind after merging main\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* bench: one ratchet line per kind after merging main\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* Empty arrays typed by the one impl a bound picks; Cursor over arrays; array / slice assert_eq!\n\n- type inference: a call's trait bounds on a type known only in part pick\n  the one impl of the trait that fits it, and unify with its self type\n  (either's seek test: `Left(io::Cursor::new([]))` read as a Read through\n  `impl<L: Read, R: Read> Read for Either<L, R>` is a `Cursor<[u8; 0]>`).\n  So does a method of a trait implemented for several instances of a type\n  (`c.read(..)` of a `Cursor<[_; 0]>`: the `Cursor<[u8; N]>` impl, not the\n  first impl's `Cursor<Vec<u8>>`); a const length (`[u8; N]`) is the known\n  one it meets, for a known element only (closure-in-array.rs stays E0282)\n- codegen: an empty array, and a call with one, take what inference gave\n  them (the expected result type; a placeholder's parameter too)\n- prelude: Read and Seek for `Cursor<[u8; N]>`\n- assert_eq! / assert_ne! of a range index (`assert_eq!(buf, mockdata[..n])`)\n  compare the references, as the unsized slice cannot be taken by value;\n  the array / slice comparison impls also in a no_std crate that uses std\n- probes empty_array_by_impl, empty_array_cursor, no_std_seq_eq; tests/ui\n  assert-eq-macro-unsized.rs, assert-ne-macro-unsized.rs and\n  coerce_unsized_array.rs pass (baseline)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* bench: one ratchet line per kind after merging main\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* Bound hints: one binding per impl parameter, retried until no pass picks; parenthesized range index in assert_eq!\n\n- fits: an impl's repeated type parameter is one type throughout the self\n  type (`W<T, T, [u8; 0]>` does not fit `W<u8, u16, [_; 0]>`)\n- finish_bound_hints: a bound that picks no impl yet is kept and retried\n  while a pass picks some, so the result does not depend on their order\n- assert_eq! / assert_ne!: a range index in parentheses (`(b[..2])`) is\n  borrowed as one without them\n- probe empty_array_by_impl2\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* fits: every binding of an impl parameter one known type, known parts with the same bindings\n\nA repeated impl parameter is bound to each of its uses (a type variable or\na known type), and all the known ones must agree: `W<T, T, T, [u8; 0]>`\ndoes not fit `W<_, u8, u16, [_; 0]>` though its first argument is not\nknown, and a known part is matched with the same bindings\n(`V<Vec<T>, T, ..>` does not fit `V<Vec<u8>, u16, ..>`). Probe\nempty_array_by_impl3.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* finish_bound_hints: retried until a pass picks none; probe empty_array_bound_order\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* probe empty_array_bound_chain: six dependent bounds, the deciding one last and first\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* fits: a binding known only in part is one by its outer shape (`Vec<_>` is no `u8`); probe empty_array_by_impl4\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* fits: two bindings of one impl parameter are compared part by part (`Vec<(u8, _)>` is no `Vec<(u16, _)>`); probe empty_array_by_impl5\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n* fits: an unresolved numeric literal binds only an integer / float type; bindings known all through stay compared past the depth limit; probe empty_array_by_impl6\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gioNHaJyvaYW2mEqC\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:06:17+09:00",
+          "tree_id": "991971d4a1a4a7e1f099477c6566f62ce6071b80",
+          "url": "https://github.com/mizchi/zust/commit/c8df0a7b8e0ef256e3e1dc5a5193075f65ceb366"
+        },
+        "date": 1795961794491,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 175.111,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.909,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 24.176,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 59.474,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.539,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.842,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.282,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 800.266,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.876,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 84.785,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 264.767,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.918,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.144,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.262,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 68.026,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 112.088,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 52.488,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.284,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 126.658,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 183.176,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 50.216,
             "unit": "ms"
           }
         ]
