@@ -932,6 +932,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),
+        hr_outlives: if HRTB_TEXT.get() { hr_outlives_preds(&sig.generics, owner.and_then(|o| o.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[])) } else { vec![] },
     })
 }
 
@@ -960,6 +961,33 @@ fn other_preds(g: &Generics, self_ty: Option<&TySyn>, params: &[&str]) -> Vec<(T
         if !names.is_empty() {
             out.push((ts, tr, names));
         }
+    }
+    out
+}
+
+/// SigSyn::hr_outlives of a fn's generics g (outer: the lifetimes its impl or trait declares). A lifetime of the
+/// predicate's type that neither declares is its binder's: the parser keeps no `for<..>`, and the item writes one
+/// (HRTB_TEXT). (A binder's lifetime as the bound, `for<'a> T: 'a`, was read as 'static)
+fn hr_outlives_preds(g: &Generics, outer: &[String]) -> Vec<String> {
+    let declared: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).chain(outer.iter().map(|s| s.as_str())).collect();
+    let mut out = vec![];
+    for (t, bs) in &g.preds {
+        if !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))) {
+            continue;
+        }
+        let mut ls = vec![];
+        named_lifetimes(t, &mut ls);
+        let mut bound: Vec<String> = ls.into_iter().filter(|l| l != "'static" && l != "'_" && !declared.contains(&l.as_str())).collect();
+        bound.dedup();
+        if bound.is_empty() {
+            continue;
+        }
+        // (`?`: one that a call may prove, as far as it is known: its bound 'static, its type of a type parameter,
+        // as `for<'a> &'a T: 'a` reads, which holds of `T = u8`)
+        let tparams: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        let only_static = bs.iter().all(|b| !matches!(b, Bound::Lifetime(l) if l != "'static"));
+        let maybe = only_static && tparams.iter().any(|n| crate::regions::mentions_ty(t, n));
+        out.push(format!("{}for<{}> {}: '_", if maybe { "?" } else { "" }, bound.join(", "), crate::parse::ty_text(t)));
     }
     out
 }

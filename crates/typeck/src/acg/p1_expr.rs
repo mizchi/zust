@@ -2804,6 +2804,13 @@ impl Cx<'_> {
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(_, inputs, _, _, _) = c else { return err(SP, "internal: expected a closure") };
         let prog = self.prog;
+        // (in a fn with a where clause no region proves (`where for<'a> &'a (): 'static`): the closure's predicates
+        // are the fn's, which rustc proves where it makes the closure)
+        if !prog.hr_outlives.is_empty() && self.user_code {
+            if let Some(n) = prog.item_of.get(self.root as usize).copied().flatten().and_then(|i| prog.hr_outlives.get(&i)).and_then(|hs| hs.first()) {
+                return Err(self.at(borrowck::pos(c), format!("higher-ranked lifetime error (could not prove `{}`)", n.trim_start_matches('?'))));
+            }
+        }
         let hint = self.closure_hint.take();
         let mut bound = self.closure_bound.take();
         // (made where a trait object of a closure trait is expected (`&mut |y| x = Some(y)` for a

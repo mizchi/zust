@@ -125,6 +125,21 @@ fn bounds_name_lt(bs: &[Bound]) -> bool {
 }
 
 /// t names the lifetime l anywhere (fn pointer, `dyn` and `impl` types too)
+/// t names the type `n` (a one-segment path: a type parameter), anywhere in it
+pub fn mentions_ty(t: &PTy, n: &str) -> bool {
+    match t {
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mentions_ty(i, n),
+        PTy::Tuple(ts) => ts.iter().any(|x| mentions_ty(x, n)),
+        PTy::Fn(ps, r) => ps.iter().any(|x| mentions_ty(x, n)) || mentions_ty(r, n),
+        PTy::Path(q, p) => {
+            (p.segs.len() == 1 && p.segs[0].name == n && q.is_none())
+                || q.as_deref().is_some_and(|q| mentions_ty(q, n))
+                || p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) | GArg::Bind(_, x) if mentions_ty(x, n))))
+        }
+        _ => false,
+    }
+}
+
 pub fn mentions_lt(t: &PTy, l: &str) -> bool {
     let in_path = |p: &crate::parse::Path| {
         p.segs.iter().any(|s| {

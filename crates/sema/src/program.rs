@@ -599,6 +599,9 @@ pub struct Program {
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
     pub fn_preds: FxMap<u32, Vec<(crate::types::TySyn, String, Vec<String>)>>,
+    /// SigSyn::hr_outlives, by the fn's item: where clauses no call proves (but those marked `?`), nor a closure of
+    /// the fn's
+    pub hr_outlives: FxMap<u32, Vec<String>>,
     pub structs: AdtTable,
     pub struct_index: FxMap<String, u32>,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
@@ -1668,6 +1671,7 @@ impl Program {
             opaque: vec![],
             prelude_from: u32::MAX,
             fn_preds: FxMap::default(),
+            hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
             normalized: Default::default(),
             overflow_checks: false,
@@ -2554,6 +2558,9 @@ impl Program {
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
                 if !ss.preds.is_empty() {
                     p.fn_preds.insert(p.sigs.len() as u32, ss.preds.clone());
+                }
+                if !ss.hr_outlives.is_empty() && !ss.is_extern {
+                    p.hr_outlives.insert(ii as u32, ss.hr_outlives.clone());
                 }
                 // (closure `call`s take their parent's parameters: not their own)
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
