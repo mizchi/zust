@@ -1,0 +1,19 @@
+
+thread '<unnamed>' panicked at src/main.rs:10:5:
+7 is over 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread '<unnamed>' panicked at src/main.rs:17:9:
+abc is too long (3 bytes)
+
+thread '<unnamed>' panicked at src/main.rs:22:9:
+x = -1, braces {}
+
+thread '<unnamed>' panicked at src/main.rs:26:9:
+literal {only}
+
+thread '<unnamed>' panicked at src/main.rs:31:9:
+v = [1, 2, 3]
+
+thread 'main' panicked at src/main.rs:37:5:
+plain message

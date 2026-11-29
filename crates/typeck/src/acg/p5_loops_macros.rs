@@ -1533,11 +1533,27 @@ impl Cx<'_> {
                 let Some(c) = args.first() else {
                     return err(SP, "assert! needs a condition");
                 };
+                // (a message to format, `assert!(n <= max, "{} over {}", n, max)` / `"{n} over"`: `if !(c) { panic!(..) }`,
+                // the panic at the assert's place)
+                let texts = macro_arg_texts(g);
+                let fmt = match args.get(1) {
+                    Some(m) => args.len() > 2 || str_lit(m).is_some_and(|s| s.contains(['{', '}'])),
+                    None => false,
+                };
+                if fmt && texts.len() >= 2 {
+                    let sp = crate::parse::Span { start: self.mstart, at: self.mbase };
+                    let pm = Expr::Macro(path_of("panic"), format!("({})", texts[1..].join(",")), sp);
+                    let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
+                    let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
+                    let e: &Expr = self.keep_expr(Expr::If(Box::new(not), body, None));
+                    self.expr(e, None)?;
+                    return Ok((None, Ty::Unit));
+                }
                 let c: &Expr = self.keep_expr(c.clone());
                 let (cv, ct) = self.expr(c, Some(Ty::Bool))?;
                 self.same(SP, ct, Ty::Bool)?;
                 if let Some(cv) = cv {
-                    let text = tokens_text(macro_arg_texts(g).first().map(|s| s.as_str()).unwrap_or(""));
+                    let text = tokens_text(texts.first().map(|s| s.as_str()).unwrap_or(""));
                     let msg = match args.get(1).and_then(str_lit) {
                         Some(s) if args.len() == 2 => s,
                         _ => format!("assertion failed: {text}"),
