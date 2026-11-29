@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795938506254,
+  "lastUpdate": 1795938509402,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -139554,6 +139554,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/983c9b5df3869f64abde11206669cd9947d8eb3d"
         },
         "date": 1795937194636,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a11982a542ca6667b8d6fcd1ac319d202c631774",
+          "message": "Region check part 49: fn pointer values whose type inference gives, in trait obligations (higher-ranked bounds, 7) (#397)\n\nRegion check part 49: fn pointer values whose type inference gives, in trait obligations (higher-ranked bounds, 7)",
+          "timestamp": "2026-11-29T16:42:30+09:00",
+          "tree_id": "6bf65dd5104e4f9fb257cb53261d15ba029699a8",
+          "url": "https://github.com/mizchi/zust/commit/a11982a542ca6667b8d6fcd1ac319d202c631774"
+        },
+        "date": 1795938508796,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
