@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795938926186,
+  "lastUpdate": 1795938928702,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -103900,6 +103900,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 163.504,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "000c689485478ebd0e448fb388850357e7fae69d",
+          "message": "`use m::Trait as _` binds no name: the wildcards `_` stay wildcards (#398)\n\nproc-macro2's wrapper.rs (`use crate::fallback::{self, FromStr2 as _};`) failed with \"variable `proc_macro2__fallback__FromStr2` is not bound in all patterns (E0408)\" at `LexError::Compiler(_) | LexError::CompilerPanic`: when the modules are flattened, the underscore import went into the rename table as an import of the name `_`, so every wildcard `_` of the scope became the trait's flattened name. A std item's import already skipped `_`.\n\nAn underscore import binds no name (the traits-in-scope pass brings the trait's methods into scope): the rename table and the `pub use` re-export list skip it now.\n\ntests/acg/use_as_underscore.rs: fails with proc-macro2's E0408 without the fix; matches rustc's output with it, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:45:55+09:00",
+          "tree_id": "9e5e58fd46a757addbc985d30ac4f231f53dce29",
+          "url": "https://github.com/mizchi/zust/commit/000c689485478ebd0e448fb388850357e7fae69d"
+        },
+        "date": 1795938928383,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.187,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.85,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.143,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 13.601,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.24,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.282,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.319,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 388.223,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.227,
             "unit": "MiB"
           }
         ]
