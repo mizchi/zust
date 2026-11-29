@@ -4052,7 +4052,7 @@ pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crat
 
 /// A closure's captures that are root's parameters declared as one of its type parameters (`q: &Q` captured by `|k|
 /// q.equivalent(k)`): (name, type parameter), as generic_args_of gives root's own (bound_method_call, borrow_rewrite)
-fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> Vec<(String, String)> {
+pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> Vec<(String, String)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let Some(cd) = prog.closures.get(&body_id) else { return vec![] };
     cd.captures
