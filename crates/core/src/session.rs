@@ -961,8 +961,10 @@ pub struct Session {
     const_fn: String,
     /// (an editor: zust-analyzer) record the types of the user's expressions in a check (Session::type_at)
     pub record_types: bool,
-    /// Their types by fn (Inline::record): kept for the fns a later check does not check again
-    types: FxMap<String, (String, Vec<(u32, u32, String)>)>,
+    /// Their types by fn's body (Inline::record): the fn whose line base they are from, the hash of the item the body
+    /// was checked from, and the types. Kept for the fns a later check does not check again; one whose item has
+    /// changed since (or gone) is not of the source
+    types: FxMap<String, (String, Option<Key>, Vec<(u32, u32, String)>)>,
     /// The last check's types at their places in its source: (line, column from 0, type), sorted
     type_table: Vec<(u32, u32, String)>,
     /// In a check_workspace: each crate's result (and no objects are written)
@@ -13330,7 +13332,7 @@ impl Session {
     /// start), put back where the source wrote them as its errors are (unhoist_err)
     fn types_at(&self, a: &Analysis) -> Vec<(u32, u32, String)> {
         let mut out = vec![];
-        for (root, v) in self.types.values() {
+        for (root, _, v) in self.types.values() {
             let Some(ii) = a.prog.index.get(root).and_then(|&id| a.prog.item_of.get(id as usize).copied().flatten()) else { continue };
             if ii >= a.prog.prelude_from {
                 continue;
@@ -13443,7 +13445,7 @@ impl Session {
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
                     // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
-                    let rec_miss = self.record_types && !self.types.contains_key(&body);
+                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == body_hash(&body));
                     if rec_miss {
                         rec_missed.push(body.clone());
                     }
@@ -13591,12 +13593,24 @@ impl Session {
             self.chk = Some(memo);
         }
         if let Some(sink) = a.inl.record.take() {
-            self.types.extend(sink.into_inner().unwrap_or_default());
+            let hash = |name: &str| -> Option<Key> {
+                let &id = a.prog.index.get(name)?;
+                let ii = a.prog.item_of[id as usize]?;
+                Some(a.items[ii as usize].hash)
+            };
+            for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
+                let h = hash(&b);
+                self.types.insert(b, (root, h, v));
+            }
             // (one checked that records nothing (a prelude fn's instance, a generic fn's concrete one): it has
             // none, and the next check takes it from the record as before)
             for b in rec_missed {
-                self.types.entry(b).or_insert_with(|| (String::new(), vec![]));
+                let h = hash(&b);
+                self.types.entry(b).or_insert_with(|| (String::new(), h, vec![]));
             }
+            // (the records of bodies that are no longer in the source (a closure taken out), or not as they were checked
+            // (an edit undone: its item's check may come from the cache, recording nothing): out)
+            self.types.retain(|b, e| e.1.is_some() && e.1 == hash(b));
             self.type_table = self.types_at(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));

@@ -33,3 +33,31 @@ fn types_at_expressions() {
     let bad = table(&s, &src2, &want);
     assert!(bad.is_empty(), "after the edit: {bad:#?}");
 }
+
+/// The table after edits whose fns a check does not lower again: an edit undone (its item's check from the cache) and
+/// a closure taken out (its records go with it, a new expression at its place has its own type)
+#[test]
+fn types_at_after_undo_and_removal() {
+    let at = |s: &Session, src: &str, line_has: &str, tok: &str| -> Option<String> {
+        let (l, text) = src.lines().enumerate().find(|(_, t)| t.contains(line_has)).unwrap();
+        let c = text.find(line_has).unwrap() + line_has.find(tok).unwrap();
+        s.type_at(l as u32 + 1, c as u32).map(str::to_string)
+    };
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    let a = "fn f() -> u64 {\n    let x: u32 = 1;\n    let y = x;\n    y as u64\n}\nfn main() {\n    println!(\"{}\", f());\n}\n";
+    let b = a.replace("let x: u32", "let x: u64");
+    for (src, want) in [(a, "u32"), (b.as_str(), "u64"), (a, "u32")] {
+        assert!(s.check(src).is_empty());
+        assert_eq!(at(&s, src, "let y = x", "x").as_deref(), Some(want), "{src}");
+    }
+    let c = "fn f() -> u8 {\n    let k = |b: bool| b;\n    let _ = k(true);\n    1\n}\nfn main() {\n    println!(\"{}\", f());\n}\n";
+    assert!(s.check(c).is_empty());
+    let (l, col) = (2, c.lines().nth(1).unwrap().rfind("b;").unwrap() as u32);
+    assert_eq!(s.type_at(l, col), Some("bool"));
+    // (the closure taken out, the line kept: nothing of it is left at its place)
+    let d = c.replace("    let k = |b: bool| b;\n    let _ = k(true);\n", "    let k = 5u8;\n    let _ = k;\n");
+    assert!(s.check(&d).is_empty());
+    assert_eq!(s.type_at(l, col), None, "{d}");
+    assert_eq!(at(&s, &d, "let _ = k", "k").as_deref(), Some("u8"));
+}
