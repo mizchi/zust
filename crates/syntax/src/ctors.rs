@@ -183,7 +183,8 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
         }
         // After: `)` / `,` / `;` (not a continuation of `::`)
         let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';')) && !(is_sym(last + 1, b':'));
-        if !next_ok || !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        // (the name's own part: a crate's item, flattened, is `a__Handle` (same-file's `.map(Handle)`, #254))
+        if !next_ok || !name.rsplit("__").next().unwrap_or(&name).starts_with(|c: char| c.is_ascii_uppercase()) {
             k += 1;
             continue;
         }

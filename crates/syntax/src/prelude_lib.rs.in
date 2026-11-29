@@ -8981,6 +8981,46 @@ fn __exr_panic_head<G>(line: u64, col: u64) {
     __exr_panic_head_at::<()>(f, n, l, c);
 }
 
+/// `std::backtrace::Backtrace`: zustc captures no stack, so `capture()` is std's without RUST_BACKTRACE, Disabled, and
+/// `force_capture()` is Unsupported (anyhow's `backtrace!()`, #254)
+pub struct Backtrace {
+    status: BacktraceStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BacktraceStatus {
+    Unsupported,
+    Disabled,
+    Captured,
+}
+
+impl Backtrace {
+    pub fn capture() -> Backtrace {
+        Backtrace { status: BacktraceStatus::Disabled }
+    }
+    pub fn force_capture() -> Backtrace {
+        Backtrace { status: BacktraceStatus::Unsupported }
+    }
+    pub const fn disabled() -> Backtrace {
+        Backtrace { status: BacktraceStatus::Disabled }
+    }
+    pub fn status(&self) -> BacktraceStatus {
+        self.status
+    }
+}
+
+impl Display for Backtrace {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(if self.status == BacktraceStatus::Unsupported { "unsupported backtrace" } else { "disabled backtrace" })
+    }
+}
+
+impl Debug for Backtrace {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(if self.status == BacktraceStatus::Unsupported { "<unsupported>" } else { "<disabled>" })
+    }
+}
+
 fn __exr_panic_head_at<G>(f: *const u8, n: usize, line: u64, col: u64) {
     unsafe {
         __exr_fflush(core::ptr::null_mut());

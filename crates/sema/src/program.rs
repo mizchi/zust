@@ -9781,6 +9781,19 @@ fn bound_unmet_syn(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
     if b.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(b)) {
         return !sums.iter().any(|s| s.impl_trait.as_deref() == Some(b) && s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st)));
     }
+    // (std's Error, by the names a crate gives it (`use std::error::Error as StdError;`), for a type of the program's
+    // with no impl of it: anyhow's `impl<C, E: StdError> StdError for ContextError<C, E>` beside `impl<C> StdError for
+    // ContextError<C, Error>`, its own Error implementing none (#254). Only a struct or enum the program defines, which
+    // no std blanket impl reaches)
+    let std_error = matches!(b, "Error" | "StdError") || b.ends_with("::Error") && b.rsplit("::").nth(1) == Some("error");
+    if std_error && !sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(b.rsplit("::").next().unwrap_or(b))) {
+        let TySyn::Named(n) = c else { return false };
+        let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n));
+        return local
+            && !sums.iter().any(|s| {
+                matches!(s.impl_trait.as_deref(), Some("Error" | "StdError")) && s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st))
+            });
+    }
     false
 }
 
