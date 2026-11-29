@@ -227,10 +227,12 @@ changed file, and their unchanged functions are not checked again.
 
 ### Types in hover
 
-In a document checked alone, hover on a use of a local and `zustc/typeAt` show the type zustc's check gave the
-expression: `v: u64` for `let v = s.parse().unwrap(); let n: u64 = v;`, where reading the tokens cannot tell. A
-generic function's are in its parameters' names (`t: &T`). Elsewhere (a binding's own place, a document checked with
-its crate, a function the check could not go through) hover guesses the type from the tokens, as before.
+Hover on a use of a local and `zustc/typeAt` show the type zustc's check gave the expression: `v: u64` for
+`let v = s.parse().unwrap(); let n: u64 = v;`, where reading the tokens cannot tell. This works in a document checked
+with its crate and in one checked alone. A generic function's types are in its parameters' names (`t: &T`), for the
+functions of the open documents (in a workspace, the other files' generic functions are not checked for them). Until the
+check of a change answers, and wherever the check has no type (a binding's own place, a function the check could not
+go through), hover guesses the type from the tokens, as before.
 
 ### Configuration (environment variables)
 
@@ -246,7 +248,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-11-29, 4e30033<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-11-29, acd80b2<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -258,10 +260,10 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2403 | 1991 (82.9%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1599 (88.2%) |
+| run-pass (builds, runs, same output) | 2403 | 1992 (82.9%) |
+| check-pass (accepted by `zustc check`) | 1813 | 1601 (88.3%) |
 | build-pass | 135 | 105 (77.8%) |
-| compile-fail (rejected at an annotated line) | 7386 | 5563 (75.3%) |
+| compile-fail (rejected at an annotated line) | 7386 | 5565 (75.3%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.
@@ -274,10 +276,10 @@ table, with instruction counts, cache and binary sizes and memory, is in [PERFOR
 <!-- auto:kpi-summary -->
 | | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 170 ms | 729 ms |
-| no-op build | 1.1 ms | 1.0 ms |
-| build after editing one function | 25.2 ms | 88.6 ms |
-| `check` | 70 ms | 318 ms |
+| cold build | 172 ms | 726 ms |
+| no-op build | 1.0 ms | 1.0 ms |
+| build after editing one function | 25.1 ms | 88.2 ms |
+| `check` | 69 ms | 316 ms |
 <!-- /auto:kpi-summary -->
 
 Against `rustc -C incremental` on gen1000 (a snapshot measured by hand): about 6x faster cold, 15x faster after an

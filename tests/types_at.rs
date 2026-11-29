@@ -44,6 +44,12 @@ fn types_at_expressions_with(no_cache: bool) {
     assert!(s.check(&src3).is_empty());
     let bad = table(&s, &src3, &want);
     assert!(bad.is_empty(), "after a line put in f: {bad:#?}");
+    // (a change in f only: f's part made again, g's kept as it was)
+    let src4 = src3.replacen("vec![1u8, 2]", "vec![1u16, 2]", 1);
+    assert!(s.check(&src4).is_empty());
+    let want4: Vec<(&str, &str, &str)> = want.iter().map(|&(l, t, ty)| (l, t, if ty == "Vec<u8>" { "Vec<u16>" } else { ty })).collect();
+    let bad = table(&s, &src4, &want4);
+    assert!(bad.is_empty(), "after a change in f: {bad:#?}");
 }
 
 /// A field read as a place (`&s.x`, `s.x = ..`): its type at its name
@@ -90,4 +96,26 @@ fn types_at_after_undo_and_removal() {
     assert!(s.check(&d).is_empty());
     assert_eq!(s.type_at(l, col), None, "{d}");
     assert_eq!(at(&s, &d, "let _ = k", "k").as_deref(), Some("u8"));
+}
+
+/// Fns whose lines overlap (two on one line; a fn written in another's body): each one's types found
+#[test]
+fn types_at_overlapping_fns() {
+    let src = "fn f(x: u8) -> u8 { x } fn g(y: u16) -> u16 { y }\nfn h() -> u32 {\n    fn inner(z: u64) -> u64 {\n        z\n    }\n    let w = inner(1) as u32;\n    w\n}\nfn main() {\n    println!(\"{} {} {}\", f(1), g(2), h());\n}\n";
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    assert!(s.check(src).is_empty());
+    let bad = table(&s, src, &[("-> u8 { x }", "x", "u8"), ("-> u16 { y }", "y", "u16"), ("        z", "z", "u64"), ("    w", "w", "u32")]);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A fn written in another's body (hoisted): its first line's types at the columns it was written at
+#[test]
+fn types_at_hoisted_first_line() {
+    let src = "fn h() -> u32 {\nfn inner(z: u64) -> u64 { z }\n    fn inner2(q: u8) -> u8 { q }\n    inner(1) as u32 + inner2(2) as u32\n}\nfn main() {\n    println!(\"{}\", h());\n}\n";
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    assert!(s.check(src).is_empty());
+    let bad = table(&s, src, &[("-> u64 { z }", "z }", "u64"), ("-> u8 { q }", "q }", "u8")]);
+    assert!(bad.is_empty(), "{bad:#?}");
 }

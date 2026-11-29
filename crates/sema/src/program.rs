@@ -5495,7 +5495,16 @@ impl Program {
                     }
                 }
                 // (as before the arguments were kept: by the self type alone)
-                return r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string()));
+                let by_self = r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string()));
+                // (a self type that is no parameter, of trait arguments that are, which the self type alone does not
+                //  choose an impl by: typenum's `<() as PrivateDiv<N, D, Q, R, I>>::Quotient`. The projection keeps them,
+                //  `#targs:Tr#Assoc` of the tuple (self type, arguments..), which subst normalizes once they are known
+                //  (assoc_of0))
+                if by_self.is_err() && !self.has_param(bt) && args.iter().any(|&a| self.has_param(a)) {
+                    let tup = r(&TySyn::Tuple(parts.clone()))?;
+                    return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
+                }
+                return by_self;
             }
             TySyn::Assoc(b, n) => {
                 let bt = r(b)?;
@@ -7832,6 +7841,18 @@ impl Program {
     }
 
     fn assoc_of0(&self, t: Ty, name: &str, std_impls: bool) -> Option<Ty> {
+        // (`#targs:Tr#Assoc` of `(S, A..)`: the projection `<S as Tr<A..>>::Assoc` that kept its trait's arguments
+        // (resolve_with), now known: the impl whose self type and arguments match)
+        if let Some(rest) = name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+            let Ty::Struct(sid) = t else { return None };
+            if !self.is_tuple(sid) {
+                return None;
+            }
+            let parts = self.structs[sid as usize].args.clone();
+            let (&base, args) = parts.split_first()?;
+            let (tr, nm) = rest.split_once('#')?;
+            return self.assoc_of_targs(base, tr, args, nm.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(nm));
+        }
         // (`P::Pointer<String>`: the associated type `#gat:Pointer` of `(P, String)`, the impl's for P with its own
         // parameters String)
         if let Some(gname) = name.strip_prefix(crate::ast_types::GAT_PREFIX) {

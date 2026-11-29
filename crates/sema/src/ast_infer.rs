@@ -170,6 +170,30 @@ pub fn ufcs_ref_recv(a0: &Expr, kind: Option<bool>) -> Expr {
     }
 }
 
+/// `it.flatten()` of an iterator whose Item is a type of the program's that is IntoIterator, not an iterator:
+/// `it.map(S::into_iter).flatten()`, whose Item is an iterator, which the prelude's flatten takes (proc-macro2's
+/// `streams.into_iter().flatten()` of its TokenStreams). The code generator lowers the same expression
+pub fn flatten_into_iter(recv: &Expr, s: &str) -> Expr {
+    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+    let segs = vec![seg(s), seg("into_iter")];
+    let f = Expr::Path(None, crate::parse::Path { global: false, segs, pos: Default::default() });
+    mcall(mcall(recv.clone(), "map", vec![f]), "flatten", vec![])
+}
+
+/// The type (its name) that flatten_into_iter maps through: t, a non-generic struct of the program's with an
+/// `into_iter(self)` and no `next`
+pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
+    let Ty::Struct(sid) = t else { return None };
+    let base = prog.base_of(sid);
+    let user = prog.struct_item.get(base as usize).is_some_and(|&i| i < prog.prelude_from);
+    if !user || !prog.structs[base as usize].generics.is_empty() || prog.method(sid, "next").is_some() {
+        return None;
+    }
+    let id = prog.method(sid, "into_iter")?;
+    let sig = &prog.sigs[id as usize];
+    (sig.has_self && sig.params.first() == Some(&t)).then(|| prog.structs[base as usize].name.clone())
+}
+
 fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(Expr::Paren(Box::new(recv))), name.to_string(), vec![], args, crate::parse::Span::default())
 }
@@ -251,6 +275,9 @@ struct Inf<'p> {
     asref: Vec<String>,
     /// the same of the `AsMut<X>` bounds
     asmut: Vec<String>,
+    /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
+    /// `iter::once(token.into())` with `U: Into<TokenTree>`)
+    into_of: Vec<(u32, Ty)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -367,6 +394,7 @@ pub fn infer_ctx_margs(
         mbase: Default::default(),
         asref,
         asmut,
+        into_of: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -408,6 +436,32 @@ pub fn infer_ctx_margs(
     for (n, t) in gen_params {
         if let Some(v) = s.lookup(n) {
             s.gen_vars.push((v, *t));
+        }
+    }
+    // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
+    let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
+    let into_bound = sig.generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
+        let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
+        let [seg] = &tp.segs[..] else { continue };
+        let Some((_, bs)) = sig.generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let targets: Vec<Ty> = bs
+            .iter()
+            .filter_map(|b| {
+                let c: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                let (n, rest) = c.split_once('<')?;
+                if n.rsplit("::").next() != Some("Into") {
+                    return None;
+                }
+                let x = rest.strip_suffix('>')?;
+                let f = crate::parse::parse_file(&format!("type __B = {x};")).ok()?;
+                let Some(crate::parse::ItemKind::Type(_, _, _, Some(t))) = f.items.first().map(|i| &i.kind) else { return None };
+                let ts = crate::ast_types::tysyn(t, None).ok()?;
+                prog.resolve_env(&ts, env).ok().filter(|t| !prog.has_param(*t))
+            })
+            .collect();
+        if let ([t], Some(&v)) = (&targets[..], pvars.get(k + recv as usize)) {
+            s.into_of.push((v, *t));
         }
     }
     let tail = s.block(body);
@@ -1633,7 +1687,17 @@ impl Inf<'_> {
                                 {
                                     self.adt_ctor(sid, None, vec![])
                                 }
-                                _ => self.var(),
+                                // (`S::into_inner` as a value, `it.map(TokenStream::unwrap_stable)`: a fn pointer
+                                // of its signature, as a one-segment path's, so that a bound `F: FnMut(T) -> B` learns
+                                // B from it (proc-macro2's Extend<TokenStream>, which quote calls))
+                                _ => match self.fn_by(p) {
+                                    Some(id) if !self.prog.sigs[id as usize].is_generic() => {
+                                        let s = &self.prog.sigs[id as usize];
+                                        let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
+                                        self.known(Ty::Fn(f))
+                                    }
+                                    _ => self.var(),
+                                },
                             },
                         }
                     }
@@ -2934,6 +2998,33 @@ impl Inf<'_> {
     fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
+        // (`it.flatten()` of the program's IntoIterator values: through their into_iter)
+        if n == "flatten" && args.is_empty() {
+            let r = self.expr(recv);
+            let name = self.assoc_var(r, "Item").and_then(|v| self.resolve(v)).and_then(|t| flatten_item_name(self.prog, t));
+            if let Some(name) = name {
+                return self.expr_kept(flatten_into_iter(recv, &name), true);
+            }
+            // (the receiver inferred once: the lookup below takes it)
+            self.pre_recv = Some((recv as *const Expr as usize, r));
+        }
+        // (`x.into()` of a parameter `x: U` with `U: Into<X>`: X)
+        if n == "into" && args.is_empty() && !self.into_of.is_empty() {
+            if let Expr::Path(None, p) = recv {
+                if let [seg] = &p.segs[..] {
+                    if let Some(v) = self.lookup(&seg.name) {
+                        let rv = self.find(v);
+                        let into_of = std::mem::take(&mut self.into_of);
+                        let hit = into_of.iter().find(|(pv, _)| self.find(*pv) == rv).map(|x| x.1);
+                        self.into_of = into_of;
+                        if let Some(t) = hit {
+                            let _ = self.expr(recv);
+                            return self.known(t);
+                        }
+                    }
+                }
+            }
+        }
         // (a Vec's `as_ref()` / `as_mut()`: `&[T]` / `&mut [T]` where the bounds in scope ask for slices alone, as the
         // code generator's (a Vec is AsRef<Vec<T>> / AsMut<Vec<T>> too))
         if matches!(n, "as_ref" | "as_mut") && args.is_empty() {
@@ -2995,6 +3086,17 @@ impl Inf<'_> {
                     let ib = self.prog.struct_index["IntoIter"];
                     let el = self.known(*e);
                     return self.adt(ib, vec![el]);
+                }
+                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
+                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
+                let root = self.find(r);
+                let sid = match self.shape[root as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                    Some(Shape::Adt(b, _, _)) => Some(b),
+                    _ => None,
+                };
+                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                    return r;
                 }
             }
         }

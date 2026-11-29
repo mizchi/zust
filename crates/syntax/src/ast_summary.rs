@@ -3634,7 +3634,8 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             .iter()
             .filter(|a| matches!(a, crate::parse::GArg::Ty(_) | crate::parse::GArg::Const(_)))
             .map(|a| match a {
-                crate::parse::GArg::Ty(t) => tysyn(t, None).ok(),
+                // (`impl Check<true> for S`: `true` / `false`, which the parser reads as a type path, is a const argument)
+                crate::parse::GArg::Ty(t) => crate::ast_types::bool_arg(t).or_else(|| tysyn(t, None).ok()),
                 crate::parse::GArg::Const(e) => crate::ast_types::const_arg_syn(e).ok(),
                 _ => None,
             })
