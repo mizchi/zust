@@ -692,7 +692,7 @@ fn prelude_type_names() -> &'static crate::fxhash::FxSet<&'static str> {
 /// instead): the program's own is renamed `__u_<name>` in its source, wherever the name is not reached through a
 /// `std::` / `core::` / `alloc::` path, nor in an attribute. Debug output, `type_name` and diagnostics drop the prefix
 /// again. None if there is no such name. user_items: src split into items
-pub fn rename_user_collisions(src: &str, user_items: &[SrcItem]) -> Option<String> {
+pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, crates: &[String]) -> Option<String> {
     let mut hit: Vec<&str> = vec![];
     for it in user_items {
         if let Some(w) = type_def_name(src, it) {
@@ -741,7 +741,7 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem]) -> Option<Strin
         }
         k += 1;
     }
-    let aliases = std_module_aliases(src, &toks);
+    let aliases = std_module_aliases(src, &toks, orig, crates);
     let mut out = String::with_capacity(src.len() + 64);
     let mut at = 0;
     for (k, t) in toks.iter().enumerate() {
@@ -769,9 +769,10 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem]) -> Option<Strin
 
 /// The names a `use` of a std path gives a std module (`use std::fmt;`, `use core::fmt::{self, Write};`,
 /// `use std::{error, io::{self, Read}};`, `use std::fmt as f;`): a path from one, `fmt::Error`, is std's as
-/// `std::fmt::Error` is. Not a name the program gives a module of its own (`mod error`), which may be the one meant.
+/// `std::fmt::Error` is. Not a name the program gives a module of its own (`mod error`), which may be the one meant
+/// (own_modules of orig and crates: prep has blanked the `mod`s of src).
 /// Every lowercase name a std `use` ends in is taken (`use std::mem::swap;` gives `swap`): no path starts from a function
-pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<&'a str> {
+pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)], orig: &str, crates: &[String]) -> Vec<&'a str> {
     let tx = |i: usize| toks.get(i).map_or("", |t| &src[t.1..t.2]);
     let punct = |i: usize, c: &str| toks.get(i).is_some_and(|t| t.0 == 1) && tx(i) == c;
     let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
@@ -846,10 +847,123 @@ pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<
     }
     if !out.is_empty() {
         // (not a module of the program's: `mod error;` beside a `use std::error;`)
-        let own: Vec<&str> = (1..toks.len()).filter(|&k| ident(k - 1) && tx(k - 1) == "mod" && ident(k)).map(tx).collect();
-        out.retain(|w| !own.contains(w));
+        let own = own_modules(orig, crates);
+        out.retain(|w| !own.iter().any(|m| m == w));
     }
     out
+}
+
+/// The names of the modules orig (the source before prep flattened its modules, and blanked their `mod`s) declares
+/// outside its crate modules (`crates`: `pub mod name { .. }` at its top, a dependency's, whose paths through its own
+/// modules prep has renamed `name__m__X`, so that no path left names one by its name)
+pub fn own_modules(orig: &str, crates: &[String]) -> Vec<String> {
+    let b = orig.as_bytes();
+    let t = crate::lexer::tokenize(b);
+    let w = |i: usize| &b[t[i].1..t[i].2];
+    let sym = |i: usize, c: &[u8]| t[i].0 == 1 && w(i) == c;
+    let mut out: Vec<String> = vec![];
+    // (the bracket depth; inside a crate module's body when Some)
+    let (mut depth, mut in_crate): (i32, Option<i32>) = (0, None);
+    for i in 0..t.len().saturating_sub(1) {
+        if sym(i, b"{") {
+            depth += 1;
+        } else if sym(i, b"}") {
+            depth -= 1;
+            if in_crate.is_some_and(|d| depth < d) {
+                in_crate = None;
+            }
+        } else if t[i].0 == 0 && w(i) == b"mod" && t[i + 1].0 == 0 && in_crate.is_none() {
+            let n = &orig[t[i + 1].1..t[i + 1].2];
+            if depth == 0 && i + 2 < t.len() && sym(i + 2, b"{") && crates.iter().any(|c| c == n) {
+                in_crate = Some(1);
+            } else if !out.iter().any(|m| m == n) {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The marker `vec::Drain` of std's `vec` becomes (std_vec_drain): as long as the path, so no column moves
+pub const STD_VEC_DRAIN: &str = "__vecDrain";
+
+/// `vec::Drain<'a, T>` through std's `vec` (slab's `use alloc::vec::{self, Vec};` beside its own `Drain`): written
+/// STD_VEC_DRAIN, which tysyn reads as the IntoIter `Vec::drain` gives here, so the path is not the program's `Drain`
+/// (its last name). Only when a `use` brings std's `vec`, and nothing else is named `vec` outside the crate modules
+/// (`crates`, `pub mod name { .. }` at the top of orig, whose paths through their own modules prep has renamed
+/// `name__vec__Drain`): no `mod vec` there in orig (the source before prep flattened its modules, which leaves a path
+/// through one of the program's as written), nor a `use` of another `vec`. None if there is nothing to write
+pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String> {
+    if !src.contains("vec::Drain") {
+        return None;
+    }
+    if own_modules(orig, crates).iter().any(|m| m == "vec") {
+        return None;
+    }
+    let ob = orig.as_bytes();
+    let ot = crate::lexer::tokenize(ob);
+    let ow = |i: usize| &ob[ot[i].1..ot[i].2];
+    let sym = |i: usize, c: &[u8]| ot[i].0 == 1 && ow(i) == c;
+    let is_crate = |n: &[u8]| crates.iter().any(|c| c.as_bytes() == n);
+    let mut std_vec = false;
+    // (the bracket depth, and the depth inside which a crate module's body is, if in one)
+    let (mut depth, mut in_crate): (i32, Option<i32>) = (0, None);
+    let mut i = 0;
+    while i + 1 < ot.len() {
+        if sym(i, b"{") {
+            depth += 1;
+        } else if sym(i, b"}") {
+            depth -= 1;
+            if in_crate.is_some_and(|d| depth < d) {
+                in_crate = None;
+            }
+        } else if ot[i].0 == 0 && ow(i) == b"mod" && ot[i + 1].0 == 0 {
+            if depth == 0 && in_crate.is_none() && i + 2 < ot.len() && sym(i + 2, b"{") && is_crate(ow(i + 1)) {
+                in_crate = Some(1);
+            }
+        } else if ot[i].0 == 0 && ow(i) == b"use" {
+            let e = (i + 1..ot.len()).find(|&k| sym(k, b";")).unwrap_or(ot.len());
+            let mut names = vec![];
+            crate::lexer::use_walk(&ot, ob, i + 1, e, vec![], &mut names);
+            for (path, local) in &names {
+                if local.as_slice() == b"vec" {
+                    if path.len() == 2 && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc") && path[1].as_slice() == b"vec" {
+                        std_vec = true;
+                    } else if in_crate.is_none() {
+                        return None;
+                    }
+                }
+            }
+            i = e;
+        }
+        i += 1;
+    }
+    if !std_vec {
+        return None;
+    }
+    // (a path's start, `vec::Drain` written as one: not `std::vec::Drain`, nor a field or method `.vec`, nor a `use`'s)
+    let b = src.as_bytes();
+    let toks = crate::lexer::tokenize(b);
+    let w = |i: usize| &b[toks[i].1..toks[i].2];
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for k in 0..toks.len().saturating_sub(3) {
+        if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0 && w(k + 3) == b"Drain") || &b[toks[k].1..toks[k + 3].2] != b"vec::Drain" {
+            continue;
+        }
+        let after_path = k >= 2 && toks[k - 1].0 == 1 && w(k - 1) == b":" && toks[k - 2].0 == 1 && w(k - 2) == b":" && toks[k - 2].2 == toks[k - 1].1;
+        if after_path || (k >= 1 && ((toks[k - 1].0 == 1 && w(k - 1) == b".") || (toks[k - 1].0 == 0 && w(k - 1) == b"use"))) {
+            continue;
+        }
+        out.push_str(&src[at..toks[k].1]);
+        out.push_str(STD_VEC_DRAIN);
+        at = toks[k + 3].2;
+    }
+    if at == 0 {
+        return None;
+    }
+    out.push_str(&src[at..]);
+    Some(out)
 }
 
 /// Where a forward scan of the program is: in code, a `//` comment, a `/* */` comment (its depth), a string, or a raw
@@ -943,9 +1057,15 @@ fn lex_to(b: &[u8], k: &mut usize, st: &mut LexAt, i: usize) -> LexAt {
 
 /// The prelude's type names (SHADOWABLE) the program defines for itself: one pass over the bytes, the name after
 /// `struct ` / `enum ` / `trait ` / `type ` / `union ` (it replaces a search for each name: those were most of the cost
-/// of a no-op build of a large program)
-pub fn shadowed_defs(user_src: &str) -> Vec<&str> {
+/// of a no-op build of a large program). `items`: user_src split into items; an impl's or a trait's associated type,
+/// `type Duration = Duration;` (parking_lot's `RawMutexTimed` impls), defines no type of the program
+pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     let mut defined: Vec<&str> = vec![];
+    // (whether byte i is in an impl's or a trait's member: the items are in order)
+    let in_member = |i: usize| {
+        let k = items.partition_point(|it| it.start <= i);
+        k > 0 && items[k - 1].end > i && matches!(items[k - 1].kind, ItemKind::ImplMember(_) | ItemKind::TraitMember(_))
+    };
     let b = user_src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     // (the scan that tells comments and strings, moved forward only to a candidate: lex_to)
@@ -968,7 +1088,7 @@ pub fn shadowed_defs(user_src: &str) -> Vec<&str> {
                 let w = &user_src[a..e];
                 // (not in a comment or a string: a doc comment's `# struct IpAddr;`, `#[doc = " # struct IpAddr;"]`
                 // defines nothing. Looked at only for a name that would count)
-                if is_shadowable(w) && !defined.contains(&w) && lex_to(b, &mut lk, &mut ls, i) == LexAt::Code {
+                if is_shadowable(w) && !defined.contains(&w) && lex_to(b, &mut lk, &mut ls, i) == LexAt::Code && !(k == b"type " && in_member(i)) {
                     defined.push(w);
                 }
                 i = e.max(i + 1);
@@ -1058,7 +1178,7 @@ fn vec_path_before(b: &[u8], a: usize) -> bool {
 /// no column moves (`std::` alone is longer than `__p_`); in a `use`, and an item of a `use std::m::{..}` group, the
 /// name is renamed in place, which moves that line's later columns by 4. Comments and strings are left alone
 /// `defined`: shadowed_defs of the source (the caller's, which rename_shadowed takes as well: one scan)
-pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str]) -> Option<String> {
+pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crates: &[String]) -> Option<String> {
     if defined.is_empty() || !(user_src.contains("std::") || user_src.contains("core::") || user_src.contains("alloc::")) {
         return None;
     }
@@ -1075,7 +1195,7 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str]) -> Option<String>
     let (mut lk, mut ls) = (0usize, LexAt::Code);
     // (the std modules a `use` names, `use std::time;`: `time::Duration` is a std path too. Not after `::`, where the
     // name is a module of another path's, `crate::time::Duration`)
-    let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(b)) } else { vec![] };
+    let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(b), orig, crates) } else { vec![] };
     let alias_at = |i: usize| -> Option<usize> {
         if aliases.is_empty() || !b[i].is_ascii_lowercase() || (i >= 2 && &b[i - 2..i] == b"::") {
             return None;
@@ -1260,6 +1380,8 @@ pub struct SelectCache {
     /// prelude's, moved to where the text has them (None when the selection is empty). What front::with_prelude_in
     /// appends, without splitting the text again
     pub items: Option<Vec<SrcItem>>,
+    /// The last selection's source writes `vec::Drain` (std_vec_drain)
+    pub vec_drain: bool,
 }
 
 /// Checks each item instead of the whole user source (`contains` and so on), keeping results by item hash.
@@ -1495,6 +1617,7 @@ fn float_lit_in(src: &str) -> bool {
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
     let all = items();
     cache.items = None;
+    cache.vec_drain = false;
     // Collect only the user's identifiers that match a name the prelude defines (or a related name).
     // Building a set of every identifier costs ms per build on a large program, so look up in a small set
     // Compare directly with the few candidates per first character: no hashing, so large programs stay fast
@@ -1890,7 +2013,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("drain") {
         need.extend(["__drain", "IntoIter", "Iterator"]);
     }
-    if sc.has("vec::Drain") {
+    cache.vec_drain = sc.has("vec::Drain");
+    if cache.vec_drain {
         need.extend(["IntoIter", "Iterator"]);
     }
     // contains on arrays / slices (a prelude function that compares by PartialEq unless the elements are integers)

@@ -931,6 +931,23 @@ mod tests {
         assert!(out.contains("info: *mut mylibc__unix__gnu__sysinfo"), "{out}");
     }
 
+    /// From outside the crate, a tuple struct's field and a struct literal's name are types' places too: nix's
+    /// `struct SysInfo(libc::sysinfo);` takes the struct that globs bring from deeper down than unix's `fn sysinfo`
+    /// (#254), while a call, and a name in an `if` head before its block, are values
+    #[test]
+    fn a_tuple_field_and_a_struct_literal_take_the_type() {
+        let src = "mod mylibc {\n    mod unix {\n        mod gnu {\n            pub struct sysinfo { pub uptime: i64 }\n            pub struct up;\n        }\n        pub use self::gnu::*;\n        pub fn sysinfo(info: *mut sysinfo) -> i32 { 0 }\n        pub const up: i64 = 1;\n    }\n    pub use self::unix::*;\n}\npub struct SysInfo(pub mylibc::sysinfo);\npub enum E<T> { V(T, mylibc::sysinfo) }\nfn one() -> i64 { 1 }\nfn main() {\n    let mut s = mylibc::sysinfo { uptime: 0 };\n    let _ = mylibc::sysinfo(&mut s);\n    if 1 == mylibc::up { }\n    if { 1i64 } == mylibc::up { }\n    if unsafe { one() } == mylibc::up { }\n}\n";
+        let out = rename_module_collisions_in(src, &["mylibc".to_string()]).unwrap();
+        assert!(out.contains("pub struct SysInfo(pub mylibc__unix__gnu__sysinfo);"), "{out}");
+        assert!(out.contains("V(T, mylibc__unix__gnu__sysinfo)"), "{out}");
+        assert!(out.contains("let mut s = mylibc__unix__gnu__sysinfo { uptime: 0 };"), "{out}");
+        assert!(out.contains("let _ = mylibc__unix__sysinfo(&mut s);"), "{out}");
+        assert!(out.contains("if 1 == mylibc__unix__up { }"), "{out}");
+        // (a block expression in the head, which a `}` ends and an operator goes on after, is no statement's end)
+        assert!(out.contains("if { 1i64 } == mylibc__unix__up { }"), "{out}");
+        assert!(out.contains("if unsafe { one() } == mylibc__unix__up { }"), "{out}");
+    }
+
     /// A fn's generic parameter after `->` stays the parameter beside an import of its name (`use std::cell::Cell as C;`
     /// and `fn id<C>(x: C) -> C`), while a value parameter there does not hide a type (`fn mktime(tm: *mut tm)`)
     #[test]
@@ -1007,6 +1024,16 @@ mod tests {
         let src = "mod p {\n    pub mod q { pub struct S; }\n}\nuse p::q as b;\nfn f() -> b::S { b::S }\nfn main() {}\n";
         let out = expand_module_aliases(src).unwrap();
         assert!(out.contains("fn f() -> p::q::S { p::q::S }"), "{out}");
+    }
+
+    /// A std module imported inside the program's module of its name (#254 review of the above): `use std::error;` in
+    /// `mod error` makes `error::Error` there std's trait, while the crate root's `error::Error` is the module's enum
+    #[test]
+    fn a_std_import_inside_the_module_of_its_name() {
+        let src = "mod error {\n    use std::error;\n    pub enum Error { Bad }\n    impl error::Error for Error {}\n}\npub use error::Error;\nfn main() {}\n";
+        let out = expand_module_aliases(src).unwrap();
+        assert!(out.contains("impl std::error::Error for Error {}"), "{out}");
+        assert!(out.contains("pub use error::Error;"), "{out}");
     }
 
     /// A `self` entry brings the type namespace only (#254 review): `use crate::a::m::{self};` is the module m, not a's
@@ -3083,7 +3110,7 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
 
 /// The names a `use` tree brings in: (the path, the name used). `*` for a glob. (a tree walk: the current prefix,
 /// the position)
-fn use_walk(
+pub(crate) fn use_walk(
     toks: &[(u8, usize, usize)],
     s: &[u8],
     j: usize,
@@ -4653,9 +4680,24 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         //  follows, after its last segment: a call, `0 < dep::f()`)
         let call = j + 1 < toks.len() && (is_sym(j + 1, b'(') || is_sym(j + 1, b'!'));
         // (a call's name is a value (a fn, a tuple struct's constructor); a type's place, a type)
+        // (and so is a tuple struct's or variant's field, `struct SysInfo(libc::sysinfo);`, and a struct literal's
+        //  name, `libc::stat { .. }`, not in an `if` / `while` / `match` / `for` head, whose `{` opens the block: nix's
+        //  `libc::sysinfo` is the struct that globs bring from deeper down than libc's `fn sysinfo` (#254))
+        //  (a field's place first by its neighbours, `(` / `,` / `pub` / `)` / `]` before it and `,` / `)` / `<` after:
+        //  the scan back to its parenthesis is for those)
+        let start = if leading { k - 2 } else { k };
+        let field_like = || {
+            start >= 1
+                && (is_sym(start - 1, b'(') || is_sym(start - 1, b',') || is_id(start - 1, b"pub") || is_sym(start - 1, b')') || is_sym(start - 1, b']'))
+                && j + 1 < toks.len()
+                && (is_sym(j + 1, b',') || is_sym(j + 1, b')') || is_sym(j + 1, b'<'))
+        };
         let want = if call {
             NS_VALUE
-        } else if type_place_before(&toks, s, if leading { k - 2 } else { k }) {
+        } else if type_place_before(&toks, s, start)
+            || (j + 1 < toks.len() && is_sym(j + 1, b'{') && !in_cond_head(&toks, s, start))
+            || (field_like() && tuple_field_place(&toks, s, start, &variant_tok))
+        {
             NS_TYPE
         } else {
             NS_ANY
@@ -4917,6 +4959,8 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
     // (modules: the names, and the token ranges of their bodies)
     let mut names: Vec<&[u8]> = vec![];
     let mut ranges: Vec<(usize, usize)> = vec![];
+    // (each module's name and the `{` of the block it is declared in, None at the top)
+    let mut declared_in: Vec<(&[u8], Option<usize>)> = vec![];
     // (every `{ .. }`: a `use` in a function body is that block's)
     let mut blocks: Vec<(usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
@@ -4925,6 +4969,7 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
     for k in 0..toks.len() {
         if is_id(k) && tk(k) == b"mod" && is_id(k + 1) && is_sym(k + 2, b'{') {
             names.push(tk(k + 1));
+            declared_in.push((tk(k + 1), open.last().copied()));
             stack.push((k + 2, depth + 1));
         } else if is_sym(k, b'{') {
             depth += 1;
@@ -5010,9 +5055,12 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
             if path.len() < 2 || alias == b"*" || alias == b"_" || !names.contains(&last.as_slice()) {
                 continue;
             }
-            // (a path from outside the program, std's or another crate's, is not one of its modules, whatever its last
-            //  name: bumpalo's `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`)
-            if !(matches!(path[0].as_slice(), b"crate" | b"self" | b"super") || names.contains(&path[0].as_slice())) {
+            // (a path from outside the program, std's or another crate's, of a name the scope declares a module of:
+            //  not that module (a `use` of a module there would be E0255), but bumpalo's fn in `use
+            //  core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`. Where the scope declares none, it is
+            //  the outside module: `use std::error;` in the program's `mod error` makes `error::Error` there std's)
+            let outside = !(matches!(path[0].as_slice(), b"crate" | b"self" | b"super") || names.contains(&path[0].as_slice()));
+            if outside && declared_in.iter().any(|&(n, o)| n == alias.as_slice() && o == sc.map(|s| s.0)) {
                 continue;
             }
             // (from `::` as the `use` is: `use ::common::inner as i;`, `::common::inner::hi()`)
@@ -5680,6 +5728,100 @@ fn pub_before(toks: &[(u8, usize, usize)], s: &[u8], kw: usize) -> bool {
         // (`pub(self)` is private: srcmap writes a private `mod x;`'s file as `pub(self) mod x { .. }`)
         let only_self = j + 2 == q - 1 && id(j + 1, b"self");
         return j >= 1 && id(j - 1, b"pub") && !only_self;
+    }
+    false
+}
+
+/// Whether token q is in the head of an `if` / `while` / `match` / `for .. in` (lexer tokens, s their text), back to
+/// the start of its statement or arm at its bracket depth: a `{` after a name there opens the block, as no struct
+/// literal is written in a head unparenthesized. A block an expression goes on after (an operator, `.`, `?`, `as`,
+/// `)` / `]` follows its `}`: `if unsafe { f() } == libc::X {`) is part of the head; another `}` ends a statement
+fn in_cond_head(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
+    let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
+    let goes_on = |k: usize| {
+        k < toks.len()
+            && ((toks[k].0 == 1 && b"=!<>+-*/%&|^.?)]".contains(&s[toks[k].1])) || (toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"as"))
+    };
+    let (mut p, mut d, mut n) = (q, 0i32, 0);
+    while p > 0 && n < 400 {
+        p -= 1;
+        n += 1;
+        if sym(p, b')') || sym(p, b']') || sym(p, b'}') {
+            if d == 0 && sym(p, b'}') && !goes_on(p + 1) {
+                return false;
+            }
+            d += 1;
+        } else if sym(p, b'(') || sym(p, b'[') || sym(p, b'{') {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+        } else if d == 0 {
+            if sym(p, b';') || sym(p, b',') || (sym(p, b'>') && p >= 1 && sym(p - 1, b'=')) {
+                return false;
+            }
+            if toks[p].0 == 0 && matches!(&s[toks[p].1..toks[p].2], b"if" | b"while" | b"match" | b"in") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether token q is in the field list of a tuple struct or tuple variant (lexer tokens, s their text; variant_tok
+/// marks variants' names), `struct W<T>(pub T, m::S);` / `V(m::S)`: the `(` that encloses it follows the struct's name
+/// or its generics, or a variant's name
+fn tuple_field_place(toks: &[(u8, usize, usize)], s: &[u8], q: usize, variant_tok: &[bool]) -> bool {
+    let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
+    let id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
+    let (mut p, mut d, mut n) = (q, 0i32, 0);
+    while p > 0 && n < 400 {
+        p -= 1;
+        n += 1;
+        if sym(p, b')') || sym(p, b']') || sym(p, b'}') {
+            d += 1;
+        } else if sym(p, b'[') || sym(p, b'{') || (sym(p, b';') && d == 0) {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+        } else if sym(p, b'(') {
+            if d > 0 {
+                d -= 1;
+                continue;
+            }
+            if p == 0 {
+                return false;
+            }
+            let mut b = p - 1;
+            if variant_tok[b] {
+                return true;
+            }
+            // (back over the struct's generics, `<T: Fn() -> u8>`, to its name)
+            if sym(b, b'>') {
+                let (mut g, mut m) = (0i32, 0);
+                loop {
+                    if sym(b, b'>') && !(b >= 1 && sym(b - 1, b'-')) {
+                        g += 1;
+                    } else if sym(b, b'<') {
+                        g -= 1;
+                        if g == 0 {
+                            break;
+                        }
+                    }
+                    if b == 0 || m > 200 {
+                        return false;
+                    }
+                    b -= 1;
+                    m += 1;
+                }
+                if b == 0 {
+                    return false;
+                }
+                b -= 1;
+            }
+            return toks[b].0 == 0 && b >= 1 && (id(b - 1, b"struct") || id(b - 1, b"union"));
+        }
     }
     false
 }
