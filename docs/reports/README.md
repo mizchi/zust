@@ -150,3 +150,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-29 | [Region (lifetime) checking, part 50: the identity of the lifetimes a fn pointer type binds (higher-ranked bounds, 8)](2026-11-29-02-region-check-50.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 51: qualified paths, closure parameters and generic fns against higher-ranked types (higher-ranked bounds, 9)](2026-11-29-03-region-check-51.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 52: associated types of a binder in fields, and where clauses no region proves (higher-ranked bounds, 10)](2026-11-29-04-region-check-52.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 53: methods of impls for references and of where clauses on references, in generic bodies (higher-ranked bounds, 11)](2026-11-29-05-region-check-53.md) |
