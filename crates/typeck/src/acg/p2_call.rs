@@ -3544,7 +3544,8 @@ impl Cx<'_> {
         // type)
         let const_slot = sig.generics.get(slot).filter(|(_, bs)| bs.iter().any(|b| b == crate::types::CONST_GENERIC));
         // (`identity::<true>(..)` with `fn identity<T>`: a boolean where a type goes)
-        if const_slot.is_none() && sig.generics.get(slot).is_some() && matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some()) {
+        // (or any other constant: `func::<10_u32>()`, `f::<{ N }>()`)
+        if const_slot.is_none() && sig.generics.get(slot).is_some() && (matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some()) || matches!(a, GArg::Const(_))) {
             return err(SP, "constant provided when a type was expected (E0747)");
         }
         if let Some((_, bs)) = const_slot {

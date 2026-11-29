@@ -6889,4 +6889,6 @@ fn foo2() -> [Foo<'static>; 100] { [mk_foo::<'static>(); 100] }
 fn foo3<'a>() -> [Foo<'a>; 1] { [mk_foo::<'a>(); 1] }
 fn main() { foo(); foo2(); foo3(); }
 "#, &[(6, "lifetime may not live long enough")], "repeat");
+    // (a constant where a type goes, after the lifetime arguments, in a generic body too (E0747))
+    errors_at("struct S;\nimpl S { fn func<'a, U>(self) -> U { todo!() } }\nfn dont_crash<'a, U>() {\n    S.func::<'a, 10_u32>()\n}\nfn main() {}\n", &[(4, "constant provided when a type was expected (E0747)")], "E0747");
 }
