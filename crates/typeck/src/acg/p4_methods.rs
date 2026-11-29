@@ -686,7 +686,8 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
-                let fn_pat = self.fn_pattern(mc_args.first());
+                // (splitn's pattern is its second argument)
+                let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let h = if m == "split" && !fn_pat {
                     "split_str"
                 } else if fn_pat

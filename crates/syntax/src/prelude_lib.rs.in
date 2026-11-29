@@ -8551,10 +8551,12 @@ impl Debug for __ExitStatus {
 }
 
 impl Command {
-    pub fn new<S: __AsPathStr>(prog: &S) -> Command {
+    // (by value, as std's `S: AsRef<OsStr>`: `Command::new(prog)` with a String (version_check, #304); a `&str` /
+    // `&String` is one through the impl for references)
+    pub fn new<S: __AsPathStr>(prog: S) -> Command {
         Command { prog: String::from(prog.__as_path_str()), args: Vec::new() }
     }
-    pub fn arg<S: __AsPathStr>(&mut self, a: &S) -> &mut Command {
+    pub fn arg<S: __AsPathStr>(&mut self, a: S) -> &mut Command {
         self.args.push(String::from(a.__as_path_str()));
         self
     }
@@ -17869,6 +17871,31 @@ impl<F: FnMut(char) -> bool> Iterator for SplitFn<F> {
 
 fn __exr_str_split_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> SplitFn<F> {
     SplitFn { p: s.as_ptr(), len: s.len(), i: 0, f: f, done: false }
+}
+
+// `s.splitn(n, |c| ..)`: at most n pieces, the last one the rest
+pub struct SplitNFn<F> {
+    it: SplitFn<F>,
+    n: usize,
+}
+
+impl<F: FnMut(char) -> bool> Iterator for SplitNFn<F> {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.n == 0 || self.it.done {
+            return None;
+        }
+        self.n -= 1;
+        if self.n == 0 {
+            self.it.done = true;
+            return Some(__exr_sub::<()>(unsafe { self.it.p.add(self.it.i) }, self.it.len - self.it.i));
+        }
+        self.it.next()
+    }
+}
+
+fn __exr_str_splitn_fn<G, F: FnMut(char) -> bool>(s: &str, n: usize, f: F) -> SplitNFn<F> {
+    SplitNFn { it: __exr_str_split_fn::<(), F>(s, f), n: n }
 }
 
 // (a byte of split_whitespace's spaces; with ascii (split_ascii_whitespace's) not the vertical tab)

@@ -3737,7 +3737,9 @@ impl Inf<'_> {
         if callee.is_none() {
             if let Some(b) = sid {
                 if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
-                    let fn_pat = self.fn_pattern(args, &avs);
+                    // (splitn's pattern is its second argument)
+                    let k = (n == "splitn") as usize;
+                    let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
                     let h = if n == "split" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                         "split_str".to_string()
                     } else if n == "split_whitespace" {
@@ -3954,7 +3956,8 @@ impl Inf<'_> {
             _ => None,
         };
         if let Some(pre) = pre {
-            let fn_pat = self.fn_pattern(args, &avs);
+            let k = (name == "splitn") as usize;
+            let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
             let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                 "split_str".to_string()
             } else if name == "split_whitespace" {
