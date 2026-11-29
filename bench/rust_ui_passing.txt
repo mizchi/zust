@@ -5286,6 +5286,7 @@ compile-fail	never_type/regress/never-deref.rs
 compile-fail	never_type/regress/never-in-range-pat.rs
 compile-fail	never_type/regress/never-type-method-call-15207.rs
 compile-fail	never_type/regress/suggestion-ice-132517.rs
+check-pass	new-range/disabled.rs
 check-pass	nll/assign-while-to-immutable.rs
 run-pass	nll/borrow-use-issue-46875.rs
 compile-fail	nll/borrowed-local-error.rs
@@ -7352,6 +7353,7 @@ compile-fail	rust-2018/uniform-paths/issue-54253.rs
 compile-fail	rust-2018/uniform-paths/prelude-fail.rs
 run-pass	rust-2018/uniform-paths/redundant.rs
 compile-fail	rust-2018/unresolved-asterisk-imports.rs
+check-pass	rust-2021/array-into-iter-ambiguous.rs
 check-pass	rust-2021/future-prelude-collision-generic-trait.rs
 check-pass	rust-2021/future-prelude-collision-generic.rs
 check-pass	rust-2021/future-prelude-collision-imported.rs

@@ -60,19 +60,16 @@ impl Cx<'_> {
                 Expr::Ref(_, inner) => Some(mcall(paren(inner), "iter", vec![])),
                 _ => Some(mcall(paren(arg), "iter", vec![])),
             },
-            Some(Ty::Array(e, _)) => {
-                if self.needs_drop(*e) {
-                    return err(SP, "`extend` with an array of values that need drop is not supported");
-                }
-                Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
-            }
+            // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
+            Some(Ty::Array(e, _)) if self.needs_drop(*e) => Some(mcall(super::vec_from(paren(arg)), "into_iter", vec![])),
+            Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),
             Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
         };
         let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
         match (at, strip_paren(arg)) {
-            (Some(Ty::Array(..)), _) => {
+            (Some(Ty::Array(e, _)), _) if !self.needs_drop(*e) => {
                 let (v, t) = self.expr(arg, None)?;
                 self.bind("__exr_arr".into(), t, v);
             }

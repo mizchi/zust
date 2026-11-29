@@ -2940,6 +2940,21 @@ impl Inf<'_> {
                 let ib = self.prog.struct_index["IntoIter"];
                 return self.adt(ib, vec![el]);
             }
+            // (an array by value of values that need drop, `a.into_iter()`: their iterator, as edition 2021's, which the
+            // code generator makes a Vec's (vec_from); a Copy one's is `a.iter().copied()`, of the same Item. Of a place
+            // only: a receiver inferred here is inferred again below, which a long chain of calls must not do)
+            let mut place = recv;
+            while let Expr::Paren(i) = place {
+                place = i;
+            }
+            if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
+                let r = self.expr(recv);
+                if let Some(Ty::Array(e, _)) = self.resolve(r) {
+                    let ib = self.prog.struct_index["IntoIter"];
+                    let el = self.known(*e);
+                    return self.adt(ib, vec![el]);
+                }
+            }
         }
         // `v.get(a..b)`: Option<&[T]>
         if (n == "get" || n == "get_mut") && matches!(args.first(), Some(Expr::Range(..))) && {
