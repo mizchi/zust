@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795914293538,
+  "lastUpdate": 1795916392869,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -71390,6 +71390,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.947,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "259b40eecedbd0d4f87240b2cfbdf510f264e90e",
+          "message": "Layout: memoize what a generic struct holds by value (#391)\n\nsyn_holds_by_value capped the depth of its walk through generic structs'\nfields, not its breadth. A wrapper with n fields of the wrapper below was\nwalked again for each field, n^depth times. With 16 fields and 8 levels,\nzustc did not finish in a minute on declarations rustc takes at once.\n\nWhether a struct holds its k-th parameter by value, from a depth on, is now\nfound once per (struct, k, depth) and kept for all of the program's layouts\n(HeldMemo). It is still the same walk, with the same depth-8 fallback, so\nthe answers are unchanged.\n\nTest: tests/acg/held_by_value_wide_wrappers.rs, 16-wide wrappers 8 deep\nthat hold their parameter behind a pointer, and a struct that holds itself\nthrough them (0.035s; over 60s before).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T10:33:39+09:00",
+          "tree_id": "835a46f132f4e496977e0eb75c53257d003b4957",
+          "url": "https://github.com/mizchi/zust/commit/259b40eecedbd0d4f87240b2cfbdf510f264e90e"
+        },
+        "date": 1795916392256,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 133.509,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.896,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 20.08,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 44.75,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.098,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 125.576,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.477,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 603.891,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.917,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 73.365,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 201.535,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.398,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 600.817,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.369,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.934,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 92.409,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.763,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.281,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.685,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 163.398,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.146,
             "unit": "ms"
           }
         ]
