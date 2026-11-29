@@ -19,8 +19,19 @@ fn more() {
     println!("{:?} {:?}", c, c.as_c_str());
     println!("{}", CStr::from_bytes_with_nul(b"\0").unwrap() == <&CStr>::default());
 }
+fn errors() {
+    use std::error::Error;
+    fn describe<E: Error>(e: E) -> String {
+        e.to_string()
+    }
+    let e = CStr::from_bytes_with_nul(b"a\0b\0").unwrap_err();
+    let b: Box<dyn Error> = Box::new(CStr::from_bytes_until_nul(b"zz").unwrap_err());
+    println!("{} | {}", describe(e), b);
+}
+
 fn main() {
     first();
+    errors();
     for b in [&b"\x01\x7f\x1b\0"[..], b"\xe2\x80\x8b\0", b"\xc3\xa9\xe2\x9d\xa4\0", b"\xf0\x9f\x98\x80\0", b"\\\"'\t\r\n\0", b"\xcc\x81\0", b"\xed\xa0\x80\0"] {
         println!("{:?}", CStr::from_bytes_with_nul(b).unwrap());
     }

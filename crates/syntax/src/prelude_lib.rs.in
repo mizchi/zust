@@ -7692,6 +7692,14 @@ impl Display for FromBytesUntilNulError {
     }
 }
 
+impl Error for FromBytesWithNulError {
+    fn __err_mark(&self) {}
+}
+
+impl Error for FromBytesUntilNulError {
+    fn __err_mark(&self) {}
+}
+
 /// What `CString::new` takes (std's `Into<Vec<u8>>`)
 pub trait __CStrBytes {
     fn __cstr_bytes(self) -> Vec<u8>;
@@ -7775,7 +7783,10 @@ impl CString {
 impl CStr {
     /// (`<&CStr>::default()`: the empty C string)
     pub fn default() -> &'static CStr {
-        Box::leak(Box::new(CStr { b: vec![0] }))
+        // (not `vec![0u8]`: the prelude selects vec!'s helpers by the program's text, which may not write `vec`)
+        let mut b = Vec::new();
+        b.push(0u8);
+        Box::leak(Box::new(CStr { b }))
     }
     /// (bytes whose only 0 is the last: a copy of them, as `from_ptr`'s)
     pub fn from_bytes_with_nul(b: &[u8]) -> Result<&CStr, FromBytesWithNulError> {

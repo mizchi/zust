@@ -4,6 +4,7 @@ InteriorNul { position: 1 } | data provided contains an interior nul byte at byt
 Ok([120, 121])
 "t\tq\"é" "t\tq\"é"
 true
+data provided contains an interior nul byte at byte position 1 | data provided does not contain a nul
 "\x01\x7f\x1b"
 "\u{200b}"
 "é❤"
