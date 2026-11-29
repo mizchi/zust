@@ -6700,6 +6700,7 @@ fn part52_associated_types_of_a_binder_in_fields_and_outlives_no_region_proves()
 fn ok2<F>(f: F) where for<'a> F: Fn(&'a u8) + 'static { let g = |y: &u8| f(y); g(&1) }
 fn ok3<'q>(x: &'q u8) -> u8 where &'q u8: Copy { let f = || *x; f() }
 fn ok4<T>(x: T) -> u8 where for<'a> &'a T: 'a { let _ = x; 0 }
-fn main() { ok1(vec![1]); ok2(|_| ()); ok3(&2); ok4(1u8); }
+fn ok5() where for<'a> &'a (): 'a { let f = || 1u8; f(); }
+fn main() { ok1(vec![1]); ok2(|_| ()); ok3(&2); ok4(1u8); ok5(); }
 "#, &[], "ok outlives");
 }

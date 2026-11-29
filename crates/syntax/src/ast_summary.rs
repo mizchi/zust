@@ -982,11 +982,16 @@ fn hr_outlives_preds(g: &Generics, outer: &[String]) -> Vec<String> {
         if bound.is_empty() {
             continue;
         }
-        // (`?`: one that a call may prove, as far as it is known: its bound 'static, its type of a type parameter,
-        // as `for<'a> &'a T: 'a` reads, which holds of `T = u8`)
+        // (a bound 'static only may be the binder's lifetime, as the parser reads `for<'a> &'a T: 'a`: that holds where
+        // the type's other parts outlive every region (`for<'a> &'a (): 'a`, of `T = u8` at a call), not of a type
+        // parameter in the fn (a closure's: "`S` does not live long enough"). `?`: only a closure reports it)
         let tparams: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
         let only_static = bs.iter().all(|b| !matches!(b, Bound::Lifetime(l) if l != "'static"));
-        let maybe = only_static && tparams.iter().any(|n| crate::regions::mentions_ty(t, n));
+        let of_param = tparams.iter().any(|n| crate::regions::mentions_ty(t, n));
+        if only_static && !of_param && !STATIC_TEXT.get() {
+            continue;
+        }
+        let maybe = only_static && (of_param || !STATIC_TEXT.get());
         out.push(format!("{}for<{}> {}: '_", if maybe { "?" } else { "" }, bound.join(", "), crate::parse::ty_text(t)));
     }
     out
@@ -996,6 +1001,9 @@ thread_local! {
     /// The item being summarized writes `for<..>` (a higher-ranked binder, which the parser does not keep): the
     /// lifetimes in its `impl` and `dyn` types may be the binder's, and are not checked against the declared ones
     static HRTB_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The item being summarized writes `'static`: a bound 'static of a where clause may be written, not a binder's
+    /// lifetime the parser read so (`for<'a> &'a (): 'a`)
+    static STATIC_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// named_lifetimes, and in `impl` and `dyn` types too (their bounds, associated type bindings, `Fn(..)` sugar)
@@ -4007,6 +4015,7 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
     let f = parse_file(&text)?;
     // (`for<`, also with spaces or a line break before the `<`)
     HRTB_TEXT.with(|c| c.set(text.match_indices("for").any(|(i, _)| text[i + 3..].trim_start().starts_with('<'))));
+    STATIC_TEXT.with(|c| c.set(text.contains("'static")));
     let Some(item) = f.items.first() else { return Ok(Summary::default()) };
     // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
     // `trait Shadow<'a>`)
