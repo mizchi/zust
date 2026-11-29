@@ -16,14 +16,16 @@ impl Group {
     const WIDTH: usize = size_of::<Self>();
     const ALIGN: usize = align_of::<Self>();
 
-    const fn static_empty() -> &'static [Tag; Group::WIDTH] {
+    // (hashbrown's `static_empty` returns `&ALIGNED_TAGS.tags`; by value here: zustc does not promote a reference to
+    // a constant to static memory yet)
+    const fn empty_tags() -> [Tag; Group::WIDTH] {
         #[repr(C)]
         struct AlignedTags {
             _align: [Group; 0],
             tags: [Tag; Group::WIDTH],
         }
         const ALIGNED_TAGS: AlignedTags = AlignedTags { _align: [], tags: [Tag(0xff); Group::WIDTH] };
-        &ALIGNED_TAGS.tags
+        ALIGNED_TAGS.tags
     }
 }
 
@@ -73,8 +75,9 @@ fn read(slice: &[u8]) -> u32 {
 }
 
 fn main() {
-    println!("{} {} {}", Group::WIDTH, Group::ALIGN, Group::static_empty().len());
-    println!("{}", Group::static_empty().iter().all(|t| t.0 == 0xff));
+    let tags = Group::empty_tags();
+    println!("{} {} {}", Group::WIDTH, Group::ALIGN, tags.len());
+    println!("{}", tags.iter().all(|t| t.0 == 0xff));
     println!("{} {}", SmallIndex::SIZE, PatternID::SIZE);
     println!("{} {} {}", is_zst::<()>(), is_zst::<u8>(), is_zst::<Group>());
     println!("{} {} {}", <u16 as Width>::BYTES, <[u8; 5] as Width>::BYTES, <Group as Width>::BYTES);

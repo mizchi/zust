@@ -35,4 +35,3 @@ takes \d+ type arguments?, but \d+ (were|was) given	266	std iterator adapters' a
 not all trait items implemented	298	a std trait's default method zustc requires
 duplicate definition of	297	duplicate associated items of two impls
 type `<[^`]*>::\w+` cannot be dereferenced	313	a projection code generation does not normalize (fastrand's choice)
-cannot evaluate `(size|align)_of::<	373	const eval: `size_of::<T>()` / `align_of::<T>()` of a type that is not a primitive

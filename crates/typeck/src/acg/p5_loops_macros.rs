@@ -2639,7 +2639,8 @@ impl Cx<'_> {
                                 }
                                 self.env.self_ty = Some(t);
                                 let r = self.expr(ce, Some(ty));
-                                (self.self_sid, self.env.self_ty) = saved;
+                                self.self_sid = saved.0;
+                                self.env.self_ty = saved.1;
                                 DEPTH.set(DEPTH.get() - 1);
                                 return r;
                             }
