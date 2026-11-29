@@ -147,3 +147,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-28 | [Region (lifetime) checking, part 47: the binders of bounds: `impl` types that capture a binder's lifetime, nested quantification and the binder's place (higher-ranked bounds, 5)](2026-11-28-06-region-check-47.md) |
 | 2026-11-28 | [Region (lifetime) checking, part 48: fn pointer types written through type aliases (higher-ranked bounds, 6)](2026-11-28-07-region-check-48.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 49: fn pointer values whose type inference gives, in trait obligations (higher-ranked bounds, 7)](2026-11-29-01-region-check-49.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 50: the identity of the lifetimes a fn pointer type binds (higher-ranked bounds, 8)](2026-11-29-02-region-check-50.md) |
