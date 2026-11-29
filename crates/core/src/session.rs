@@ -13780,6 +13780,17 @@ fn const_init_eq(src: &str, name: &str) -> Option<usize> {
             at = e;
             continue;
         }
+        // (not inside a macro's body: `macro_rules! m { () => { const A: u8 = 1 / 0; } }` writes no declaration of this
+        // source's; the body is past its matching bracket)
+        if b[at..].starts_with(b"macro_rules!") && (at == 0 || !word(b[at - 1])) {
+            if let Some(open) = b[at..].iter().position(|&c| matches!(c, b'{' | b'(' | b'[')) {
+                // (a body whose bracket never closes is not skipped: the scan would hide everything after it)
+                if let Some(end) = macro_body_end(b, at + open) {
+                    at = end;
+                    continue;
+                }
+            }
+        }
         if b[at..].starts_with(name.as_bytes()) && (at == 0 || !word(b[at - 1])) && b.get(at + name.len()).is_none_or(|&c| !word(c)) {
             let before = src[..at].trim_end();
             if before.ends_with("const") || before.ends_with("static") {
@@ -13801,6 +13812,29 @@ fn const_init_eq(src: &str, name: &str) -> Option<usize> {
         eq += 1;
     }
     Some(eq)
+}
+
+/// Where the bracket opened at b[open] closes (past it), skipping literals and comments; None when it does not close
+fn macro_body_end(b: &[u8], open: usize) -> Option<usize> {
+    let (mut at, mut depth) = (open, 0i32);
+    while at < b.len() {
+        if let Some(e) = literal_or_comment_end(b, at) {
+            at = e;
+            continue;
+        }
+        match b[at] {
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The constants constant `n`'s initializer names (`A`, `T::W`)

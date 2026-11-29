@@ -3311,6 +3311,9 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     // (the declaration, not one in a comment or a string)
     let src = "// const A: u8 = 1 / 0;\n/* const A: u8 = 1 / 0; */\nconst S: &str = \"const A: u8 = 1 / 0;\";\nconst A: u8 = 255 + 1;\nfn main() {}\n";
     assert_eq!(all(src), vec![max1(4, 15)]);
+    // (not one in an unused macro's body: `const A: u8 = 1 / 0;` there is not the declaration)
+    let src = "macro_rules! unused {\n    () => { const A: u8 = 1 / 0; };\n}\nconst A: u8 = 255 + 1;\nfn main() {}\n";
+    assert_eq!(all(src), vec![max1(4, 15)]);
     // (`pow` and `abs`: the operation in core that overflows, at the call)
     let src = "const P: u8 = 2u8.pow(8);\nconst Q: i8 = i8::MIN.abs();\nconst V: i32 = (3i32.pow(21));\nconst W: u64 = 10u64.pow(20);\nconst X: i16 = (-2i16).pow(15) - 1;\nconst Y: u8 = 3u8.pow(5) + 2u8.pow(7);\nconst OK: u32 = 2u32.pow(31) + 7i8.abs() as u32;\nfn main() {}\n";
     assert_eq!(
