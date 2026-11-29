@@ -2459,6 +2459,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     }
                 }
             }
+            // (Rc's associated fns of common names, called as paths (`Rc::get_mut(&mut rc)`, `Rc::as_ptr(&rc)`,
+            // `Rc::make_mut(&mut rc)`): only when the program writes the name, not when another prelude item does (a
+            // Vec's `as_ptr`), so that a program using Rc does not take them for nothing)
+            if let ItemKind::ImplMember(h) = it.kind {
+                if let Some(n @ ("get_mut" | "as_ptr" | "make_mut")) = name.as_deref() {
+                    if owner(h as usize) == Some("Rc") && !sc.has(n) {
+                        continue;
+                    }
+                }
+            }
             // The same for the methods of `impl Iterator for X` and the methods that make iterators
             if let ItemKind::ImplMember(h) = it.kind {
                 if !iter_lib

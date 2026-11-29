@@ -8707,27 +8707,8 @@ impl<T> Rc<T> {
             Err(_) => None,
         }
     }
-    // (`&mut T` while this is the one Rc: there are no weak ones, so the strong count tells)
-    pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
-        if unsafe { (*this.__bx()).strong } == 1 { Some(unsafe { &mut (*this.__bx()).val }) } else { None }
-    }
-    pub fn as_ptr(this: &Rc<T>) -> *const T {
-        unsafe { &(*this.__bx()).val as *const T }
-    }
     pub fn as_ref(&self) -> &T {
         unsafe { &(*self.__bx()).val }
-    }
-}
-
-// (`Rc::make_mut`: the value in place while this is the one Rc, else a clone of it in a new Rc that this one becomes,
-// the others keeping the old value)
-impl<T: Clone> Rc<T> {
-    pub fn make_mut(this: &mut Rc<T>) -> &mut T {
-        if unsafe { (*this.__bx()).strong } != 1 {
-            let v = unsafe { (*this.__bx()).val.clone() };
-            *this = Rc::new(v);
-        }
-        unsafe { &mut (*this.__bx()).val }
     }
 }
 
@@ -8735,6 +8716,29 @@ impl<T: Clone> Rc<T> {
 impl<T> Rc<T> {
     pub fn deref(&self) -> &T {
         unsafe { &(*self.__bx()).val }
+    }
+}
+
+// (Rc's `get_mut` / `as_ptr` and `make_mut`, proc-macro2's rcvec.rs: `&mut T` while this is the one Rc, there being no
+// weak ones, so the strong count tells; the value's address; and the value in place while this is the one Rc, else a
+// clone of it in a new Rc that this one becomes, the others keeping the old value. The prelude takes them only when the
+// program writes their names)
+impl<T> Rc<T> {
+    pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
+        if unsafe { (*this.__bx()).strong } == 1 { Some(unsafe { &mut (*this.__bx()).val }) } else { None }
+    }
+    pub fn as_ptr(this: &Rc<T>) -> *const T {
+        unsafe { &(*this.__bx()).val as *const T }
+    }
+}
+
+impl<T: Clone> Rc<T> {
+    pub fn make_mut(this: &mut Rc<T>) -> &mut T {
+        if unsafe { (*this.__bx()).strong } != 1 {
+            let v = unsafe { (*this.__bx()).val.clone() };
+            *this = Rc::new(v);
+        }
+        unsafe { &mut (*this.__bx()).val }
     }
 }
 
