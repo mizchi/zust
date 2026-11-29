@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795959125060,
+  "lastUpdate": 1795959128766,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -109144,6 +109144,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 157.938,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d4671c0717b0bc9c81364445003ab5b648ac267a",
+          "message": "#[track_caller] for user fns and methods: a panic reports where they were called (#427)\n\n- SigSyn::track_caller (from the attribute) -> Program::track_caller; such a fn is a caller_loc body, as\n  std's unwrap is: on entry it keeps __EXR_CALLER (and its table), and puts them back before its panics\n  (panic!, assert!/assert_eq!, an index, a trap) and before the track_caller calls it makes (unwrap, its\n  own), so a nested one reports the outermost caller\n- a call to one stores its location: a method's name, a path call's start (rustc's columns), computed\n  only where a store is made, so a fn's code depends on its lines only then\n- across crates: such a call's location is marked (bit 63) and names the panic table of the crate it is\n  in (__EXR_CALLER_TAB), which the trap handler and the formatted panic read\n- the summary cache encodes the flag (types_enc)\n- tests/probe/track_caller.rs (each case in a thread, checked against rustc); tests/workspace: a\n  dependency's track_caller fn and method panicking at the bin's calls\n- budget: shared.cache_bytes 105297 -> 110669 (+175 bytes: the two runtime readers and the new static)\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:25:21+09:00",
+          "tree_id": "19b04fed2d29340f11ad33d01d5705019c4a11b0",
+          "url": "https://github.com/mizchi/zust/commit/d4671c0717b0bc9c81364445003ab5b648ac267a"
+        },
+        "date": 1795959128052,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.537,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.247,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.406,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 15.2,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.833,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.357,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.159,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 286.152,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 166.363,
             "unit": "MiB"
           }
         ]
