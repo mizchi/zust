@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795948788108,
+  "lastUpdate": 1795949576197,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -74093,6 +74093,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 77.818,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "837822b7c1a3dfe4231e2b60a5bc81c2dd3f5acc",
+          "message": "format_args! makes an fmt::Arguments (proc-macro2's Literal Debug) (#413)\n\nproc-macro2's `impl Debug for Literal` writes `debug.field(\"lit\", &format_args!(\"{}\", self.repr))`, which rustc prints as `Literal { lit: \"a\\\"b\\n\" }`: an Arguments' Debug is its text, as its Display. zustc made `format_args!(..)` a String, whose Debug quotes and escapes the text again (`Literal { lit: \"\\\"a\\\\\\\"b\\\\n\\\"\" }`).\n\n`format_args!(..)` is now the prelude's Arguments of the formatted text (`__exr_fmt_arguments`, taken when the program writes `format_args`), in the code generator and in inference. Its Display serves `{}`, `fmt::Write::write_fmt` and `.to_string()` as the String did, and a fn taking `fmt::Arguments` takes it.\n\ntests/acg/format_args_arguments.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:36:05+09:00",
+          "tree_id": "c2fcf2092fcbfbc314ab62f81dbcf279200c1264",
+          "url": "https://github.com/mizchi/zust/commit/837822b7c1a3dfe4231e2b60a5bc81c2dd3f5acc"
+        },
+        "date": 1795949575431,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 129.826,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.708,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.398,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.751,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.414,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.655,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 798.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 588.85,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.712,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 66.893,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 189.66,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.242,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 629.664,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.95,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.14,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 89.509,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 41.918,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.463,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.807,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 151.289,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.681,
             "unit": "ms"
           }
         ]
