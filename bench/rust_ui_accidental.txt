@@ -76,3 +76,9 @@ compile-fail	pin-macro/pin_move.rs
 compile-fail	parser/macro/kw-in-const-item-pos-recovery-149692.rs
 compile-fail	traits/object/issue-44454-3.rs
 compile-fail	suggestions/dont-suggest-ref/duplicate-suggestions.rs
+compile-fail	async-await/issue-70935-complex-spans.rs
+compile-fail	closures/coerce-unsafe-to-closure.rs
+compile-fail	const-generics/defaults/rp_impl_trait_fail.rs
+compile-fail	impl-trait/in-trait/cycle-effective-visibilities-during-dyn-compatibility-check.rs
+compile-fail	impl-trait/return-never-type.rs
+compile-fail	lifetimes/lifetime-elision-return-type-trait.rs
