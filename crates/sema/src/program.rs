@@ -10112,7 +10112,7 @@ impl Program {
     /// The supertrait named dn of trait tr (through supertraits of supertraits) as written with its type arguments,
     /// tr's own type parameters in them replaced by the object's (args, written as text): `Foo < u64 >` of `trait
     /// Bar<X, Y>: Foo<Y>` through `dyn Bar<u8, u64>`. None when no supertrait on the way writes arguments, or one
-    /// deeper than tr's own names its trait's parameters
+    /// deeper than tr's own names its trait's parameters, or one trait names dn twice
     pub fn super_written(&self, tr: &str, args: &[&str], dn: &str) -> Option<String> {
         if self.trait_super_args.is_empty() {
             return None;
@@ -10124,7 +10124,13 @@ impl Program {
             }
             seen.push(t);
             if let Some((tps, sups)) = self.trait_super_args.get(t) {
-                if let Some(s) = sups.iter().find(|s| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn)) {
+                let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn);
+                // (the trait twice, with two sets of arguments (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`):
+                // which one a call means is not told here)
+                if sups.iter().filter(named).count() > 1 {
+                    return None;
+                }
+                if let Some(s) = sups.iter().find(named) {
                     let mut out = vec![];
                     for tok in s.split(' ') {
                         match tps.iter().position(|p| p == tok) {
