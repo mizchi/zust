@@ -797,3 +797,38 @@ fn from_impls_of_one_type_in_two_crates_link() {
     assert_eq!((out.as_str(), code), (want, Some(0)), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `#![no_std]` library that uses std all the same (`extern crate std;`, as proc-macro2 does): its panics in a std
+/// program print their messages, a formatted one too, as rustc's build does. The prelude left the trap runtime and
+/// the formatted panic out of every build whose text said `no_std`, so its overflow ended the program by a silent
+/// SIGILL, and `panic!("{:?} ..", s)` printed "explicit panic"
+#[test]
+fn no_std_lib_with_std_panics_with_messages() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_nostd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put(
+        "a/lib.rs",
+        "#![no_std]\nextern crate std;\nuse std::string::String;\npub fn check(s: &str) -> String {\n    if s.is_empty() {\n        panic!(\"{:?} is not a valid name\", s);\n    }\n    String::from(s)\n}\npub fn add(a: u8, b: u8) -> u8 {\n    a + b\n}\n",
+    );
+    put(
+        "app/main.rs",
+        "fn main() {\n    println!(\"{}\", a::check(\"ok\"));\n    let n = std::env::args().count();\n    if n > 1 {\n        println!(\"{}\", a::add(200, 100));\n    }\n    a::check(\"\");\n}\n",
+    );
+    put("ws.txt", "lib a a/lib.rs\nbin app app/main.rs a\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let target = dir.join("target");
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    s.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((out.as_str(), code), ("ok\n", Some(101)), "{err}");
+    assert!(err.contains("panicked at a/lib.rs:6:9:\n\"\" is not a valid name"), "{err}");
+    let (out, err, code) = run(&target.join("app"), &dir, 1);
+    assert_eq!((out.as_str(), code), ("ok\n", Some(101)), "{err}");
+    assert!(err.contains("panicked at a/lib.rs:11:5:\nattempt to add with overflow"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

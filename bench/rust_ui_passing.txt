@@ -1446,6 +1446,7 @@ run-pass	closures/call-boxed-closure-no-args.rs
 run-pass	closures/call-closure-through-lifetime-generic-struct.rs
 run-pass	closures/call-fnmut-trait-object-via-ref-mut.rs
 compile-fail	closures/closure-arg-assoc-type-mismatch.rs
+compile-fail	closures/closure-arg-borrow-ice-issue-152331.rs
 compile-fail	closures/closure-arg-type-mismatch-method-receiver.rs
 compile-fail	closures/closure-array-break-length.rs
 compile-fail	closures/closure-bounds-static-cant-capture-borrowed.rs
@@ -3448,6 +3449,7 @@ run-pass	half-open-range-patterns/range_pat_interactions0.rs
 compile-fail	half-open-range-patterns/range_pat_interactions1.rs
 compile-fail	half-open-range-patterns/slice_pattern_syntax_problem1.rs
 run-pass	half-open-range-patterns/slice_pattern_syntax_problem2.rs
+compile-fail	higher-ranked/anonymous-higher-ranked-lifetime.rs
 check-pass	higher-ranked/binop-lhs-hrtb-subtyping.rs
 compile-fail	higher-ranked/erroneous-lifetime-bound.rs
 compile-fail	higher-ranked/forall-implies-static.rs
