@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use zust_core::fxhash::{FxMap as HashMap, FxSet as HashSet};
 use zust_core::session::{CrateSpec, Options, Session};
 
-/// The types the check gave a file's expressions: (line from 1, column from 0, type), sorted (Session::type_at's)
-pub type Types = Vec<(u32, u32, std::sync::Arc<str>)>;
+/// The types the check gave a file's expressions: a part for each top-level fn, at the file's lines, by place
+/// (Session::type_at's; seg_type_at looks one up)
+pub type Types = Vec<TypeSeg>;
+pub use zust_core::session::TypeSeg;
 
 /// An error at a file's line and column (1-based, as zustc reports them)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -216,9 +218,10 @@ impl Ws {
                 }
             }
         }
+        // (by place; a file two checked crates read, its parts once)
         for v in out.values_mut() {
-            v.sort_unstable_by_key(|x| (x.0, x.1));
-            v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+            v.sort_by_key(|s| s.start);
+            v.dedup_by(|a, b| a.start == b.start);
         }
         out
     }

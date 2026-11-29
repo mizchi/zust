@@ -964,12 +964,10 @@ pub struct Session {
     /// (record_types) The files, as a check's errors name them, whose generic fns are shown with their parameters'
     /// names (instances made only for the table): the open documents. None: every file's
     pub record_files: Option<Vec<String>>,
-    /// Their types by fn's body (Inline::record): the fn whose line base they are from, what they are of (rec_token),
-    /// and the types. Kept for the fns a later check does not check again; one whose item, its layout or the
-    /// program's interface has changed since (or that is gone) is not of the source
-    types: FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, std::sync::Arc<str>)>)>,
-    /// The last check's types at their places in its source: (line, column from 0, type), sorted
-    type_table: Vec<(u32, u32, std::sync::Arc<str>)>,
+    /// The records of the types (RecState): kept between checks
+    rec: RecState,
+    /// The last check's types at their places in its source: a part for each top-level fn, by place
+    type_table: Vec<TypeSeg>,
     /// In a check_workspace: each crate's result (and no objects are written)
     #[cfg(feature = "build")]
     ws_diags: Option<Vec<CrateCheck>>,
@@ -982,11 +980,11 @@ pub struct Session {
     /// (record_types) In a check_workspace: each crate's records (Session::types) between its checks: the crates'
     /// fns are named alike (`main`)
     #[cfg(feature = "build")]
-    ws_types: FxMap<String, FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, std::sync::Arc<str>)>)>>,
-    /// (record_types) The last check_workspace's types, by crate, by file as its errors name it: (line, column from 0,
-    /// type)
+    ws_types: FxMap<String, RecState>,
+    /// (record_types) The last check_workspace's types, by crate, by file as its errors name it (TypeSeg's lines the
+    /// file's)
     #[cfg(feature = "build")]
-    ws_table: Vec<(String, Vec<(String, Vec<(u32, u32, std::sync::Arc<str>)>)>)>,
+    ws_table: Vec<(String, Vec<(String, Vec<TypeSeg>)>)>,
     /// (keep_for_edits) The last analysis's item summaries by their cache key (as the cache's bytes decode: a summary
     /// encodes every field): the next analysis takes those of its items from here instead of decoding each (and
     /// dropping them after)
@@ -1010,7 +1008,7 @@ struct ProgKeep {
 
 impl Session {
     pub fn new(opts: Options) -> Session {
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), record_types: false, record_files: None, types: FxMap::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -13336,31 +13334,7 @@ impl Session {
     /// The type of the user's expression at the token that starts at (line, column from 0) of the last check's
     /// source, when `record_types` is on: a path's start, a method's or a field's name
     pub fn type_at(&self, line: u32, col: u32) -> Option<&str> {
-        let i = self.type_table.partition_point(|x| (x.0, x.1) < (line, col));
-        self.type_table.get(i).filter(|x| x.0 == line && x.1 == col).map(|x| &*x.2)
-    }
-
-    /// The recorded types at their places in the analyzed source: each fn's lines from its line base (its item's
-    /// start), put back where the source wrote them as its errors are (unhoist_err)
-    fn types_at(&self, a: &Analysis) -> Vec<(u32, u32, std::sync::Arc<str>)> {
-        let mut out = vec![];
-        let marks = crate::prep::hoist_marks(&a.src);
-        for (root, _, v) in self.types.values() {
-            let Some(ii) = a.prog.index.get(root).and_then(|&id| a.prog.item_of.get(id as usize).copied().flatten()) else { continue };
-            if ii >= a.prog.prelude_from {
-                continue;
-            }
-            let lb = a.items[ii as usize].line as u32 - 1;
-            for (l, c, t) in v {
-                // (as unhoist_err puts an error's line: the hoisting marks looked up, not the source read for each)
-                let line = (lb + l) as usize;
-                let line = if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
-                out.push((line as u32, *c, t.clone()));
-            }
-        }
-        out.sort_by_key(|x| (x.0, x.1));
-        out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        out
+        seg_type_at(&self.type_table, line, col).map(|t| &**t)
     }
 
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
@@ -13457,7 +13431,7 @@ impl Session {
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
                     // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
-                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, &body));
+                    let rec_miss = self.record_types && !self.rec.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, &body));
                     if rec_miss {
                         rec_missed.push(body.clone());
                     }
@@ -13618,20 +13592,31 @@ impl Session {
         }
         if let Some(sink) = a.inl.record.take() {
             let hash = |name: &str| rec_token(&a, name);
+            let rec = &mut self.rec;
             for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
                 let h = hash(&b);
-                self.types.insert(b, (root, h, v));
+                rec.dirty.insert(root.clone());
+                if let Some(old) = rec.types.insert(b, (root, h, v)) {
+                    rec.dirty.insert(old.0);
+                }
             }
             // (one checked that records nothing (a prelude fn's instance, a generic fn's concrete one): it has
             // none, and the next check takes it from the record as before)
             for b in rec_missed {
                 let h = hash(&b);
-                self.types.entry(b).or_insert_with(|| (String::new(), h, vec![]));
+                rec.types.entry(b).or_insert_with(|| (String::new(), h, vec![]));
             }
             // (the records of bodies that are no longer in the source (a closure taken out), or not as they were checked
             // (an edit undone: its item's check may come from the cache, recording nothing): out)
-            self.types.retain(|b, e| e.1.is_some() && e.1 == hash(b));
-            self.type_table = self.types_at(&a);
+            let dirty = &mut rec.dirty;
+            rec.types.retain(|b, e| {
+                let keep = e.1.is_some() && e.1 == hash(b);
+                if !keep {
+                    dirty.insert(e.0.clone());
+                }
+                keep
+            });
+            self.type_table = rec.table(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
@@ -14131,6 +14116,93 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         }
     }
     std::mem::take(&mut g.pending)
+}
+
+/// A part of the table of types (Session::type_at): one top-level fn's, its closures' with it. An entry (line, column
+/// from 0, type) is at line `line + off`; start and end are its first and last entries' lines so placed
+#[derive(Clone, Debug)]
+pub struct TypeSeg {
+    /// The top-level fn's name
+    pub root: std::sync::Arc<str>,
+    pub start: u32,
+    pub end: u32,
+    pub off: i64,
+    pub ents: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>,
+}
+
+/// The type at (line, column from 0) of a table's parts, sorted by start (their lines do not overlap)
+pub fn seg_type_at(segs: &[TypeSeg], line: u32, col: u32) -> Option<&std::sync::Arc<str>> {
+    let k = segs.partition_point(|s| s.start <= line);
+    let s = segs.get(k.checked_sub(1)?).filter(|s| line <= s.end)?;
+    let rel = u32::try_from(line as i64 - s.off).ok()?;
+    let i = s.ents.partition_point(|x| (x.0, x.1) < (rel, col));
+    s.ents.get(i).filter(|x| x.0 == rel && x.1 == col).map(|x| &x.2)
+}
+
+/// The records of the types (record_types), kept between checks
+#[derive(Default)]
+struct RecState {
+    /// By fn's body (Inline::record): the top-level fn whose line base they are from, what they are of (rec_token),
+    /// and the types. Kept for the fns a later check does not check again; one whose item, its layout or the
+    /// program's interface has changed since (or that is gone) is not of the source
+    types: FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, std::sync::Arc<str>)>)>,
+    /// By top-level fn: its name for TypeSeg::root, and its bodies' types together, sorted (TypeSeg::ents), made again
+    /// only when one of them changed
+    merged: FxMap<String, (std::sync::Arc<str>, std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>)>,
+    /// The top-level fns whose bodies' records changed since `merged` was made
+    dirty: FxSet<String>,
+    /// (a check_workspace) By top-level fn: its entries with the columns of its file, where the combined source's
+    /// differ on some of its lines (SrcMap::colfix): the merged entries they were made of, and those lines' fixes
+    /// (from the part's first line). Made again only when either changed
+    #[cfg_attr(not(feature = "build"), allow(dead_code))]
+    fixed: FxMap<std::sync::Arc<str>, ColFixed>,
+}
+
+/// RecState::fixed's entry: (the merged entries, the column fixes (line from the part's first, column, shift), the
+/// entries so fixed)
+#[cfg_attr(not(feature = "build"), allow(dead_code))]
+type ColFixed = (std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>, Vec<(u32, u32, i32)>, std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>);
+
+impl RecState {
+    /// The table of the analyzed source: each top-level fn's part, at its place now (lines from its item's line base,
+    /// put back where the source wrote them as its errors are, unhoist_err). A part is made again only for a fn whose
+    /// records changed; the others' are placed again, not copied
+    fn table(&mut self, a: &Analysis) -> Vec<TypeSeg> {
+        let mut by_root: FxMap<&str, Vec<&Vec<(u32, u32, std::sync::Arc<str>)>>> = FxMap::default();
+        for (root, _, v) in self.types.values() {
+            if !root.is_empty() && !v.is_empty() {
+                by_root.entry(root.as_str()).or_default().push(v);
+            }
+        }
+        self.merged.retain(|r, _| by_root.contains_key(r.as_str()) && !self.dirty.contains(r));
+        self.dirty.clear();
+        let marks = crate::prep::hoist_marks(&a.src);
+        let mut out = vec![];
+        for (root, vs) in by_root {
+            let Some(ii) = a.prog.index.get(root).and_then(|&id| a.prog.item_of.get(id as usize).copied().flatten()) else { continue };
+            if ii >= a.prog.prelude_from {
+                continue;
+            }
+            // (a fn's name allocated once, when its part is made)
+            if !self.merged.contains_key(root) {
+                let mut e: Vec<(u32, u32, std::sync::Arc<str>)> = vs.iter().flat_map(|v| v.iter().cloned()).collect();
+                e.sort_by_key(|x| (x.0, x.1));
+                e.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+                self.merged.insert(root.to_string(), (root.into(), std::sync::Arc::new(e)));
+            }
+            let (name, ents) = self.merged[root].clone();
+            let (Some(first), Some(last)) = (ents.first(), ents.last()) else { continue };
+            // (as unhoist_err puts an error's line: the hoisting marks looked up; one place for the whole item, which
+            // no mark is in)
+            let lb = a.items[ii as usize].line as i64 - 1;
+            let at = |line: usize| if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
+            let off = at((lb + 1) as usize) as i64 - 1;
+            let (start, end) = ((first.0 as i64 + off) as u32, (last.0 as i64 + off) as u32);
+            out.push(TypeSeg { root: name, start, end, off, ents });
+        }
+        out.sort_by_key(|s| s.start);
+        out
+    }
 }
 
 /// What a body's recorded types are of (Session::types): its item's hash, the program's interface (a declaration out of
