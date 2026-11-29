@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795953493697,
+  "lastUpdate": 1795953497005,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -174912,6 +174912,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5560,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "67ce36c59d071632ca2982cd6d9bfd8b0b830f00",
+          "message": "Region check part 54: the scope of a binder in a where clause's type, and generic fns as higher-ranked fn pointers (higher-ranked bounds, 12) (#421)\n\nRegion check part 54: the scope of a binder in a where clause's type, and generic fns as higher-ranked fn pointers (higher-ranked bounds, 12)",
+          "timestamp": "2026-11-29T20:52:14+09:00",
+          "tree_id": "35d62ef50d46d221ba68a3500f494f0d8382f002",
+          "url": "https://github.com/mizchi/zust/commit/67ce36c59d071632ca2982cd6d9bfd8b0b830f00"
+        },
+        "date": 1795953496250,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1990,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1599,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5561,
             "unit": "tests"
           }
         ]
