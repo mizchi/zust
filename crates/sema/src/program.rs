@@ -2667,6 +2667,10 @@ impl Program {
                     pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
                 }
                 if ss.track_caller {
+                    // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
+                    if need_main && ii < user && name == "main" && ss.is_main {
+                        return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
+                    }
                     p.track_caller.insert(p.sigs.len() as u32);
                 }
                 p.sigs.push(FnSig {
