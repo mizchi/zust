@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795950094389,
+  "lastUpdate": 1795950097611,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -173057,6 +173057,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5555,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01b3f00321b2e6243534bc8d7cc71d82de943723",
+          "message": "Region check part 52: associated types of a binder in fields, and where clauses no region proves (higher-ranked bounds, 10) (#415)\n\nRegion check part 52: associated types of a binder in fields, and where clauses no region proves (higher-ranked bounds, 10)",
+          "timestamp": "2026-11-29T19:47:28+09:00",
+          "tree_id": "6f1f3a8a71504c263eaf1f98acef042d26d88162",
+          "url": "https://github.com/mizchi/zust/commit/01b3f00321b2e6243534bc8d7cc71d82de943723"
+        },
+        "date": 1795950097107,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1990,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5559,
             "unit": "tests"
           }
         ]
