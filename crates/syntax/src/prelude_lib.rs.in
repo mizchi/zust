@@ -2722,6 +2722,10 @@ pub trait FusedIterator {
 pub trait Iterator {
     type Item;
     fn next(&mut self) -> Option<Self::Item>;
+    // (std's default; the prelude's iterators give std's bounds, in each impl or inherent: slice::Iter's)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
     fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F, B> {
         Map { iter: self, f: f }
     }
@@ -3141,6 +3145,9 @@ pub struct Map<I, F, B> {
 
 impl<I: Iterator, F: FnMut(I::Item) -> B, B> Iterator for Map<I, F, B> {
     type Item = B;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<B> {
         match self.iter.next() {
             Some(x) => Some((self.f)(x)),
@@ -3156,6 +3163,9 @@ pub struct Filter<I, P> {
 
 impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for Filter<I, P> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
     fn next(&mut self) -> Option<I::Item> {
         while let Some(x) = self.iter.next() {
             if (self.p)(&x) {
@@ -3173,6 +3183,9 @@ pub struct FilterMap<I, F, B> {
 
 impl<I: Iterator, F: FnMut(I::Item) -> Option<B>, B> Iterator for FilterMap<I, F, B> {
     type Item = B;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
     fn next(&mut self) -> Option<B> {
         while let Some(x) = self.iter.next() {
             if let Some(y) = (self.f)(x) {
@@ -3190,6 +3203,9 @@ pub struct Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<(usize, I::Item)> {
         match self.iter.next() {
             Some(x) => {
@@ -3209,6 +3225,16 @@ pub struct Take<I> {
 
 impl<I: Iterator> Iterator for Take<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.n == 0 {
+            return (0, Some(0));
+        }
+        let (lo, hi) = self.iter.size_hint();
+        (if lo < self.n { lo } else { self.n }, match hi {
+            Some(h) if h < self.n => Some(h),
+            _ => Some(self.n),
+        })
+    }
     fn next(&mut self) -> Option<I::Item> {
         if self.n == 0 {
             return None;
@@ -3291,6 +3317,12 @@ pub struct Fuse<I> {
 }
 impl<I: Iterator> Iterator for Fuse<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.iter {
+            Some(it) => it.size_hint(),
+            None => (0, Some(0)),
+        }
+    }
     fn next(&mut self) -> Option<I::Item> {
         let r = match &mut self.iter {
             Some(it) => it.next(),
@@ -3310,6 +3342,13 @@ pub struct Skip<I> {
 
 impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lo, hi) = self.iter.size_hint();
+        (lo.saturating_sub(self.n), match hi {
+            Some(h) => Some(h.saturating_sub(self.n)),
+            None => None,
+        })
+    }
     fn next(&mut self) -> Option<I::Item> {
         while self.n > 0 {
             self.n -= 1;
@@ -3329,6 +3368,13 @@ pub struct TakeWhile<I, P> {
 
 impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done {
+            (0, Some(0))
+        } else {
+            (0, self.iter.size_hint().1)
+        }
+    }
     fn next(&mut self) -> Option<I::Item> {
         if self.done {
             return None;
@@ -3354,6 +3400,16 @@ pub struct Zip<A, B> {
 
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (al, ah) = self.a.size_hint();
+        let (bl, bh) = self.b.size_hint();
+        (if al < bl { al } else { bl }, match (ah, bh) {
+            (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        })
+    }
     fn next(&mut self) -> Option<(A::Item, B::Item)> {
         match self.a.next() {
             Some(x) => match self.b.next() {
@@ -3373,6 +3429,17 @@ pub struct Chain<A, B> {
 
 impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> {
     type Item = A::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (bl, bh) = self.b.size_hint();
+        if !self.first {
+            return (bl, bh);
+        }
+        let (al, ah) = self.a.size_hint();
+        (al.saturating_add(bl), match (ah, bh) {
+            (Some(x), Some(y)) => x.checked_add(y),
+            _ => None,
+        })
+    }
     fn next(&mut self) -> Option<A::Item> {
         if self.first {
             match self.a.next() {
@@ -3506,6 +3573,9 @@ pub struct Rev<I> {
 
 impl<I: Iterator> Iterator for Rev<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<I::Item> {
         self.iter.next_back()
     }
@@ -3543,6 +3613,20 @@ pub struct Peekable<I, T> {
 
 impl<I: Iterator, T> Iterator for Peekable<I, T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let k = if !self.has {
+            0
+        } else if self.peeked.is_none() {
+            return (0, Some(0));
+        } else {
+            1
+        };
+        let (lo, hi) = self.iter.size_hint();
+        (lo.saturating_add(k), match hi {
+            Some(h) => h.checked_add(k),
+            None => None,
+        })
+    }
     fn next(&mut self) -> Option<T> {
         if self.has {
             self.has = false;
@@ -3578,6 +3662,9 @@ pub struct SkipWhile<I, P> {
 
 impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
     fn next(&mut self) -> Option<I::Item> {
         loop {
             let x = self.iter.next()?;
@@ -3612,6 +3699,9 @@ pub struct Inspect<I, F> {
 
 impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<I::Item> {
         let x = self.iter.next()?;
         (self.f)(&x);
@@ -3668,6 +3758,9 @@ pub struct Cloned<I, T> {
 
 impl<I: Iterator, T> Iterator for Cloned<I, T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<T> {
         match self.iter.next() {
             Some(x) => Some(x.clone()),
@@ -3687,6 +3780,9 @@ impl<I: Iterator, T> Cloned<I, T> {
 
 impl<I: Iterator, T: Copy> Iterator for Copied<I, T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<T> {
         match self.iter.next() {
             Some(x) => Some(*x),
@@ -3954,6 +4050,9 @@ impl<T> IterMut<T> {
 
 impl<T> Iterator for IterMut<T> {
     type Item = &mut T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len - self.i, Some(self.len - self.i))
+    }
     fn next(&mut self) -> Option<&mut T> {
         if self.i < self.len {
             let p = unsafe { &mut *self.ptr.add(self.i) };
@@ -3988,6 +4087,9 @@ pub struct IntoIter<T> {
 
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.v.len - self.i, Some(self.v.len - self.i))
+    }
     fn next(&mut self) -> Option<T> {
         if self.i < self.v.len {
             let x = unsafe { self.v.ptr.add(self.i).read() };
@@ -4070,6 +4172,9 @@ pub struct Chars {
 
 impl Iterator for Chars {
     type Item = char;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        ((self.len - self.i + 3) / 4, Some(self.len - self.i))
+    }
     fn next(&mut self) -> Option<char> {
         if self.i >= self.len {
             return None;
@@ -15809,6 +15914,9 @@ pub struct Bytes {
 
 impl Iterator for Bytes {
     type Item = u8;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len - self.i, Some(self.len - self.i))
+    }
     fn next(&mut self) -> Option<u8> {
         if self.i >= self.len {
             return None;
