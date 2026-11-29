@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795948292056,
+  "lastUpdate": 1795948295344,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -142624,6 +142624,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/11e7b2f2357a92209be7f03f8b374777344c9346"
         },
         "date": 1795947496115,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4123f5c4503cef5f1d53f53fbbcdfacc529027eb",
+          "message": "Closures in a trait's default methods (proc-macro2's fallback.rs) (#411)\n\nproc-macro2's `FromStr2::from_str_checked` failed with \"internal: unregistered closure\": a trait's default method or associated function with a closure in its body did not compile at all (`trait T { fn f(&self) -> i32 { let g = || 1; g() } }`). The summary of a trait's member fn never lifted its closures, as an impl's method's summary does, so no closure fn or struct was made for them.\n\n- A trait member's body has its closures lifted too, each with the trait's `Self` among its parameters.\n- In the closure's instance, `Self` is the type the instance gives that parameter, so `Self::from_str(src)` / `Self::make(src)` in it resolve as in the method's own body.\n\ntests/acg/trait_default_closures.rs matches rustc's output, with and without -O, and is clean under valgrind. Two tests/ui run-pass tests pass now (traits/default-method-lifetime-params-13204.rs, unboxed-closures/self-param-space-conflict-in-unboxed-closure-18685.rs): the baseline has them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:25:06+09:00",
+          "tree_id": "83ec4d099ae9712df297bf1be07323e726d94147",
+          "url": "https://github.com/mizchi/zust/commit/4123f5c4503cef5f1d53f53fbbcdfacc529027eb"
+        },
+        "date": 1795948294739,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
