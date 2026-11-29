@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795978913447,
+  "lastUpdate": 1795978917309,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -183405,6 +183405,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e5c3e67e7b9ec0e4cb4336f6fe8cabda3444de3c"
         },
         "date": 1795978462934,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1997,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.42,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1603,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5572,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7776e396ec2afeb4c131275944053d6fbf25e53a",
+          "message": "hashbrown, part 1: raw pointer and NonZero APIs of hashbrown 0.17 (#447)\n\n* hashbrown, part 1: raw pointer and NonZero APIs of hashbrown 0.17\n\nhashbrown 0.17.2 (without allocator-api2) went from 25 errors to 17:\n\n- `p.cast()` without a turbofish inside `slice::from_raw_parts_mut(..)`: the inference gives the slice's element to\n  the pointer (`slice::from_raw_parts(p, n)` / `_mut` and `ptr::slice_from_raw_parts` are typed by their pointer), so\n  hashbrown's `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]` resolves.\n- Raw pointer methods `copy_to` / `copy_from` / `copy_to_nonoverlapping` / `copy_from_nonoverlapping` (memmove /\n  memcpy of `n * size_of::<T>()` bytes, unsafe), `addr`, `is_aligned`.\n- `ptr::without_provenance(n)` / `_mut` (the address as a pointer) and `ptr::dangling()` / `_mut` (the pointee's\n  alignment), the pointee from the turbofish, the use or the inference (`if T::IS_ZERO_SIZED {\n  ptr::without_provenance_mut(index + 1) } else { base.sub(index) }`).\n- `leading_zeros` / `trailing_zeros` of the NonZero integers (hashbrown's bitmask).\n\nTest: tests/acg/ptr_provenance_apis.rs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI: patterns check ceiling to what main measures with this PR\n\nmain measures patterns check at 747.388M on the KPI runners, 0.50% over the 743.703 ceiling, before this PR; this\nPR adds 0.02% (747.544). The ceiling is raised to the measured value, as the KPI report gives it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T03:49:43+09:00",
+          "tree_id": "5690dc7b00afb631588af0b145619cd7f5a1d044",
+          "url": "https://github.com/mizchi/zust/commit/7776e396ec2afeb4c131275944053d6fbf25e53a"
+        },
+        "date": 1795978916707,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
