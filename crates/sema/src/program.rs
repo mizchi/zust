@@ -699,6 +699,9 @@ pub struct Program {
     pub allow_implicit_autorefs: bool,
     /// `#![deny(trivial_casts)]` / `#![deny(trivial_numeric_casts)]`: a cast a coercion or nothing would do
     pub deny_trivial_casts: (bool, bool),
+    /// `#![deny(late_bound_lifetime_arguments)]`: a method call's lifetime arguments of a method with late-bound
+    /// lifetimes (`S.late::<'static>(&0)`) are an error, not only a warning
+    pub deny_late_bound_args: bool,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -1776,6 +1779,7 @@ impl Program {
             fn_traits: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
+            deny_late_bound_args: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             opt: false,
@@ -9851,6 +9855,35 @@ fn syn_has_assoc(t: &TySyn) -> bool {
         TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_has_assoc),
         _ => false,
     }
+}
+
+/// Of a fn's own lifetimes, how many are early-bound, and whether it has a late-bound one, as rustc tells them apart:
+/// a lifetime is early-bound when a bound or where clause names it, or the result names it and no parameter does;
+/// the others are late-bound (an unused one too), and so is every elided lifetime of the parameters (`&self`,
+/// `_: &u8`). Lifetime arguments may be written (`f::<'a>()`) only when none is late-bound
+pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
+    let Some(r) = sig.regions.as_deref() else { return (0, false) };
+    let np = r.slots.len().saturating_sub(1);
+    let (ins, out) = r.slots.split_at(np.min(r.slots.len()));
+    if ins.iter().flatten().any(|&c| c == crate::types::R_ELIDED || c == crate::types::R_ELIDED_ADT) {
+        let own = r.lts.len().saturating_sub(r.outer as usize);
+        return (own, true);
+    }
+    let mut names = vec![];
+    let (early, _) = early_bound(Some(r), &sig.generics, &mut names);
+    let mut n_early = 0;
+    let mut late = false;
+    for (k, &e) in early.iter().enumerate() {
+        let c = (r.outer as usize + k) as u8;
+        let in_ins = ins.iter().flatten().any(|&x| x == c);
+        let in_out = out.iter().flatten().any(|&x| x == c);
+        if e || (in_out && !in_ins) {
+            n_early += 1;
+        } else {
+            late = true;
+        }
+    }
+    (n_early, late)
 }
 
 /// A method's own early-bound lifetimes: those its bounds name (`'a: 'b`, `T: Tr<'a>`), in their order. Returns

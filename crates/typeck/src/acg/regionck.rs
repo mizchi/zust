@@ -86,6 +86,9 @@ pub struct Rg {
     /// The lifetimes a path call writes on its type (`A::<'a>::new(..)`, `<A<'a> as Tr>::f(..)`): (the call's depth
     /// in call_fn, the callee, the lifetimes in the type's order). rg_call gives them to the impl's lifetimes
     pub call_self: Option<(u32, u32, Vec<String>)>,
+    /// The lifetimes a path call writes for the fn's own (`lt::<'a>()`, of a fn with no late-bound lifetime), the same
+    /// way: rg_call gives them to the callee's own lifetimes, in order
+    pub call_fn_lts: Option<(u32, u32, Vec<String>)>,
     /// The receiver of the method call being lowered, as passed, and its position
     pub recv: Option<(RT, Sp)>,
     /// The last scrutinee's tree; the part of it the pattern being bound matches, and the region of the reference
@@ -4459,6 +4462,21 @@ impl Cx<'_> {
                 }
             }
         }
+        // (the lifetimes the path writes for the fn's own: `lt::<'a>()` is lt's `'a` the caller's `'a`; `'_` is left
+        // to inference)
+        let fw = if rg.call_fn_lts.as_ref().is_some_and(|x| x.0 == rg.depth && x.1 == id) { rg.call_fn_lts.take() } else { None };
+        if let (Some((_, _, ls)), Some(r)) = (fw, rs.as_deref()) {
+            for (j, l) in ls.iter().enumerate() {
+                let c = r.outer as usize + j;
+                if c >= lts.len() || l == "'_" {
+                    continue;
+                }
+                let v = if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| rg.lts.get(p).copied()) };
+                if let Some(v) = v {
+                    lts[c] = v;
+                }
+            }
+        }
         // (a method of a placeholder's bound (`G: GetRef<'a>` calling `g.get()`): the trait's lifetimes are those the
         // bound writes, the caller's; what the declaration requires is the caller's to prove)
         let mut ph_self = false;
@@ -5559,6 +5577,23 @@ impl Cx<'_> {
     }
 
     /// An array literal of type t: every element flows into the element's tree
+    /// `[x; n]` with two or more copies of a value that is no constant: its type must be Copy, which the program's
+    /// impl may be for 'static lifetimes only (`impl Copy for Foo<'static>`, Program::static_copy): `[mk_foo::<'a>();
+    /// 100]` needs `'a` to be `'static`
+    pub(crate) fn rg_repeat_copy(&mut self, x: &Expr) {
+        if !self.rg_on() || self.prog.static_copy.is_empty() {
+            return;
+        }
+        let Some((Ty::Struct(sid), xt)) = self.rt_expr(x) else { return };
+        if !self.prog.static_copy.contains(&self.prog.base_of(sid)) {
+            return;
+        }
+        let sp = super::borrowck::pos(x);
+        for &r in &xt {
+            self.rg.edge(r, STATIC, sp);
+        }
+    }
+
     pub(crate) fn rg_array(&mut self, e: &Expr, t: Ty) {
         if !self.rg_on() {
             return;
