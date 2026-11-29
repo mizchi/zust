@@ -156,9 +156,12 @@ jobs:
         env:
           SHA: ${{ matrix.sha }}
         run: |
+          # (each command on its own: `-e` does not stop at the left side of a `&&` that fails)
           if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
-            git fetch -q origin "$SHA" && git checkout -q --detach "$SHA"
+            git fetch -q origin "$SHA"
+            git checkout -q --detach "$SHA"
           fi
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not the planned $SHA"; exit 1; }
           git log -1 --format='measuring %H (%s)'
       - name: Fetch cratebench's crates
         if: contains(matrix.part, 'crates') || matrix.part == 'all'
