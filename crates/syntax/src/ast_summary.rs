@@ -3495,6 +3495,20 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));
     }
+    // (the supertraits that write type arguments, as written: a method of one through the trait's object takes them,
+    // `trait Bar: Foo<u8>` / `trait Bar: for<'a> Foo<&'a ()>` (Program::trait_super_args))
+    let sargs: Vec<String> = supers
+        .iter()
+        .filter_map(|b| match b {
+            Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_none() && s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_)))).map(|s| s.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if !sargs.is_empty() {
+        // (the trait's type parameters first, which the supertraits' arguments may name: `trait Bar<X, Y>: Foo<Y>`)
+        let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        sm.trait_generics.push(("#supers_args".to_string(), std::iter::once(tps.join(",")).chain(sargs).collect()));
+    }
     if !self_outlives.is_empty() {
         sm.trait_generics.push((crate::types::SELF_OUTLIVES.to_string(), self_outlives));
     }

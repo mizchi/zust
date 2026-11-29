@@ -277,6 +277,12 @@ impl Cx<'_> {
             && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
     }
 
+    /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
+    /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
+    pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
+        self.prog.impl_fn_targs.get(&i).is_some_and(|ia| args.len() > ia.len() && ia.iter().zip(&args[1..]).any(|(a, b)| a != b))
+    }
+
     pub(crate) fn self_fits(&self, i: u32, t: Ty) -> bool {
         let sg = &self.prog.sigs[i as usize];
         sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]) && self.prog.refs_agree(st, t, 0))
@@ -3555,6 +3561,14 @@ impl Cx<'_> {
                 *s0 = Some(t);
             }
         }
+        // (a trait's method through a qualified path that writes the trait's arguments: its parameters after Self)
+        if let (Some(wa), None, Some(_)) = (self.seg_targs.as_ref(), sig.self_ty, &sig.trait_of) {
+            for (k, &a) in wa.iter().enumerate() {
+                if let Some(x @ None) = sol.get_mut(1 + k) {
+                    *x = Some(a);
+                }
+            }
+        }
         // trait メソッドは先頭が Self なので、turbofish はその後ろの型パラメータに当たる
         // (the turbofish names the fn's own parameters, the last ones: an impl's come first, `impl<const N: usize>
         // T<N> for S { fn l<const M: bool>() }` with `<S as T<123>>::l::<true>()`; a hidden `__impl0` of an
@@ -3773,6 +3787,9 @@ impl Cx<'_> {
                 }
                 _ => None,
             };
+            // (not an impl of the trait with other arguments for the same type: of `impl Get<u64> for S`, which
+            // overrides `get`, and `impl Get<u8> for S {}`, `<S as Get<u8>>::get` is the trait's default)
+            let imp = imp.filter(|&i| !self.impl_targs_differ(i, &args));
             // (else a blanket impl of the trait whose bounds hold of Self: `impl<A> Foo for A`'s `get` for a `&i32`
             // made a `dyn Foo`, before the trait's default, which is the one only when no such impl overrides it)
             // (blanket impls that are not told apart: neither is taken, and neither is the trait's default, which one

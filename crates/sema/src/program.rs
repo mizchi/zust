@@ -789,6 +789,12 @@ pub struct Program {
     pub trait_supers: FxMap<String, Vec<String>>,
     /// trait → its supertraits Copy / Clone (`trait Num: Copy`), which trait_supers leaves out
     pub trait_marker_supers: FxMap<String, Vec<String>>,
+    /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
+    /// the trait is generic and they name none of the impl's parameters
+    pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
+    /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
+    pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
     /// A trait's lifetime parameters and its supertraits as written, with their lifetimes (crate::types::LT_SUPERS)
     pub trait_lt_supers: FxMap<String, (Vec<String>, Vec<String>)>,
     /// What a trait's `Self` must outlive (`trait Tr<'a>: 'a`): "static", or the index of the trait's lifetime parameter
@@ -1725,6 +1731,8 @@ impl Program {
             trait_supers: FxMap::default(),
             trait_marker_supers: FxMap::default(),
             trait_lt_supers: FxMap::default(),
+            trait_super_args: FxMap::default(),
+            impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             any_immutable_static: false,
             static_copy: FxSet::default(),
@@ -2730,6 +2738,10 @@ impl Program {
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
                 }
+                if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_args").and_then(|g| g.1.split_first()) {
+                    let tps: Vec<String> = tps.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
+                    p.trait_super_args.insert(tr.clone(), (tps, sups.to_vec()));
+                }
                 if let Some((_, ls)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::LT_SUPERS) {
                     if let Some((lts, sups)) = ls.split_first() {
                         let lts: Vec<String> = lts.split(',').filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
@@ -2778,6 +2790,19 @@ impl Program {
                 n.ends_with("::partial_cmp") && n.contains("::<PartialOrd<")
             })
             .collect();
+        // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
+        // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
+        for i in 0..p.names.len() {
+            let Some(ii) = p.item_of.get(i).copied().flatten().map(|x| x as usize).filter(|&x| x < user) else { continue };
+            let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
+            let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
+            let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+            if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
+                if !args.iter().any(|&a| p.has_param(a)) {
+                    p.impl_fn_targs.insert(i as u32, args);
+                }
+            }
+        }
         // 4. Trait impls (from the summaries of the impl headers)
         // (traits with an impl for `&T` of a type parameter T)
         // (the traits of `impl<T> Tr for &T` / `&mut T` (whether mut), and of `impl<T> Tr for T`)
@@ -10080,6 +10105,38 @@ impl Program {
                 return (self.structs[sid as usize].generics.len() == args.len()).then_some(sid);
             }
             a = self.aliases.get(s)?;
+        }
+        None
+    }
+
+    /// The supertrait named dn of trait tr (through supertraits of supertraits) as written with its type arguments,
+    /// tr's own type parameters in them replaced by the object's (args, written as text): `Foo < u64 >` of `trait
+    /// Bar<X, Y>: Foo<Y>` through `dyn Bar<u8, u64>`. None when no supertrait on the way writes arguments, or one
+    /// deeper than tr's own names its trait's parameters
+    pub fn super_written(&self, tr: &str, args: &[&str], dn: &str) -> Option<String> {
+        if self.trait_super_args.is_empty() {
+            return None;
+        }
+        let (mut todo, mut seen) = (vec![tr], Vec::<&str>::new());
+        while let Some(t) = todo.pop() {
+            if seen.contains(&t) || seen.len() > 16 {
+                continue;
+            }
+            seen.push(t);
+            if let Some((tps, sups)) = self.trait_super_args.get(t) {
+                if let Some(s) = sups.iter().find(|s| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn)) {
+                    let mut out = vec![];
+                    for tok in s.split(' ') {
+                        match tps.iter().position(|p| p == tok) {
+                            Some(i) if t == tr => out.push(*args.get(i)?),
+                            Some(_) => return None,
+                            None => out.push(tok),
+                        }
+                    }
+                    return Some(out.join(" "));
+                }
+            }
+            todo.extend(self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')).map(|x| x.as_str()));
         }
         None
     }
