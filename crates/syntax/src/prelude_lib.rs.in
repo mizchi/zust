@@ -13114,7 +13114,7 @@ pub struct Wrapping<T>(pub T);
 pub struct Saturating<T>(pub T);
 
 /// `std::num::NonZeroU8` .. `NonZeroIsize`: an integer that is never 0 (`new` gives None for 0). Formatted as the
-/// number, as std's are
+/// number, as std's are. `leading_zeros` / `trailing_zeros` as the integer's (hashbrown's bitmask)
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NonZeroU8(u8);
@@ -13130,6 +13130,12 @@ impl NonZeroU8 {
     }
     pub const fn get(self) -> u8 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroU8 {
@@ -13158,6 +13164,12 @@ impl NonZeroU16 {
     pub const fn get(self) -> u16 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroU16 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13184,6 +13196,12 @@ impl NonZeroU32 {
     }
     pub const fn get(self) -> u32 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroU32 {
@@ -13212,6 +13230,12 @@ impl NonZeroU64 {
     pub const fn get(self) -> u64 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroU64 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13238,6 +13262,12 @@ impl NonZeroU128 {
     }
     pub const fn get(self) -> u128 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroU128 {
@@ -13266,6 +13296,12 @@ impl NonZeroUsize {
     pub const fn get(self) -> usize {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroUsize {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13292,6 +13328,12 @@ impl NonZeroI8 {
     }
     pub const fn get(self) -> i8 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroI8 {
@@ -13320,6 +13362,12 @@ impl NonZeroI16 {
     pub const fn get(self) -> i16 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroI16 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13346,6 +13394,12 @@ impl NonZeroI32 {
     }
     pub const fn get(self) -> i32 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroI32 {
@@ -13374,6 +13428,12 @@ impl NonZeroI64 {
     pub const fn get(self) -> i64 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroI64 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13401,6 +13461,12 @@ impl NonZeroI128 {
     pub const fn get(self) -> i128 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroI128 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13427,6 +13493,12 @@ impl NonZeroIsize {
     }
     pub const fn get(self) -> isize {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroIsize {
