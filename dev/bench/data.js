@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795945978817,
+  "lastUpdate": 1795947044569,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -73457,6 +73457,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.096,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ec1597bbd27d8ed35ccc56121a694a681936d4ab",
+          "message": "&Rc<T> / &Arc<T> deref-coerce to &T (proc-macro2's rcvec.rs) (#403)\n\nproc-macro2's `RcVec::make_owned` failed with \"mismatched types: expected `&Vec<T0>`, found `&Rc<Vec<TokenTree>>`\" on `Vec::clone(&self.inner)`: zustc took deref coercions only through a program's own Deref impls, and none for a parameter whose type parameters are not solved yet.\n\n- A `&Rc<U>` / `&Arc<U>` where a `&U` is expected now goes through the prelude Rc's `deref` (`f(&rc)` with `fn f(v: &Vec<i32>)`, `let n: &str = &s` with `s: Rc<String>`). The prelude's other Deref types stay out, as before (`ToolA::from(&path_buf)` is rustc's E0277).\n- For a `&P` parameter whose type parameters are still open (`Vec::clone(&rc)`, `first::<T>(v: &Vec<T>)`), the Rc derefs when U fits P and the Rc itself does not. A `&T` parameter still takes the Rc itself (`show(&rc)` prints the Rc).\n- Shared references only: Rc has no DerefMut, so `f(&mut rc)` for `&mut Vec<i32>` stays an error.\n\ntests/acg/rc_deref_coercion.rs (including rcvec.rs's shape, and Arc) matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:03:57+09:00",
+          "tree_id": "19b71e5644d92ec8a8a51c06ce2c0709f2c12eb2",
+          "url": "https://github.com/mizchi/zust/commit/ec1597bbd27d8ed35ccc56121a694a681936d4ab"
+        },
+        "date": 1795947043512,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 167.397,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.963,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 25.223,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 68.224,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.148,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.76,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.531,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 725.52,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.962,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 87.262,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 313.764,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.066,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 630.287,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.205,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.92,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 112.269,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.046,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.644,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.693,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 231.336,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.136,
             "unit": "ms"
           }
         ]
