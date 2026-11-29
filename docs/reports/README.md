@@ -151,3 +151,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-29 | [Region (lifetime) checking, part 51: qualified paths, closure parameters and generic fns against higher-ranked types (higher-ranked bounds, 9)](2026-11-29-03-region-check-51.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 52: associated types of a binder in fields, and where clauses no region proves (higher-ranked bounds, 10)](2026-11-29-04-region-check-52.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 53: methods of impls for references and of where clauses on references, in generic bodies (higher-ranked bounds, 11)](2026-11-29-05-region-check-53.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 54: the scope of a binder in a where clause's type, and generic fns as higher-ranked fn pointers (higher-ranked bounds, 12)](2026-11-29-06-region-check-54.md) |
