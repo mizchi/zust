@@ -2,6 +2,10 @@ use super::*;
 use crate::acg::clif::MemFlagsData;
 use crate::parse::GArg;
 
+
+/// The char methods that take the char by value and give a bool: the ones a str pattern can name (`char::is_numeric`)
+const CHAR_PREDS: [&str; 7] = ["is_alphabetic", "is_alphanumeric", "is_numeric", "is_whitespace", "is_lowercase", "is_uppercase", "is_control"];
+
 impl Cx<'_> {
     /// Built-in methods of arrays / slices (len / is_empty / get / get_mut / first / last / swap / contains)
     /// The instance of `Result<t, E>` (E is the name of a type in the prelude)
@@ -700,6 +704,14 @@ impl Cx<'_> {
         let Some(a) = a else { return false };
         if matches!(strip_paren(a), Expr::Closure(..)) {
             return true;
+        }
+        // (`s.split(char::is_numeric)`: a char method that takes the char by value, as a fn)
+        if let Expr::Path(None, p) = strip_paren(a) {
+            if let [c, m] = &p.segs[..] {
+                if c.name == "char" && CHAR_PREDS.contains(&m.name.as_str()) {
+                    return true;
+                }
+            }
         }
         let Some(mut t) = self.peek(a) else { return false };
         while let Ty::Ref(_, i) = t {
