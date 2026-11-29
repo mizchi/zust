@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-29 12:44 UTC on `a2d2373`: 54 of 273 crates build (19.6% of their downloads); 1157 errors in 182 packages.
+Survey of 2026-11-29 13:10 UTC on `eb64f04`: 54 of 273 crates build (19.6% of their downloads); 1157 errors in 182 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -26,7 +26,7 @@ Survey of 2026-11-29 12:44 UTC on `a2d2373`: 54 of 273 crates build (19.6% of th
 | 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 |
 | 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.9% | 0 |
 | 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 6 |
-| 6 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 2.4% | 5 |
+| 6 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 2.3% | 5 |
 | 7 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
 | 8 | prelude: type `true` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 1 |
 | 9 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 0 |
@@ -44,9 +44,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 | value paths zustc cannot resolve |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.9% | 1 | mismatched types (to sort by cause) |
 | T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 1 | cannot infer an `impl Trait` return type |
-| T0 | [#266](https://github.com/mizchi/zust/issues/266) | 2.4% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
+| T0 | [#266](https://github.com/mizchi/zust/issues/266) | 2.3% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T1 | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
-| T1 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
+| T2 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.9% | 1 | parser: syntax zustc does not parse |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
