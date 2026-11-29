@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795962829183,
+  "lastUpdate": 1795963231679,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -77114,6 +77114,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.89,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "88d7f91815efa6afabe13f5f143935ac4aa1c6ef",
+          "message": "#254: own types lost to a projection's trait arguments, an associated type, a shallower fn (typenum, parking_lot, nix) (#430)\n\n* #254: own types lost to a projection's trait arguments, an associated type, a shallower fn (typenum, parking_lot, nix)\n\n- A projection whose self type is no parameter and whose trait arguments are\n  (typenum's `<() as PrivateDiv<N, D, Q, R, I>>::Quotient`) keeps the arguments: the\n  `#targs:` projection of the tuple (self type, arguments..), which assoc_of0\n  normalizes by the impl whose self type and arguments match once they are known.\n  It was looked up by the self type alone, where `()` has several impls.\n- An impl's or a trait's associated type, `type Duration = Duration;` (parking_lot's\n  RawMutexTimed impls), is no type of the program's (shadowed_defs): std's `Duration`\n  is no longer renamed away from the program's signatures.\n- A tuple struct's or variant's field and a struct literal's name (not in an `if` /\n  `while` / `match` / `for` head) are types' places in the module renaming: nix's\n  `struct SysInfo(libc::sysinfo);` takes libc's struct, which globs bring from deeper\n  down than unix's `fn sysinfo` (also `libc::stat`, `sigaction`, `statfs`).\n- Review of #376: `vec::Drain` is std's only through a `use` of std's `vec` with no\n  `mod vec` of the program's (std_vec_drain writes it as a marker of the same length),\n  so a program's own `vec::Drain` stays its own. The program's own modules that\n  std_module_aliases leaves out are read from the source before prep, which blanks\n  `mod`s (outside dependency crates); and expand_module_aliases expands `use\n  std::error;` inside the program's `mod error` again, skipping an outside import only\n  where its scope declares a module of its name (bumpalo's `mod alloc`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* #254: vec::Drain rewritten after the prelude selection; the field-place scan gated; rust_ui baseline (+3)\n\n- std_vec_drain runs after select_with, whose scan looks for `vec::Drain` anyway\n  (SelectCache::vec_drain): no scan of its own of every source.\n- The scan back to a tuple field's parenthesis only for a name a `(` / `,` / `pub` /\n  `)` / `]` comes before and a `,` / `)` / `<` after.\n- rust_ui: nll/vimwiki-core-regression.rs and traits/issue-66768.rs (check-pass) and\n  traits/normalize/normalize-conflicting-impls.rs (compile-fail) pass, by the\n  projection's trait arguments.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* KPI ceiling: traits check 1152.032 (main's base already measures 1151.3M, 0.48% above the old one)\n\nThis PR adds +0.06% (0.7M) to traits check, for keeping typenum's\n`<() as PrivateDiv<N, D, ..>>::Quotient` as a projection with its trait arguments;\nmain's base is already 0.48% above the 1145.768 ceiling, so the head was 0.55% over.\nThe ceiling is what CI measured on the head (8c5e3a69). Every other KPI is within its\nceiling.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* #254 review: a block expression in a condition head does not end in_cond_head's scan\n\n`if unsafe { f() } == libc::X {` / `if { 1i64 } == m::C {`: a `}` that an operator, `.`, `?`,\n`as`, `)` or `]` follows closes a block inside the expression, so the scan goes on to the\n`if`, and the name before the `{` stays a value's (no struct literal there). Another `}`\nstill ends a statement. The lexer test takes both lines, with the const.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T14:32:19Z",
+          "tree_id": "3588fb5b0c16983d1f6891d373ec2741e98fdc0f",
+          "url": "https://github.com/mizchi/zust/commit/88d7f91815efa6afabe13f5f143935ac4aa1c6ef"
+        },
+        "date": 1795963230746,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 161.872,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.964,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 24.965,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 68.581,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.402,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.898,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.416,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 724.435,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.93,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 88.146,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 314.754,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.234,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.448,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.853,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.607,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 111.552,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.844,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.4,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 92.161,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 236.003,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.269,
             "unit": "ms"
           }
         ]
