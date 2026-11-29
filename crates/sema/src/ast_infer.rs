@@ -2082,17 +2082,16 @@ impl Inf<'_> {
         }
         // (`assert!(a == e)`: the condition constrains its locals, `let e = 5;` is the type of `a`)
         if name == "assert" || name == "debug_assert" {
-            let Some(xs) = ast_closure::macro_args_at(g, self.mbase) else { return self.known(Ty::Unit) };
-            let Some(x) = xs.into_iter().next() else { return self.known(Ty::Unit) };
-            self.no_record += 1;
-            let ki = self.keep.len();
-            self.keep.push(vec![x]);
-            let x: *const Expr = &self.keep[ki][0];
+            // (recorded by position for the code generator, as assert_eq!'s arguments: `debug_assert!((1..=4).contains(&n))`
+            // with `n: usize` has its range's parameter solved (base64, #305))
+            let Some(ki) = self.macro_args_kept(g) else { return self.known(Ty::Unit) };
+            let Some(x) = self.keep[ki].first().map(|x| x as *const Expr) else { return self.known(Ty::Unit) };
+            self.pos_record += 1;
             // SAFETY: keep の要素は推論の終わりまで動かさない
             let v = self.expr(unsafe { &*x });
+            self.pos_record -= 1;
             let b = self.known(Ty::Bool);
             self.unify(v, b);
-            self.no_record -= 1;
             return self.known(Ty::Unit);
         }
         if name == "vec" && self.prog.struct_index.contains_key("Vec") {
