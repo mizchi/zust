@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795976367637,
+  "lastUpdate": 1795976371261,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -150913,6 +150913,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/acd80b245e0dad19c7858535c5fdc3e00d35fe08"
         },
         "date": 1795974062435,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 65,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.776,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a4262b19230dfcd8f25a74287b99a37928a3738",
+          "message": "quote, part 3: `quote!` in a program, as cargo builds it (#445)\n\n* quote, part 3: `quote!` in a program, as cargo builds it\n\nA program using quote's `quote!` (struct and impl templates, `#(#x: i32),*` repetitions, `#n + 1`, `ToTokens`) now\nbuilds and prints what the cargo build prints, in debug and release:\n\n- A dependency's macro: its `$crate` is that crate, by its own name (`::quote::__private::..`), not the calling crate.\n- A crate's trait impl for another crate's type has the trait in its method's symbol (`_xinner__Ident.outer__Frag.span`):\n  quote's `IdentFragment::span` for proc-macro2's `Ident` no longer takes `Ident::span`'s symbol. The overload number\n  went to whichever came later in each build, and a crate's own items come before its dependencies'.\n- A braced call in statement position with more of the block after it (`quote_each_token! {..} _s`): its `({ .. })`\n  takes the `;` that ends it as a statement.\n- `<_ as Tr>::f(x)` is the trait's path, `Tr::f(x)`.\n- `=> ::krate::path` / `-> ::krate::path`: a path from the extern crate, not a `>` that closes generics.\n- A statement call whose expansion carries lint attributes (`#[allow(unused_mut)] let ..`) is spliced into the block,\n  as with `#[cfg]`: its `let`s shadow the caller's names.\n- A `tt` takes one of rustc's glued operators whole (`->`, `=>`, `::`, `..=`): quote's `quote_token!` matches `->`\n  for `push_rarrow`.\n\nTests: tests/acg/quote_macro_shapes.rs, workspace `dependency_macro_crate_paths_and_foreign_trait_impls`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* quote, part 3: not the prelude's own `__FromIter` traits\n\nThe trait in a cross-crate trait impl's symbol only for a crate's trait: the prelude's `__FromIter` (first\npart empty) keeps `_xHashMap.__from_iter`, and the hashmap example's cache its size (bench/budget.txt).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T03:11:08+09:00",
+          "tree_id": "8a2a38df8549b9d2d6e461e141a22925f7242e0b",
+          "url": "https://github.com/mizchi/zust/commit/0a4262b19230dfcd8f25a74287b99a37928a3738"
+        },
+        "date": 1795976370657,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
