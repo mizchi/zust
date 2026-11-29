@@ -1777,6 +1777,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("BTreeMap") {
         need.insert("index");
     }
+    // (a `&CString` coerced to a `&CStr`: CString's Deref, its `as_c_str`)
+    if need.contains("CString") && need.contains("CStr") {
+        need.insert("as_c_str");
+    }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
         need.extend(["add", "add_assign"]);
