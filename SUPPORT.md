@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-11-29, 4123f5c<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-11-29, 837822b<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -63,7 +63,7 @@ alias); let chains, also in match guards; inline `const { .. }`, `&raw const` / 
 
 | check | compile-fail | does not work yet |
 |---|---:|---|
-| borrow checking: moves, conflicting loans, escapes, mutability ([report 08](docs/reports/2026-11-18-08-borrow-checking.md)) | borrowck <!-- cf:borrowck -->91.8% (326 / 355) | |
+| borrow checking: moves, conflicting loans, escapes, mutability ([report 08](docs/reports/2026-11-18-08-borrow-checking.md)) | borrowck <!-- cf:borrowck -->91.5% (325 / 355) | |
 | type errors, missing items, generics declarations (E0403, E0207, E0392, E0072 ..) | typeck <!-- cf:typeck -->82.0% (155 / 189), structs <!-- cf:structs -->95.8% (46 / 48) | |
 | region errors against signatures ("lifetime may not live long enough", E0621, E0597, E0716, E0515, E0309, E0310, ..; [issue #1](https://github.com/mizchi/zust/issues/1)) | regions <!-- cf:regions -->94.0% (109 / 116), lifetimes <!-- cf:lifetimes -->86.7% (111 / 128) | what a closure's body requires of its fn; higher-ranked trait selection; the requirements of the impl a coercion selects; the prelude's iterators (their types hold no lifetimes) |
 | unsafe operations outside `unsafe` (E0133): calls to `unsafe fn` and extern fns, raw pointer derefs, `static mut`, union field reads | — | inside closures or consts; the `unsafe_op_in_unsafe_fn` lint |
@@ -150,8 +150,8 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | mismatched types: expected `…`, found `…` | 5 | [object/incomplete-multiple-super-projection.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/object/incomplete-multiple-super-projection.rs), [subtype-recursion-limit.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/subtype-recursion-limit.rs), [trait-upcasting/subtrait-method.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/trait-upcasting/subtrait-method.rs) |
 | check | cannot infer type parameter `…` | 4 | [issue-58344.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/issue-58344.rs), [next-solver/generalize/constrain-inference-during-normalize.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/next-solver/generalize/constrain-inference-during-normalize.rs), [solver-cycles/inductive-canonical-cycle.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/solver-cycles/inductive-canonical-cycle.rs) |
 | fail, wrong line | no method named `…` found for `…` | 3 | [negative-impls/pin-unsound-issue-66544-clone.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/negative-impls/pin-unsound-issue-66544-clone.rs), [negative-impls/pin-unsound-issue-66544-derefmut.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/negative-impls/pin-unsound-issue-66544-derefmut.rs), [object/issue-44454-3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/object/issue-44454-3.rs) |
-| run | cannot find value `…` (unsupported path) | 3 | [clone-unwind-rc-cleanup.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/clone-unwind-rc-cleanup.rs), [coerce-diverging-through-from.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/coerce-diverging-through-from.rs), [error-trait-object-from-string.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/error-trait-object-from-string.rs) |
-| | 34 other reasons | 44 | |
+| run | cannot infer type parameter `…` | 3 | [assignability-trait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/assignability-trait.rs), [default-method/bound-subst4.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/default-method/bound-subst4.rs), [generic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/traits/generic.rs) |
+| | 35 other reasons | 44 | |
 
 </details>
 
@@ -286,9 +286,9 @@ at no annotated line. Each reason links to some of the tests.
 | kind | reason | tests | examples |
 |---|---|---:|---|
 | fail | accepted: no error reported | 23 | [impl-trait/higher-ranked-regions-diag.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/impl-trait/higher-ranked-regions-diag.rs), [rfc-1623-static/rfc1623-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1623-static/rfc1623-2.rs), [rfc-1937-termination-trait/issue-103052-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1937-termination-trait/issue-103052-2.rs) |
-| run | cannot find value `…` (unsupported path) | 4 | [rfc-1789-as-cell/from-mut.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1789-as-cell/from-mut.rs), [rfc-1857-stabilize-drop-order/drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1857-stabilize-drop-order/drop-order.rs), [rfc-2091-track-caller/tracked-trait-impls.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2091-track-caller/tracked-trait-impls.rs) |
+| run | cannot find value `…` (unsupported path) | 3 | [rfc-1789-as-cell/from-mut.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1789-as-cell/from-mut.rs), [rfc-2091-track-caller/tracked-trait-impls.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2091-track-caller/tracked-trait-impls.rs), [rfc-2091-track-caller/tracked-trait-obj.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2091-track-caller/tracked-trait-obj.rs) |
+| run | mismatched types: expected `…`, found `…` | 3 | [rfc-1857-stabilize-drop-order/drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1857-stabilize-drop-order/drop-order.rs), [rfc-3348-c-string-literals/basic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-3348-c-string-literals/basic.rs), [rfc-3348-c-string-literals/non-ascii.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-3348-c-string-literals/non-ascii.rs) |
 | run | `…` must be `…` | 2 | [rfc-1937-termination-trait/termination-trait-for-exitcode.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1937-termination-trait/termination-trait-for-exitcode.rs), [rfc-1937-termination-trait/termination-trait-for-impl-termination.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1937-termination-trait/termination-trait-for-impl-termination.rs) |
-| run | mismatched types: expected `…`, found `…` | 2 | [rfc-3348-c-string-literals/basic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-3348-c-string-literals/basic.rs), [rfc-3348-c-string-literals/non-ascii.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-3348-c-string-literals/non-ascii.rs) |
 | check | `…` doesn't implement `…` | 1 | [rfc-2361-dbg-macro/dbg-macro-ref-impl.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2361-dbg-macro/dbg-macro-ref-impl.rs) |
 | check | no rules of `…` matched this call | 1 | [rfc-3348-c-string-literals/pre-2021-lexing.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-3348-c-string-literals/pre-2021-lexing.rs) |
 | | 14 other reasons | 14 | |
@@ -363,11 +363,11 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>borrowck</code>: 32 failing (pass tests 85 / 88 · compile-fail 326 / 355)</summary>
+<details><summary><code>borrowck</code>: 33 failing (pass tests 85 / 88 · compile-fail 325 / 355)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 17 | [alias-liveness/escaping-bounds-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/alias-liveness/escaping-bounds-2.rs), [array-slice-coercion-mismatch-15783.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/array-slice-coercion-mismatch-15783.rs), [borrowck-in-static.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/borrowck-in-static.rs) |
+| fail | accepted: no error reported | 18 | [alias-liveness/escaping-bounds-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/alias-liveness/escaping-bounds-2.rs), [array-slice-coercion-mismatch-15783.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/array-slice-coercion-mismatch-15783.rs), [borrowck-in-static.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/borrowck-in-static.rs) |
 | check | parameter `…` is never used | 1 | [async-reference-generality.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/async-reference-generality.rs) |
 | fail, wrong line | `…` does not live long enough (dropped while still borrowed) | 1 | [span-semicolon-issue-139049.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/span-semicolon-issue-139049.rs) |
 | fail, wrong line | `…` doesn't implement `…` | 1 | [assign-op-invariance-lifetime.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/borrowck/assign-op-invariance-lifetime.rs) |
@@ -530,12 +530,12 @@ at no annotated line. Each reason links to some of the tests.
 | kind | reason | tests | examples |
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [drop-foreign-fundamental.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/drop-foreign-fundamental.rs), [lint-tail-expr-drop-order-borrowck.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/lint-tail-expr-drop-order-borrowck.rs), [tail_expr_drop_order-on-coroutine-unwind.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/tail_expr_drop_order-on-coroutine-unwind.rs) |
-| run | cannot find value `…` (unsupported path) | 3 | [move-closure-drop-on-unwind.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/move-closure-drop-on-unwind.rs), [panic-during-drop-14875.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/panic-during-drop-14875.rs), [repeat-drop.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/repeat-drop.rs) |
 | run | cannot find type `…` | 2 | [box-conditional-drop-allocator.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/box-conditional-drop-allocator.rs), [dynamic-drop-async.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/dynamic-drop-async.rs) |
+| run | moving a captured value out of a closure is not supported | 2 | [move-closure-drop-on-unwind.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/move-closure-drop-on-unwind.rs), [panic-during-drop-14875.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/panic-during-drop-14875.rs) |
 | run | run: panicked: assertion `…` failed | 2 | [drop-order-comparisons-let-chains.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/drop-order-comparisons-let-chains.rs), [if-let-guards-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/if-let-guards-2.rs) |
 | fail, wrong line | `…` return types must be `…` | 1 | [drop_elaboration_with_errors3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/drop_elaboration_with_errors3.rs) |
 | fail, wrong line | a returned closure can only capture parameters and locals with an obvious type (`…`; annotate it: `…`) | 1 | [lint-tail-expr-drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/lint-tail-expr-drop-order.rs) |
-| | 5 other reasons | 5 | |
+| | 6 other reasons | 6 | |
 
 </details>
 
@@ -962,10 +962,9 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | run | run: stdout differs from the .run.stdout file | 3 | [test-passed.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-passed.rs), [tests-listing-format-default.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/tests-listing-format-default.rs), [tests-listing-format-terse.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/tests-listing-format-terse.rs) |
 | fail | accepted: no error reported | 2 | [test-function-elided-no-main.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-function-elided-no-main.rs), [test-should-panic-attr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-should-panic-attr.rs) |
+| run | run: exit code N | 2 | [test-filter-multiple.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-filter-multiple.rs), [test-panic-while-printing.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-panic-while-printing.rs) |
 | check | function `…` is private (E0603) | 1 | [issue-53675-a-test-called-panic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/issue-53675-a-test-called-panic.rs) |
 | fail, wrong line | mismatched types: expected `…`, found `…` | 1 | [test-function-signature.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-function-signature.rs) |
-| run | cannot find value `…` (unsupported path) | 1 | [test-panic-while-printing.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-panic-while-printing.rs) |
-| run | run: exit code N | 1 | [test-filter-multiple.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/test-attrs/test-filter-multiple.rs) |
 
 </details>
 
@@ -1026,10 +1025,10 @@ at no annotated line. Each reason links to some of the tests.
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| run | cannot find value `…` (unsupported path) | 5 | [catch-unwind-bang.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/catch-unwind-bang.rs), [panic-handler-chain.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-handler-chain.rs), [panic-handler-flail-wildly.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-handler-flail-wildly.rs) |
+| run | cannot find value `…` (unsupported path) | 4 | [panic-handler-chain.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-handler-chain.rs), [panic-handler-flail-wildly.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-handler-flail-wildly.rs), [panic-handler-set-twice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-handler-set-twice.rs) |
+| run | run: panicked: explicit panic | 2 | [catch-unwind-bang.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/catch-unwind-bang.rs), [panic-in-dtor-drops-fields.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-in-dtor-drops-fields.rs) |
 | fail | accepted: no error reported | 1 | [panic-2021.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-2021.rs) |
 | run | cannot find value `…` | 1 | [nested_panic_caught.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/nested_panic_caught.rs) |
-| run | run: panicked: explicit panic | 1 | [panic-in-dtor-drops-fields.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/panics/panic-in-dtor-drops-fields.rs) |
 
 </details>
 
@@ -1310,7 +1309,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0xc87a2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0x3c20b2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
@@ -1355,7 +1354,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | check | unsupported expression (Let) | 1 | [irrefutable-in-let-chains.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/irrefutable-in-let-chains.rs) |
 | fail | accepted: no error reported | 1 | [const-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/const-param.rs) |
-| run | cannot find value `…` (unsupported path) | 1 | [fn-arg-incomplete-pattern-drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/fn-arg-incomplete-pattern-drop-order.rs) |
+| run | cannot infer type parameter `…` | 1 | [fn-arg-incomplete-pattern-drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/fn-arg-incomplete-pattern-drop-order.rs) |
 | run | range patterns need an integer or char | 1 | [match-range.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/match-range.rs) |
 
 </details>
@@ -1501,7 +1500,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 2 | [uninhabited-pin-field.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/uninhabited-pin-field.rs), [void-branch.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/void-branch.rs) |
 | check | cannot find type `…` | 1 | [unreachable.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/unreachable.rs) |
-| run | cannot find value `…` (unsupported path) | 1 | [uninhabited-transparent-return-abi.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/uninhabited-transparent-return-abi.rs) |
+| run | cannot infer type parameter `…` | 1 | [uninhabited-transparent-return-abi.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/uninhabited-transparent-return-abi.rs) |
 
 </details>
 
