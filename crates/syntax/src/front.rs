@@ -156,7 +156,15 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     tm.lap("prep", String::new());
     let mut items = split_inc(&pre, &mut cache.split)?;
     // (the program's types named as the prelude's: renamed, and split again)
-    let pre = match crate::prelude::rename_user_collisions(&pre, &items) {
+    let pre = match crate::prelude::rename_user_collisions(&pre, &items, src, crates) {
+        Some(r) => {
+            items = split_inc(&r, &mut cache.split)?;
+            r
+        }
+        None => pre,
+    };
+    // (`vec::Drain` through std's `vec`: std_vec_drain)
+    let pre = match crate::prelude::std_vec_drain(&pre, src, crates) {
         Some(r) => {
             items = split_inc(&r, &mut cache.split)?;
             r
@@ -165,8 +173,8 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     };
     // (the prelude's types the program defines for itself, renamed in the prelude below; the program's std paths to
     // one name the prelude's: rewritten, and split again (rare: a type of the program's named as one, and a std path))
-    let defined = crate::prelude::shadowed_defs(&pre);
-    let to_shadowed = crate::prelude::std_paths_to_shadowed(&pre, &defined);
+    let defined = crate::prelude::shadowed_defs(&pre, &items);
+    let to_shadowed = crate::prelude::std_paths_to_shadowed(&pre, &defined, src, crates);
     if let Some(r) = &to_shadowed {
         items = split_inc(r, &mut cache.split)?;
     }
