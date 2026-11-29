@@ -4383,4 +4383,7 @@ fn suffixed_literal_element_of_another_int_type_in_array_or_tuple_is_mismatched(
     assert_eq!(first("fn main() {\n    let x: &[u8; 2] = &[1000u16, 7u16];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
     assert_eq!(first("fn main() {\n    let x: &(u8, u8) = &(300u16, 1u8);\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
     assert_eq!(first("fn main() {\n    let x: &[[u8; 2]; 1] = &[[1000u16, 7u16]];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
+    assert_eq!(first("fn main() {\n    let x: &[i8; 1] = &[-300i16];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `i8`, found `i16`"));
+    assert_eq!(first("struct S { a: [u8; 1] }\nfn main() {\n    let x: &[S; 1] = &[S { a: [1000u16] }];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
+    assert_eq!(first("enum E { V { a: [u8; 1] }, W }\nfn main() {\n    let x: &[E; 1] = &[E::V { a: [1000u16] }];\n    println!(\"{:?}\", x);\n}\n").as_deref(), Some("mismatched types: expected `u8`, found `u16`"));
 }

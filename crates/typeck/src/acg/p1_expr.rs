@@ -2285,17 +2285,51 @@ impl Cx<'_> {
         }
     }
 
-    /// whether an array or tuple literal holds, at any depth, a suffixed integer literal of another type than the one
-    /// its position expects (#458)
+    /// whether an aggregate literal holds, at any depth, a suffixed integer literal of another type than the one its
+    /// position expects (#458)
     fn has_mismatched_elem(&self, e: &Expr, want: Ty) -> bool {
         let suffixed_other = |x: &Expr, want: Ty| {
-            matches!(strip_paren(x), Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Int(i)) if Ty::from_suffix(i.suffix()).is_some_and(|s| s != want)))
+            let mut x = strip_paren(x);
+            while let Expr::Unary(op, inner, _) = x {
+                if op != "-" {
+                    break;
+                }
+                x = strip_paren(inner);
+            }
+            matches!(x, Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Int(i)) if Ty::from_suffix(i.suffix()).is_some_and(|s| s != want)))
         };
         match (strip_paren(e), want) {
             (Expr::Array(xs), Ty::Array(et, _)) => xs.iter().any(|x| suffixed_other(x, *et) || self.has_mismatched_elem(x, *et)),
             (Expr::Tuple(xs), Ty::Struct(sid)) if self.prog.is_tuple(sid) => {
                 let args = &self.prog.structs[sid as usize].args;
                 xs.iter().zip(args.iter()).any(|(x, &a)| suffixed_other(x, a) || self.has_mismatched_elem(x, a))
+            }
+            (Expr::Struct(path, xs, _), Ty::Struct(sid)) => {
+                let base = self.prog.base_of(sid);
+                let decl = &self.prog.structs[sid as usize];
+                let fields = self
+                    .prog
+                    .variant_by_p(&PPath::of(path), self.self_sid)
+                    .filter(|&(variant_sid, vi)| {
+                        self.prog.base_of(variant_sid) == base
+                            && self.prog.structs[sid as usize].is_enum
+                            && self.prog.structs[variant_sid as usize].variants[vi].kind == crate::types::VariantKind::Struct
+                    })
+                    .map(|(_, vi)| self.prog.structs[sid as usize].variants[vi].fields.as_slice())
+                    .or_else(|| {
+                        self.prog
+                            .struct_by_p(&PPath::of(path), self.self_sid)
+                            .filter(|&struct_sid| self.prog.base_of(struct_sid) == base && !decl.is_enum)
+                            .map(|_| decl.fields.as_slice())
+                    });
+                fields.is_some_and(|fields| {
+                    xs.iter().any(|(name, x)| {
+                        fields
+                            .iter()
+                            .find(|field| field.0 == *name)
+                            .is_some_and(|field| suffixed_other(x, field.1) || self.has_mismatched_elem(x, field.1))
+                    })
+                })
             }
             _ => false,
         }
