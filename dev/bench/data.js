@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795978906260,
+  "lastUpdate": 1795978909914,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -113020,6 +113020,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 172.312,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7776e396ec2afeb4c131275944053d6fbf25e53a",
+          "message": "hashbrown, part 1: raw pointer and NonZero APIs of hashbrown 0.17 (#447)\n\n* hashbrown, part 1: raw pointer and NonZero APIs of hashbrown 0.17\n\nhashbrown 0.17.2 (without allocator-api2) went from 25 errors to 17:\n\n- `p.cast()` without a turbofish inside `slice::from_raw_parts_mut(..)`: the inference gives the slice's element to\n  the pointer (`slice::from_raw_parts(p, n)` / `_mut` and `ptr::slice_from_raw_parts` are typed by their pointer), so\n  hashbrown's `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]` resolves.\n- Raw pointer methods `copy_to` / `copy_from` / `copy_to_nonoverlapping` / `copy_from_nonoverlapping` (memmove /\n  memcpy of `n * size_of::<T>()` bytes, unsafe), `addr`, `is_aligned`.\n- `ptr::without_provenance(n)` / `_mut` (the address as a pointer) and `ptr::dangling()` / `_mut` (the pointee's\n  alignment), the pointee from the turbofish, the use or the inference (`if T::IS_ZERO_SIZED {\n  ptr::without_provenance_mut(index + 1) } else { base.sub(index) }`).\n- `leading_zeros` / `trailing_zeros` of the NonZero integers (hashbrown's bitmask).\n\nTest: tests/acg/ptr_provenance_apis.rs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI: patterns check ceiling to what main measures with this PR\n\nmain measures patterns check at 747.388M on the KPI runners, 0.50% over the 743.703 ceiling, before this PR; this\nPR adds 0.02% (747.544). The ceiling is raised to the measured value, as the KPI report gives it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T03:49:43+09:00",
+          "tree_id": "5690dc7b00afb631588af0b145619cd7f5a1d044",
+          "url": "https://github.com/mizchi/zust/commit/7776e396ec2afeb4c131275944053d6fbf25e53a"
+        },
+        "date": 1795978909318,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.359,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.053,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.979,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 11.831,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.353,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.669,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.263,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 244.718,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 170.098,
             "unit": "MiB"
           }
         ]
