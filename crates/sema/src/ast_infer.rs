@@ -3372,11 +3372,12 @@ impl Inf<'_> {
         if callee.is_none() {
             if let Some(b) = sid {
                 if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
-                    let h = if n == "split" && !matches!(args.first(), Some(Expr::Closure(..))) && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
+                    let fn_pat = self.fn_pattern(args, &avs);
+                    let h = if n == "split" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                         "split_str".to_string()
                     } else if n == "split_whitespace" {
                         "split_ws".to_string()
-                    } else if matches!(args.first(), Some(Expr::Closure(..))) && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
+                    } else if fn_pat && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
                         format!("{n}_fn")
                     } else {
                         n.to_string()
@@ -3519,6 +3520,26 @@ impl Inf<'_> {
         }
     }
 
+    /// Whether a str method's pattern is a function of a char (the prelude's `__exr_str_<m>_fn`): a closure, or a value
+    /// whose type is callable with one argument (a closure in a variable, a fn, a generic fn's `P: FnMut(char) -> bool`)
+    fn fn_pattern(&mut self, args: &[Expr], avs: &[u32]) -> bool {
+        if matches!(args.first(), Some(Expr::Closure(..))) {
+            return true;
+        }
+        let Some(&a) = avs.first() else { return false };
+        if self.callable(a, 1).is_some() {
+            return true;
+        }
+        // (a type parameter with an `FnMut(char) -> bool` bound: the generic fn's own body)
+        let Some(Ty::Param(g)) = self.resolve(a) else { return false };
+        self.gen_root.and_then(|f| self.prog.sigs[f as usize].generics.get(g as usize)).is_some_and(|(_, bs)| {
+            bs.iter().any(|b| {
+                let b = b.trim_start();
+                b.starts_with("FnMut(") || b.starts_with("Fn(") || b.starts_with("FnOnce(")
+            })
+        })
+    }
+
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
         let root = self.find(rv);
@@ -3532,11 +3553,12 @@ impl Inf<'_> {
             _ => None,
         };
         if let Some(pre) = pre {
-            let h = if name == "split" && pre == "__exr_str_" && !matches!(args.first(), Some(Expr::Closure(..))) && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
+            let fn_pat = self.fn_pattern(args, &avs);
+            let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                 "split_str".to_string()
             } else if name == "split_whitespace" {
                 "split_ws".to_string()
-            } else if matches!(args.first(), Some(Expr::Closure(..))) && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
+            } else if fn_pat && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
                 format!("{name}_fn")
             } else {
                 name.to_string()
