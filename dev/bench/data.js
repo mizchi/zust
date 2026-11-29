@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795945182342,
+  "lastUpdate": 1795945550768,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -73139,6 +73139,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 62.523,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c228cbb58ac4cecd37704c595202bf8c314b44c7",
+          "message": "KPI: traits edit counts the incremental edit build, not one forked worker of a whole build (#406)\n\nThe `traits edit` KPI moved by up to ~0.35% between runs of the same binary, and pull requests that changed nothing it measures failed its ceiling (#399's first run, #403). Two things made it so:\n\n- traits_kpis did not build once under valgrind before the edit, as the gen5000 and patterns sections do. The cache of the native build is another compiler's under valgrind (the stat of /proc/self/exe is valgrind's), so the measured \"edit\" build was a whole build, done by about 31 forked workers.\n- ci_bench.instructions read the first \"I refs\" line of valgrind's output. Valgrind traces forked children, and each worker's count is printed when it exits, so the KPI was the count of whichever worker of the first round finished first (58.53 to 58.72 M on one binary), not the build's.\n\nNow traits_kpis primes the cache under valgrind (ZUSTC_NO_STAMP=1, as patterns_kpis), and the edit build is one process (360.5 M on the workflow's runners). instructions() reads the line of the command's own process (valgrind's pid), so a build that forks is never counted by one of its workers. The other sections' measured commands are one process each, and their counts do not change.\n\nThe `traits edit` ceiling (58.212, a worker's count) is removed from bench/kpi_ratchet.txt: the next push to main measures it anew. The KPI log's header says from when the column is the incremental build.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T18:34:49+09:00",
+          "tree_id": "a352286cccbaa80a112acb9f9990c23c07d7b51c",
+          "url": "https://github.com/mizchi/zust/commit/c228cbb58ac4cecd37704c595202bf8c314b44c7"
+        },
+        "date": 1795945550064,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 127.257,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.678,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.646,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.252,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.465,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.682,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.45,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 584.507,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.686,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 65.389,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 187.948,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.477,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 629.906,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3930.828,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.019,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 83.053,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.154,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.33,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.127,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 140.997,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.593,
             "unit": "ms"
           }
         ]
