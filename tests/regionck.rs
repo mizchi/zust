@@ -6892,3 +6892,22 @@ fn main() { foo(); foo2(); foo3(); }
     // (a constant where a type goes, after the lifetime arguments, in a generic body too (E0747))
     errors_at("struct S;\nimpl S { fn func<'a, U>(self) -> U { todo!() } }\nfn dont_crash<'a, U>() {\n    S.func::<'a, 10_u32>()\n}\nfn main() {}\n", &[(4, "constant provided when a type was expected (E0747)")], "E0747");
 }
+
+#[test]
+fn part59_lifetime_arguments_of_type_aliases() {
+    // (each checked with rustc 1.97. A use of an alias of the program's in a signature that writes another number of
+    // lifetime arguments than the alias has is E0107; one that writes none elides them)
+    errors_at("trait Trait<'a> { type Assoc; }\ntype Alias<'a, T> = <T as Trait<'a>>::Assoc;\nfn bar<'a, T: Trait<'a>>(_: Alias<'a, 'a, T>) {}\nfn main() {}\n", &[(3, "type alias takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)")], "too many");
+    errors_at("type A<'a, 'b> = (&'a u8, &'b u8);\nfn f<'a>(_: A<'a>) {}\nfn main() {}\n", &[(2, "type alias takes 2 lifetime arguments but 1 lifetime argument was supplied (E0107)")], "too few");
+    errors_at("type A<'a, 'b> = (&'a u8, &'b u8);\nfn g(_: A) {}\nfn h<'a, 'b>(_: A<'a, 'b>) {}\nfn main() {}\n", &[], "ok");
+}
+
+#[test]
+fn part59_generic_fns_for_higher_ranked_bounds_in_generic_bodies() {
+    // (each checked with rustc 1.97. A generic fn passed where a bound gives its parameter a reference of every
+    // lifetime is not general enough, in a generic caller too, and std's `convert::identity` is one: `f(data,
+    // identity)` with `impl Fn(&T) -> S` (lifetimes/lifetime-errors/issue_74400.rs))
+    errors_at("use std::convert::identity;\nfn f<T, S>(_data: &[T], _key: impl Fn(&T) -> S) {}\nfn g<T>(data: &[T]) {\n    f(data, identity)\n}\nfn main() {}\n", &[(4, "is not general enough")], "identity");
+    errors_at("fn id<X>(x: X) -> X { x }\nfn f<T, S, F: Fn(&T) -> S>(_data: &[T], _key: F) {}\nfn g<T>(data: &[T]) {\n    f(data, id)\n}\nfn main() {}\n", &[(4, "is not general enough")], "generic caller");
+    errors_at("use std::convert::identity;\nfn main() {\n    let v: Vec<u8> = vec![1u8, 2].into_iter().map(identity).collect();\n    let _ = (v, identity(5));\n}\n", &[], "ok");
+}

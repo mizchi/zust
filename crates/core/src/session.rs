@@ -2081,7 +2081,6 @@ impl Session {
             deny_trivial_casts = (lint("trivial_casts"), lint("trivial_numeric_casts"));
             deny_unused_lifetimes = (lint("unused_lifetimes"), lint("single_use_lifetimes"));
             deny_mismatched_lts = lint("mismatched_lifetime_syntaxes");
-            deny_late_bound_args = lint("late_bound_lifetime_arguments");
             deny_deprecated = lint("deprecated") || (levels.contains(&"warnings") && !c.contains("#![allow(deprecated"));
             // (warn by default: the crate attribute naming the lint last sets its level, and `deny(warnings)` makes
             // it an error while it is left at warn, unless a later attribute sets `warnings` back; `allow(x)` then
@@ -2095,6 +2094,8 @@ impl Session {
                 _ => false,
             };
             deny_ctypes = (ffi("improper_ctypes"), ffi("improper_ctypes_definitions"));
+            // (late_bound_lifetime_arguments warns by default too: `deny(warnings)` denies it)
+            deny_late_bound_args = ffi("late_bound_lifetime_arguments");
             // (a trait object without `dyn` before 2021: the lint warns, as rust_2018_idioms does. The crate's level
             // is its attributes' last one; an item's `#[deny(bare_trait_objects)]` is taken for the crate, as lint
             // levels below it are not followed)
