@@ -4409,6 +4409,15 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
 
 /// Hover on the identifier at off: the definition's signature (and its container, doc comment); for a local, the binding and its type
 pub fn hover(ws: &[&FileIndex], file: usize, off: usize, load: Load) -> Option<String> {
+    hover_with(ws, file, off, load, &|_| None)
+}
+
+/// A type the checker gave the expression that starts at a token of the file (by the token's offset): what the
+/// editor's table of types knows (zustc's own inference), before the index's guess
+pub type Typed<'a> = &'a dyn Fn(usize) -> Option<String>;
+
+/// [`hover`], a local's type at a use of it from `typed` first
+pub fn hover_with(ws: &[&FileIndex], file: usize, off: usize, load: Load, typed: Typed) -> Option<String> {
     clear_memo();
     // (string / char literals: the type and the value. The same shape as rust-analyzer)
     if ws[file].tok_at(off).is_none() && ws[file].capture_at(off).is_none() {
@@ -4466,7 +4475,8 @@ pub fn hover(ws: &[&FileIndex], file: usize, off: usize, load: Load) -> Option<S
     // A local
     let name = text.get(t.start..t.end)?;
     let b = tf.toks.partition_point(|x| (x.1 as usize) < t.start);
-    let ty = if b < tf.toks.len() { binding_type(ws, t.file, b, 0) } else { None };
+    let used = ws[file].tok_at(off).and_then(|k| typed(ws[file].toks[k].1 as usize));
+    let ty = used.or_else(|| if b < tf.toks.len() { binding_type(ws, t.file, b, 0) } else { None });
     Some(match ty {
         Some(ty) => format!("```rust\n{name}: {ty}\n```"),
         None => format!("```rust\n{name}\n```"),
@@ -6416,10 +6426,19 @@ fn closure_sig(ws: &[&FileIndex], t: Loc) -> Option<String> {
 
 /// (for inspection) The type of the expression ending at the token at off (the LSP's `zustc/typeAt`)
 pub fn type_at(ws: &[&FileIndex], file: usize, off: usize) -> Option<String> {
+    type_at_with(ws, file, off, &|_| None)
+}
+
+/// [`type_at`], from `typed` first: the type the checker gave the expression that starts at the token (a path, a
+/// method's or a field's name: the call's, the field's)
+pub fn type_at_with(ws: &[&FileIndex], file: usize, off: usize, typed: Typed) -> Option<String> {
     clear_memo();
     let f = ws[file];
     let k = f.toks.partition_point(|t| (t.2 as usize) <= off).min(f.toks.len().checked_sub(1)?);
     let k = if (f.toks[k].1 as usize) > off { k.checked_sub(1)? } else { k };
+    if let Some(t) = typed(f.toks[k].1 as usize) {
+        return Some(t);
+    }
     // (at the position of a binding itself (pattern, parameter, `let x`): the type of that binding. Otherwise the type of the expression)
     if f.ident(k) && f.local(k, f.tok(k)).is_none() {
         let at = f.toks[k].1 as usize;
