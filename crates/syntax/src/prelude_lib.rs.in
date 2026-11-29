@@ -5928,6 +5928,37 @@ fn __exr_ieq<G>(a: &str, b: &str) -> bool {
     true
 }
 
+// `"true".parse::<bool>()` (std::str::ParseBoolError) (#250)
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParseBoolError {
+    _p: (),
+}
+
+impl Debug for ParseBoolError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("ParseBoolError")
+    }
+}
+
+impl Display for ParseBoolError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.pad("provided string was not `true` or `false`")
+    }
+}
+
+impl FromStr for bool {
+    type Err = ParseBoolError;
+    fn from_str(s: &str) -> Result<bool, ParseBoolError> {
+        if s == "true" {
+            Ok(true)
+        } else if s == "false" {
+            Ok(false)
+        } else {
+            Err(ParseBoolError { _p: () })
+        }
+    }
+}
+
 impl FromStr for f64 {
     type Err = ParseFloatError;
     fn from_str(s: &str) -> Result<f64, ParseFloatError> {
@@ -8949,6 +8980,12 @@ fn __exr_tab_file(t: *const u64, line: u64, col: u64) -> (*const u8, usize, u64,
 }
 
 fn __exr_panic_head<G>(line: u64, col: u64) {
+    let (f, n, l, c) = __exr_caller_file::<()>(line, col);
+    __exr_panic_head_at::<()>(f, n, l, c);
+}
+
+// (a place in the source as the panic message gives it: file, line in the file, column. Line 0: where the caller is)
+fn __exr_caller_file<G>(line: u64, col: u64) -> (*const u8, usize, u64, u64) {
     let mut t = __EXR_TRAP_TABLE.as_ptr();
     // (line 0: where the caller is; a `#[track_caller]` call's (bit 63) in the table of its crate)
     let (line, col) = if line == 0 {
@@ -8977,8 +9014,76 @@ fn __exr_panic_head<G>(line: u64, col: u64) {
             }
         }
     }
-    let (f, n, l, c) = __exr_tab_file(t, line, col);
-    __exr_panic_head_at::<()>(f, n, l, c);
+    __exr_tab_file(t, line, col)
+}
+
+/// `core::panic::Location`: `Location::caller()` in a `#[track_caller]` fn is where it was called, elsewhere where
+/// `caller()` is. Each place is made once and kept (a list never freed, added to with a compare-and-swap), so the
+/// `&'static Location` it gives stays as std's does and a call in a loop allocates nothing (#250)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Location<'a> {
+    file: &'a str,
+    line: u32,
+    column: u32,
+}
+
+struct __LocNode {
+    loc: Location<'static>,
+    next: usize,
+}
+
+static mut __EXR_LOCS: usize = 0;
+
+impl<'a> Location<'a> {
+    #[track_caller]
+    pub fn caller() -> &'static Location<'static> {
+        let (f, n, l, c) = __exr_caller_file::<()>(0, 0);
+        let file = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(f, n)) };
+        let loc = Location { file: file, line: l as u32, column: c as u32 };
+        let head = unsafe { &mut __EXR_LOCS as *mut usize };
+        loop {
+            let first = __exr_atomic_load(head);
+            let mut p = first;
+            while p != 0 {
+                let node = unsafe { &*(p as *const __LocNode) };
+                if node.loc == loc {
+                    return &node.loc;
+                }
+                p = node.next;
+            }
+            let q = unsafe { __exr_malloc(core::mem::size_of::<__LocNode>()) } as *mut __LocNode;
+            unsafe {
+                q.write(__LocNode { loc: loc, next: first });
+            }
+            if __exr_atomic_cas(head, first, q as usize) == first {
+                return unsafe { &(*q).loc };
+            }
+            // (another thread added one meanwhile: look again, it may be this place)
+            unsafe {
+                __exr_free(q as *mut u8);
+            }
+        }
+    }
+    pub fn file(&self) -> &'a str {
+        self.file
+    }
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+    pub fn column(&self) -> u32 {
+        self.column
+    }
+}
+
+impl<'a> Display for Location<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_fmt_str::<()>(f, self.file);
+        __exr_fmt_str::<()>(f, ":");
+        __exr_fmt_int::<()>(f, self.line as u64, false);
+        __exr_fmt_str::<()>(f, ":");
+        __exr_fmt_int::<()>(f, self.column as u64, false);
+        Ok(())
+    }
 }
 
 /// `std::backtrace::Backtrace`: zustc captures no stack, so `capture()` is std's without RUST_BACKTRACE, Disabled, and
@@ -13260,6 +13365,9 @@ impl Error for ParseIntError {
     fn __err_mark(&self) {}
 }
 impl Error for ParseFloatError {
+    fn __err_mark(&self) {}
+}
+impl Error for ParseBoolError {
     fn __err_mark(&self) {}
 }
 impl Error for TryFromIntError {

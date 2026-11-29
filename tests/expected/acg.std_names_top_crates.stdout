@@ -1,0 +1,7 @@
+src/main.rs:17:13
+Location { file: "src/main.rs", line: 18, column: 13 }
+src/main.rs:21 col 27
+true true false
+Ok(true) Err(ParseBoolError) Ok(false)
+provided string was not `true` or `false`
+[true, false, true]
