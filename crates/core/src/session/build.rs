@@ -488,6 +488,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     // (an executable always emits the unwrap location that the dependency crates use)
     if ctx.lib.is_none() && !ctx.deps.is_empty() {
         todo.extend(prog.const_index.get("__EXR_CALLER").copied());
+        todo.extend(prog.const_index.get("__EXR_CALLER_TAB").copied());
     }
     todo.sort_unstable();
     todo.dedup();
@@ -514,8 +515,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             }
             continue;
         }
-        // (a dependency crate's statics are in its own .o; the unwrap location (__EXR_CALLER) is the executable's single one, shared by all)
-        if a.is_ext_static(ci) || (ctx.lib.is_some() && c.name == "__EXR_CALLER") {
+        // (a dependency crate's statics are in its own .o; the unwrap location (__EXR_CALLER, and its table) is the
+        // executable's single one, shared by all)
+        let caller = c.name == "__EXR_CALLER" || c.name == "__EXR_CALLER_TAB";
+        if a.is_ext_static(ci) || (ctx.lib.is_some() && caller) {
             continue;
         }
         let dv = crate::ast_consteval::eval_src(prog, &c.expr, c.ty).map_err(|e| format!("in static `{}`: {e}", c.name))?;
@@ -550,7 +553,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         let n0 = datas.len();
         place(dv, static_name(ci), &mut datas, &mut todo, &mut nested, &static_name, &fname);
         // (a library's statics are exported)
-        if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && c.name == "__EXR_CALLER") {
+        if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
                 d.3 = true;
             }

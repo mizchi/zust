@@ -8590,6 +8590,10 @@ unsafe extern "C" {
 // `unwrap` / `expect` を呼んだ場所 (行 << 16 | 列)。その中の panic はこの場所を出す (#[track_caller] 相当)
 static mut __EXR_CALLER: u64 = 0;
 
+// (a `#[track_caller]` call's location, bit 63 of __EXR_CALLER set: the panic table of the crate the call is in, whose
+// lines it counts)
+static mut __EXR_CALLER_TAB: u64 = 0;
+
 // panic の trap の表 (中身はリンクの前に driver が入れる。形は emit_object を参照)
 static __EXR_TRAP_TABLE: [u64; 3] = [0, 0, 0];
 // 実行ファイルの panic の表 (どの .o からも同じもの: `_xT__exe`)。行の上位ビットに依存するクレートの印がある場所は、
@@ -8653,14 +8657,17 @@ fn __exr_tab_file(t: *const u64, line: u64, col: u64) -> (*const u8, usize, u64,
 }
 
 fn __exr_panic_head<G>(line: u64, col: u64) {
-    // (行 0: 呼んだ側の場所)
+    let mut t = __EXR_TRAP_TABLE.as_ptr();
+    // (line 0: where the caller is; a `#[track_caller]` call's (bit 63) in the table of its crate)
     let (line, col) = if line == 0 {
         let c = unsafe { __EXR_CALLER };
-        (c >> 16, c & 0xFFFF)
+        if c >> 63 != 0 {
+            t = unsafe { __EXR_CALLER_TAB } as *const u64;
+        }
+        ((c >> 16) & 0x7FFF_FFFF_FFFF, c & 0xFFFF)
     } else {
         (line, col)
     };
-    let mut t = __EXR_TRAP_TABLE.as_ptr();
     let mut line = line;
     if line >> 20 != 0 {
         let tag = line >> 20;
@@ -8822,10 +8829,13 @@ fn __exr_on_trap(sig: i32, info: *const u64, ctx: *const u8) {
         }
         __exr_panic_tail::<()>();
     }
-    // (行 0: 呼んだ側の場所 (unwrap など))
+    // (line 0: where the caller is (unwrap ..); a `#[track_caller]` call's (bit 63) in the table of its crate)
     let (line, col) = if line == 0 {
         let c = unsafe { __EXR_CALLER };
-        (c >> 16, c & 0xFFFF)
+        if c >> 63 != 0 {
+            ft = unsafe { __EXR_CALLER_TAB } as *const u64;
+        }
+        ((c >> 16) & 0x7FFF_FFFF_FFFF, c & 0xFFFF)
     } else {
         (line, col)
     };
