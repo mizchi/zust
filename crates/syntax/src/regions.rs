@@ -125,6 +125,19 @@ fn bounds_name_lt(bs: &[Bound]) -> bool {
 }
 
 /// t names the lifetime l anywhere (fn pointer, `dyn` and `impl` types too)
+/// t writes a hole (`_`), an `impl` or a `dyn` type, or a macro, anywhere in it: a type inference or another reading
+/// completes
+pub fn has_hole(t: &PTy) -> bool {
+    match t {
+        PTy::Infer | PTy::Impl(_) | PTy::Dyn(_) | PTy::Macro(_) => true,
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_hole(i),
+        PTy::Tuple(ts) => ts.iter().any(has_hole),
+        PTy::Fn(ps, r) => ps.iter().any(has_hole) || has_hole(r),
+        PTy::Path(q, p) => q.is_some() || p.segs.iter().any(|s| s.fn_args.is_some() || s.args.iter().any(|a| matches!(a, GArg::Ty(x) | GArg::Bind(_, x) if has_hole(x)))),
+        PTy::Never => false,
+    }
+}
+
 /// t names the type `n` (a one-segment path: a type parameter), anywhere in it
 pub fn mentions_ty(t: &PTy, n: &str) -> bool {
     match t {

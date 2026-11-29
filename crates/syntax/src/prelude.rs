@@ -607,7 +607,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "BufWriter" | "BufReader" | "Cursor" | "ChunksMut" | "IoError" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
-                        | "CString" | "CStr" | "NulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
+                        | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
                         | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "ControlFlow"
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
@@ -1615,6 +1615,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.is_empty() && sc.has("no_std") {
         return String::new();
     }
+    // (whether the program has std: not `#![no_std]`, or a no_std crate that uses std all the same, as proc-macro2
+    // does (`extern crate std;`, gone from the text by now, and its `std::` paths))
+    let uses_std = !sc.has("no_std") || sc.has("std::");
     // (Duration is not in std's prelude: without `time` written (`use std::time::Duration` / `time::Duration`),
     // `Duration` is the program's own or an error)
     // (a std path to it the program's own `Duration` shadows is `__p_Duration` by now (std_paths_to_shadowed): the
@@ -1647,7 +1650,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         || sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args)
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)
-        || ((sc.has("assert_eq!(") || sc.has("assert_ne!(")) && !sc.has("no_std"))
+        || ((sc.has("assert_eq!(") || sc.has("assert_ne!(")) && uses_std)
+        // (a formatted panic of a no_std crate that uses std: it formats its message as a std program's does)
+        || (sc.has("no_std") && uses_std && sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args))
     {
         need.extend(FMT_NAMES.iter().copied());
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
@@ -1696,6 +1701,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
+    }
+    // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
+    // program may never name)
+    if sc.has("RangeBounds") {
+        need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
@@ -1982,8 +1992,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("cycle") {
         need.extend(["Cycle", "__exr_clone"]);
     }
-    // The panic of the arithmetic checks (a no_std program with a panic_handler does not use it)
-    if !sc.has("no_std") {
+    // The panic of the arithmetic checks (a no_std program with a panic_handler does not use it). Not of every text
+    // with `no_std` in it: a `#![no_std]` crate that uses std (proc-macro2: `extern crate std;`, gone from the text by
+    // now, and its `std::` paths) is a std program's part, and its traps without the runtime ended the program by a
+    // SIGILL, silent
+    if uses_std {
         need.extend(["__exr_err_str", "__exr_fflush", "__exr_write", "__exr_exit"]);
         need.extend(["__exr_rt_init", "__exr_on_trap", "__exr_sigaction", "__EXR_TRAP_TABLE", "__EXR_KIND_MSG", "__EXR_KIND_OFF", "__EXR_SA", "__exr_err_num", "__exr_panic_index", "__exr_tab_uv", "__EXR_CALLER", "__exr_tab_file", "__exr_panic_head_at", "__exr_trap_search"]);
 
@@ -2361,8 +2374,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.insert("__exr_seq_eq");
     }
-    // (a formatted panic only for programs that use formatting, as it pulls in String and Vec)
-    if !sc.has("no_std") && need.contains("__exr_formatter") {
+    // (a formatted panic only for programs that use formatting, as it pulls in String and Vec; a no_std crate's that
+    // uses std too: proc-macro2's `panic!("{:?} is not a valid Ident", string)`)
+    if uses_std && need.contains("__exr_formatter") {
         need.insert("__exr_panic_fmt");
     }
     let mut dur_ops = false;

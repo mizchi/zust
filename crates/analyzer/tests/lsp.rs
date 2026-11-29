@@ -570,3 +570,50 @@ fn input_error_ends_the_server() {
     };
     assert!(!st.success());
 }
+
+/// hover and zustc/typeAt at a use of a local, a method's or a field's name: the type zustc's check gave it (its
+/// table), where the index's guess has none or another; in a generic fn, in its parameters' names. After an edit the
+/// table is the new text's
+#[test]
+fn types_from_the_check() {
+    use zust_analyzer::Server;
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lsp_checked_types");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let uri_root = format!("file://{}", root.display());
+    let mut srv = Server::new();
+    srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": uri_root}}).to_string());
+    let uri = format!("{uri_root}/main.rs");
+    let text = "struct P {\n    x: u32,\n}\nfn g<T: Clone>(t: &T) -> T {\n    t.clone()\n}\nfn main() {\n    let s = \"7\";\n    let v = s.parse().unwrap();\n    let n: u64 = v;\n    let p = P { x: 1 };\n    let k = g(&p.x);\n    println!(\"{} {}\", n, k);\n}\n";
+    let mut id = 10;
+    let open = |srv: &mut Server, text: &str, version: u32| {
+        let m = if version == 1 { "textDocument/didOpen" } else { "textDocument/didChange" };
+        let p = if version == 1 {
+            json!({"textDocument": {"uri": uri, "languageId": "rust", "version": 1, "text": text}})
+        } else {
+            json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})
+        };
+        let r = srv.handle(&json!({"jsonrpc": "2.0", "method": m, "params": p}).to_string());
+        assert!(r.iter().any(|m| m.contains("publishDiagnostics") && m.contains("\"diagnostics\":[]")), "{r:?}");
+    };
+    let mut ask = |srv: &mut Server, text: &str, method: &str, line_has: &str, tok: &str| -> String {
+        let (li, l) = text.lines().enumerate().find(|(_, l)| l.contains(line_has)).unwrap();
+        let ch = l.find(line_has).unwrap() + line_has.find(tok).unwrap();
+        id += 1;
+        let r = srv.handle(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"textDocument": {"uri": uri}, "position": {"line": li, "character": ch}}}).to_string());
+        let r: Value = serde_json::from_str(&r[0]).unwrap();
+        if method == "textDocument/hover" { r["result"]["contents"]["value"].as_str().unwrap_or("").to_string() } else { r["result"].as_str().unwrap_or("").to_string() }
+    };
+    open(&mut srv, text, 1);
+    // (v's type comes from where it is used: the index's guess cannot tell it)
+    assert!(ask(&mut srv, text, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    assert_eq!(ask(&mut srv, text, "zustc/typeAt", "let n: u64 = v", "v"), "u64");
+    assert!(ask(&mut srv, text, "textDocument/hover", "    t.clone()", "t").contains("t: &T"));
+    assert_eq!(ask(&mut srv, text, "zustc/typeAt", "    t.clone()", "clone"), "T");
+    assert_eq!(ask(&mut srv, text, "zustc/typeAt", "g(&p.x)", "x"), "u32");
+    // (an edit above: the table moves with the text)
+    let text2 = format!("// a comment\n{text}");
+    open(&mut srv, &text2, 2);
+    assert!(ask(&mut srv, &text2, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    assert_eq!(ask(&mut srv, &text2, "zustc/typeAt", "    t.clone()", "clone"), "T");
+}

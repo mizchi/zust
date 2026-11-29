@@ -41,6 +41,8 @@ struct Doc {
     syms: Option<Vec<Symbol>>,
     /// The index for definitions / references / workspace/symbol (built when asked for)
     idx: Option<FileIndex>,
+    /// The session's table of types is the text's: it was checked alone (a crate check does not make one)
+    table: bool,
 }
 
 /// The index of a workspace file (one that is not open), and (modification time, size) when it was built
@@ -353,7 +355,10 @@ impl Server {
             "zustc/typeAt" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
-                let r = self.at(&uri, line, ch, |_, _, idx, fi, off| navigate::type_at(idx, fi, off)).flatten();
+                let r = self.at(&uri, line, ch, |srv, ws, idx, fi, off| {
+                    let typed = |o: usize| srv_typed(srv, &ws[fi].0, idx[fi], o);
+                    navigate::type_at_with(idx, fi, off, &typed)
+                }).flatten();
                 vec![reply(json!(r))]
             }
             "textDocument/documentHighlight" | "textDocument/signatureHelp" | "textDocument/prepareRename" | "textDocument/rename" => {
@@ -436,7 +441,9 @@ impl Server {
                 let mut s = Session::new(Options { jobs: 1, ..Default::default() });
                 // (its first edit preprocesses only what it changed)
                 s.keep_for_edits();
-                Doc { s, text: String::new(), version: Value::Null, pending: false, diags: vec![], syms: None, idx: None }
+                // (the types its check gives the expressions: hover's and zustc/typeAt's, before the index's guess)
+                s.record_types = true;
+                Doc { s, text: String::new(), version: Value::Null, pending: false, diags: vec![], syms: None, idx: None, table: false }
             });
         doc.version = version.clone();
         // If the text is the same (just saved, etc.), return the previous diagnostics as they are. The comparison is a memcmp, so cheaper than a hash
@@ -447,6 +454,7 @@ impl Server {
         doc.text.push_str(text);
         doc.syms = None;
         doc.idx = None;
+        doc.table = false;
         self.layout = None;
         match self.ws_path(&uri) {
             Some(p) => {
@@ -465,6 +473,7 @@ impl Server {
         let diags: Vec<Value> = doc.s.check(&doc.text).into_iter().map(|d| diag_json(d.line as u32, d.col as u32, &d.msg)).collect();
         doc.diags = diags.clone();
         doc.pending = false;
+        doc.table = true;
         Some(publish(uri, doc.version.clone(), diags))
     }
 
@@ -849,7 +858,8 @@ impl Server {
     fn hover(&mut self, uri: &str, line: u32, ch: u32) -> Value {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
-            match navigate::hover(idx, fi, off, &load) {
+            let typed = |o: usize| srv_typed(srv, &ws[fi].0, idx[fi], o);
+            match navigate::hover_with(idx, fi, off, &load, &typed) {
                 Some(md) => json!({ "contents": { "kind": "markdown", "value": md } }),
                 None => Value::Null,
             }
@@ -1142,6 +1152,17 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
 }
 
 /// A diagnostic at zustc's line and column (1-based)
+/// The type zustc's check gave the expression starting at a byte offset of an open document: from its session's
+/// table, when that is of the text the index has (the document checked alone)
+fn srv_typed(srv: &Server, uri: &str, fi: &FileIndex, off: usize) -> Option<String> {
+    let doc = srv.docs.get(uri).filter(|d| d.table && d.text == fi.text)?;
+    let before = doc.text.get(..off)?;
+    let ls = before.rfind('\n').map_or(0, |p| p + 1);
+    let line = before.bytes().filter(|&c| c == b'\n').count() as u32 + 1;
+    let col = before[ls..].chars().count() as u32;
+    doc.s.type_at(line, col).map(str::to_string)
+}
+
 fn diag_json(line: u32, col: u32, msg: &str) -> Value {
     let (l, c) = (line.saturating_sub(1), col.saturating_sub(1));
     json!({

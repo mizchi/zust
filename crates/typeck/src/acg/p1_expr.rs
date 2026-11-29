@@ -371,6 +371,15 @@ impl Cx<'_> {
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
         }
+        // (a path or a field read as a place, `v` of `v.len()` / `&v`, `x` of `&s.x` / `s.x = 1`: its type, for the
+        // editor's table)
+        if self.types_rec && self.inline_depth == 0 {
+            match (e, &r) {
+                (Expr::Path(_, p), Ok(pl)) => super::rec_type(p.pos, pl.ty()),
+                (Expr::Field(.., sp), Ok(pl)) => super::rec_type(sp.at, pl.ty()),
+                _ => {}
+            }
+        }
         r
     }
 
@@ -803,6 +812,14 @@ impl Cx<'_> {
             self.bk.in_ret -= 1;
         }
         let r = r?;
+        // (Inline::record: the type at the expression's own token, a path's start, a method's or a field's name)
+        if self.types_rec && self.inline_depth == 0 {
+            match e {
+                Expr::Path(_, p) => super::rec_type(p.pos, r.1),
+                Expr::MethodCall(.., sp) | Expr::Field(.., sp) => super::rec_type(sp.at, r.1),
+                _ => {}
+            }
+        }
         // (a tuple struct's or an enum's value built by its constructor or named by its variant's path (`St(Some(x))`,
         // `En::A(x)`, `En::<T>::B`), of a type that bounds a type parameter by 'static: the type is well formed)
         if self.rg.on && self.inline_depth == 0 && matches!(e, Expr::Path(..) | Expr::Call(..)) {
@@ -2930,6 +2947,23 @@ impl Cx<'_> {
                 None => (*csp, "a closure that mutates what it captures is passed where `Fn` is expected (E0596)".to_string()),
             };
             return Err(self.at(sp, msg));
+        }
+        // (E0631: a parameter written with another type than the bound of a callee of the program's gives it (`|_: ()|
+        // {}` for `F: Fn(&())`), regions aside; not where either names a type parameter or writes a hole)
+        if bound.is_some() && !to_prelude && self.user_code {
+            if let Some((hps, _)) = hint.as_ref() {
+                for (i, p) in inputs.iter().enumerate() {
+                    let (Some(a), Some(&h)) = (p.1.as_ref(), hps.get(i)) else { continue };
+                    if prog.has_param(h) || prog.names_placeholder(h, 0) || crate::regions::has_hole(a) {
+                        continue;
+                    }
+                    // (the annotation as the closure's signature resolved it: its `call`'s parameters after `__env`)
+                    let Some(&at) = sig0.params.get(i + 1) else { continue };
+                    if at != h && !prog.has_param(at) && !prog.names_placeholder(at, 0) {
+                        return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", prog.tn(at), prog.tn(h))));
+                    }
+                }
+            }
         }
         let mut g = cd.n_parent + cd.captures.len();
         let mut pslots = vec![];
