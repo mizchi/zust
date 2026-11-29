@@ -1499,10 +1499,61 @@ impl Solver<'_> {
         true
     }
 
+    /// Whether a binding is a numeric literal of no known type yet: Some(true) for a float, Some(false) an integer
+    fn fit_lit(&mut self, b: FitBind) -> Option<bool> {
+        let FitBind::Var(x) = b else { return None };
+        let r = self.find(x) as usize;
+        if self.shape[r].is_some() {
+            return None;
+        }
+        if self.float_lit[r] {
+            Some(true)
+        } else if self.int_lit[r] {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// A binding's type where it is known all through (a literal not known yet is not)
+    fn fit_known(&mut self, b: FitBind) -> Option<Ty> {
+        match b {
+            FitBind::Ty(t) => Some(t),
+            FitBind::Var(x) => {
+                let r = self.find(x);
+                self.shape[r as usize]?;
+                self.resolve(x)
+            }
+        }
+    }
+
     /// Whether two bindings may be one type: what is not known yet may be anything
     fn fit_compat(&mut self, a: FitBind, b: FitBind, depth: u32) -> bool {
         if depth > 8 {
-            return true;
+            // (past the depth the parts are not followed: two bindings that are known all through still have to
+            // be one type)
+            return match (self.fit_known(a), self.fit_known(b)) {
+                (Some(t), Some(u)) => t == u,
+                _ => true,
+            };
+        }
+        // (a numeric literal not known yet is an integer or a float: `1.0` is no `u8`, `1` no `f64` nor a `Vec<_>`)
+        let (la, lb) = (self.fit_lit(a), self.fit_lit(b));
+        if la.is_some() || lb.is_some() {
+            return match (la, lb, a, b) {
+                (Some(x), Some(y), ..) => x == y,
+                (Some(f), None, _, o) | (None, Some(f), o, _) => match self.fit_known(o) {
+                    Some(t) => if f { t.is_float() } else { t.is_int() },
+                    None => match o {
+                        FitBind::Var(x) => {
+                            let r = self.find(x);
+                            self.shape[r as usize].is_none()
+                        }
+                        FitBind::Ty(_) => false,
+                    },
+                },
+                _ => true,
+            };
         }
         let prog = self.prog;
         let sh = |s: &mut Self, x: u32| {
@@ -1587,6 +1638,9 @@ impl Solver<'_> {
             return self.fit_bind(g, FitBind::Var(r), sol);
         }
         match (self.shape[r as usize], pat) {
+            // (a numeric literal not known yet fits an integer type, or a float type, only)
+            (None, p) if self.float_lit[r as usize] => p.is_float(),
+            (None, p) if self.int_lit[r as usize] => p.is_int(),
             (None, _) => true,
             (Some(Shape::Known(t)), p) => self.fits_ty(t, p, depth, sol),
             (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) => {
