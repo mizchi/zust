@@ -2417,6 +2417,43 @@ impl Inf<'_> {
                 }
             }
         }
+        // (`<_ as Bazoom<&u32>>::method(a, &b, c)`: the trait's arguments a qualified path writes are the trait's
+        // parameters after Self (a const one's left out), and an argument of a parameter they give is of that type)
+        if let Expr::Path(Some(q), p) = f {
+            if let [tseg, mseg] = p.segs.as_slice() {
+                let decl = self.prog.traits.get(&tseg.name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(mseg.name.as_str())));
+                if let (Some(d), false) = (decl, tseg.args.is_empty()) {
+                    let sig = &self.prog.sigs[d as usize];
+                    let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
+                    let known = |t: Ty| !self.prog.has_param(t);
+                    if let (Some(s0), Some(t)) = (sol.first_mut(), self.parse_ty(q).filter(|&t| known(t))) {
+                        *s0 = Some(t);
+                    }
+                    let tys = tseg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                    for (k, t) in tys.enumerate() {
+                        if sig.generics.get(1 + k).is_some_and(|g| g.1.iter().any(|b| b == "__const")) {
+                            continue;
+                        }
+                        if let (Some(x), Some(t)) = (sol.get_mut(1 + k), self.parse_ty(t).filter(|&t| known(t))) {
+                            *x = Some(t);
+                        }
+                    }
+                    if sol.iter().skip(1).any(|x| x.is_some()) && sig.params.len() == args.len() {
+                        let (ps, ret) = (sig.params.clone(), sig.ret);
+                        let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
+                        for (a, pt) in avs.into_iter().zip(ps) {
+                            let pt = self.prog.partial_subst(pt, &sol);
+                            if !self.prog.has_param(pt) {
+                                let k = self.known(pt);
+                                self.unify(a, k);
+                            }
+                        }
+                        let ret = self.prog.partial_subst(ret, &sol);
+                        return if self.prog.has_param(ret) { self.var() } else { self.known(ret) };
+                    }
+                }
+            }
+        }
         let callee = match f {
             Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_some()) => None,
             Expr::Path(None, p) => self.fn_by(p),
@@ -3272,7 +3309,20 @@ impl Inf<'_> {
                 _ => (obj, None),
             };
             let own = self.prog.traits.get(trn).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
+            // (a supertrait's method takes the arguments the supertrait is written with: `trait Bar: Foo<u8>`)
+            let sup = match own {
+                Some(_) => None,
+                None if self.prog.trait_super_args.is_empty() => None,
+                None => self.prog.dyn_methods(trn).into_iter().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)).and_then(|d| {
+                    let dt = self.prog.sigs[d as usize].trait_of.as_deref()?;
+                    let oargs = crate::program::written_type_args(written.unwrap_or(""));
+                    let w = self.prog.super_written(trn, &oargs, dt.rsplit("::").next().unwrap_or(dt))?;
+                    let (_, rest) = w.split_once('<')?;
+                    Some((d, rest.trim_end().strip_suffix('>').unwrap_or(rest).to_string()))
+                }),
+            };
             let decl = own
+                .or(sup.as_ref().map(|x| x.0))
                 .or_else(|| self.prog.prim_method(Ty::Dyn(tr), n).filter(|&d| self.prog.sigs[d as usize].has_self))
                 // (or a default method of a trait the object implements, `impl MyTrait for dyn Tr {}`)
                 .or_else(|| {
@@ -3293,7 +3343,8 @@ impl Inf<'_> {
                 }
                 // (the trait's parameters from the object's arguments, its lifetimes and bindings left out: `dyn
                 // FnLike<isize, isize>` gives A and R isize)
-                if let (Some(w), Some(_)) = (written.filter(|_| own == Some(d)), sig.trait_of.as_deref()) {
+                let written = if own == Some(d) { written } else { sup.as_ref().filter(|x| x.0 == d).map(|x| x.1.as_str()) };
+                if let (Some(w), Some(_)) = (written, sig.trait_of.as_deref()) {
                     let tys = crate::program::written_type_args(w);
                     for (i, a) in tys.into_iter().enumerate() {
                         if let (Some(x @ None), Ok(Expr::Cast(_, pt))) = (sol.get_mut(1 + i), crate::parse::parse_expr(&format!("0 as {a}"))) {

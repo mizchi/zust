@@ -6832,3 +6832,21 @@ fn main() { call_repeatedly(&Identity); }
 "#, &[], "ok");
     errors_at("trait FnLike<A, R> { fn call(&self, arg: A) -> R; }\nfn g(f: &dyn FnLike<isize, isize>) {\n    let x = 3u8;\n    let _ = f.call(x);\n}\nfn main() {}\n", &[(4, "mismatched types")], "mismatch");
 }
+
+#[test]
+fn part57_supertraits_written_with_references() {
+    // (each checked with rustc 1.97. A supertrait's arguments are well formed under the trait's own bounds: `&'a Y`
+    // needs `Y: 'a` (E0309), `&'static Y` `Y: 'static` (E0310), `&'a &'b u8` `'b: 'a` (E0491))
+    errors_at("trait Foo<T> {}\ntrait Baz<'a, Y>: Foo<&'a Y> {}\nfn main() {}\n", &[(2, "may not live long enough (E0309)")], "E0309");
+    errors_at("trait Foo<T> {}\ntrait Baz<'a, Y>: Foo<Vec<&'a Y>> {}\nfn main() {}\n", &[(2, "may not live long enough (E0309)")], "nested");
+    errors_at("trait Foo<T> {}\ntrait Baz<Y>: Foo<&'static Y> {}\nfn main() {}\n", &[(2, "may not live long enough (E0310)")], "E0310");
+    errors_at("trait Foo<T> {}\ntrait Baz<'a, 'b>: Foo<&'a &'b u8> {}\nfn main() {}\n", &[(2, "E0491")], "E0491");
+    // (the bound written on the parameter or in a where clause; a higher-ranked supertrait is not checked so)
+    errors_at(r#"trait Foo<T> {}
+trait A<'a, Y: 'a>: Foo<&'a Y> {}
+trait B<'a, Y>: Foo<&'a Y> where Y: 'a {}
+trait C<Y>: for<'a> Foo<&'a Y> {}
+trait D<'a, 'b: 'a>: Foo<&'a &'b u8> {}
+fn main() {}
+"#, &[], "ok");
+}
