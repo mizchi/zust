@@ -551,7 +551,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         cmp_depth: 0,
         pending_label: None,
         keep: vec![],
-        margs,
+        margs: std::sync::Arc::new(margs),
         texts,
         mbase: Default::default(),
         mstart: Default::default(),
@@ -1336,7 +1336,9 @@ pub struct Cx<'p> {
     /// 書き換えで作った式 (コード生成の間アドレスを動かさないために持っておく)
     pub keep: Vec<Box<Expr>>,
     /// 型推論が読んだマクロの引数 (同じ構文木を使うと、型の記録をアドレスで引ける)
-    pub margs: crate::ast_infer::MacroArgs,
+    /// (shared, never cloned: the type records point at these expressions by address, and an inlined callee's are
+    /// the cache's own (Inline::inferred), so a copy would leave the records pointing at freed memory)
+    pub margs: std::sync::Arc<crate::ast_infer::MacroArgs>,
     /// 式の形 → 型 (複製した式の型を引く)
     pub texts: crate::ast_infer::TextTypes,
     /// 今コード生成しているマクロの引数 (開き括弧) のソース上の位置 (引数を読み直すときの位置の基準)
