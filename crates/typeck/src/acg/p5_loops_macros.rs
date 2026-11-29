@@ -1717,8 +1717,15 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(Expr::Macro(path_of("assert"), format!("(matches!{g})"), crate::parse::Span::default()));
                 self.expr(e, expected)
             }
+            // (an `Arguments` that holds the text, where the prelude has it: its Debug is the text as Display gives it,
+            // as std's (proc-macro2's `debug.field("lit", &format_args!("{}", self.repr))` prints no quotes))
             "format_args" => {
-                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.to_string(), crate::parse::Span::default()));
+                let fmt = Expr::Macro(path_of("format"), g.to_string(), crate::parse::Span::default());
+                let e: &Expr = if self.prog.index.contains_key("__exr_fmt_arguments") {
+                    self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path_of("__exr_fmt_arguments"))), vec![fmt]))
+                } else {
+                    self.keep_expr(fmt)
+                };
                 self.expr(e, None)
             }
             // `compile_error!("msg")`: the error it names, here
