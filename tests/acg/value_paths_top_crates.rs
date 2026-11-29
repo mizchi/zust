@@ -35,6 +35,23 @@ impl fmt::Display for Name {
     }
 }
 
+// (the fmt trait the path names, not the impl's: Debug's quotes in a Display impl; a number's LowerHex)
+struct Quoted(&'static str);
+impl fmt::Display for Quoted {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        <str as fmt::Debug>::fmt(self.0, f)
+    }
+}
+struct Hex(u32);
+impl fmt::Display for Hex {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        <u32 as fmt::LowerHex>::fmt(&self.0, f)
+    }
+}
+fn fmt_err() -> Result<(), fmt::Error> {
+    Err(std::fmt::Error)
+}
+
 #[derive(Debug)]
 struct MyErr {
     n: u8,
@@ -103,6 +120,7 @@ fn main() {
     let __q = 2i32;
     let __ufcs_q0 = 5i32;
     println!("{} {}", <i32 as PartialEq>::eq(&1, &__q), <i32 as PartialOrd>::lt(&__ufcs_q0, &__q));
+    println!("{} {} {:?}", Quoted("a\"b"), Hex(255), fmt_err());
     // i128 / u128
     println!("{:?} {:?}", <i128>::from_str_radix("-ff", 16), u128::from_str_radix("ff", 16));
     println!("{:?} {}", i128::from_str_radix("-170141183460469231731687303715884105728", 10), u128::from_str_radix("100000000000000000000000000000000", 16).is_err());

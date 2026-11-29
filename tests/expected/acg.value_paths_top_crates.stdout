@@ -2,6 +2,7 @@ Some(Less) Some(Equal) true
 Some(Less) Equal false
 [hi] true -4
 false false
+"a\"b" ff Err(Error)
 Ok(-255) Ok(255)
 Ok(-170141183460469231731687303715884105728) true
 true 0ns 18446744073709551615

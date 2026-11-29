@@ -6080,6 +6080,18 @@ impl Cx<'_> {
             }
             margs = vec![crate::acg::path_expr(on)];
         }
+        // (`<str as fmt::Debug>::fmt(s, f)`: the trait the path names, whatever fmt trait the impl around it is, as
+        // `fmt::Debug::fmt(s, f)` is: `{:?}` of s, written into f)
+        let h = match tr.name.as_str() {
+            "Display" => "__exr_display_fmt",
+            "Debug" => "__exr_debug_fmt",
+            _ => "",
+        };
+        if m.name == "fmt" && rest.len() == 1 && !h.is_empty() && self.prog.index.contains_key(h) {
+            let arg = Expr::Ref(false, Box::new(Expr::Paren(Box::new(if by_ref { crate::acg::path_expr(qn) } else { Expr::Ref(false, Box::new(crate::acg::path_expr(qn))) }))));
+            stmts.push(Stmt::Expr(Expr::Call(Box::new(crate::acg::path_expr(h)), vec![arg, rest[0].clone()]), false));
+            return Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() });
+        }
         // (`(*__q).m(..)`: the receiver Q, so the method is Q's impl, not one for `&Q`)
         let recv = if by_ref { Expr::Paren(Box::new(deref(qn))) } else { crate::acg::path_expr(qn) };
         let call = Expr::MethodCall(Box::new(recv), m.name.clone(), m.args.clone(), margs, span);
