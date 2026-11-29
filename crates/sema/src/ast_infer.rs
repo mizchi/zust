@@ -171,6 +171,30 @@ pub fn ufcs_ref_recv(a0: &Expr, kind: Option<bool>) -> Expr {
     }
 }
 
+/// `it.flatten()` of an iterator whose Item is a type of the program's that is IntoIterator, not an iterator:
+/// `it.map(S::into_iter).flatten()`, whose Item is an iterator, which the prelude's flatten takes (proc-macro2's
+/// `streams.into_iter().flatten()` of its TokenStreams). The code generator lowers the same expression
+pub fn flatten_into_iter(recv: &Expr, s: &str) -> Expr {
+    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+    let segs = vec![seg(s), seg("into_iter")];
+    let f = Expr::Path(None, crate::parse::Path { global: false, segs, pos: Default::default() });
+    mcall(mcall(recv.clone(), "map", vec![f]), "flatten", vec![])
+}
+
+/// The type (its name) that flatten_into_iter maps through: t, a non-generic struct of the program's with an
+/// `into_iter(self)` and no `next`
+pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
+    let Ty::Struct(sid) = t else { return None };
+    let base = prog.base_of(sid);
+    let user = prog.struct_item.get(base as usize).is_some_and(|&i| i < prog.prelude_from);
+    if !user || !prog.structs[base as usize].generics.is_empty() || prog.method(sid, "next").is_some() {
+        return None;
+    }
+    let id = prog.method(sid, "into_iter")?;
+    let sig = &prog.sigs[id as usize];
+    (sig.has_self && sig.params.first() == Some(&t)).then(|| prog.structs[base as usize].name.clone())
+}
+
 fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(Expr::Paren(Box::new(recv))), name.to_string(), vec![], args, crate::parse::Span::default())
 }
@@ -2952,6 +2976,16 @@ impl Inf<'_> {
     fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
+        // (`it.flatten()` of the program's IntoIterator values: through their into_iter)
+        if n == "flatten" && args.is_empty() {
+            let r = self.expr(recv);
+            let name = self.assoc_var(r, "Item").and_then(|v| self.resolve(v)).and_then(|t| flatten_item_name(self.prog, t));
+            if let Some(name) = name {
+                return self.expr_kept(flatten_into_iter(recv, &name), true);
+            }
+            // (the receiver inferred once: the lookup below takes it)
+            self.pre_recv = Some((recv as *const Expr as usize, r));
+        }
         // (`x.into()` of a parameter `x: U` with `U: Into<X>`: X)
         if n == "into" && args.is_empty() && !self.into_of.is_empty() {
             if let Expr::Path(None, p) = recv {

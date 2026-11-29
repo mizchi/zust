@@ -5529,6 +5529,7 @@ compile-fail	nll/user-annotations/promoted-annotation.rs
 compile-fail	nll/user-annotations/region-error-ice-109072.rs
 check-pass	nll/user-annotations/type-annotation-with-hrtb.rs
 compile-fail	nll/user-annotations/wf-self-type.rs
+check-pass	nll/vimwiki-core-regression.rs
 compile-fail	nll/where_clauses_in_functions.rs
 compile-fail	nll/where_clauses_in_structs.rs
 run-pass	non_modrs_mods/non_modrs_mods.rs
@@ -8430,6 +8431,7 @@ compile-fail	traits/issue-50480.rs
 build-pass	traits/issue-56202.rs
 run-pass	traits/issue-6128.rs
 run-pass	traits/issue-6334.rs
+check-pass	traits/issue-66768.rs
 compile-fail	traits/issue-7013.rs
 check-pass	traits/issue-70944.rs
 compile-fail	traits/issue-72410.rs
@@ -8470,6 +8472,7 @@ check-pass	traits/non_lifetime_binders/disqualifying-object-candidates.rs
 check-pass	traits/normalize/assoc-type-hrtb-normalization-30472.rs
 compile-fail	traits/normalize/copy-impl-cannot-normalize.rs
 run-pass	traits/normalize/normalize-associated-type-in-where-clause.rs
+compile-fail	traits/normalize/normalize-conflicting-impls.rs
 compile-fail	traits/not-suggest-non-existing-fully-qualified-path.rs
 compile-fail	traits/object-does-not-impl-trait.rs
 run-pass	traits/object-one-type-two-traits.rs
