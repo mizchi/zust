@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795982710585,
+  "lastUpdate": 1795982713355,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -185671,6 +185671,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5575,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5f6907f862e433c1c1056d26a4a6be6bd33f31dc",
+          "message": "hashbrown, part 4: a ScopeGuard of an impl FnMut, as prepare_resize returns it (#456)\n\nA program using hashbrown 0.17.2 (without allocator-api2) now builds its own crate with no error; what is left are\nhashbrown's borrow-check false positives.\n\n- The declared type around a return's `impl` (`Result<ScopeGuard<Self, impl FnMut(&mut Self) + 'a>, E>`) with\n  `Self` in it: read with `Self` a name, which the env gives the impl's self type (it failed the read, and the body\n  alone left E open: \"cannot infer the `impl Trait` return type\").\n- A generic fn's: Program::opaque_generic keeps that declared type with its holes (session::opaque_holes), which each\n  instance's inference (Insts::request, solver) merges the body's type into, as a fn without parameters had it.\n- A field through a user Deref of a base whose type the inference did not give (an instance's `impl Trait`,\n  `let mut new_table = self.prepare_resize(..)?; new_table.growth_left -= ..`): the Deref's target's field, the base\n  (a place without effects) read again.\n\nTest: tests/acg/scopeguard_impl_return.rs.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T04:58:44+09:00",
+          "tree_id": "eeb9654bcc800978c19409f0e779a93043b36183",
+          "url": "https://github.com/mizchi/zust/commit/5f6907f862e433c1c1056d26a4a6be6bd33f31dc"
+        },
+        "date": 1795982713024,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1997,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1608,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5577,
             "unit": "tests"
           }
         ]
