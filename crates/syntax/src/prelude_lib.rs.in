@@ -6607,6 +6607,8 @@ pub struct IoError {
 }
 
 // (the kind by its name, so that Debug / Display, which every program with io errors has, do not take the enum)
+// (IoError stays Copy, so a custom error's payload is never freed: a program that makes custom errors in a loop keeps
+// each one's, a known limit)
 struct __IoCustom {
     kind: String,
     msg: String,
@@ -6794,7 +6796,9 @@ impl IoError {
         unsafe {
             p.write(__IoCustom { kind: format!("{:?}", kind), msg: format!("{}", error), dbg: format!("{:?}", error) });
         }
-        IoError { code: 0, os: false, cx: p as usize }
+        // (code 4 marks a custom Interrupted, which a read loop retries as std's does by kind: the rest of a custom
+        // error is its payload's)
+        IoError { code: if matches!(kind, ErrorKind::Interrupted) { 4 } else { 0 }, os: false, cx: p as usize }
     }
     pub fn other<E: Display + Debug>(error: E) -> IoError {
         IoError::new(ErrorKind::Other, error)
@@ -18371,7 +18375,7 @@ fn __exr_read_to_end<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> Result<u
         let n = match r.read(&mut chunk) {
             Ok(n) => n,
             Err(e) => {
-                if e.os && e.code == 4 {
+                if e.code == 4 && (e.os || e.cx != 0) {
                     continue;
                 }
                 return Err(e);
@@ -18398,7 +18402,7 @@ impl<R: Read> Iterator for IoBytes<R> {
                 Ok(0) => return None,
                 Ok(_) => return Some(Ok(b[0])),
                 Err(e) => {
-                    if !(e.os && e.code == 4) {
+                    if !(e.code == 4 && (e.os || e.cx != 0)) {
                         return Some(Err(e));
                     }
                 }

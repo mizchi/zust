@@ -4675,6 +4675,7 @@ compile-fail	liveness/liveness-use-after-move.rs
 compile-fail	liveness/liveness-use-after-send.rs
 run-pass	liveness/unused-assignments-diverging-branch-issue-156416.rs
 check-pass	liveness/unused-assignments-match-guard-issue-80954.rs
+run-pass	liveness/var-defined-after-early-return.rs
 compile-fail	loops/dont-suggest-break-thru-item.rs
 build-pass	loops/infinite-loop-simplify-cfg-75704.rs
 run-pass	loops/issue-1974.rs

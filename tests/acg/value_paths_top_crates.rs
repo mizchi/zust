@@ -145,6 +145,27 @@ fn consume(n: Noisy, k: u8) {
     println!("consume {} {}", n.0, k);
 }
 
+// (a reader whose custom Interrupted error read_to_end / bytes() read again, as std's do by kind)
+struct Flaky {
+    left: u8,
+    hiccup: bool,
+}
+impl io::Read for Flaky {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.hiccup {
+            self.hiccup = false;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "again"));
+        }
+        if self.left == 0 {
+            return Ok(0);
+        }
+        self.left -= 1;
+        self.hiccup = true;
+        buf[0] = b'a' + self.left;
+        Ok(1)
+    }
+}
+
 fn main() {
     // qualified paths of builtin types' impls
     let b = Bytes(b"hello".to_vec());
@@ -204,4 +225,8 @@ fn main() {
     println!("{:?} {:?}", u128::from_str_radix("340282366920938463463374607431768211456?", 10), u64::from_str_radix("99999999999999999999x", 10));
     consume(Noisy::clone(&noisy()), observe());
     println!("end");
+    let mut all = vec![];
+    let n = io::Read::read_to_end(&mut Flaky { left: 3, hiccup: true }, &mut all);
+    let bs: Vec<u8> = io::Read::bytes(Flaky { left: 2, hiccup: false }).map(|b| b.unwrap()).collect();
+    println!("{:?} {:?} {:?}", n.map_err(|e| e.kind()), all, bs);
 }
