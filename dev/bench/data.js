@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795936324216,
+  "lastUpdate": 1795936327312,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -102988,6 +102988,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 164.188,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6ab705dd7a5f4209a403e9d803709fda07399200",
+          "message": "collect() into a type of the program's that implements FromIterator (#394)\n\n`trees.into_iter().collect::<TokenStream>()` failed with \"the trait bound `TokenStream: __FromIter` is not satisfied\": the prelude's collect goes through its own __FromIter, which no program implements. proc-macro2's TokenStream is collected this way.\n\nA `collect()` whose target (turbofish, else expected or inferred) is a type of the program's with a FromIterator impl is now `<C>::from_iter(it)`, as std's collect is:\n- the impl for that exact instance (`Bucket<u16>`'s, not `Bucket<u8>`'s), looked up in the `from_iter` overload group;\n- only FromIterator impls are candidates, chosen by the iterator's Item (pick_overload with FromIterator as the named trait), never an inherent `from_iter`;\n- not when the receiver has a `collect` of the program's (an inherent method or a trait's), which the call is.\n\ntests/acg/collect_user_from_iter.rs covers TokenStream's two impls, a generic MyVec<T>, `&str` items, targets from a turbofish, an annotation, a result and a parameter, and the three cases above; its output matches rustc's, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:05:19+09:00",
+          "tree_id": "b640c83cca476e8be29a54e56a642b02cd5ef339",
+          "url": "https://github.com/mizchi/zust/commit/6ab705dd7a5f4209a403e9d803709fda07399200"
+        },
+        "date": 1795936326821,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.365,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.036,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.353,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 15.408,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.655,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.366,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.874,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 454.106,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.062,
             "unit": "MiB"
           }
         ]
