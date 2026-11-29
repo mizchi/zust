@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795963241779,
+  "lastUpdate": 1795963597206,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -77273,6 +77273,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 78.269,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a5a1ce13d2a11606b40e30b5ccae81995138593a",
+          "message": "quote, part 2: `.flatten()` of an iterator of the program's IntoIterator values (#437)\n\n`it.flatten()` whose Item is a type of the program's that is IntoIterator and not an iterator (proc-macro2's\n`streams.into_iter().flatten()` of its fallback TokenStreams, which quote calls) was \"the trait bound\n`TokenStream: __Flat<Item = B>` is not satisfied\": the prelude's Flatten keeps its Item and steps it, which a Vec /\nan Option / an iterator can be, not such a type. Inference and the code generator now take it as\n`it.map(S::into_iter).flatten()` (ast_infer::flatten_into_iter, one expression for both), whose Item is the type's\niterator; the prelude selects map / Map for a program with flatten and an IntoIterator impl. The receiver is\ninferred once where nothing is rewritten (pre_recv).\n\nWith it the quote crate compiles; the next error is the expansion of `quote!` in the program.\n\ntests/acg/flatten_into_iter.rs, against rustc (also a generic `I: IntoIterator<Item = Bag>` and `iter::once`).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:35:26+09:00",
+          "tree_id": "db80bb211fb52652402c834a3beecdda9ce47f10",
+          "url": "https://github.com/mizchi/zust/commit/a5a1ce13d2a11606b40e30b5ccae81995138593a"
+        },
+        "date": 1795963596140,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 94.189,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.965,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.767,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 36.553,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.855,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.549,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.862,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.381,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 391.491,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.769,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 54.683,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 157.203,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.109,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.334,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.728,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 31.554,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 79.304,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 30.244,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 46.844,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 50.208,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 136.929,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.8,
             "unit": "ms"
           }
         ]
