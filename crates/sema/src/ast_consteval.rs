@@ -216,7 +216,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     }
                     Ok(())
                 }
-                Expr::Repeat(x, _) => {
+                Expr::Repeat(x, len) => {
+                    // (a literal length that is not the type's is the lowering's error, E0308)
+                    if matches!(&**len, Expr::Lit(..)) && prog.eval_const(len, 0).is_ok_and(|k| k != n as i128) {
+                        return Err(format!("expected an array with {n} elements"));
+                    }
                     for i in 0..n {
                         write(prog, x, *et, v, off + i * es, depth + 1)?;
                     }

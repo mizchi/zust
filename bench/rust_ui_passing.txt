@@ -7344,6 +7344,7 @@ check-pass	rfcs/rfc-2497-if-let-chains/issue-92145.rs
 check-pass	rfcs/rfc-2497-if-let-chains/no-double-assigments.rs
 run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
+run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
 run-pass	runtime/deep_recursion.rs
 check-pass	rust-2018/edition-lint-inter-outlives/explicit-outlives-recursive-119228.rs
 check-pass	rust-2018/issue-51008-1.rs
