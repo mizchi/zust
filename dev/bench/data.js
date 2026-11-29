@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795962821495,
+  "lastUpdate": 1795962824027,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -110512,6 +110512,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 113.793,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eab1a64437f4820b353a9baa8f6b0c813218343a",
+          "message": "quote, part 1: const bool trait args, `Display::fmt(&s[..], f)`, &CString as &CStr, `x.into()` by its bound, Extend overloads by a Map's Item (#434)\n\n* quote, part 1: const bool trait args, `Display::fmt(&s[..], f)`, &CString as &CStr, `x.into()` by its bound, Extend overloads by a Map's Item\n\nThe quote crate stopped at runtime.rs:65; each of these was the next error in it (or in proc-macro2 under it):\n\n- `impl CheckHasIterator<true> for HasIterator<true>`: a `true` / `false` in an impl's trait arguments, which the\n  parser reads as a type path, is a const argument (bool_arg), as in a type's (\"cannot find type `true`\")\n- `fmt::Display::fmt(&id[..], f)`: the path call made a method call keeps the `&` of a range index, an unsized place\n  (\"range indexing needs a reference\")\n- `Literal::c_string(self)` with `self: &CString`: the deref coercion to `&CStr` (CString's `as_c_str`, selected\n  with both types)\n- `self.extend(iter::once(token.into()))` with `U: Into<TokenTree>`: inference types `token.into()` by the bound of\n  the parameter's type (it was `bool`, or a parameter not solved)\n- `streams.into_iter()` of an iterator (`I = Once<T>`): itself, std's `impl<I: Iterator> IntoIterator for I`; and\n  `S::f` as a value (a path of two segments) a fn pointer of its signature: `.map(TokenStream::unwrap_stable)` tells\n  its Item, so of `Extend<TokenTree>` / `Extend<TokenStream>` the call takes the one its Item is\n\ntests/acg/quote_shapes.rs, against rustc. quote now stops at fallback.rs:310 (`.flatten()` of an iterator of a type\nof the program's that is IntoIterator).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Inference: look for `Into<X>` bounds only in fns whose bounds name Into (traits check KPI)\n\nThe scan of every parameter's bounds allocated a squeezed copy of each bound in every fn inferred: traits check\n+0.19%. Now a fn none of whose bounds mention Into skips it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:24:07+09:00",
+          "tree_id": "02eaa5824a25b41020f37f2995a1d8f38f6c6d95",
+          "url": "https://github.com/mizchi/zust/commit/eab1a64437f4820b353a9baa8f6b0c813218343a"
+        },
+        "date": 1795962823685,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.136,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.919,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.096,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 10.309,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.247,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.434,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.148,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 236.75,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 113.812,
             "unit": "MiB"
           }
         ]
