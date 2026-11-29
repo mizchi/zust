@@ -21,6 +21,19 @@ pub fn stmt_key(st: &Stmt) -> usize {
 /// 推論結果: (let と式の型, 戻り値型, 引数の型)
 pub type Full = (LetTypes, Option<Ty>, Vec<Option<Ty>>);
 
+/// The unsigned integer type of an integer type's width (itself when unsigned): `unsigned_abs`'s
+pub fn unsigned_of(t: Ty) -> Ty {
+    match t {
+        Ty::I8 => Ty::U8,
+        Ty::I16 => Ty::U16,
+        Ty::I32 => Ty::U32,
+        Ty::I64 => Ty::U64,
+        Ty::I128 => Ty::U128,
+        Ty::Isize => Ty::Usize,
+        t => t,
+    }
+}
+
 /// 整数 / &str / 生ポインタの組み込みメソッド名 (infer.rs と同じ)
 pub fn is_builtin_scalar_method(n: &str) -> bool {
     matches!(
@@ -29,6 +42,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "wrapping_sub"
             | "wrapping_mul"
             | "wrapping_neg"
+            | "unsigned_abs"
             | "checked_add"
             | "checked_sub"
             | "checked_mul"
@@ -3716,6 +3730,10 @@ impl Inf<'_> {
         if let Some(t) = recv_ty.filter(|t| t.is_int()) {
             if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") {
                 return self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+            }
+            // (the unsigned integer of the same width)
+            if name == "unsigned_abs" {
+                return self.known(unsigned_of(t));
             }
         }
         if let Some(t) = recv_ty.filter(|t| t.is_float()) {
