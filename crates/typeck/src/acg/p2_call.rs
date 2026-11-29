@@ -6171,6 +6171,16 @@ impl Cx<'_> {
             if !(self.prog.sigs[id as usize].impl_trait.is_some() && crate::acg::p8_misc::prim_builtin(t, ms)) {
                 return None;
             }
+        } else if !self_prim && !crate::acg::p8_misc::prim_builtin(t, ms) {
+            // (a default fn of a program's trait t implements, the impl not overriding it: the path call reaches it as it
+            // is (`f64::int_pow_fast_path(e, 5)`, minimal-lexical), not as a method of its first argument; never one of
+            // std's builtin names, which `i32::abs(x)` names first whatever trait has an `abs`)
+            let default = self.prog.traits.iter().any(|(tr, ids)| {
+                ids.iter().any(|&d| self.prog.sigs[d as usize].has_body && self.prog.names[d as usize].rsplit("::").next() == Some(ms)) && self.prog.implements(t, tr)
+            });
+            if default {
+                return None;
+            }
         }
         let mut args = cargs.iter();
         let a0 = args.next()?;
