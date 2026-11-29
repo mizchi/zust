@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795936330199,
+  "lastUpdate": 1795936333059,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -167081,6 +167081,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8945bbb6b18e82c0c4ebaed6b83ee3b018c19ccd"
         },
         "date": 1795928031231,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1988,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5552,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6ab705dd7a5f4209a403e9d803709fda07399200",
+          "message": "collect() into a type of the program's that implements FromIterator (#394)\n\n`trees.into_iter().collect::<TokenStream>()` failed with \"the trait bound `TokenStream: __FromIter` is not satisfied\": the prelude's collect goes through its own __FromIter, which no program implements. proc-macro2's TokenStream is collected this way.\n\nA `collect()` whose target (turbofish, else expected or inferred) is a type of the program's with a FromIterator impl is now `<C>::from_iter(it)`, as std's collect is:\n- the impl for that exact instance (`Bucket<u16>`'s, not `Bucket<u8>`'s), looked up in the `from_iter` overload group;\n- only FromIterator impls are candidates, chosen by the iterator's Item (pick_overload with FromIterator as the named trait), never an inherent `from_iter`;\n- not when the receiver has a `collect` of the program's (an inherent method or a trait's), which the call is.\n\ntests/acg/collect_user_from_iter.rs covers TokenStream's two impls, a generic MyVec<T>, `&str` items, targets from a turbofish, an annotation, a result and a parameter, and the three cases above; its output matches rustc's, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:05:19+09:00",
+          "tree_id": "b640c83cca476e8be29a54e56a642b02cd5ef339",
+          "url": "https://github.com/mizchi/zust/commit/6ab705dd7a5f4209a403e9d803709fda07399200"
+        },
+        "date": 1795936332582,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
