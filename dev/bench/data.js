@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795982707792,
+  "lastUpdate": 1795982710585,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -154038,6 +154038,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.944,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5f6907f862e433c1c1056d26a4a6be6bd33f31dc",
+          "message": "hashbrown, part 4: a ScopeGuard of an impl FnMut, as prepare_resize returns it (#456)\n\nA program using hashbrown 0.17.2 (without allocator-api2) now builds its own crate with no error; what is left are\nhashbrown's borrow-check false positives.\n\n- The declared type around a return's `impl` (`Result<ScopeGuard<Self, impl FnMut(&mut Self) + 'a>, E>`) with\n  `Self` in it: read with `Self` a name, which the env gives the impl's self type (it failed the read, and the body\n  alone left E open: \"cannot infer the `impl Trait` return type\").\n- A generic fn's: Program::opaque_generic keeps that declared type with its holes (session::opaque_holes), which each\n  instance's inference (Insts::request, solver) merges the body's type into, as a fn without parameters had it.\n- A field through a user Deref of a base whose type the inference did not give (an instance's `impl Trait`,\n  `let mut new_table = self.prepare_resize(..)?; new_table.growth_left -= ..`): the Deref's target's field, the base\n  (a place without effects) read again.\n\nTest: tests/acg/scopeguard_impl_return.rs.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T04:58:44+09:00",
+          "tree_id": "eeb9654bcc800978c19409f0e779a93043b36183",
+          "url": "https://github.com/mizchi/zust/commit/5f6907f862e433c1c1056d26a4a6be6bd33f31dc"
+        },
+        "date": 1795982710241,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.774,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.992,
             "unit": "%"
           }
         ]
