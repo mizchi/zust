@@ -961,10 +961,10 @@ pub struct Session {
     const_fn: String,
     /// (an editor: zust-analyzer) record the types of the user's expressions in a check (Session::type_at)
     pub record_types: bool,
-    /// Their types by fn's body (Inline::record): the fn whose line base they are from, the hash of the item the body
-    /// was checked from with the program's interface then (Analysis::iface_fp), and the types. Kept for the fns a
-    /// later check does not check again; one whose item or interface has changed since (or gone) is not of the source
-    types: FxMap<String, (String, Option<(Key, u64)>, Vec<(u32, u32, String)>)>,
+    /// Their types by fn's body (Inline::record): the fn whose line base they are from, what they are of (rec_token),
+    /// and the types. Kept for the fns a later check does not check again; one whose item, its layout or the
+    /// program's interface has changed since (or that is gone) is not of the source
+    types: FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, String)>)>,
     /// The last check's types at their places in its source: (line, column from 0, type), sorted
     type_table: Vec<(u32, u32, String)>,
     /// In a check_workspace: each crate's result (and no objects are written)
@@ -10957,7 +10957,8 @@ impl Session {
             Ok((req, Some(e)))
         };
         let per_job = std::env::var("ZUSTC_CHECK_FORK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1);
-        let jobs = if check_only { self.opts.jobs.min(ids.len() / per_job).max(1) } else { 1 };
+        // (not when recording types: a child's records would stay in it)
+        let jobs = if check_only && a.inl.record.is_none() { self.opts.jobs.min(ids.len() / per_job).max(1) } else { 1 };
         if jobs <= 1 || !single_threaded() {
             return ids.iter().map(|&id| one(id)).collect();
         }
@@ -13445,7 +13446,7 @@ impl Session {
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
                     // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
-                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == body_hash(&body).map(|h| (h, a.iface_fp)));
+                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, &body));
                     if rec_miss {
                         rec_missed.push(body.clone());
                     }
@@ -13593,13 +13594,7 @@ impl Session {
             self.chk = Some(memo);
         }
         if let Some(sink) = a.inl.record.take() {
-            // (the item's hash and the program's interface: what its types are of. A declaration out of the fn changed and
-            // changed back may give its check from the cache too, with the types of neither)
-            let hash = |name: &str| -> Option<(Key, u64)> {
-                let &id = a.prog.index.get(name)?;
-                let ii = a.prog.item_of[id as usize]?;
-                Some((a.items[ii as usize].hash, a.iface_fp))
-            };
+            let hash = |name: &str| rec_token(&a, name);
             for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
                 let h = hash(&b);
                 self.types.insert(b, (root, h, v));
@@ -14112,6 +14107,20 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: bool) -> Vec<u32
         }
     }
     std::mem::take(&mut g.pending)
+}
+
+/// What a body's recorded types are of (Session::types): its item's hash, the program's interface (a declaration out of
+/// the fn changed and changed back may give its check from the cache, with the types of neither) and the item's text
+/// as written (the hash leaves out white space and comments, which move the positions)
+type RecToken = (Key, u64, u64);
+
+fn rec_token(a: &Analysis, name: &str) -> Option<RecToken> {
+    use std::hash::{Hash, Hasher};
+    let &id = a.prog.index.get(name)?;
+    let it = &a.items[a.prog.item_of[id as usize]? as usize];
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    a.src.get(it.start..it.end)?.hash(&mut h);
+    Some((it.hash, a.iface_fp, h.finish()))
 }
 
 /// Whether a text names w as a word of its own (`St` in `St::<T>(x)`, not in `Store`)

@@ -445,9 +445,10 @@ fn record_types(prog: &Program, inl: &Inline, body_id: u32, root: u32, line_base
     }
     // (not a type that holds a closure's: zustc names it by its fn (`f::{closure0}<..>`), the index shows it as
     // rustc does, `impl Fn(u32) -> u32`)
+    // (one too deep to see through: as one that does)
     fn holds_closure(prog: &Program, t: Ty, d: u32) -> bool {
-        d < 8
-            && match t {
+        d >= 8
+            || match t {
                 Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => holds_closure(prog, *i, d + 1),
                 Ty::Struct(s) => prog.closure_of_struct.contains_key(&prog.base_of(s)) || prog.structs[s as usize].args.iter().any(|&a| holds_closure(prog, a, d + 1)),
                 _ => false,

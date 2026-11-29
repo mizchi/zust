@@ -371,10 +371,13 @@ impl Cx<'_> {
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
         }
-        // (a path read as a place, `v` of `v.len()` / `&v`: its type, for the editor's table)
+        // (a path or a field read as a place, `v` of `v.len()` / `&v`, `x` of `&s.x` / `s.x = 1`: its type, for the
+        // editor's table)
         if self.types_rec && self.inline_depth == 0 {
-            if let (Expr::Path(_, p), Ok(pl)) = (e, &r) {
-                super::rec_type(p.pos, pl.ty());
+            match (e, &r) {
+                (Expr::Path(_, p), Ok(pl)) => super::rec_type(p.pos, pl.ty()),
+                (Expr::Field(.., sp), Ok(pl)) => super::rec_type(sp.at, pl.ty()),
+                _ => {}
             }
         }
         r

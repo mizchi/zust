@@ -20,8 +20,15 @@ fn table(s: &Session, src: &str, want: &[(&str, &str, &str)]) -> Vec<String> {
 
 #[test]
 fn types_at_expressions() {
+    // (with the cache and without: a check from the record or the cache, and one that lowers everything)
+    for no_cache in [true, false] {
+        types_at_expressions_with(no_cache);
+    }
+}
+
+fn types_at_expressions_with(no_cache: bool) {
     let src = "struct P {\n    x: u32,\n}\nfn f(p: &P) -> u32 {\n    let v = vec![1u8, 2];\n    let n = v.len();\n    let c = |y: u32| y + p.x;\n    c(n as u32)\n}\nfn g<T: Clone>(t: &T) -> T {\n    let h = |u: &T| u.clone();\n    h(t)\n}\nfn main() {\n    let p = P { x: 1 };\n    let k = f(&p);\n    let q = g(&k);\n    println!(\"{}\", q);\n}\n";
-    let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Default::default() });
+    let mut s = Session::new(Options { jobs: 1, no_cache, ..Default::default() });
     s.record_types = true;
     assert!(s.check(src).is_empty());
     let want = [("v.len()", "v", "Vec<u8>"), ("v.len()", "len", "usize"), ("y + p.x", "y", "u32"), ("y + p.x", "p", "&P"), ("y + p.x", "x", "u32"), ("c(n as", "n", "usize"), ("u.clone()", "u", "&T"), ("u.clone()", "clone", "T"), ("h(t)", "t", "&T"), ("g(&k)", "k", "u32")];
@@ -32,6 +39,22 @@ fn types_at_expressions() {
     assert!(s.check(&src2).is_empty());
     let bad = table(&s, &src2, &want);
     assert!(bad.is_empty(), "after the edit: {bad:#?}");
+    // (a line put in f, its tokens the same: its types move with what follows)
+    let src3 = src2.replacen("    let n = v.len();\n", "\n    let n = v.len();\n", 1);
+    assert!(s.check(&src3).is_empty());
+    let bad = table(&s, &src3, &want);
+    assert!(bad.is_empty(), "after a line put in f: {bad:#?}");
+}
+
+/// A field read as a place (`&s.x`, `s.x = ..`): its type at its name
+#[test]
+fn types_at_field_places() {
+    let src = "struct S {\n    x: u16,\n}\nfn main() {\n    let mut s = S { x: 1 };\n    s.x = 2;\n    let r = &s.x;\n    println!(\"{}\", r);\n}\n";
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    assert!(s.check(src).is_empty());
+    let bad = table(&s, src, &[("s.x = 2", "x", "u16"), ("s.x = 2", "s", "S"), ("&s.x", "x", "u16")]);
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// The table after edits whose fns a check does not lower again: an edit undone (its item's check from the cache) and
