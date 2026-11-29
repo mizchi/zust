@@ -2446,10 +2446,20 @@ impl Program {
                                 p.fn_targs.insert(p.names.len() as u32, a);
                             }
                         }
+                        // (the symbol takes the overload's number only where it is another overload's: a trait
+                        // impl's method has its trait's arguments in its symbol already (ast_summary's), which tells it
+                        // apart in every build, where the number depends on the build's crates and items)
+                        let clash = group.iter().any(|&c| {
+                            let s = &p.sigs[c as usize].symbol;
+                            s.strip_prefix(ss.symbol.as_str()).is_some_and(|r| r.is_empty() || r.strip_prefix('#').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
+                        });
                         let k = p.overloads.entry(name.clone()).or_insert_with(|| vec![prev]);
                         k.push(p.names.len() as u32);
-                        sym_suffix = format!("#{}", k.len() - 1);
-                        format!("{name}{sym_suffix}")
+                        let n = format!("{name}#{}", k.len() - 1);
+                        if clash {
+                            sym_suffix = format!("#{}", k.len() - 1);
+                        }
+                        n
                     }
                 } else {
                     name.clone()

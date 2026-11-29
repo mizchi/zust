@@ -891,11 +891,23 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     };
     // (the trait's part of the symbol where two traits of one type have a method of one name: Display / Debug's
     // `fmt`, PartialEq<X> / PartialOrd<X>; for an impl for a reference too, `_xS.Debug.__ref_fmt`)
-    let disc = match owner.and_then(|o| o.impl_trait.as_deref()) {
-        Some(t) if t == "Display" || t == "Debug" => format!("{t}."),
-        Some(t) if t.starts_with("PartialEq<") || t.starts_with("PartialOrd<") => {
+    // And the trait's arguments of any other impl of a trait with them (`impl From<TokenTree> for TokenStream`): two
+    // crates' impls of `From<..>` for one type (zago's proc_macro has `From<TokenTree> for TokenStream`, proc-macro2
+    // `From<fallback::TokenStream> for proc_macro::TokenStream`) have a symbol each, the same in every build that
+    // compiles or calls them, where an overload's number (`from#1`) depends on which crates and items the build has)
+    let disc = match owner.and_then(|o| o.impl_trait.as_deref().map(|t| (t, &o.trait_args))) {
+        Some((t, _)) if t == "Display" || t == "Debug" => format!("{t}."),
+        Some((t, _)) if t.starts_with("PartialEq<") || t.starts_with("PartialOrd<") => {
             let t: String = t.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             format!("{t}.")
+        }
+        Some((t, args)) if !args.is_empty() && !matches!(t, "PartialEq" | "PartialOrd") => {
+            let mut m = format!("{t}_");
+            for a in args {
+                syn_mangle(a, &mut m);
+                m.push('_');
+            }
+            format!("{m}.")
         }
         _ => String::new(),
     };
@@ -2637,6 +2649,65 @@ fn pat_name(p: &Pat) -> Option<&str> {
     }
 }
 
+/// A type's part of a symbol (the trait's arguments of an impl's methods): letters, digits and `_` only
+fn syn_mangle(t: &TySyn, out: &mut String) {
+    let name = |n: &str, out: &mut String| out.extend(n.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+    match t {
+        TySyn::Prim(p) => name(&format!("{p:?}"), out),
+        TySyn::Named(n) => name(n, out),
+        TySyn::Str => out.push_str("str"),
+        TySyn::Infer => out.push('I'),
+        TySyn::Ref(m, i) | TySyn::Ptr(m, i) => {
+            out.push_str(match (matches!(t, TySyn::Ptr(..)), m) {
+                (false, false) => "R",
+                (false, true) => "M",
+                (true, false) => "P",
+                (true, true) => "Q",
+            });
+            syn_mangle(i, out);
+        }
+        TySyn::Slice(i) => {
+            out.push('S');
+            syn_mangle(i, out);
+        }
+        TySyn::Array(i, n) => {
+            out.push('A');
+            match n {
+                crate::types::ArrLen::Lit(k) => out.push_str(&k.to_string()),
+                crate::types::ArrLen::Const(c) => name(c, out),
+            }
+            out.push('_');
+            syn_mangle(i, out);
+        }
+        TySyn::App(n, xs) => {
+            name(n, out);
+            out.push_str("_L");
+            for x in xs {
+                syn_mangle(x, out);
+                out.push('_');
+            }
+            out.push('J');
+        }
+        TySyn::Tuple(xs) | TySyn::FnPtr(xs) => {
+            out.push_str(if matches!(t, TySyn::Tuple(_)) { "T_" } else { "F_" });
+            for x in xs {
+                syn_mangle(x, out);
+                out.push('_');
+            }
+            out.push('J');
+        }
+        TySyn::Assoc(b, n) => {
+            syn_mangle(b, out);
+            out.push_str("_X");
+            name(n, out);
+        }
+        TySyn::Dyn(d) => {
+            out.push('D');
+            name(d, out);
+        }
+    }
+}
+
 fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, self_ty: Option<&TySyn>, sm: &mut Summary) -> R<()> {
     let cs = ast_closure::closures_of(body);
     if cs.is_empty() {
@@ -4063,6 +4134,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
                 self_ty: hs.impl_self_ty.clone().unwrap_or(TySyn::Named(n.clone())),
                 base: n,
                 impl_trait: hs.impl_trait.clone(),
+                trait_args: hs.impl_trait_args.clone(),
                 generics: hs.impl_generics.clone(),
                 is_trait: false,
                 regions: hs.hdr_regions.clone(),
@@ -4073,6 +4145,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
             generics: std::iter::once(("Self".to_string(), vec![n.clone()])).chain(sums[h as usize].trait_generics.iter().filter(|g| !g.0.starts_with('#')).cloned()).collect(),
             base: n,
             impl_trait: None,
+            trait_args: vec![],
             is_trait: true,
             regions: sums[h as usize].hdr_regions.clone(),
         }),
