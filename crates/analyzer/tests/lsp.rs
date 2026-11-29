@@ -494,6 +494,13 @@ fn crate_level_diagnostics() {
     assert!(r.contains(&(uri("src/b.rs"), vec![])) && r.iter().all(|(_, d)| d.iter().all(|m| !m.contains("main"))), "{r:?}");
     let r = shown(change(&mut srv, "src/b.rs", "pub fn h() -> u32 {\n    \"three\"\n}\n", 2));
     assert!(r.iter().any(|(u, d)| *u == uri("src/b.rs") && d.len() == 1 && d[0].starts_with("1: mismatched types")), "{r:?}");
+    // (a module not open with an error, then taken out of the crate: its error is cleared)
+    put("src/c.rs", "pub fn k() -> u32 {\n    'k'\n}\n");
+    let main3 = "mod a;\nmod b;\nmod c;\nfn main() {\n    println!(\"{}\", a::f() + b::h() + c::k() + util::g());\n}\n";
+    let r = shown(change(&mut srv, "src/main.rs", main3, 3));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/c.rs") && d.len() == 1), "{r:?}");
+    let r = shown(change(&mut srv, "src/main.rs", main2, 4));
+    assert!(r.contains(&(uri("src/c.rs"), vec![])), "{r:?}");
     // (a check's result for a version older than the document's is dropped: the newer one's check follows)
     let b = dir.join("src/b.rs").canonicalize().unwrap();
     let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1))]);
@@ -540,4 +547,26 @@ fn crate_level_diagnostics_over_stdio() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An input that ends inside a message (or with a malformed header) ends the server, with an error: it does not wait
+/// for more
+#[test]
+fn input_error_ends_the_server() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zust-analyzer")).env("ZUST_ANALYZER_NO_STD", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"Content-Length: 100\r\n\r\n{\"jsonrpc\"").unwrap();
+    drop(stdin);
+    let t = std::time::Instant::now();
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if t.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("zust-analyzer did not end after its input ended inside a message");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!st.success());
 }

@@ -127,7 +127,9 @@ impl Ws {
             // (an error of the whole check, such as a cycle: nothing to show at a file)
             Err(_) => vec![],
         };
-        // (the module tree may have changed with the edit: which files these crates read now)
+        // (the module tree may have changed with the edit: which files these crates read now. A file they read before
+        // and was shown with errors is cleared, also when it left their module trees)
+        let before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).filter(|f| self.shown.contains(f)).collect();
         self.refresh(Some(&only), overlay);
         let mut found: HashMap<PathBuf, Vec<Diag>> = HashMap::default();
         for c in &checks {
@@ -153,7 +155,7 @@ impl Ws {
                 }
             }
         }
-        for f in found.keys() {
+        for f in found.keys().chain(before.iter()) {
             if !show.contains(f) {
                 show.push(f.clone());
             }

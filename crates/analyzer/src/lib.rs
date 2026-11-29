@@ -35,6 +35,8 @@ struct Doc {
     text: String,
     /// The version the client gave the text (sent back with its diagnostics)
     version: Value,
+    /// A crate check of this text has not answered yet (its diagnostics are not those of the text)
+    pending: bool,
     diags: Vec<Value>,
     syms: Option<Vec<Symbol>>,
     /// The index for definitions / references / workspace/symbol (built when asked for)
@@ -270,6 +272,7 @@ impl Server {
                             return None;
                         }
                         doc.diags = diags.clone();
+                        doc.pending = false;
                     }
                     Some(publish(&uri, checked, diags))
                 })
@@ -433,11 +436,11 @@ impl Server {
                 let mut s = Session::new(Options { jobs: 1, ..Default::default() });
                 // (its first edit preprocesses only what it changed)
                 s.keep_for_edits();
-                Doc { s, text: String::new(), version: Value::Null, diags: vec![], syms: None, idx: None }
+                Doc { s, text: String::new(), version: Value::Null, pending: false, diags: vec![], syms: None, idx: None }
             });
         doc.version = version.clone();
         // If the text is the same (just saved, etc.), return the previous diagnostics as they are. The comparison is a memcmp, so cheaper than a hash
-        if !doc.text.is_empty() && doc.text == text {
+        if !doc.text.is_empty() && doc.text == text && !doc.pending {
             return vec![publish(&uri, version, doc.diags.clone())];
         }
         doc.text.clear();
@@ -446,7 +449,12 @@ impl Server {
         doc.idx = None;
         self.layout = None;
         match self.ws_path(&uri) {
-            Some(p) => self.ws_request(p),
+            Some(p) => {
+                if let Some(d) = self.docs.get_mut(&uri) {
+                    d.pending = true;
+                }
+                self.ws_request(p)
+            }
             None => self.check_alone(&uri).into_iter().collect(),
         }
     }
@@ -456,6 +464,7 @@ impl Server {
         let doc = self.docs.get_mut(uri)?;
         let diags: Vec<Value> = doc.s.check(&doc.text).into_iter().map(|d| diag_json(d.line as u32, d.col as u32, &d.msg)).collect();
         doc.diags = diags.clone();
+        doc.pending = false;
         Some(publish(uri, doc.version.clone(), diags))
     }
 
@@ -1191,13 +1200,17 @@ pub fn run<R: BufRead + Send + 'static, W: Write>(mut r: R, mut w: W) -> io::Res
     // (the client's messages and the crate checks' answers, in the order they come)
     let (tx, rx) = srv.run_async();
     let reader = std::thread::spawn(move || -> io::Result<()> {
-        while let Some(msg) = read_msg(&mut r)? {
-            if tx.send(Ev::Msg(msg)).is_err() {
-                break;
+        // (an error of the input ends the loop as its end does, and is returned)
+        let r = (|| -> io::Result<()> {
+            while let Some(msg) = read_msg(&mut r)? {
+                if tx.send(Ev::Msg(msg)).is_err() {
+                    break;
+                }
             }
-        }
+            Ok(())
+        })();
         let _ = tx.send(Ev::Eof);
-        Ok(())
+        r
     });
     while let Ok(e) = rx.recv() {
         if matches!(e, Ev::Eof) {
