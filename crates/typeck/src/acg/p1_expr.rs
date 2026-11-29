@@ -3934,6 +3934,28 @@ impl Cx<'_> {
         hit.then(|| text.split('(').next().unwrap_or("FnOnce").trim().to_string())
     }
 
+    /// `let f: fn(&u8) = take;`: the generic fn of the program's that init names, whose parameter is one of its type
+    /// parameters itself where the fn pointer type ann gives it a type with a region ann binds (generic_fn_hr, of a fn
+    /// pointer type: its elided lifetimes, those the function does not declare)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn generic_fn_fnptr(&self, ann: &crate::parse::Ty, init: &Expr) -> bool {
+        let prog = self.prog;
+        let crate::parse::Ty::Fn(ps, _) = ann else { return false };
+        let Expr::Path(None, p) = init else { return false };
+        if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+            return false;
+        }
+        let Some(fid) = self.fn_item(init) else { return false };
+        let fs = &prog.sigs[fid as usize];
+        let user = prog.item_of.get(fid as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
+        if !user || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != ps.len() {
+            return false;
+        }
+        let own: Vec<String> = prog.sigs.get(self.root as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.clone()).unwrap_or_default();
+        fs.params.iter().zip(ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0))
+    }
+
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {
         let pt = match pt {
             Ty::Ref(_, i) => *i,

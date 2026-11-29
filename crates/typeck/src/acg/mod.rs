@@ -2743,6 +2743,13 @@ impl Cx<'_> {
                     if let Some(t) = ann_ty {
                         self.body_lifetimes(t, *let_at)?;
                     }
+                    // (`let f: fn(&u8) = take;` of `fn take<T>(_: T)`: T is one type, of one region, which the fn pointer
+                    // type's parameter is not)
+                    if let (Some(a @ crate::parse::Ty::Fn(..)), Some(i @ Expr::Path(None, _))) = (ann_ty, init) {
+                        if self.user_code && self.generic_fn_fnptr(a, i) {
+                            return Err(self.at(borrowck::pos(i), "mismatched types: one type is more general than the other (E0308) (the fn's type parameter is one type for one lifetime; the fn pointer type's parameter is of every lifetime)".to_string()));
+                        }
+                    }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
                     if !self.prog.ref_dispatch.is_empty() {
                         let g = match ann_ty {
