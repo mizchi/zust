@@ -1688,6 +1688,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && box_from_path(sc.src) {
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
+        // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
+        need.extend(["to_string", "String", "into_boxed_str"]);
+    }
+    // (a `Box<str>`'s `into_string` / `clone`: the bytes back as a String, a String's copy boxed again)
+    if sc.has("Box<str>") || need.contains("into_boxed_str") {
+        need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
     if need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into") {

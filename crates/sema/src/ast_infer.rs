@@ -2646,6 +2646,26 @@ impl Inf<'_> {
         None
     }
 
+    /// The variable of a `Box<str>` that r is, also behind references
+    fn box_str_of(&mut self, r: u32) -> Option<u32> {
+        let mut x = self.find(r);
+        for _ in 0..8 {
+            match self.shape[x as usize] {
+                Some(Shape::Ref(_, i)) => x = self.find(i),
+                Some(Shape::Bx(i)) => {
+                    let i = self.find(i);
+                    return matches!(self.shape[i as usize], Some(Shape::Known(Ty::Str))).then_some(x);
+                }
+                Some(Shape::Known(t)) => {
+                    let t = Self::strip_refs_ty(t);
+                    return matches!(t, Ty::Box(Ty::Str)).then(|| self.known(t));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// A method n with `self` of an impl for `Box<dyn tr>` (`impl MyTrait for Box<dyn O>`), where the receiver r is
     /// such a Box (also behind references)
     fn boxed_dyn_method(&mut self, r: u32, tr: &'static String, n: &str) -> Option<u32> {
@@ -2923,6 +2943,18 @@ impl Inf<'_> {
             return self.seq_method(recv, n, args);
         }
         let r = self.expr(recv);
+        // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
+        // String, as the code generator's; the others are str's, through the deref below)
+        if args.is_empty() && matches!(n, "clone" | "to_owned" | "into_string") {
+            if let Some(b) = self.box_str_of(r) {
+                if n != "into_string" {
+                    return b;
+                }
+                if let Some(&ss) = self.prog.struct_index.get("String") {
+                    return self.known(Ty::Struct(ss));
+                }
+            }
+        }
         let rv = self.deref_expr(r);
         let root = self.find(rv);
         // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's

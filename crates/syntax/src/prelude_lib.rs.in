@@ -2349,6 +2349,12 @@ impl<T> Drop for Vec<T> {
     }
 }
 
+// (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
+pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
+    let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };
+    String { vec: Vec { ptr: p, cap: n, len: n } }
+}
+
 pub struct String {
     vec: Vec<u8>,
 }
@@ -2647,6 +2653,13 @@ impl String {
     }
     pub fn into_bytes(self) -> Vec<u8> {
         self.vec
+    }
+    // (the bytes as a `Box<str>`: its pointer and length, as `Vec::into_boxed_slice` makes a `Box<[T]>`)
+    pub fn into_boxed_str(self) -> Box<str> {
+        let p = self.vec.ptr;
+        let n = self.vec.len;
+        __core_forget(self);
+        unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
     }
     pub fn replace_range(&mut self, r: Range<usize>, with: &str) {
         let b = self.as_bytes();

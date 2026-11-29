@@ -1006,6 +1006,12 @@ impl Cx<'_> {
                 return Ok((Some(v), want));
             }
         }
+        // (`&Box<str>` → `&str`: the same pair, `f.write_str(&self.sym)` (#315))
+        if let (Some(want @ Ty::Ref(m2, Ty::Str)), Some(v), Ty::Ref(m1, Ty::Box(Ty::Str))) = (expected, v, t) {
+            if m1 || !m2 {
+                return Ok((Some(v), want));
+            }
+        }
         // (`&Box<Foo<[T]>>` → `&Foo<[T]>`: the same)
         if let (Some(want @ Ty::Ref(m2, wi)), Some(v), Ty::Ref(m1, Ty::Box(gi))) = (expected, v, t) {
             if *wi == **gi && wi.is_dst_struct() && (m1 || !m2) {
