@@ -371,6 +371,12 @@ impl Cx<'_> {
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
         }
+        // (a path read as a place, `v` of `v.len()` / `&v`: its type, for the editor's table)
+        if self.types_rec && self.inline_depth == 0 {
+            if let (Expr::Path(_, p), Ok(pl)) = (e, &r) {
+                super::rec_type(p.pos, pl.ty());
+            }
+        }
         r
     }
 
@@ -803,6 +809,14 @@ impl Cx<'_> {
             self.bk.in_ret -= 1;
         }
         let r = r?;
+        // (Inline::record: the type at the expression's own token, a path's start, a method's or a field's name)
+        if self.types_rec && self.inline_depth == 0 {
+            match e {
+                Expr::Path(_, p) => super::rec_type(p.pos, r.1),
+                Expr::MethodCall(.., sp) | Expr::Field(.., sp) => super::rec_type(sp.at, r.1),
+                _ => {}
+            }
+        }
         // (a tuple struct's or an enum's value built by its constructor or named by its variant's path (`St(Some(x))`,
         // `En::A(x)`, `En::<T>::B`), of a type that bounds a type parameter by 'static: the type is well formed)
         if self.rg.on && self.inline_depth == 0 && matches!(e, Expr::Path(..) | Expr::Call(..)) {
