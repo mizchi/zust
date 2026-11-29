@@ -25,7 +25,9 @@ pub struct Inline {
 }
 
 
-type Inferred = (crate::ast_infer::LetTypes, crate::ast_infer::MacroArgs, crate::ast_infer::TextTypes);
+/// (the expressions inference kept are shared, not cloned: its type records point at them by address, so each
+/// expansion of a callee uses the very ones the cache holds, alive as long as the build)
+type Inferred = (crate::ast_infer::LetTypes, std::sync::Arc<crate::ast_infer::MacroArgs>, crate::ast_infer::TextTypes);
 
 /// The upper limit on the size of the body syntax tree (the length of its Debug string; the size is usually checked by session as the number of source tokens)
 const MAX_BODY: usize = 6000;
@@ -86,8 +88,8 @@ impl<'p> Cx<'p> {
             None => {
                 let ((lets, _, _), margs, texts) =
                     crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params_of(self.prog, f, root, body_id));
-                self.inl.inferred.lock().unwrap().insert(target, (lets.clone(), margs.clone(), texts.clone()));
-                (lets, margs, texts)
+                // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)
+                self.inl.inferred.lock().unwrap().entry(target).or_insert((lets, std::sync::Arc::new(margs), texts)).clone()
             }
         };
         self.inlined += 1;
@@ -230,6 +232,8 @@ impl<'p> Cx<'p> {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(());
         }
+        // (the coercions of the body's value to the result type, as `body` makes them: `*mut T` for a `*const T`)
+        let (v, t) = if t != self.ret { self.deref_coerce(v, t, self.ret) } else { (v, t) };
         self.same(SP, t, self.ret)?;
         self.drop_for_exit(0, 0);
         self.emit_return(v);

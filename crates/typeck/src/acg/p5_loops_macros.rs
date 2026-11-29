@@ -1717,8 +1717,15 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(Expr::Macro(path_of("assert"), format!("(matches!{g})"), crate::parse::Span::default()));
                 self.expr(e, expected)
             }
+            // (an `Arguments` that holds the text, where the prelude has it: its Debug is the text as Display gives it,
+            // as std's (proc-macro2's `debug.field("lit", &format_args!("{}", self.repr))` prints no quotes))
             "format_args" => {
-                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.to_string(), crate::parse::Span::default()));
+                let fmt = Expr::Macro(path_of("format"), g.to_string(), crate::parse::Span::default());
+                let e: &Expr = if self.prog.index.contains_key("__exr_fmt_arguments") {
+                    self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path_of("__exr_fmt_arguments"))), vec![fmt]))
+                } else {
+                    self.keep_expr(fmt)
+                };
                 self.expr(e, None)
             }
             // `compile_error!("msg")`: the error it names, here
@@ -1894,9 +1901,12 @@ impl Cx<'_> {
                 return err(SP, format!("the `?` operator cannot be applied to type `{}`", self.prog.tn(place.ty())));
             }
         };
-        let vpos = |this: &Self, sid: u32, n: &str| this.prog.structs[sid as usize].variants.iter().position(|v| v.name == n).unwrap();
-        let ok_vi = vpos(self, inst, okn);
-        let err_vi = vpos(self, inst, errn);
+        let vpos = |this: &Self, sid: u32, n: &str| this.prog.structs[sid as usize].variants.iter().position(|v| v.name == n);
+        // (an instance with no variants laid out: its argument is the opaque type of a fn still being inferred, the
+        //  recursive `self.build(further?)` of a fn returning `Option<impl Iterator>`. An error, not a panic)
+        let (Some(ok_vi), Some(err_vi)) = (vpos(self, inst, okn), vpos(self, inst, errn)) else {
+            return err(SP, format!("the `?` operator cannot be applied to type `{}` here: its type is not known yet (a recursive `impl Trait` result)", self.prog.tn(place.ty())));
+        };
         let fail = self.b.create_block();
         self.test_variant(place, inst, ok_vi, SP, fail)?;
         let (_, oty, ooff) = self.prog.structs[inst as usize].variants[ok_vi].fields[0];
@@ -1917,8 +1927,10 @@ impl Cx<'_> {
                 return err(SP, format!("the `?` operator can only be used in a function that returns `{family}` (returns `{}`)", self.prog.tn(ret)));
             }
         };
+        let Some(r_err) = vpos(self, rinst, errn) else {
+            return err(SP, format!("the `?` operator cannot return from this function here: its result `{}` is not known yet (a recursive `impl Trait` result)", self.prog.tn(ret)));
+        };
         let a = self.temp(ret);
-        let r_err = vpos(self, rinst, errn);
         self.store_tag(a, rinst, r_err);
         if family == "Result" {
             let (_, ety, eoff) = self.prog.structs[inst as usize].variants[err_vi].fields[0];
@@ -1927,10 +1939,24 @@ impl Cx<'_> {
             let (ev, _) = self.read(fp);
             // A different error type is converted with `From::from` (`impl From<ParseIntError> for AppError`)
             let ev = if ety != rety {
+                // (an impl of `From` only: another trait's `fn from(e: E1) -> Self` beside `impl From<E1>` is no
+                // conversion of `?`)
+                let of_from = |sg: &crate::program::FnSig| {
+                    sg.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some("From"))
+                };
+                let takes = |id: &u32, exact: bool| {
+                    let sg = &self.prog.sigs[*id as usize];
+                    of_from(sg) && !sg.has_self && sg.params.len() == 1 && (sg.params[0] == ety || (!exact && self.prog.has_param(sg.params[0])))
+                };
+                // (of the error type's `from`s, the impl of the type converted: `impl From<Utf8Error> for E` beside
+                // `impl From<LenError> for E`, not the group's first; then one generic in it)
                 let conv = match rety {
-                    Ty::Struct(rs) => self.prog.method(rs, "from").filter(|&id| {
-                        let sg = &self.prog.sigs[id as usize];
-                        !sg.has_self && sg.params.len() == 1 && (sg.params[0] == ety || self.prog.has_param(sg.params[0]))
+                    Ty::Struct(rs) => self.prog.method(rs, "from").and_then(|id| {
+                        let gname = &self.prog.names[id as usize];
+                        let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
+                        // (the group's of this error type: its result is it)
+                        let all = || [id].into_iter().chain(group.into_iter().flatten().copied().filter(|&c| self.prog.sigs[c as usize].ret == rety));
+                        all().find(|c| takes(c, true)).or_else(|| all().find(|c| takes(c, false)))
                     }),
                     _ => None,
                 };
@@ -2071,6 +2097,16 @@ impl Cx<'_> {
             }
             // (not when the program has its own `impl From<S> for Box<T>` (S a struct or a Box): that impl is the conversion)
             let user_from = self.prog.names.iter().enumerate().any(|(i, n)| n.starts_with("Box::from") && self.prog.sigs[i].impl_trait.as_deref().is_some_and(|t| t.starts_with("From")));
+            // (`Box::from(s)` of a `&str` into a `Box<str>`: a copy, `s.to_string().into_boxed_str()`; of a String, its
+            //  bytes, `s.into_boxed_str()` (#315))
+            let string_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
+            let to_str = matches!(expected, Some(Ty::Box(Ty::Str)));
+            if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || expected.is_none())) || (string_arg && to_str)) {
+                let sp = crate::parse::Span { start: p.pos, at: p.pos };
+                let owned = if string_arg { cargs[0].clone() } else { Expr::MethodCall(Box::new(cargs[0].clone()), "to_string".into(), vec![], vec![], sp) };
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(owned), "into_boxed_str".into(), vec![], vec![], sp));
+                return self.expr(ne, expected).map(Some);
+            }
             // (`Box::from(s)` of a `&[T]` into a `Box<[T]>`: a copy, `s.to_vec().into_boxed_slice()`)
             let to_slice = matches!(expected, Some(Ty::Box(Ty::Slice(_))));
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
@@ -2185,8 +2221,16 @@ impl Cx<'_> {
         // `core::slice::from_raw_parts(p, n)` / `_mut` and `core::str::from_utf8_unchecked(b)`
         // (not `Vec::from_raw_parts(ptr, len, cap)` / `String::from_raw_parts`: the prelude's)
         let owner = p.segs.len() >= 2 && matches!(p.segs[p.segs.len() - 2].name.as_str(), "Vec" | "String");
-        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked") && !owner && !(p.segs.len() == 1 && self.prog.index.contains_key(&name)) {
-            self.check_unsafe_op(&name, p.pos)?;
+        // (and `ptr::slice_from_raw_parts(p, n)` / `_mut`, safe: the same pair as a `*const [T]` / `*mut [T]`)
+        let raw = matches!(name.as_str(), "slice_from_raw_parts" | "slice_from_raw_parts_mut");
+        // (not a program's fn of the name: `S::slice_from_raw_parts(..)` of its own type, or a free fn `from_raw_parts`.
+        // Looked up only for these names: the path's lookup (PPath::of, fn_by_p) is not free, and this runs for every
+        // call of a path; for each one it cost the traits KPI 0.08%)
+        let own_fn = || (p.segs.len() == 1 && self.prog.index.contains_key(&name)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
+        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn() {
+            if !raw {
+                self.check_unsafe_op(&name, p.pos)?;
+            }
             if name == "from_utf8_unchecked" {
                 let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
                 let (v, t) = self.expr(&cargs[0], Some(u8s))?;
@@ -2203,7 +2247,10 @@ impl Cx<'_> {
             let (n, nt) = self.expr(&cargs[1], Some(Ty::Usize))?;
             self.same(SP, nt, Ty::Usize)?;
             let fat = self.make_fat_v(pv.unwrap(), n.unwrap());
-            let m = name == "from_raw_parts_mut";
+            let m = name.ends_with("_mut");
+            if raw {
+                return Ok(Some((Some(fat), Ty::Ptr(m, intern(Ty::Slice(e))))));
+            }
             return Ok(Some((Some(fat), Ty::Ref(m, intern(Ty::Slice(e))))));
         }
         if !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_int_kind" | "zeroed") {
@@ -2515,6 +2562,10 @@ impl Cx<'_> {
         }
         if p.global && p.segs.first().is_some_and(|s| s.name == "crate") {
             return err(SP, "global paths cannot start with `crate` (E0433)");
+        }
+        // (`<fn(&u8) as Foo>::ASSOC`: the type must implement the trait, with its regions)
+        if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
+            self.rg_qpath_obligation(e);
         }
         // `<u64 as Integer>::MAX_STR_LEN`: the impl's associated const `u64::MAX_STR_LEN`
         if let (Some(q), Some(last)) = (q, p.segs.last()) {

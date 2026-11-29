@@ -1,18 +1,18 @@
-# W0: wasm-bindgen-shared を zurgo で wasm32 向けに
+# W0: wasm-bindgen-shared を zago で wasm32 向けに
 
 日付: 2026-11-22
 
-wasm-bindgen のロードマップ (mizchi/zust#38) の W0 は、wasm-bindgen-shared を zurgo で wasm32 向けにビルドすること
+wasm-bindgen のロードマップ (mizchi/zust#38) の W0 は、wasm-bindgen-shared を zago で wasm32 向けにビルドすること
 だった。wasm-bindgen-shared は、wasm-bindgen のうち proc macro のない部分である。W0 は終わった:
-wasm-bindgen-shared 0.2.130 の公開 API を全部呼ぶアプリを `zurgo run --target wasm32-unknown-unknown` でビルドすると、
-node の上で cargo のビルドと同じものを出す。前のマイルストーンは [zurgo M1 のレポート](2026-11-22-04-zurgo-build-scripts.md)。
-使い方: [zurgo.md](../zurgo.md)。
+wasm-bindgen-shared 0.2.130 の公開 API を全部呼ぶアプリを `zago run --target wasm32-unknown-unknown` でビルドすると、
+node の上で cargo のビルドと同じものを出す。前のマイルストーンは [zago M1 のレポート](2026-11-22-04-zago-build-scripts.md)。
+使い方: [zago.md](../zago.md)。
 
 ## 1. 変えたこと
 
 ### 1.1 wasm32 向けのワークスペースのビルド
 
-`zustc build --target wasm32-unknown-unknown` と `zurgo --target wasm32-unknown-unknown` は、"workspace builds are not
+`zustc build --target wasm32-unknown-unknown` と `zago --target wasm32-unknown-unknown` は、"workspace builds are not
 supported yet" で止まっていた。
 
 - **問題。** x86-64 では、クレートごとに ELF のオブジェクトを作り、システムのリンカがそれらをつなぐ。ここには wasm の
@@ -25,7 +25,7 @@ supported yet" で止まっていた。
   - それから、モジュールの書き出しを 1 回呼び、`<bin>.wasm` を書く。
 - **キャッシュとインクリメンタルビルド**は x86-64 と同じように働く。1 つのクレートを編集すると、そのクレートの部品を
   書き直し、bin をリンクし直す。
-- **`zurgo run`** は、cargo と同じように wasm の bin を動かす: `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER` の
+- **`zago run`** は、cargo と同じように wasm の bin を動かす: `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER` の
   プログラムに、モジュールと引数を渡す。このリポジトリでは、ランナーは `node tests/wasm/run.mjs`。変数がなければ、
   そう言うエラーになる。
 - **ビルドスクリプト**は、今までどおりホスト向けにビルドし、ホストで動かす。cargo と同じく、wasm32 の
@@ -66,7 +66,7 @@ wasm-bindgen-shared が当たったのは、はじめの 3 つ。ほかは、UI 
 
 ## 2. 結果
 
-- `crates/zurgo/tests/zurgo.rs`:
+- `crates/zago/tests/zago.rs`:
   - **`registry_crates_run_like_cargo`** に wasm-bindgen-shared 0.2.130 が入った。アプリはその公開 API を全部呼び、
     x86-64 で cargo のビルドと同じものを出す。そのビルドスクリプトは zustc がコンパイルする。
   - **`wasm32_runs_like_native`** (新しいテスト)。それぞれのフィクスチャを `--target wasm32-unknown-unknown` で
@@ -100,11 +100,11 @@ unicode-ident が入る:
 
 | ビルド | 時間 | 出力 |
 |---|---:|---|
-| zurgo、x86-64 | 0.19 s | 59 KB の実行ファイル |
-| zurgo、wasm32 | 0.14 s | 164 KB のモジュール |
+| zago、x86-64 | 0.19 s | 59 KB の実行ファイル |
+| zago、wasm32 | 0.14 s | 164 KB のモジュール |
 | cargo、x86-64 (debug) | 0.59 s | 5.4 MB の実行ファイル |
 
-zurgo の 2 つのビルドでは、wasm32 の方が速い: システムのリンカを動かさない。
+zago の 2 つのビルドでは、wasm32 の方が速い: システムのリンカを動かさない。
 
 KPI は cratebench のそれぞれのクレートの no-op の再ビルドで、その命令数を `bench/ci_bench.py` と同じように測る。
 全部のクレートで、main は 101.02 億命令、このブランチは 100.57 億命令 (−0.4%)。1% より動いたクレートはない。

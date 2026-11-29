@@ -4,7 +4,7 @@
 //!
 //! The harness follows nextest's model rather than libtest's: it lists its tests and runs the one named, each in a
 //! process of its own, so the program needs no `catch_unwind`, threads or output capture. A panic ends the process
-//! with 101, a `Result` test that returns `Err` with 1. The command line is libtest's, so `zurgo test` and
+//! with 101, a `Result` test that returns `Err` with 1. The command line is libtest's, so `zago test` and
 //! cargo-nextest can drive it:
 //!
 //! - `--list [--format terse] [--ignored]`: `name: test` for each test (the ignored ones alone with `--ignored`)
@@ -13,7 +13,7 @@
 //! - one test named with `--exact`: it runs in this process (a `#[should_panic]` one in a child, whose exit code and
 //!   stderr say whether it panicked as it should)
 //! - otherwise each test runs in a child (`/proc/self/exe <name> --exact`), one after another, with libtest's report
-//! - `--list --format zust`: also the flags zurgo needs (`ignore`, `should_panic`, the expected text)
+//! - `--list --format zust`: also the flags zago needs (`ignore`, `should_panic`, the expected text)
 //!
 //! The source keeps its lines: the harness goes after the last line.
 
@@ -269,7 +269,7 @@ pub fn apply(src: &str) -> String {
 /// expanded (crate::macros), so the tests a macro makes are run too. The harness still goes after the source as it
 /// is. Also how many `#[test]` attributes no function was found for (macros, when there is no expansion)
 /// (`wasm`: a wasm32 module, which cannot start a child process: a `#[should_panic]` test runs in the module, and the
-/// runner (zurgo) checks its panic)
+/// runner (zago) checks its panic)
 pub fn apply_with(src: &str, expanded: Option<&str>, wasm: bool) -> (String, usize) {
     let c = collect(src);
     let (tests, unlisted) = match expanded {
@@ -326,8 +326,8 @@ const CHILD_FN: &str = concat!(
     "Err(e) => (false, format!(\"cannot run the test: {}\\n\", e)) } } ",
 );
 
-/// The same for a wasm32 module, which starts no process (zurgo runs each test in a module of its own)
-const CHILD_FN_WASM: &str = "#[allow(dead_code)] fn __zust_test_child(t: &[(&str, u8, &str)], k: usize, ign: bool) -> (bool, String) { let _ = (t, k, ign); (false, String::from(\"a wasm32 module starts no process: run each test with `<module> <name> --exact` (zurgo test does)\\n\")) }";
+/// The same for a wasm32 module, which starts no process (zago runs each test in a module of its own)
+const CHILD_FN_WASM: &str = "#[allow(dead_code)] fn __zust_test_child(t: &[(&str, u8, &str)], k: usize, ign: bool) -> (bool, String) { let _ = (t, k, ign); (false, String::from(\"a wasm32 module starts no process: run each test with `<module> <name> --exact` (zago test does)\\n\")) }";
 
 /// The harness's fixed part (one line: the lines of the source above it stay where they are)
 const HARNESS: &str = concat!(

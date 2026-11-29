@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How much of crates.io's most used code does zustc build? A survey of the top crates, in temporary directories.
 
-usage (at the repository root, after `cargo build --release -p zustc -p zurgo`; needs the network for crates.io):
+usage (at the repository root, after `cargo build --release -p zustc -p zago`; needs the network for crates.io):
   python3 cratebench/survey/survey.py list [--top N]     refresh crates.tsv: the top N crates by recent downloads
   python3 cratebench/survey/survey.py lock               resolve Cargo.lock: one lock for every probe
   python3 cratebench/survey/survey.py run [NAME ..] [-j P] [--tests] [--work DIR] [--commit SHA] [--history]
@@ -13,13 +13,13 @@ Nothing is vendored. For each crate of crates.tsv, `run` writes a probe package 
 $TMPDIR/zust-crate-survey; it is deleted and made again): a library whose one dependency is that crate, pinned with
 `=`, with its default features, and the versions of Cargo.lock (the probes resolved together; cargo drops what a probe
 does not use). cargo fetches the sources from crates.io. Then, for x86_64 Linux:
-  1. `zurgo check`: the errors zustc reports in each crate of the probe's graph (a crate's errors do not stop the
+  1. `zago check`: the errors zustc reports in each crate of the probe's graph (a crate's errors do not stop the
      check of the others). This is a lower bound of what is left: zustc stops reading a crate at a syntax or macro
      error, and checks each function only up to its first error.
-  2. `zurgo build`, when the check found nothing: the crate and its dependencies compiled and linked.
+  2. `zago build`, when the check found nothing: the crate and its dependencies compiled and linked.
   3. with --tests, for the crates that build: the crate's own tests (lib, bins, tests/; not doc tests), copied from
-     its crates.io package into the work directory, under `cargo test` and `zurgo test`, compared test by test.
-A crate's status is the first of: graph-fail (zurgo cannot plan the graph), errors (its own code has errors),
+     its crates.io package into the work directory, under `cargo test` and `zago test`, compared test by test.
+A crate's status is the first of: graph-fail (zago cannot plan the graph), errors (its own code has errors),
 blocked (its code is fine or unread, a dependency's is not), build-fail, builds. Proc-macro crates run on the host,
 where rustc builds them, and crates for other platforms are listed but not probed.
 """
@@ -47,7 +47,7 @@ RESULTS = os.path.join(HERE, "results.json")
 HISTORY = os.path.join(HERE, "history.tsv")
 DOC = os.path.join(ROOT, "CRATES_SUPPORT.md")
 TODO = os.path.join(ROOT, "TODO.md")
-ZURGO = os.environ.get("ZURGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zurgo")
+ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 TARGET = "x86_64-unknown-linux-gnu"
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
@@ -289,7 +289,7 @@ def short(msg, dirs):
     return REG_PATH.sub(lambda m: f"{m.group(1)}-{m.group(2)}/", msg)
 
 
-def parse_zurgo(err, by_lib, dirs):
+def parse_zago(err, by_lib, dirs):
     """(errors by package id, packages not checked, a fatal error); `error: crate `x`: msg` lines"""
     errs, unchecked, fatal = {}, {}, None
     for line in err.splitlines():
@@ -307,26 +307,26 @@ def parse_zurgo(err, by_lib, dirs):
     return errs, unchecked, fatal
 
 
-def compare_tests(cargo_out, zurgo_out):
-    """cargo's and zurgo's `test x ... ok` lines, as multisets of (name, result): two targets may each have a
-    `tests::smoke`, and neither may hide the other. (cargo's counts, same, differ: cargo's results zurgo does not
-    give, and zurgo's that cargo does not)"""
+def compare_tests(cargo_out, zago_out):
+    """cargo's and zago's `test x ... ok` lines, as multisets of (name, result): two targets may each have a
+    `tests::smoke`, and neither may hide the other. (cargo's counts, same, differ: cargo's results zago does not
+    give, and zago's that cargo does not)"""
     pat = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
-    c, z = collections.Counter(pat.findall(cargo_out)), collections.Counter(pat.findall(zurgo_out))
+    c, z = collections.Counter(pat.findall(cargo_out)), collections.Counter(pat.findall(zago_out))
     same = sum((c & z).values())
     counts = {s: sum(n for (_, v), n in c.items() if v == s) for s in ("ok", "FAILED", "ignored")}
     return counts, same, sum((c - z).values()) + sum((z - c).values())
 
 
 def feature_flags(features):
-    """a row's features as cargo's (and zurgo's) flags"""
+    """a row's features as cargo's (and zago's) flags"""
     fs = [f for f in features.split(",") if f]
     on = [f for f in fs if f != "-default"]
     return (["--no-default-features"] if "-default" in fs else []) + (["--features", ",".join(on)] if on else [])
 
 
 def run_tests(r, src_dir, work, jobs):
-    """the crate's own tests from its crates.io package, copied to the work directory: cargo test against zurgo test,
+    """the crate's own tests from its crates.io package, copied to the work directory: cargo test against zago test,
     with the row's features"""
     d = os.path.join(work, "tests", dir_of(r))
     shutil.rmtree(d, ignore_errors=True)
@@ -340,14 +340,14 @@ def run_tests(r, src_dir, work, jobs):
         code, cout, cerr, _ = sh(["cargo", *args], cwd=d, env={"CARGO_TARGET_DIR": os.path.join(d, "target-cargo")})
         if code is None or "test result" not in cout:
             return {"tests": "cargo-fails", "tests_note": (cerr.strip().splitlines() or [""])[-1][:200]}
-        code, zout, zerr, _ = sh([ZURGO, *args], cwd=d, env={"CARGO_TARGET_DIR": os.path.join(d, "target-zurgo")})
+        code, zout, zerr, _ = sh([ZAGO, *args], cwd=d, env={"CARGO_TARGET_DIR": os.path.join(d, "target-zago")})
         counts, same, differ = compare_tests(cout, zout)
         total = sum(counts.values())
         if total == 0:
             return {"tests": "none"}
         if code is None or "test result" not in zout:
             first = next((l for l in zerr.splitlines() if l.startswith("error")), (zerr.strip().splitlines() or [""])[-1])
-            return {"tests": "zurgo-fails", "tests_total": total, "tests_note": short(first, [src_dir])[:300]}
+            return {"tests": "zago-fails", "tests_total": total, "tests_note": short(first, [src_dir])[:300]}
         return {"tests": "match" if differ == 0 else "differ", "tests_total": total, "tests_same": same}
     finally:
         # (the copy and both target directories, whatever happened)
@@ -367,7 +367,7 @@ def probe(r, work, jobs, tests):
     try:
         probe_in(r, d, work, jobs, tests, out, packages)
     finally:
-        # (what zurgo compiled is not kept; the logs are)
+        # (what zago compiled is not kept; the logs are)
         shutil.rmtree(os.path.join(d, "target"), ignore_errors=True)
         out["seconds"] = round(time.time() - t0, 1)
     return out, packages
@@ -397,12 +397,12 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         packages[key(p)] = dict(name=p["name"], version=p["version"], errors=None, unchecked=None,
                                 lines=lines_of(os.path.join(dirs[p["id"]], "src")) or lines_of(dirs[p["id"]]))
     env = {"CARGO_TARGET_DIR": os.path.join(d, "target")}
-    code, _, err, _ = sh([ZURGO, "check", "-j", str(jobs)], cwd=d, env=env)
+    code, _, err, _ = sh([ZAGO, "check", "-j", str(jobs)], cwd=d, env=env)
     open(os.path.join(d, "check.log"), "w").write(err)
     if code is None:
-        out.update(status="timeout", first_error="zurgo check: " + err)
+        out.update(status="timeout", first_error="zago check: " + err)
         return
-    errs, unchecked, fatal = parse_zurgo(err, by_lib, dirs)
+    errs, unchecked, fatal = parse_zago(err, by_lib, dirs)
     if fatal and code != 0:
         out.update(status="graph-fail", first_error=fatal[:300])
         return
@@ -422,16 +422,16 @@ def probe_in(r, d, work, jobs, tests, out, packages):
                  f'not checked: its dependency `{unchecked[top["id"]]}` could not be read or expanded')
         out.update(status="blocked", first_error=first[:300])
     else:
-        code, _, err, _ = sh([ZURGO, "build", "-j", str(jobs)], cwd=d, env=env)
+        code, _, err, _ = sh([ZAGO, "build", "-j", str(jobs)], cwd=d, env=env)
         open(os.path.join(d, "build.log"), "w").write(err)
         if code == 0:
             out["status"] = "builds"
             if tests:
                 out.update(run_tests(out, src_dir, work, jobs))
         elif code is None:
-            out.update(status="timeout", first_error="zurgo build: " + err)
+            out.update(status="timeout", first_error="zago build: " + err)
         else:
-            berrs, _, bfatal = parse_zurgo(err, by_lib, dirs)
+            berrs, _, bfatal = parse_zago(err, by_lib, dirs)
             first = next(((pid, e[0]) for pid, e in berrs.items() if e), None)
             out["status"] = "build-fail"
             if first:
@@ -465,8 +465,8 @@ def base(r, **kw):
 
 
 def cmd_run(a):
-    if not os.path.exists(ZURGO):
-        sys.exit(f"{ZURGO} is missing: cargo build --release -p zustc -p zurgo first")
+    if not os.path.exists(ZAGO):
+        sys.exit(f"{ZAGO} is missing: cargo build --release -p zustc -p zago first")
     work = a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey")
     rows = read_list()
     if a.names:
@@ -588,7 +588,9 @@ def defines(key, name):
     d = package_dir(key)
     if d is None:
         return None
-    pat = re.compile(rf"\b(struct|enum|union|type|trait|const|static|fn|mod|macro_rules!)\s+{re.escape(name)}\b")
+    # (a keyword that starts an item: not the lifetime `&'static Location` (log) nor the pointer `*const RawWaker`
+    #  (futures-task), whose name is std's)
+    pat = re.compile(rf"(?<![\w'*])(struct|enum|union|type|trait|const|static|fn|mod|macro_rules!)\s+{re.escape(name)}\b")
     for dp, dirs, fs in os.walk(d):
         dirs[:] = [x for x in dirs if x not in ("target", ".git", "tests", "benches", "examples")]
         for f in fs:
@@ -621,7 +623,7 @@ def missing(res):
 
 
 def graph_reasons(res):
-    """why zurgo cannot plan the graphs it cannot: by message without names"""
+    """why zago cannot plan the graphs it cannot: by message without names"""
     G = {}
     for c in summarize(res)["count"]["graph-fail"]:
         k = re.sub(r"`[^`]*`", "`…`", c["first_error"])
@@ -668,13 +670,13 @@ def fix_of(msg, pkg, known):
     return kind_of(msg), None
 
 
-# (a build's first error: `name version: ` when it is a dependency's, then zurgo's `crate`: name or probe, a path)
+# (a build's first error: `name version: ` when it is a dependency's, then zago's `crate`: name or probe, a path)
 BUILD_ENVELOPE = re.compile(r"^(?:(?P<pkg>[\w.+-]+ \d[^ :]*): )?(?:[\w.+-]+: (?=\S+\.rs:\d+:\d+: ))?")
 
 
 def fixes(res):
     """What to fix, by importance. Each surveyed crate that does not build needs a set of fixes: those of every error
-    in its graph (its own and its dependencies'), or of why zurgo cannot plan or build it. Its downloads are shared
+    in its graph (its own and its dependencies'), or of why zago cannot plan or build it. Its downloads are shared
     equally among them, and a fix's score is the sum of its shares: what it holds back, as far as zustc shows. A crate
     that needs one fix only is *alone* for it: fixing it makes the crate check (or plan, or build), until the next error
     shows"""
@@ -696,7 +698,7 @@ def fixes(res):
     for c in sorted(s["C"], key=lambda c: c["rank"]):
         need = set()
         if c["status"] in ("graph-fail", "build-fail", "timeout"):
-            # (the message without its envelope: the dependency's name, zurgo's probe name, so that one error in
+            # (the message without its envelope: the dependency's name, zago's probe name, so that one error in
             #  several probes is one fix; the package it names, or the crate's own, for the name's class)
             m = BUILD_ENVELOPE.match(c["first_error"])
             msg = c["first_error"][m.end():]
@@ -744,17 +746,17 @@ def write_report(res, history):
          f"Which of crates.io's most used crates zustc builds today: the top {res.get('top', len(allc))} crates by recent "
          f"downloads and {len(allc) - res.get('top', len(allc))} more ([crates.tsv](cratebench/survey/crates.tsv), "
          f"[extra.tsv](cratebench/survey/extra.tsv): tokio with all its features, embassy, embedded crates), each one "
-         f"as the only dependency of a probe library with its default features (or the ones named), built by zurgo for "
+         f"as the only dependency of a probe library with its default features (or the ones named), built by zago for "
          f"x86_64 Linux. Measured {res['date']} on `{res['commit']}` "
          f"in {res['seconds'] // 60} min. The same data, with its history: the "
          f"[dashboard](https://mizchi.github.io/zust/crates/). How it is made: [cratebench/survey/](cratebench/survey/README.md).", "",
          "## Summary", "",
          "| status | crates | share of their downloads | meaning |", "|---|---:|---:|---|"]
-    meaning = {"builds": "zurgo builds it and every dependency",
+    meaning = {"builds": "zago builds it and every dependency",
                "build-fail": "the check finds nothing, the build fails (code generation, linking)",
                "blocked": "its own code checks (or is not read), a dependency's does not",
                "errors": "zustc reports errors in its own code",
-               "graph-fail": "zurgo cannot plan its graph (two versions of a crate, mizchi/zust#28, and others)",
+               "graph-fail": "zago cannot plan its graph (two versions of a crate, mizchi/zust#28, and others)",
                "timeout": f"over {TIMEOUT} s",
                "fetch-fail": "cargo could not resolve or fetch it",
                "survey-error": "survey.py itself failed on it (a bug of the survey)"}
@@ -795,7 +797,7 @@ def write_report(res, history):
           "Every error, grouped by the fix it needs ([issues.tsv](cratebench/survey/issues.tsv) names the fixes with a "
           "tracking issue; the rest are grouped by their text without names), and ordered by what the fix holds back. "
           "Each surveyed crate that does not build shares its downloads equally among the fixes its graph needs (every "
-          "error in it, its own and its dependencies', or why zurgo cannot plan or build it); a fix's share is the sum. "
+          "error in it, its own and its dependencies', or why zago cannot plan or build it); a fix's share is the sum. "
           "*Alone*: the crates that need only this fix, as far as zustc shows (it stops a crate at its first item "
           "error, so another can come next).", "",
           "| # | fix | issue | holds back | crates | alone | packages | errors | example |",
@@ -819,8 +821,8 @@ def write_report(res, history):
                  f"{len(r['need'])} | {cell(r['first'], 110)} |")
     gr = graph_reasons(res)
     if gr:
-        o += ["", "## Graphs zurgo cannot plan", "",
-              "zurgo's own gaps, before zustc reads anything: each one stops every crate whose graph has it.", "",
+        o += ["", "## Graphs zago cannot plan", "",
+              "zago's own gaps, before zustc reads anything: each one stops every crate whose graph has it.", "",
               "| reason | crates | crates (by rank) |", "|---|---:|---|"]
         for k, cs in gr:
             names = ", ".join(c["id"] for c in sorted(cs, key=lambda c: c["rank"]))

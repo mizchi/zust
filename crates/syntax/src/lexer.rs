@@ -997,6 +997,18 @@ mod tests {
         assert!(out.contains("use {crate::p::q as b, crate::p::{q as c}};"), "{out}");
     }
 
+    /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
+    /// `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`, whose `alloc::AllocErr` stays its own)
+    #[test]
+    fn an_outside_import_is_not_a_module_alias() {
+        let src = "mod alloc {\n    pub struct AllocErr;\n}\nuse std::alloc::{alloc, dealloc, Layout};\nuse core_alloc::alloc::alloc as a2;\npub use alloc::AllocErr;\nfn main() {}\n";
+        assert_eq!(expand_module_aliases(src), None);
+        // (a path from one of the program's modules is: `use p::q as b;` at the root)
+        let src = "mod p {\n    pub mod q { pub struct S; }\n}\nuse p::q as b;\nfn f() -> b::S { b::S }\nfn main() {}\n";
+        let out = expand_module_aliases(src).unwrap();
+        assert!(out.contains("fn f() -> p::q::S { p::q::S }"), "{out}");
+    }
+
     /// A `self` entry brings the type namespace only (#254 review): `use crate::a::m::{self};` is the module m, not a's
     /// fn m beside it, so `m()` is the one a glob brings
     #[test]
@@ -1095,6 +1107,20 @@ mod tests {
 
     fn ren(src: &str) -> String {
         rename_module_collisions_in(src, &["d".to_string()]).unwrap_or_else(|| src.to_string())
+    }
+
+    /// `use core::slice::from_ref;` (in a module, in a fn body) brings slice's `from_ref`, which ptr's shares the name
+    /// of: the name is its path (#259)
+    #[test]
+    fn slice_from_ref_import_is_its_path() {
+        let src = "mod n {\n    use std::slice::from_mut;\n    pub fn one(x: &mut u32) -> &mut [u32] {\n        from_mut(x)\n    }\n}\nstruct H(u8);\nimpl H {\n    fn subs(&self) -> &[u8] {\n        use core::slice::from_ref;\n        from_ref(&self.0)\n    }\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &[]).unwrap_or_else(|| src.to_string());
+        assert!(out.contains("        std::slice::from_mut(x)"), "{out}");
+        assert!(out.contains("        core::slice::from_ref(&self.0)"), "{out}");
+        // (a source with no module too)
+        let src = "fn top(x: &u8) -> &[u8] {\n    use std::slice::from_ref;\n    from_ref(x)\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &[]).unwrap_or_else(|| src.to_string());
+        assert!(out.contains("    std::slice::from_ref(x)"), "{out}");
     }
 
     /// Review of #147: many glob providers before the one with the name (no cut-off at 64 modules)
@@ -3161,7 +3187,8 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 
 /// fix: 名前を変えて桁がずれた所 (行, 新しいテキストでの桁, その行でそこから後ろのずれの合計)。
 /// 元の桁 = 桁 - ずれ (その行で桁が col 以上の最後の項)
-/// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`): the name it brings in is that path
+/// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`), or brings one whose name another std fn
+/// has too (`use core::slice::from_ref;`): the name it brings in is that path
 fn renames_std(src: &str) -> bool {
     // (the source can be large and most have none: `contains` first (it is much faster than `match_indices` over a
     // large text), then the lines that have a `use`. The keyword is followed by any whitespace, a line's end too:
@@ -3198,6 +3225,10 @@ fn renames_std(src: &str) -> bool {
             // pass then reads exactly)
             let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
+                return true;
+            }
+            // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
+            if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
                 return true;
             }
         }
@@ -3435,8 +3466,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             renamed.push((d.1, d.0.clone(), nn));
         }
     }
-    // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names:
-    // renames_std, asked only then)
+    // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
+    // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
     if renamed.is_empty() && !src.contains(" as ") && !(std_renames || renames_std(src)) {
         return None;
     }
@@ -3811,7 +3842,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         // (a `pub use`: a glob of this module brings what it imports)
         if pub_before(&toks, s, k) {
-            import_pub.extend(items.iter().filter(|it| it.1.as_slice() != b"*").map(|it| (sc, it.1.clone())));
+            import_pub.extend(items.iter().filter(|it| !matches!(it.1.as_slice(), b"*" | b"_")).map(|it| (sc, it.1.clone())));
         }
         let own_brace = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
         let in_block = close_at.get(&block_of[k]).filter(|_| block_of[k] != own_brace).map(|&c| (block_of[k], c));
@@ -3830,6 +3861,12 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 // (resolved before this loop, to a fixed point)
                 continue;
             }
+            // (`use crate::fallback::{self, FromStr2 as _};` binds no name: it brings the trait's methods into scope,
+            // which the traits-in-scope pass reads. As an import of `_` it would rename every wildcard `_` of the
+            // scope, `LexError::Compiler(_) | LexError::CompilerPanic` binding a variable in one alternative (E0408))
+            if local.as_slice() == b"_" {
+                continue;
+            }
             if path.len() < 2 {
                 continue;
             }
@@ -3839,7 +3876,12 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)
             let own = def_set.contains(&(sc, local.clone()));
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc");
-            let renames = local != name[0] && !(own && in_block.is_some());
+            // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
+            //  path, so a bare `from_ref(r)` is slice's, not ptr's)
+            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()), (Some(b"slice"), b"from_ref" | b"from_mut"));
+            // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
+            //  every namespace)
+            let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);
             // (and one under its own name that std_shadows names, `use core::fmt::Result;`, in that item's namespaces:
             //  beside the scope's own item of another namespace (a `fn Result`), and in a block beside the module's
             //  `type Result<T>` too, which it shadows there (at a module's level the two are an E0255))
@@ -3857,7 +3899,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 // (a `self` entry, `use std::io::{self as sio};`, the module only: no macro)
                 let ns = if shadows {
                     shadow_ns
-                } else if own {
+                } else if own && !by_path {
                     NS_MACRO
                 } else {
                     NS_ANY | NS_MACRO
@@ -4056,6 +4098,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| i.1.as_slice()))
             .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| i.2.as_slice()))
             .collect();
+        // (asked of every parameter and `let` of every fn, and there may be hundreds of renamed names: by first byte and
+        // length, one or two comparisons each)
+        let rn_key = |w: &[u8]| (w[0] as usize).wrapping_mul(31).wrapping_add(w.len()) & 255;
+        let mut rn_buckets: Vec<Vec<&[u8]>> = vec![vec![]; if renamed_names.is_empty() { 0 } else { 256 }];
+        for &n in renamed_names.iter().filter(|n| !n.is_empty()) {
+            rn_buckets[rn_key(n)].push(n);
+        }
+        let is_renamed = |w: &[u8]| !w.is_empty() && !rn_buckets.is_empty() && rn_buckets[rn_key(w)].iter().any(|n| *n == w);
         // (the names a generic parameter list `<..>` at g declares, of those, and the index of its `>`: `<C, const N:
         // usize, T: Tr<C>>` declares C, N and T)
         let generics = |g: usize| -> (Vec<&[u8]>, usize) {
@@ -4075,7 +4125,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     q = close[q];
                 // (not a lifetime's name: `fn union<'union>()` binds no type `union`, which the item's `&'union union`
                 // still names)
-                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && renamed_names.contains(&tok(q))
+                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && is_renamed(tok(q))
                     && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
                 {
                     names.push(tok(q));
@@ -4116,6 +4166,17 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 }
             }
         }
+        // (whether the `|` at q opens a closure's parameters: after a `(` / `,` / `=` / `{` / `;` / `[` / `=>` / a field's
+        // `:`, or `move` / `return`; not an operator's or a pattern's `|`, which follows an operand)
+        let closure_opens = |q: usize| {
+            q >= 1
+                && (is_sym(q - 1, b'(') || is_sym(q - 1, b',') || is_sym(q - 1, b'{') || is_sym(q - 1, b';') || is_sym(q - 1, b'[')
+                    || (is_sym(q - 1, b'=') && !(q >= 2 && matches!(s[toks[q - 2].1], b'=' | b'!' | b'<' | b'>') && toks[q - 2].2 == toks[q - 1].1))
+                    || (is_sym(q - 1, b'>') && q >= 2 && is_sym(q - 2, b'=') && toks[q - 2].2 == toks[q - 1].1)
+                    || (is_sym(q - 1, b':') && !(q >= 2 && is_sym(q - 2, b':')))
+                    || is_id(q - 1, b"move")
+                    || is_id(q - 1, b"return"))
+        };
         // (no name to bind: nothing for a function to make local)
         let mut fi = if renamed_names.is_empty() { fns.len() } else { 0 };
         let mut k = 0;
@@ -4150,7 +4211,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
             let pe = close[p];
             for q in p + 1..pe {
-                if toks[q].0 == 0 && q + 2 <= pe && is_sym(q + 1, b':') && !is_sym(q + 2, b':') && renamed_names.contains(&tok(q)) {
+                if toks[q].0 == 0 && q + 2 <= pe && is_sym(q + 1, b':') && !is_sym(q + 2, b':') && is_renamed(tok(q)) {
                     bound.push((tok(q), p + 1, usize::MAX));
                 }
             }
@@ -4166,7 +4227,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
                     let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
-                    if n < be && toks[n].0 == 0 && plain && renamed_names.contains(&tok(n)) {
+                    if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
                         let mut o = q;
@@ -4212,6 +4273,79 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         bound.push((tok(n), n, n));
                         bound.push((tok(n), j, until));
                     }
+                } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
+                    // (a closure's parameters, `|from_ref: &u8| *from_ref`: in its body, to the end of the expression
+                    // (or of its block))
+                    let mut c = q + 1;
+                    while c < be && !is_sym(c, b'|') {
+                        if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
+                            c = close[c];
+                        }
+                        c += 1;
+                    }
+                    // (most closures' parameters have no such name: nothing more to read of them)
+                    if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                        continue;
+                    }
+                    // (only a parameter's pattern binds, not its type: `|x: (N,)|` names the import N, `|(a, b): (T, U)|`
+                    // binds a and b. A type runs from the pattern's `:` to the next `,` outside brackets, `<..>` too)
+                    let mut in_type = vec![false; c.saturating_sub(q)];
+                    {
+                        let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
+                        for j in q + 1..c {
+                            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') {
+                                depth += 1;
+                            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') {
+                                depth -= 1;
+                            } else if ty && is_sym(j, b'<') {
+                                angle += 1;
+                            } else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                            } else if depth == 0 && angle <= 0 && is_sym(j, b',') {
+                                ty = false;
+                                angle = 0;
+                            } else if depth == 0 && !ty && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                ty = true;
+                            }
+                            in_type[j - q] = ty;
+                        }
+                    }
+                    let names: Vec<usize> = (q + 1..c)
+                        .filter(|&j| {
+                            toks[j].0 == 0
+                                && !in_type[j - q]
+                                && is_renamed(tok(j))
+                                && (is_sym(j - 1, b'|') || is_sym(j - 1, b',') || is_sym(j - 1, b'(') || is_sym(j - 1, b'&') || is_id(j - 1, b"mut") || is_id(j - 1, b"ref"))
+                                && (is_sym(j + 1, b':') && !is_sym(j + 2, b':') || is_sym(j + 1, b',') || is_sym(j + 1, b'|') || is_sym(j + 1, b')'))
+                        })
+                        .collect();
+                    if !names.is_empty() && c < be {
+                        let mut e = c + 1;
+                        if e + 1 < be && is_sym(e, b'-') && is_sym(e + 1, b'>') {
+                            while e < be && !is_sym(e, b'{') {
+                                e += 1;
+                            }
+                        }
+                        // (the body, after the parameters and the result type: their types are not in the binding's
+                        // scope, `|N: N| 42` names the import N in its type)
+                        let body_from = e;
+                        let until = if e < be && is_sym(e, b'{') && close[e] != usize::MAX {
+                            close[e]
+                        } else {
+                            // (an expression: to the `,` / `;` or the closing bracket it ends at)
+                            while e < be && !is_sym(e, b',') && !is_sym(e, b';') && !is_sym(e, b')') && !is_sym(e, b']') && !is_sym(e, b'}') {
+                                if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                            e
+                        };
+                        for j in names {
+                            bound.push((tok(j), j, j));
+                            bound.push((tok(j), body_from, until));
+                        }
+                    }
                 }
             }
             if !bound.is_empty() {
@@ -4224,9 +4358,187 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)
                         || (type_place_before(&toks, s, q) && !is_sym(q - 1, b':') && !is_sym(q - 1, b'<') && !is_id(q - 1, b"as"))
                 };
+                // (a `let`'s type annotation, `let v: N = ..` / `let v: Option<N>;`, and a turbofish's arguments,
+                // `f::<N>()`: types only, where no local is, so a bound name there is the item: `|N: u8| { let v: N = ..
+                // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value. A const expression in them, a
+                // `{ .. }` block or an array's length after its `;` (`f::<{ let n = 3; n }>()`, `[u8; { n }]`), is an
+                // expression, with its locals: not marked)
+                let mut type_ctx = vec![false; if body { be - b + 1 } else { 0 }];
+                let mark = |type_ctx: &mut Vec<bool>, from: usize, to: usize| {
+                    // (the brackets open around j, with their ends: an array's `;` ends its type)
+                    let mut open: Vec<(bool, usize)> = vec![];
+                    let mut j = from;
+                    while j < to {
+                        while open.last().is_some_and(|&(_, c)| j > c) {
+                            open.pop();
+                        }
+                        if is_sym(j, b'{') && close[j] != usize::MAX {
+                            j = close[j] + 1;
+                            continue;
+                        }
+                        if (is_sym(j, b'[') || is_sym(j, b'(')) && close[j] != usize::MAX {
+                            open.push((is_sym(j, b'['), close[j]));
+                        } else if is_sym(j, b';') && open.last().is_some_and(|&(sq, _)| sq) {
+                            j = open.pop().map_or(j, |(_, c)| c) + 1;
+                            continue;
+                        }
+                        type_ctx[j - b] = true;
+                        j += 1;
+                    }
+                };
+                // (and the items in the body, `fn inner(x: N)`, `struct W(N);`, `impl`, `use`, ..: they never see the
+                // fn's locals, so none of its bindings holds in them; their own fns are read on their own)
+                let mut in_item = vec![false; type_ctx.len()];
+                let item_at = |q: usize| -> Option<bool> {
+                    // (Some(true): the item ends at its `;` only (its `{ .. }` is a value in it); Some(false): at a `;` or
+                    // its `{ .. }` body)
+                    let id_after = q + 1 < be && toks[q + 1].0 == 0;
+                    if toks[q].0 != 0 {
+                        return None;
+                    }
+                    match tok(q) {
+                        b"fn" | b"struct" | b"enum" | b"trait" | b"mod" if id_after => Some(false),
+                        b"union" if id_after && q + 2 < be && (is_sym(q + 2, b'{') || is_sym(q + 2, b'<')) => Some(false),
+                        b"impl" if id_after || is_sym(q + 1, b'<') => Some(false),
+                        b"macro_rules" if is_sym(q + 1, b'!') => Some(false),
+                        b"type" | b"use" if id_after || is_sym(q + 1, b':') || is_sym(q + 1, b'{') => Some(true),
+                        // (a `const` / `static` item, not a `const { .. }` block, which sees the locals; `const fn` is a fn)
+                        b"const" if is_id(q + 1, b"fn") || is_id(q + 1, b"unsafe") => Some(false),
+                        b"const" | b"static" if id_after && q + 2 < be && (is_sym(q + 2, b':') || is_id(q + 1, b"mut")) => Some(true),
+                        _ => None,
+                    }
+                };
+                let mut q = b + 1;
+                while body && q < be {
+                    if let Some(semi_only) = item_at(q) {
+                        let mut j = q + 1;
+                        while j < be && !is_sym(j, b';') {
+                            if is_sym(j, b'{') && close[j] != usize::MAX {
+                                if !semi_only {
+                                    j = close[j];
+                                    break;
+                                }
+                                j = close[j];
+                            } else if (is_sym(j, b'(') || is_sym(j, b'[')) && close[j] != usize::MAX {
+                                j = close[j];
+                            }
+                            j += 1;
+                        }
+                        let j = j.min(be);
+                        in_item[q - b..=j - b].fill(true);
+                        q = j + 1;
+                        continue;
+                    }
+                    if is_id(q, b"let") {
+                        // (the pattern's own `:`, before its `=` / `;`: `let (a, b): (N, N)`, not `let S { x: px }`'s)
+                        let mut j = q + 1;
+                        let mut colon = None;
+                        while j < be && !is_sym(j, b'=') && !is_sym(j, b';') {
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j] + 1;
+                                continue;
+                            }
+                            if is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                colon = Some(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some(c0) = colon {
+                            // (to the `=` / `;` outside `<..>` (`Box<dyn Iterator<Item = N>>`) and brackets (`[u8; N]`))
+                            let mut angle = 0i32;
+                            let mut j = c0 + 1;
+                            while j < be {
+                                if is_sym(j, b'<') {
+                                    angle += 1;
+                                } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                    angle -= 1;
+                                } else if angle <= 0 && (is_sym(j, b'=') || is_sym(j, b';')) {
+                                    break;
+                                } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                    j = close[j];
+                                }
+                                j += 1;
+                            }
+                            mark(&mut type_ctx, c0 + 1, j.min(be));
+                        }
+                    } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
+                        let mut angle = 1i32;
+                        let mut j = q + 1;
+                        while j < be {
+                            if is_sym(j, b'<') {
+                                angle += 1;
+                            } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                                if angle == 0 {
+                                    break;
+                                }
+                            } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j];
+                            }
+                            j += 1;
+                        }
+                        mark(&mut type_ctx, q + 1, j.min(be));
+                    } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
+                        // (a closure's parameters' types, each from its pattern's `:` to the next `,` outside brackets and
+                        // `<..>`, and its result type, `-> T` to its body's `{`: `|x: &N, y: (N, u8)|`, `|x| -> Option<N>`)
+                        let mut c = q + 1;
+                        while c < be && !is_sym(c, b'|') {
+                            if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
+                                c = close[c];
+                            }
+                            c += 1;
+                        }
+                        let (mut j, mut from, mut angle) = (q + 1, None, 0i32);
+                        while j < c {
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j] + 1;
+                                continue;
+                            }
+                            if from.is_some() && is_sym(j, b'<') {
+                                angle += 1;
+                            } else if from.is_some() && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                            } else if is_sym(j, b',') && angle <= 0 {
+                                if let Some(f) = from.take() {
+                                    mark(&mut type_ctx, f, j);
+                                }
+                                angle = 0;
+                            } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                from = Some(j + 1);
+                            }
+                            j += 1;
+                        }
+                        if let Some(f) = from {
+                            mark(&mut type_ctx, f, c.min(be));
+                        }
+                        if c + 2 < be && is_sym(c + 1, b'-') && is_sym(c + 2, b'>') {
+                            let (mut e, mut angle) = (c + 3, 0i32);
+                            while e < be {
+                                if is_sym(e, b'<') {
+                                    angle += 1;
+                                } else if is_sym(e, b'>') {
+                                    angle -= 1;
+                                } else if is_sym(e, b'{') && angle <= 0 {
+                                    break;
+                                } else if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                            mark(&mut type_ctx, c + 3, e.min(be));
+                        }
+                    }
+                    q += 1;
+                }
+                let in_type_ctx = |q: usize| q > b && q - b < type_ctx.len() && type_ctx[q - b];
+                let in_item = |q: usize| q > b && q - b < in_item.len() && in_item[q - b];
                 for q in k + 2..be {
+                    if in_item(q) {
+                        continue;
+                    }
                     // (a generic parameter is a type: it stays the fn's there too, `fn id<C>(x: C) -> C`)
-                    if type_only(q) && !generic_names.contains(&tok(q)) {
+                    if (type_only(q) || in_type_ctx(q)) && !generic_names.contains(&tok(q)) {
                         continue;
                     }
                     if toks[q].0 == 0 && is_bound(q) && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':')) && !is_sym(q + 1, b':')
@@ -4696,6 +5008,11 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
             if path.len() < 2 || alias == b"*" || alias == b"_" || !names.contains(&last.as_slice()) {
+                continue;
+            }
+            // (a path from outside the program, std's or another crate's, is not one of its modules, whatever its last
+            //  name: bumpalo's `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`)
+            if !(matches!(path[0].as_slice(), b"crate" | b"self" | b"super") || names.contains(&path[0].as_slice())) {
                 continue;
             }
             // (from `::` as the `use` is: `use ::common::inner as i;`, `::common::inner::hi()`)

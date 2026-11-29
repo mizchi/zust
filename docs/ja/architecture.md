@@ -3,7 +3,7 @@
 ## crate の構成 (Cargo ワークスペース)
 
 層は base → syntax → sema → typeck → codegen → core (driver) の順。syntax・sema・typeck がコンパイラと LSP・解析で
-共有する部分で、LSP は core を feature `build` なしで使い、バックエンド (codegen / minclif / Cranelift) に依存しない。
+共有する部分で、LSP は core を feature `build` 付き (ワークスペースの検査) で、zago をバックエンドなしで使うので、Cranelift には依存しない。
 
 | crate | 中身 | 依存 |
 |---|---|---|
@@ -15,8 +15,8 @@
 | `crates/codegen` (`zust-codegen`) | lower (記録を minclif に組み立て直して機械語にする。Cranelift なら zust-clif に渡す) / link | typeck、minclif |
 | `crates/core` (`zust-core`) | session (`Session`: 解析・check・キャッシュ) と、feature `build` (既定) の session/build.rs (機械語・fork の並列化・オブジェクト・リンク・ワークスペース)。下の層を公開し直す | typeck、(build なら) codegen |
 | `crates/ide` (`zust-ide`) | エディタ向けの解析: symbols (documentSymbol / workspace/symbol のシンボル) / navigate (定義・参照・hover・補完。字句の列と定義の表からの軽い型の推定)。コンパイラ本体からは使わない | syntax |
-| `crates/analyzer` (`zust-analyzer`) | LSP サーバ (バイナリ `zust-analyzer`)。診断は session の check、それ以外は ide。ワークスペースの本文はメモリの上限まで | core (build なし)、ide、serde_json |
-| `crates/zurgo` (`zurgo`) | Cargo と互換のドライバ (バイナリ `zurgo`、[zurgo.md](zurgo.md)): 自前の TOML のパーサ、Cargo.toml / Cargo.lock、ソース (メンバー、path、`$CARGO_HOME/registry/src`、index のキャッシュ)、cargo と同じ feature の有効にし方 (ビルドには feature のリゾルバ、`metadata` には依存のリゾルバ)、同じプロセスでビルドする zustc のワークスペース (`CrateSpec`) | `zustc` (根のクレート) |
+| `crates/analyzer` (`zust-analyzer`) | LSP サーバ (バイナリ `zust-analyzer`)。診断は、Cargo のワークスペースなら文書のクレートの検査 (zago の plan、`Session::check_workspace_with`、ワーカースレッドで)、それ以外は文書だけの session の check。それ以外は ide。ワークスペースの本文はメモリの上限まで | core、zago (バックエンドなし)、ide、serde_json |
+| `crates/zago` (`zago`) | Cargo と互換のドライバ (バイナリ `zago`、[zago.md](zago.md)): 自前の TOML のパーサ、Cargo.toml / Cargo.lock、ソース (メンバー、path、`$CARGO_HOME/registry/src`、index のキャッシュ)、cargo と同じ feature の有効にし方 (ビルドには feature のリゾルバ、`metadata` には依存のリゾルバ)、同じプロセスでビルドする zustc のワークスペース (`CrateSpec`) | `zustc` (根のクレート) |
 | `crates/minclif` | Cranelift に似た API の小さな x86-64 バックエンド (レジスタ割り当て・スタックの struct のフィールドの変数化・ELF の .o)。`from_recording` で記録を組み立て直す | ir |
 | `crates/clif` (`zust-clif`) | session の Cranelift バックエンド: minclif が組み立てた命令の列を Cranelift の IR にしてコンパイルする | minclif、cranelift |
 | `.` (`zustc`) | CLI と、上のものの再輸出 (テスト・ベンチ)。ide と lsp には依存しない (ベンチの lsp/* だけが dev-dependency で使う) | 上のもの (ide・lsp を除く) |
@@ -57,7 +57,8 @@ src.rs ──srcmap (mod x; のファイル)──▶ macros (macro_rules!) ─�
 | `crates/codegen/src/link.rs` | `cc -###` からリンク行を取り出して保存し、リンカを直接起動する |
 | `crates/minclif` | 命令の記録・レジスタ割り当て・x86-64 の機械語・ELF の .o |
 | `crates/clif` | 記録した命令の列 → Cranelift の IR → 機械語 |
-| `crates/analyzer/src/lib.rs` | LSP サーバ (ドキュメントごとに `Session` を持ち `check` の診断を返す。ワークスペースと std の索引) |
+| `crates/analyzer/src/lib.rs` | LSP サーバ (ワークスペースの外の文書: ドキュメントごとに `Session` を持ち `check` の診断を返す。ワークスペースと std の索引) |
+| `crates/analyzer/src/ws.rs` | クレート単位の診断: zago によるワークスペースの plan、各クレートが読むファイル、開いている文書を使った、変更されたファイルのクレートの検査 |
 | `crates/ide/src/navigate.rs` / `symbols.rs` | 定義・参照・hover・補完の名前解決と、シンボルの一覧 |
 | `src/main.rs` | CLI (build / check / ワークスペースの build) |
 

@@ -720,6 +720,26 @@ impl Solver<'_> {
 
     /// 型パラメータに `Fn(A) -> B` の境界があり、渡したのがクロージャなら A / B と単一化する
     pub fn unify_fn_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
+        // (`R: RangeBounds<usize>` given a range: its ends are of that type (proc-macro2's `lit.subspan(1..2)`), not
+        // the literals' i32)
+        for (g, (_, bounds)) in generics.iter().enumerate() {
+            let Some(t) = bounds.iter().find_map(|b| {
+                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                b.strip_prefix("RangeBounds<").and_then(|r| r.strip_suffix('>')).and_then(Ty::prim)
+            }) else {
+                continue;
+            };
+            let Some(v) = pv.get(g).copied().flatten() else { continue };
+            let r = self.find(v);
+            if let Some(Shape::Adt(b, st, 1)) = self.shape[r as usize] {
+                let range = matches!(self.prog.structs[b as usize].name.as_str(), "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive");
+                if range {
+                    let e = self.adt_args[st as usize];
+                    let k = self.known(t);
+                    self.unify(e, k);
+                }
+            }
+        }
         self.int_lit_by_bounds(generics, pv);
         for (g, (_, bounds)) in generics.iter().enumerate() {
             if !bounds.iter().any(|b| b.starts_with("Fn")) {

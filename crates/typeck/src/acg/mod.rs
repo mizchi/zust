@@ -104,7 +104,7 @@ pub(crate) fn no_polonius() -> bool {
 /// ACG_PANIC_ERR=1: an error panics (to find where it is made from the backtrace)
 /// An error of the borrow or region check's kind (lowering itself returns some: `m[k] = v` of a HashMap is E0594)
 pub fn borrow_error(e: &str) -> bool {
-    ["cannot assign", "cannot borrow", "cannot move out", "use of moved", "borrow of moved", "does not live long enough", "may not live long enough", "(E0594)", "(E0596)", "(E0384)"]
+    ["cannot assign", "cannot borrow", "cannot move out", "use of moved", "borrow of moved", "does not live long enough", "may not live long enough", "higher-ranked lifetime error", "(E0594)", "(E0596)", "(E0384)"]
         .iter()
         .any(|k| e.contains(k))
 }
@@ -551,7 +551,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         cmp_depth: 0,
         pending_label: None,
         keep: vec![],
-        margs,
+        margs: std::sync::Arc::new(margs),
         texts,
         mbase: Default::default(),
         mstart: Default::default(),
@@ -1102,6 +1102,14 @@ pub fn path_expr(n: &str) -> Expr {
     Expr::Path(None, path_of(n))
 }
 
+/// `Vec::from(x)` (the code generator's own, vec_from_call): an array of values that need drop, moved into a Vec,
+/// whose into_iter yields them by value (std's `array::IntoIter`, which the prelude does not have)
+pub fn vec_from(x: Expr) -> Expr {
+    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+    let p = Path { global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
+    Expr::Call(Box::new(Expr::Path(None, p)), vec![x])
+}
+
 /// メソッド呼び出しの式を作る
 pub fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(recv), name.to_string(), vec![], args, crate::parse::Span::default())
@@ -1336,7 +1344,9 @@ pub struct Cx<'p> {
     /// 書き換えで作った式 (コード生成の間アドレスを動かさないために持っておく)
     pub keep: Vec<Box<Expr>>,
     /// 型推論が読んだマクロの引数 (同じ構文木を使うと、型の記録をアドレスで引ける)
-    pub margs: crate::ast_infer::MacroArgs,
+    /// (shared, never cloned: the type records point at these expressions by address, and an inlined callee's are
+    /// the cache's own (Inline::inferred), so a copy would leave the records pointing at freed memory)
+    pub margs: std::sync::Arc<crate::ast_infer::MacroArgs>,
     /// 式の形 → 型 (複製した式の型を引く)
     pub texts: crate::ast_infer::TextTypes,
     /// 今コード生成しているマクロの引数 (開き括弧) のソース上の位置 (引数を読み直すときの位置の基準)
@@ -2112,7 +2122,7 @@ impl Cx<'_> {
                             continue;
                         }
                         let Ok(t) = self.parse_ty(subj) else { continue };
-                        let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                        let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                         let mut codes = vec![];
                         sl.slots(subj, false, &mut codes);
                         let lts = self.rg.lts.clone();
@@ -2320,8 +2330,14 @@ impl Cx<'_> {
 
     /// `&&T` (`&&&T` ..) を `&T` の場所に渡すときの deref の強制変換
     pub fn deref_coerce(&mut self, mut v: Option<Value>, mut t: Ty, want: Ty) -> (Option<Value>, Ty) {
-        // (a `*mut T` where a `*const T` is expected, a reference where a raw pointer is: the same thin pointer,
-        // `fn f() -> *const T { unsafe { g_mut() } }`)
+        // (`*mut T` where a `*const T` is wanted: the same pointer, thin or fat)
+        if let (Ty::Ptr(false, w), Ty::Ptr(true, a)) = (want, t) {
+            if w == a {
+                return (v, want);
+            }
+        }
+        // (a reference where a raw pointer is expected: the same thin pointer, `fn f() -> *const T { unsafe { g_mut()
+        // } }`)
         if !t.is_fat() && raw_ptr_coerces(t, want) {
             return (v, want);
         }
@@ -2640,7 +2656,7 @@ impl Cx<'_> {
                     // (or a fn pointer type that binds a lifetime it names (`for<'b> fn(&'b u32)`), which the value's
                     // type may not: rel_fn. Not one that elides them (`fn(&i32) -> &i32`): a call through a local of it
                     // keeps its argument's loan without the region check)
-                    if !self.rg.on && self.rg.eligible && ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a))) {
+                    if !self.rg.on && self.rg.eligible && ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a)) || regionck::alias_binds_twice(self.prog, a)) {
                         self.rg_late_on();
                     }
                     // (`let _ = Foo;` with Foo a unit struct (or a const) is a value: dropped at once)
@@ -2726,6 +2742,13 @@ impl Cx<'_> {
                     let name = pat_name(pat)?;
                     if let Some(t) = ann_ty {
                         self.body_lifetimes(t, *let_at)?;
+                    }
+                    // (`let f: fn(&u8) = take;` of `fn take<T>(_: T)`: T is one type, of one region, which the fn pointer
+                    // type's parameter is not)
+                    if let (Some(a @ crate::parse::Ty::Fn(..)), Some(i @ Expr::Path(None, _))) = (ann_ty, init) {
+                        if self.user_code && self.generic_fn_fnptr(a, i) {
+                            return Err(self.at(borrowck::pos(i), "mismatched types: one type is more general than the other (E0308) (the fn's type parameter is one type for one lifetime; the fn pointer type's parameter is of every lifetime)".to_string()));
+                        }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
                     if !self.prog.ref_dispatch.is_empty() {
@@ -2867,7 +2890,7 @@ impl Cx<'_> {
                     let static_cast = || matches!(strip_paren(init), Expr::Cast(_, t) if crate::regions::mentions_static(t));
                     let ctor_lts = || self.prog.path_lts && self.inline_depth == 0 && crate::regions::writes_path_lts(init);
                     let proj = |a: &crate::parse::Ty| matches!(a, crate::parse::Ty::Path(Some(_), _)) && !self.prog.assoc_regions.is_empty();
-                    if !self.rg.on && self.rg.eligible && (static_cast() || ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a))) || ctor_lts()) {
+                    if !self.rg.on && self.rg.eligible && (static_cast() || ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a)) || regionck::alias_binds_twice(self.prog, a)) || ctor_lts()) {
                         self.rg_late_on();
                     }
                     let let_sp0 = std::mem::replace(&mut self.rg.let_sp, *let_at);

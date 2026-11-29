@@ -2,5 +2,7 @@
 # --write-baseline raises it, never lowers it). Accidental passes (rust_ui_accidental.txt) are not counted
 run-pass	1987
 check-pass	1595
+run-pass	1990
+check-pass	1599
 build-pass	105
-compile-fail	5477
+compile-fail	5503

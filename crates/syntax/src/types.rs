@@ -321,6 +321,11 @@ pub struct SigSyn {
     /// W<T>: Bar`): the type, the trait of a qualified path (`Tr`; empty otherwise), the bounds. The trait solver
     /// proves them as goals once the parameters are known (issue #2)
     pub preds: Vec<(TySyn, String, Vec<String>)>,
+    /// The fn's where clauses whose type names a lifetime their binder declares and that outlive a lifetime
+    /// (`for<'b> &'b (): 'a`): no region but an empty one satisfies them, so rustc proves them nowhere ("higher-ranked
+    /// lifetime error" at a call, and at a closure of the fn's, whose own predicates they are). Each as the note
+    /// writes it, `for<'b> &'b (): '_`
+    pub hr_outlives: Vec<String>,
     /// The fn's own type parameters (not its impl's or trait's) declared `?Sized`; its other own ones must be sized at
     /// a call (E0277, Program::fn_sized_gens)
     pub own_unsized: Vec<String>,
@@ -354,6 +359,14 @@ pub const R_FN: u8 = 0xF6;
 /// After a trait object's lifetime: the lifetimes in scope its trait's arguments name follow (their number, then
 /// their codes). The object has no slots for them; they make a definition holding it invariant in them
 pub const R_DYN_ARGS: u8 = 0xF7;
+/// A lifetime a fn pointer's type binds by name (`for<'a> fn(&'a u8, &'a u8)`): R_BOUND_N + k for the k-th such name
+/// in the outermost fn pointer type around it (k < 8; R_BOUND past them), so that its uses are one region
+pub const R_BOUND_N: u8 = 0xF8;
+
+/// A code for a region a fn pointer's type binds (R_BOUND, or R_BOUND_N + k)
+pub fn is_bound_code(c: u8) -> bool {
+    c == R_BOUND || c >= R_BOUND_N
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct RSigSyn {
@@ -532,6 +545,10 @@ pub struct Summary {
     /// The aliases whose definitions name a lifetime that is not their own (`type S = &'static u8;`): TySyn keeps no
     /// lifetimes, so a use of one written without lifetimes cannot be told from an elided one
     pub alias_fixed_lts: Vec<String>,
+    /// The region codes of the body of an alias without parameters that has a fn pointer type in it (`type F =
+    /// for<'a> fn(fn(&'a ()))`, `type G = fn(&'static ())`): what its regions are (bound by the fn pointer type,
+    /// `'static`), which a use written without lifetimes (`f: F`) stands for (Program::splice_alias_codes)
+    pub alias_rcodes: Vec<(String, Vec<u8>)>,
     /// An impl's constants whose types name its lifetimes (`impl<'a> Foo<'a> { const C: &'a u32 }`): the region codes of
     /// the type against the impl's lifetimes (a use instantiates them with those its path writes: `<Foo<'a>>::C`)
     pub const_regions: Vec<(String, Vec<u8>)>,
@@ -623,6 +640,8 @@ pub struct Owner {
     pub self_ty: TySyn,
     /// The trait of `impl Trait for S`
     pub impl_trait: Option<String>,
+    /// The trait's type arguments (`impl From<u8> for S`: `u8`), for the symbols of the impl's methods
+    pub trait_args: Vec<TySyn>,
     /// The impl's type parameters (`Self` for a trait)
     pub generics: Vec<(String, Vec<String>)>,
     pub is_trait: bool,

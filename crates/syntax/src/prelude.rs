@@ -66,6 +66,18 @@ fn iter_chain(src: &str) -> bool {
     for s in starts {
         let mut i = 0;
         while let Some(k) = src[i..].find(s) {
+            let mut j = i + k + s.len();
+            // (one kept in a binding, `let it = v.into_iter();`: what it is used for comes later, as an iterator. Not
+            // a statement of its own, `TAB[0].iter_mut();`, which the code generator checks as it is)
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b';' {
+                let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+                if src[st..i + k].trim_start().starts_with("let ") {
+                    return true;
+                }
+            }
             found.push(i + k + s.len());
             i += k + s.len();
         }
@@ -571,13 +583,21 @@ fn owner(h: usize) -> Option<&'static str> {
                     return None;
                 }
                 // (`impl From<String> for PathBuf` belongs to PathBuf: with a `for`, look at the type after it)
-                let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
-                let from = ws.iter().position(|w| *w == "for").map(|i| i + 1).unwrap_or(0);
-                // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name)
-                ws[from..]
+                // (the words read in place, with no Vec per item: this runs over every impl of the prelude, once per
+                // process, and so is part of every build)
+                let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
+                let from = it.idents.iter().position(|w| word(w) == "for").map(|i| i + 1).unwrap_or(0);
+                // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name. Nor is a
+                // number type when the trait's arguments name an owner: `impl From<Ipv6Addr> for u128` comes with
+                // Ipv6Addr, not with every program that names u128)
+                let number = |w: &str| from > 0 && matches!(w, "u128" | "i128" | "f64" | "f32");
+                let (before, after) = it.idents.split_at(from);
+                after
                     .iter()
-                    .chain(ws[..from].iter())
-                    .copied()
+                    .map(word)
+                    .filter(|w| !number(w))
+                    .chain(before.iter().map(word))
+                    .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
                         "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
@@ -721,6 +741,7 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem]) -> Option<Strin
         }
         k += 1;
     }
+    let aliases = std_module_aliases(src, &toks);
     let mut out = String::with_capacity(src.len() + 64);
     let mut at = 0;
     for (k, t) in toks.iter().enumerate() {
@@ -732,7 +753,10 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem]) -> Option<Strin
         while j >= 3 && toks[j - 1].0 == 1 && toks[j - 2].0 == 1 && &src[toks[j - 2].1..toks[j - 1].2] == "::" && toks[j - 3].0 == 0 {
             j -= 3;
         }
-        if j < k && matches!(&src[toks[j].1..toks[j].2], "std" | "core" | "alloc") {
+        // (or a module a `use` named from std: `fmt::Error` after `use std::fmt;`, vcpkg's `error::Error` beside its own
+        // `enum Error`)
+        let first = &src[toks[j].1..toks[j].2];
+        if j < k && (matches!(first, "std" | "core" | "alloc") || (!(j > 0 && toks[j - 1].0 == 1 && &src[toks[j - 1].1..toks[j - 1].2] == ":") && aliases.contains(&first))) {
             continue;
         }
         out.push_str(&src[at..t.1]);
@@ -741,6 +765,91 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem]) -> Option<Strin
     }
     out.push_str(&src[at..]);
     Some(out)
+}
+
+/// The names a `use` of a std path gives a std module (`use std::fmt;`, `use core::fmt::{self, Write};`,
+/// `use std::{error, io::{self, Read}};`, `use std::fmt as f;`): a path from one, `fmt::Error`, is std's as
+/// `std::fmt::Error` is. Not a name the program gives a module of its own (`mod error`), which may be the one meant.
+/// Every lowercase name a std `use` ends in is taken (`use std::mem::swap;` gives `swap`): no path starts from a function
+pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<&'a str> {
+    let tx = |i: usize| toks.get(i).map_or("", |t| &src[t.1..t.2]);
+    let punct = |i: usize, c: &str| toks.get(i).is_some_and(|t| t.0 == 1) && tx(i) == c;
+    let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
+    let module = |w: &str| w.starts_with(|c: char| c.is_ascii_lowercase()) && !matches!(w, "self" | "super" | "crate" | "std" | "core" | "alloc");
+    // (the use tree from i, after the segment `last`: the names it gives modules, pushed; returns where it ends)
+    fn tree<'a>(i: usize, last: &'a str, tx: &dyn Fn(usize) -> &'a str, punct: &dyn Fn(usize, &str) -> bool, ident: &dyn Fn(usize) -> bool, module: &dyn Fn(&str) -> bool, out: &mut Vec<&'a str>, depth: u32) -> usize {
+        let mut i = i;
+        let mut last = last;
+        loop {
+            if punct(i, ":") && punct(i + 1, ":") {
+                i += 2;
+                if punct(i, "{") && depth < 8 {
+                    i += 1;
+                    while !punct(i, "}") && !punct(i, ";") && tx(i) != "" {
+                        // (an item of the group: `self` is the module the group is in)
+                        if tx(i) == "self" && ident(i) {
+                            if punct(i + 1, ",") || punct(i + 1, "}") {
+                                if module(last) && !out.contains(&last) {
+                                    out.push(last);
+                                }
+                                i += 1;
+                            } else if tx(i + 1) == "as" && ident(i + 2) {
+                                if module(last) && module(tx(i + 2)) && !out.contains(&tx(i + 2)) {
+                                    out.push(tx(i + 2));
+                                }
+                                i += 3;
+                            } else {
+                                i += 1;
+                            }
+                        } else if ident(i) {
+                            i = tree(i + 1, tx(i), tx, punct, ident, module, out, depth + 1);
+                        } else {
+                            i += 1;
+                        }
+                        if punct(i, ",") {
+                            i += 1;
+                        }
+                    }
+                    return if punct(i, "}") { i + 1 } else { i };
+                }
+                if ident(i) {
+                    last = tx(i);
+                    i += 1;
+                    continue;
+                }
+                return i;
+            }
+            if tx(i) == "as" && ident(i) && ident(i + 1) {
+                if module(last) && module(tx(i + 1)) && !out.contains(&tx(i + 1)) {
+                    out.push(tx(i + 1));
+                }
+                return i + 2;
+            }
+            if module(last) && !out.contains(&last) && (punct(i, ";") || punct(i, ",") || punct(i, "}")) {
+                out.push(last);
+            }
+            return i;
+        }
+    }
+    let mut out: Vec<&str> = vec![];
+    for k in 0..toks.len() {
+        if !(ident(k) && tx(k) == "use") {
+            continue;
+        }
+        let mut i = k + 1;
+        if punct(i, ":") && punct(i + 1, ":") {
+            i += 2;
+        }
+        if ident(i) && matches!(tx(i), "std" | "core" | "alloc") {
+            tree(i + 1, tx(i), &tx, &punct, &ident, &module, &mut out, 0);
+        }
+    }
+    if !out.is_empty() {
+        // (not a module of the program's: `mod error;` beside a `use std::error;`)
+        let own: Vec<&str> = (1..toks.len()).filter(|&k| ident(k - 1) && tx(k - 1) == "mod" && ident(k)).map(tx).collect();
+        out.retain(|w| !own.contains(w));
+    }
+    out
 }
 
 /// Where a forward scan of the program is: in code, a `//` comment, a `/* */` comment (its depth), a string, or a raw
@@ -964,24 +1073,35 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str]) -> Option<String>
         e
     };
     let (mut lk, mut ls) = (0usize, LexAt::Code);
+    // (the std modules a `use` names, `use std::time;`: `time::Duration` is a std path too. Not after `::`, where the
+    // name is a module of another path's, `crate::time::Duration`)
+    let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(b)) } else { vec![] };
+    let alias_at = |i: usize| -> Option<usize> {
+        if aliases.is_empty() || !b[i].is_ascii_lowercase() || (i >= 2 && &b[i - 2..i] == b"::") {
+            return None;
+        }
+        let e = ident_end(i);
+        (b[e..].starts_with(b"::") && aliases.contains(&&user_src[i..e])).then_some(e - i + 2)
+    };
     // (byte ranges and what replaces them, in order)
     let mut reps: Vec<(usize, usize, String)> = vec![];
     let mut i = 0;
     while i < b.len() {
-        let at_root = matches!(b[i], b's' | b'c' | b'a') && (i == 0 || !is_id(b[i - 1]));
-        let root = if at_root { ["std::", "core::", "alloc::"].into_iter().find(|r| b[i..].starts_with(r.as_bytes())) } else { None };
-        let Some(root) = root else {
+        let at_word = i == 0 || !is_id(b[i - 1]);
+        let at_root = at_word && matches!(b[i], b's' | b'c' | b'a');
+        let root = if at_root { ["std::", "core::", "alloc::"].into_iter().find(|r| b[i..].starts_with(r.as_bytes())).map(str::len) } else { None };
+        let Some(root) = root.or_else(|| at_word.then(|| alias_at(i)).flatten()) else {
             i += 1;
             continue;
         };
         if lex_to(b, &mut lk, &mut ls, i) != LexAt::Code {
-            i += root.len();
+            i += root;
             continue;
         }
         // (a leading `::`, `::std::..`, is part of the path)
         let start = if i >= 2 && &b[i - 2..i] == b"::" && (i == 2 || !is_id(b[i - 3])) { i - 2 } else { i };
         // (the modules: lowercase segments, each followed by `::`)
-        let mut k = i + root.len();
+        let mut k = i + root;
         loop {
             let e = ident_end(k);
             if e > k && b[k].is_ascii_lowercase() && b[e..].starts_with(b"::") {
@@ -1561,6 +1681,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("ptr::swap") {
         need.insert("ptr_swap");
     }
+    // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
+    // names `from_ref` / `from_mut` (ptr's, `__core_from_ref`, is in need then): a look in need, not a search of the
+    // whole source on every build)
+    for (name, path, f) in [("from_ref", "slice::from_ref", "slice_from_ref"), ("from_mut", "slice::from_mut", "slice_from_mut")] {
+        if need.contains(name) && sc.has(path) {
+            need.insert(f);
+        }
+    }
     for (path, f) in [("Ref::map", "__exr_ref_map"), ("RefMut::map", "__exr_refmut_map"), ("Ref::clone", "__exr_ref_clone")] {
         if sc.has(path) {
             need.extend([f, "__core_forget", "forget"]);
@@ -1569,9 +1697,26 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
+    // program may never name)
+    if sc.has("RangeBounds") {
+        need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
+    }
+    if sc.has("catch_unwind") {
+        need.insert("__exr_panic_catch_unwind");
+    }
+    if sc.has("format_args") {
+        need.insert("__exr_fmt_arguments");
+    }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && box_from_path(sc.src) {
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
+        // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
+        need.extend(["to_string", "String", "into_boxed_str"]);
+    }
+    // (a `Box<str>`'s `into_string` / `clone`: the bytes back as a String, a String's copy boxed again)
+    if sc.has("Box<str>") || need.contains("into_boxed_str") {
+        need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
     if need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into") {
@@ -1657,7 +1802,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let iter_helper = found.iter().any(|f| {
         matches!(
             *f,
-            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default"
+            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
         )
     });
     // (codegen turns a char passed for a helper's &str argument into UTF-8)
@@ -1731,8 +1876,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_concat_vec");
         }
     }
+    // (what Vec::drain gives, the prelude's IntoIter, is iterated: `v.drain(..).next()`. `vec::Drain<'a, T>` is that
+    // IntoIter, whose name does not appear)
     if need.contains("drain") {
-        need.insert("__drain");
+        need.extend(["__drain", "IntoIter", "Iterator"]);
+    }
+    if sc.has("vec::Drain") {
+        need.extend(["IntoIter", "Iterator"]);
     }
     // contains on arrays / slices (a prelude function that compares by PartialEq unless the elements are integers)
     if need.contains("contains") {
@@ -2222,6 +2372,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
+    // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
+    let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
     loop {
         let mut changed = false;
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
@@ -2329,6 +2481,28 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if let Some(tn) = gated_impl(h as usize) {
                     if !need.contains(tn) {
                         continue;
+                    }
+                }
+            }
+            // (Rc's associated fns of common names, called as paths (`Rc::get_mut(&mut rc)`, `Rc::as_ptr(&rc)`,
+            // `Rc::make_mut(&mut rc)`): only when the program writes the name, not when another prelude item does (a
+            // Vec's `as_ptr`), so that a program using Rc does not take them for nothing)
+            if let ItemKind::ImplMember(h) = it.kind {
+                if let Some(n @ ("get_mut" | "as_ptr" | "make_mut")) = name.as_deref() {
+                    if owner(h as usize) == Some("Rc") {
+                        let k = match n {
+                            "get_mut" => 0,
+                            "as_ptr" => 1,
+                            _ => 2,
+                        };
+                        if !*rc_fn_text[k].get_or_insert_with(|| sc.has(n)) {
+                            continue;
+                        }
+                        // (make_mut clones the value: codegen calls __exr_clone for it, which the rule before this loop
+                        // took only from a `clone` of the program's own)
+                        if k == 2 {
+                            need.insert("__exr_clone");
+                        }
                     }
                 }
             }

@@ -121,7 +121,7 @@
         <ul><li>definition, references, hover, completion</li><li>rename, signatureHelp, documentHighlight</li><li>diagnostics from <code>zustc check</code></li></ul>
       </div>
       <div class="tool">
-        <h3>zurgo</h3>
+        <h3>zago</h3>
         <p>A Cargo-compatible driver: reads Cargo.toml and Cargo.lock and builds the package with zustc.</p>
         <ul><li><code>build</code>, <code>run</code>, <code>metadata</code>, <code>clean</code></li><li>build scripts run as under cargo</li><li>crates.io sources from <code>cargo fetch</code></li></ul>
       </div>
@@ -132,10 +132,10 @@
     <h2>Try it</h2>
     <pre class="term"><span class="c"># Linux x86-64, Rust (edition 2024), cc, and a linker (wild, mold, lld or ld)</span>
 <span class="p">$ </span>git clone https://github.com/mizchi/zust.git &amp;&amp; cd zust
-<span class="p">$ </span>cargo install --path . &amp;&amp; cargo install --path crates/analyzer &amp;&amp; cargo install --path crates/zurgo
+<span class="p">$ </span>cargo install --path . &amp;&amp; cargo install --path crates/analyzer &amp;&amp; cargo install --path crates/zago
 <span class="p">$ </span>zustc hello.rs -o hello &amp;&amp; ./hello
 <span class="p">$ </span>zustc check hello.rs      <span class="c"># types only, all diagnostics</span>
-<span class="p">$ </span>zurgo run                 <span class="c"># a Cargo package</span></pre>
+<span class="p">$ </span>zago run                 <span class="c"># a Cargo package</span></pre>
   </section>
 
   <section class="sec" id="coverage">
@@ -173,7 +173,7 @@
       <li><a href="https://github.com/mizchi/zust/blob/main/docs/architecture.md">Architecture</a></li>
       <li><a href="https://github.com/mizchi/zust/blob/main/SUPPORT.md">What is supported, by area</a></li>
       <li><a href="https://github.com/mizchi/zust/blob/main/PERFORMANCE.md">Performance and comparisons with rustc</a></li>
-      <li><a href="https://github.com/mizchi/zust/blob/main/docs/zurgo.md">zurgo</a></li>
+      <li><a href="https://github.com/mizchi/zust/blob/main/docs/zago.md">zago</a></li>
       <li><a href="https://github.com/mizchi/zust/blob/main/docs/reports/README.md">Work log (dated reports)</a></li>
       <li><a href="https://github.com/mizchi/zust/blob/main/CONTRIBUTING.md">Contributing and roadmap</a></li>
       <li><a href="https://github.com/mizchi/zust/blob/main/TODO.md">What is left</a></li>

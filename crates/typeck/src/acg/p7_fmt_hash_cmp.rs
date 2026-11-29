@@ -853,7 +853,8 @@ impl Cx<'_> {
                 let h = if debug { "__exr_fmt_str_debug" } else { "__exr_fmt_str" };
                 self.call_named(h, vec![Ty::Unit], &[(f, fref), (x, str_ref)], span)?;
             }
-            Ty::Ref(_, Ty::Str) => {
+            // (a `Box<str>` is the same pair)
+            Ty::Ref(_, Ty::Str) | Ty::Box(Ty::Str) => {
                 let h = if debug { "__exr_fmt_str_debug" } else { "__exr_fmt_str" };
                 self.call_named(h, vec![Ty::Unit], &[(f, fref), (x, str_ref)], span)?;
             }

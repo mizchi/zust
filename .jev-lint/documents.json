@@ -17,6 +17,14 @@
       "path": "docs/ja/architecture.md",
       "role": "document"
     },
+    "docs_blog_zust-first-10-days.en": {
+      "path": "docs/blog/zust-first-10-days.md",
+      "role": "document"
+    },
+    "docs_blog_zust-first-10-days.ja": {
+      "path": "docs/ja/blog/zust-first-10-days.md",
+      "role": "document"
+    },
     "docs_language.en": {
       "path": "docs/language.md",
       "role": "document"
@@ -33,12 +41,12 @@
       "path": "docs/ja/reports/README.md",
       "role": "document"
     },
-    "docs_zurgo.en": {
-      "path": "docs/zurgo.md",
+    "docs_zago.en": {
+      "path": "docs/zago.md",
       "role": "document"
     },
-    "docs_zurgo.ja": {
-      "path": "docs/ja/zurgo.md",
+    "docs_zago.ja": {
+      "path": "docs/ja/zago.md",
       "role": "document"
     }
   },
@@ -66,6 +74,17 @@
       }
     },
     {
+      "id": "docs_blog_zust-first-10-days",
+      "topic": "The Japanese file docs/ja/blog/zust-first-10-days.md is a faithful translation of docs/blog/zust-first-10-days.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_blog_zust-first-10-days.en"
+      },
+      "target": {
+        "source": "docs_blog_zust-first-10-days.ja"
+      }
+    },
+    {
       "id": "docs_language",
       "topic": "The Japanese file docs/ja/language.md is a faithful translation of docs/language.md",
       "mode": "translation",
@@ -88,14 +107,14 @@
       }
     },
     {
-      "id": "docs_zurgo",
-      "topic": "The Japanese file docs/ja/zurgo.md is a faithful translation of docs/zurgo.md",
+      "id": "docs_zago",
+      "topic": "The Japanese file docs/ja/zago.md is a faithful translation of docs/zago.md",
       "mode": "translation",
       "reference": {
-        "source": "docs_zurgo.en"
+        "source": "docs_zago.en"
       },
       "target": {
-        "source": "docs_zurgo.ja"
+        "source": "docs_zago.ja"
       }
     }
   ]

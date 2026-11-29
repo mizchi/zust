@@ -75,7 +75,7 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-21 | [Security regression tests from Rust's CVEs, the same patterns elsewhere, and a wasm sandbox](2026-11-21-01-security-cves.md) |
 | 2026-11-21 | [RefCell's borrow flag and guards, and when temporaries are dropped](2026-11-21-02-refcell-guards.md) |
 | 2026-11-21 | [Can zustc build dioxus and leptos for wasm32?](2026-11-21-03-ui-frameworks-wasm.md) |
-| 2026-11-21 | [zurgo M0: Cargo packages built with zustc](2026-11-21-04-zurgo-m0.md) |
+| 2026-11-21 | [zago M0: Cargo packages built with zustc](2026-11-21-04-zago-m0.md) |
 | 2026-11-20 | [Region (lifetime) checking: approach and steps (issue #1)](2026-11-20-01-region-check.md) |
 | 2026-11-21 | [Region (lifetime) checking, part 2: what the first version left out](2026-11-21-05-region-check-2.md) |
 | 2026-11-21 | [Region (lifetime) checking, part 3: closures, loans that outlive the function, lints](2026-11-21-06-region-check-3.md) |
@@ -83,18 +83,18 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-22 | [Region (lifetime) checking, part 5: a type parameter's region](2026-11-22-01-region-check-5.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 6: placeholders' regions everywhere, and the borrow check's mutability](2026-11-22-02-region-check-6.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 7: control flow, temporaries and what prelude methods return](2026-11-22-03-region-check-7.md) |
-| 2026-11-22 | [zurgo M1: build scripts, `env!`, and proc-macro stubs](2026-11-22-04-zurgo-build-scripts.md) |
+| 2026-11-22 | [zago M1: build scripts, `env!`, and proc-macro stubs](2026-11-22-04-zago-build-scripts.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 8: stores through `&mut`, moves out of what cannot be moved, and tuning](2026-11-22-05-region-check-8.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 9: block tails, match guards, destructors, and items in fn bodies](2026-11-22-06-region-check-9.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 10: closures' captures, guards, patterns, implicit reborrows, and `'static` instances](2026-11-22-07-region-check-10.md) |
-| 2026-11-22 | [W0: wasm-bindgen-shared for wasm32, with zurgo](2026-11-22-08-wasm-bindgen-shared-wasm32.md) |
+| 2026-11-22 | [W0: wasm-bindgen-shared for wasm32, with zago](2026-11-22-08-wasm-bindgen-shared-wasm32.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 11: match tails, tail temporaries, closures' bodies, lifetimes written in paths, and trait objects' receivers](2026-11-22-08-region-check-11.md) |
 | 2026-11-22 | [Region (lifetime) checking, part 12: shared derefs, closures' escapes and reborrows, annotated patterns, and impls' signatures](2026-11-22-09-region-check-12.md) |
 | 2026-11-23 | [Region (lifetime) checking, part 13: impls' headers, `&mut` moves and reborrows, two-phase borrows, closures' `'static` annotations, and the mismatched_lifetime_syntaxes lint](2026-11-23-01-region-check-13.md) |
 | 2026-11-23 | [Region (lifetime) checking, part 14: `impl Trait` results' captures, closures' `T: 'static`, two-phase borrows through a local, and `ref` rest patterns](2026-11-23-02-region-check-14.md) |
 | 2026-11-23 | [Region (lifetime) checking, part 15: slice patterns, closures' whole-variable captures, `copied` iterators, edition 2024 block tails, `unused_mut`, and GAT parameters](2026-11-23-03-region-check-15.md) |
 | 2026-11-23 | [Region (lifetime) checking, part 16: deref coercions, block values and guards that outlive a block's locals, `&mut` arguments, and temporaries' places](2026-11-23-04-region-check-16.md) |
-| 2026-11-23 | [Test time: where it goes, what was cut, and a nextest-like `zurgo test`](2026-11-23-05-test-time.md) |
+| 2026-11-23 | [Test time: where it goes, what was cut, and a nextest-like `zago test`](2026-11-23-05-test-time.md) |
 | 2026-11-23 | [Region (lifetime) checking, part 17: raw pointers, `DerefMut` receivers, scrutinee and loop temporaries, and false errors of indexing, dispatch and turbofish inference](2026-11-23-06-region-check-17.md) |
 | 2026-11-23 | [Region (lifetime) checking, part 18: let extension through constructors, closure capture reborrows, trait objects' drops, `&mut` moved by value, and a scrutinee's drop per arm](2026-11-23-07-region-check-18.md) |
 | 2026-11-23 | [Survey: the Rust compiler's frontier (November 2026), and what zustc takes from it](2026-11-23-08-rust-frontier-survey.md) |
@@ -144,3 +144,11 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-28 | [Region (lifetime) checking, part 44: placeholders' universes and outlives, and the binders of fn pointer types in trait obligations (higher-ranked bounds, 2)](2026-11-28-03-region-check-44.md) |
 | 2026-11-28 | [Region (lifetime) checking, part 45: the subtyping of higher-ranked fn pointer types (higher-ranked bounds, 3)](2026-11-28-04-region-check-45.md) |
 | 2026-11-28 | [Region (lifetime) checking, part 46: higher-ranked bounds in generic bodies, an impl's `T: 'a` under a binder, and shorthand projections of higher-ranked bounds (higher-ranked bounds, 4)](2026-11-28-05-region-check-46.md) |
+| 2026-11-28 | [Region (lifetime) checking, part 47: the binders of bounds: `impl` types that capture a binder's lifetime, nested quantification and the binder's place (higher-ranked bounds, 5)](2026-11-28-06-region-check-47.md) |
+| 2026-11-28 | [Region (lifetime) checking, part 48: fn pointer types written through type aliases (higher-ranked bounds, 6)](2026-11-28-07-region-check-48.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 49: fn pointer values whose type inference gives, in trait obligations (higher-ranked bounds, 7)](2026-11-29-01-region-check-49.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 50: the identity of the lifetimes a fn pointer type binds (higher-ranked bounds, 8)](2026-11-29-02-region-check-50.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 51: qualified paths, closure parameters and generic fns against higher-ranked types (higher-ranked bounds, 9)](2026-11-29-03-region-check-51.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 52: associated types of a binder in fields, and where clauses no region proves (higher-ranked bounds, 10)](2026-11-29-04-region-check-52.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 53: methods of impls for references and of where clauses on references, in generic bodies (higher-ranked bounds, 11)](2026-11-29-05-region-check-53.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 54: the scope of a binder in a where clause's type, and generic fns as higher-ranked fn pointers (higher-ranked bounds, 12)](2026-11-29-06-region-check-54.md) |

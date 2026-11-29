@@ -1006,6 +1006,12 @@ impl Cx<'_> {
                 return Ok((Some(v), want));
             }
         }
+        // (`&Box<str>` → `&str`: the same pair, `f.write_str(&self.sym)` (#315))
+        if let (Some(want @ Ty::Ref(m2, Ty::Str)), Some(v), Ty::Ref(m1, Ty::Box(Ty::Str))) = (expected, v, t) {
+            if m1 || !m2 {
+                return Ok((Some(v), want));
+            }
+        }
         // (`&Box<Foo<[T]>>` → `&Foo<[T]>`: the same)
         if let (Some(want @ Ty::Ref(m2, wi)), Some(v), Ty::Ref(m1, Ty::Box(gi))) = (expected, v, t) {
             if *wi == **gi && wi.is_dst_struct() && (m1 || !m2) {
@@ -1049,9 +1055,13 @@ impl Cx<'_> {
         // coercion: `is_str(&value)` of an `Either<String, &str>`, whose Deref gives the str through String's). Last,
         // after the coercions above, and never to a `dyn`, which `&W` itself coerces to
         if let (Some(want @ Ty::Ref(m2, wi)), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
-            // (a program's type's Deref only: the prelude's (`PathBuf` → `Path`, `Rc<T>` → `T`) are not taken here, as
+            // (a program's type's Deref, and the prelude's Rc / Arc (`f(&rc)` with `fn f(v: &Vec<i32>)`,
+            // `Vec::clone(&self.inner)` of proc-macro2's RcVec): not the prelude's others (`PathBuf` → `Path`), as
             // `ToolA::from(&path_buf)` with impls of `From<&Path>` and `From<&str>` is rustc's E0277, no coercion)
-            let user = self.prog.struct_item.get(self.prog.base_of(*sid0) as usize).is_some_and(|&i| i < self.prog.prelude_from);
+            // (an Rc's to a `&` only: it has no DerefMut, so a `&mut Rc<T>` is no `&mut T`)
+            let base = self.prog.base_of(*sid0);
+            let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                || (!m2 && self.prog.is_prelude_rc(base));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && self.prog.method(*sid0, "deref").is_some() {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
@@ -1075,7 +1085,7 @@ impl Cx<'_> {
 
     /// The address of what `&W`'s derefs reach where a `&want` is wanted: W's `deref` (`deref_mut` for a `&mut`), then the
     /// target's, up to 8, and a String's / Vec's str / slice last. None where they do not reach it
-    fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
+    pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
         for _ in 0..8 {
             let name = if m && self.prog.method(s, "deref_mut").is_some() { "deref_mut" } else { "deref" };
@@ -1935,11 +1945,16 @@ impl Cx<'_> {
                         f.truncate(n);
                     }
                 }
-                // `x as _` (the expected type, else the same type) / `&x as *const _` (the pointee of the source)
+                // `x as _` (the expected type, else the same type) / `&x as *const _` (the pointee of the expected
+                // pointer, else the source's)
                 let to = match to {
                     Ty::Param(h) if h == crate::program::HOLE => expected.filter(|&e| !has_hole(self.prog, e)).unwrap_or(from),
-                    Ty::Ptr(m, i) if has_hole(self.prog, *i) => match from {
-                        Ty::Ref(_, a) | Ty::Ptr(_, a) if matches!(*i, Ty::Param(_)) => Ty::Ptr(m, a),
+                    Ty::Ptr(m, i) if has_hole(self.prog, *i) => match (expected, from) {
+                        // (`buf.as_mut_ptr() as *mut _` for a `*mut c_char` parameter: rustc unifies the cast's type
+                        // with the expected one, so `_` is `c_char`, not the source's `u8`; a `*mut _` where a
+                        // `*const T` is expected is the `*mut T` that coerces to it)
+                        (Some(Ty::Ptr(em, e)), _) if matches!(*i, Ty::Param(_)) && (m || !em) && !has_hole(self.prog, *e) => Ty::Ptr(m, e),
+                        (_, Ty::Ref(_, a) | Ty::Ptr(_, a)) if matches!(*i, Ty::Param(_)) => Ty::Ptr(m, a),
                         _ => match expected {
                             Some(e @ Ty::Ptr(..)) if !has_hole(self.prog, e) => e,
                             _ => to,
@@ -2002,6 +2017,11 @@ impl Cx<'_> {
                     (Ty::Ptr(_, a), Ty::Ptr(_, b)) if a.is_unsized() && !b.is_unsized() => {
                         return Ok((v.map(|a| self.b.ins().load(PTR, mf(), a, 0)), to));
                     }
+                    // (a slice's or str's raw pointer as a `dyn` one, or back: their metadata differ, a length and a
+                    // vtable. `f_raw as *mut _` where a `*mut dyn Debug` is expected takes that pointee, E0606 as rustc)
+                    (Ty::Ptr(_, a), Ty::Ptr(_, b)) if matches!((*a, *b), (Ty::Slice(_) | Ty::Str, Ty::Dyn(_)) | (Ty::Dyn(_), Ty::Slice(_) | Ty::Str)) => {
+                        return err(SP, format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                    }
                     // (`p as usize` of a fat raw pointer: its address, the data word)
                     (Ty::Ptr(_, a), t) if a.is_unsized() && matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
                         return Ok((v.map(|a| self.b.ins().load(PTR, mf(), a, 0)), to));
@@ -2035,6 +2055,11 @@ impl Cx<'_> {
                         let ((_, gs, _), (_, ws, _)) = (dyn_norm(g), dyn_norm(w));
                         let added = if ws && !gs { "Send" } else { "Sync" };
                         return err(SP, format!("cannot add auto trait `{added}` to dyn bound via pointer cast (E0804)"));
+                    }
+                    // (a thin raw pointer as a slice's or str's: no length to make it of, E0607 as rustc. `p as *const _`
+                    // where a `*const [u8]` is expected takes that pointee; an array's pointer is the arm above)
+                    (Ty::Ptr(_, a), Ty::Ptr(_, b)) if !a.is_unsized() && !has_hole(self.prog, *a) && matches!(*b, Ty::Slice(_) | Ty::Str) => {
+                        return err(SP, format!("cannot cast thin pointer `{}` to wide pointer `{}` (E0607)", self.prog.tn(from), self.prog.tn(to)));
                     }
                     (Ty::Ptr(..), Ty::Ptr(..)) => return Ok((v, to)),
                     // (a fn pointer as a raw pointer: the same address)
@@ -2783,6 +2808,13 @@ impl Cx<'_> {
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(_, inputs, _, _, _) = c else { return err(SP, "internal: expected a closure") };
         let prog = self.prog;
+        // (in a fn with a where clause no region proves (`where for<'a> &'a (): 'static`): the closure's predicates
+        // are the fn's, which rustc proves where it makes the closure)
+        if !prog.hr_outlives.is_empty() && self.user_code {
+            if let Some(n) = prog.item_of.get(self.root as usize).copied().flatten().and_then(|i| prog.hr_outlives.get(&i)).and_then(|hs| hs.first()) {
+                return Err(self.at(borrowck::pos(c), format!("higher-ranked lifetime error (could not prove `{}`)", n.trim_start_matches('?'))));
+            }
+        }
         let hint = self.closure_hint.take();
         let mut bound = self.closure_bound.take();
         // (made where a trait object of a closure trait is expected (`&mut |y| x = Some(y)` for a
@@ -3070,7 +3102,12 @@ impl Cx<'_> {
             && matches!(c, Expr::Closure(_, _, _, b, _) if crate::regions::writes_lifetime(b));
         // (or a parameter annotated with a lifetime where a bound gives the signature (`|x: &'static u32|` for
         // `F: Fn(&u32)`): rg_closure_sig relates the two)
-        let ann_lt = bound.is_some() && self.user_code && self.bk.level >= 2 && !to_prelude && inputs.iter().any(|x| x.1.as_ref().is_some_and(crate::regions::names_lt));
+        // (or a fn pointer type where the bound writes one: `|x: fn(&u32)|` for `for<'a> FnOnce(fn(&'a u32))`)
+        let ann_lt = bound.is_some()
+            && self.user_code
+            && self.bk.level >= 2
+            && !to_prelude
+            && inputs.iter().any(|x| x.1.as_ref().is_some_and(|t| crate::regions::names_lt(t) || (crate::regions::has_fn_ptr(t, 0) && bound.as_ref().is_some_and(|b| b.0.contains("fn")))));
         if (ann_static || writes_lt || ann_lt) && !self.rg.on && self.rg.eligible && self.inline_depth == 0 && regionck::enabled() {
             self.rg_late_on();
         }
@@ -3528,6 +3565,12 @@ impl Cx<'_> {
                     i => *i,
                 };
             }
+            // (a `*mut T` for a `*const T` argument: the same pointer)
+            if let (Ty::Ptr(true, a), Ty::Ptr(false, b)) = (t, pt) {
+                if a == b {
+                    t = pt;
+                }
+            }
             self.same(SP, t, pt)?;
             vals.push(v);
         }
@@ -3863,6 +3906,56 @@ impl Cx<'_> {
 
     /// If the callee's parameter type pt is `F` / `&F` / `&mut F` with a bound `Fn(A) -> B` on F: (A, B) and
     /// the bound's text (with the callee signature's type parameters as Param)
+    /// `w(take)`: the generic fn of the program's that a names, passed where the bound `text` of a callee of the
+    /// program's (id, sig0) gives a parameter a type with a region the bound binds, while the fn's parameter there is
+    /// one of its type parameters itself (`fn take<T>(_: T)` for `F: Fn(&u8)`). The bound's kind (`Fn`), else None
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn generic_fn_hr(&self, id: u32, a: &Expr, sig0: &FnSig, text: &str, bps: &[Ty]) -> Option<String> {
+        let prog = self.prog;
+        let user = |i: u32| prog.item_of.get(i as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
+        if !user(id) {
+            return None;
+        }
+        let fid = self.fn_item(a)?;
+        let fs = &prog.sigs[fid as usize];
+        if !user(fid) || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != bps.len() {
+            return None;
+        }
+        let callee: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+        let f = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(crate::parse::Ty::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return None };
+        let Some(crate::parse::Bound::Trait(_, p)) = bs.first() else { return None };
+        let (ps, _) = p.segs.last()?.fn_args.clone()?;
+        if ps.len() != fs.params.len() {
+            return None;
+        }
+        let hit = fs.params.iter().zip(&ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &callee, 0));
+        hit.then(|| text.split('(').next().unwrap_or("FnOnce").trim().to_string())
+    }
+
+    /// `let f: fn(&u8) = take;`: the generic fn of the program's that init names, whose parameter is one of its type
+    /// parameters itself where the fn pointer type ann gives it a type with a region ann binds (generic_fn_hr, of a fn
+    /// pointer type: its elided lifetimes, those the function does not declare)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn generic_fn_fnptr(&self, ann: &crate::parse::Ty, init: &Expr) -> bool {
+        let prog = self.prog;
+        let crate::parse::Ty::Fn(ps, _) = ann else { return false };
+        let Expr::Path(None, p) = init else { return false };
+        if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+            return false;
+        }
+        let Some(fid) = self.fn_item(init) else { return false };
+        let fs = &prog.sigs[fid as usize];
+        let user = prog.item_of.get(fid as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
+        if !user || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != ps.len() {
+            return false;
+        }
+        let own: Vec<String> = prog.sigs.get(self.root as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.clone()).unwrap_or_default();
+        fs.params.iter().zip(ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0))
+    }
+
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {
         let pt = match pt {
             Ty::Ref(_, i) => *i,
@@ -4960,8 +5053,12 @@ impl Cx<'_> {
                 None
             }
         });
-        if let Expr::Path(_, p) = &**func {
+        if let Expr::Path(q, p) = &**func {
             self.check_unsafe_call(id, p.pos)?;
+            // (`<&'a u8 as Foo>::f()`: the type must implement the trait, with its regions)
+            if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
+                self.rg_qpath_obligation(func);
+            }
         }
         // (the region check reports at the call: call_fn is given no span for it. Also when it is off, but may begin
         // at the call (a callee that requires 'static: `s::<T>()`))

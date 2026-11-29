@@ -19,6 +19,6 @@ source -> zust-syntax (srcmap, cfg, prep, lexer, parse, ast_summary) -> zust-sem
 The lower layers' modules are reachable from here too (`zust_core::lexer`).
 
 Depends on: zust-typeck, and zust-codegen with `build`. Used by: zustc (`src/`), zust-analyzer
-(`default-features = false`), zurgo.
+(`default-features = false`), zago.
 
 Tests: most of `tests/` runs through `Session` (`tests/check.rs`, `tests/run_examples.rs`, `tests/incremental.rs`, `tests/cranelift_backend.rs`, `tests/opt_inline.rs`, `tests/workspace.rs`, ...).
