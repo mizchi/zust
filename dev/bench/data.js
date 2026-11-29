@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795936813869,
+  "lastUpdate": 1795936817246,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -138940,6 +138940,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6ab705dd7a5f4209a403e9d803709fda07399200"
         },
         "date": 1795936329714,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4d7df3d711795b3bff0d1770c9b25dfe32df353c",
+          "message": "Inliner: share the inferred callee's kept expressions, not a copy (#396)\n\nWith -O, the inliner cached each callee's inference result and gave each expansion a clone of the expressions inference kept. The cached type records key those expressions by address, so they pointed at freed memory; a later allocation could land on one and read a stale type, at random. That made about one -O build in 600 of tests/probe/blanket_equivalent.rs fail with \"no method `as_str` on `&str`\" (the opt_inline / cranelift_backend failures in CI).\n\nThe cache and Cx::margs now share the kept expressions behind an Arc, alive as long as the build's Inline; an entry another thread inserted first is the one used.\n\nIn-process probes: 0/2000 failures alone (was 1/600), 0 in 1149 builds interleaved with every tests/acg and tests/probe program (was 2 in 383).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:11:26+09:00",
+          "tree_id": "2a43f61aa055733b858baabc528b1eebdfbee54b",
+          "url": "https://github.com/mizchi/zust/commit/4d7df3d711795b3bff0d1770c9b25dfe32df353c"
+        },
+        "date": 1795936816453,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
