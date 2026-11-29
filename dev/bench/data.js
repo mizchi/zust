@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795974056614,
+  "lastUpdate": 1795974059699,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -111880,6 +111880,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 169.461,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "acd80b245e0dad19c7858535c5fdc3e00d35fe08",
+          "message": "Dependency pruning: an item with a const generic parameter ends at its body (#438)\n\nstub::items took `pub trait CheckHasIterator<const B: bool>: Sized { .. }` (quote's runtime.rs) for a `const` item, as\na `const` was among its first tokens, and ran it to the next `;`: the trait, `impl CheckHasIterator<true> for ..`,\n`pub mod ext { .. }` and `pub struct RepInterp<T>(pub T);` were one item, named CheckHasIterator. A program using\n`quote!` reaches the impls of RepInterp (by `T`) and not that item, so the struct was blanked out and its impl\nwas \"cannot find type `RepInterp` in this scope\". A `const` right after `<` or `,` is a const parameter's.\n\nAlso `true` / `false` in an impl's header (`impl Check<true> for S`) are not names that reach it.\n\nstub::tests::const_generic_item_ends_at_its_body.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T02:33:59+09:00",
+          "tree_id": "9fc925ac24ef2ea1dd80139a67792e743354db0c",
+          "url": "https://github.com/mizchi/zust/commit/acd80b245e0dad19c7858535c5fdc3e00d35fe08"
+        },
+        "date": 1795974059266,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.317,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.131,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.293,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 18.434,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.224,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.604,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.928,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 304.56,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 168.402,
             "unit": "MiB"
           }
         ]
