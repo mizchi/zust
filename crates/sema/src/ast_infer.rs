@@ -529,6 +529,12 @@ impl Inf<'_> {
 
     /// A fn named as a value (`f`, `S::new`): its fn pointer type
     fn fn_path_value(&mut self, p: &Path) -> u32 {
+        // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
+        if self.fn_by(p).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
+            let v = self.var();
+            self.intrinsic_vals.push(v);
+            return v;
+        }
         match self.fn_by(p) {
             Some(id) if !self.prog.sigs[id as usize].is_generic() && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) => {
                 let s = &self.prog.sigs[id as usize];

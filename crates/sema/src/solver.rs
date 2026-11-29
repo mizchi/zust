@@ -94,6 +94,9 @@ pub struct Solver<'p> {
     /// once a call through it asks for them (callable)). The variable is that instance's fn pointer once they are
     /// known (finish_gen_fns)
     pub gen_fns: Vec<(u32, u32, Option<(Vec<u32>, u32)>)>,
+    /// the variables of `mem::transmute` named as a value: an intrinsic, which has no fn pointer type, so none is
+    /// inferred for it, nor for a generic fn's value it meets (`if c { transmute } else { other }`, E0308)
+    pub intrinsic_vals: Vec<u32>,
 }
 
 impl<'p> Solver<'p> {
@@ -130,6 +133,7 @@ impl<'p> Solver<'p> {
             pre_pv: vec![],
             unsize_later: vec![],
             gen_fns: vec![],
+            intrinsic_vals: vec![],
         }
     }
 }
@@ -688,10 +692,12 @@ impl Solver<'_> {
     }
     /// The generic fns' values that calls through them gave all their types: the instance's fn pointer
     pub fn finish_gen_fns(&mut self) {
+        let iv = self.intrinsic_vals.clone();
+        let intrinsic: Vec<u32> = iv.into_iter().map(|v| self.find(v)).collect();
         for k in 0..self.gen_fns.len() {
             let (v, _, Some((ps, rv))) = self.gen_fns[k].clone() else { continue };
             let r = self.find(v);
-            if self.shape[r as usize].is_some() {
+            if self.shape[r as usize].is_some() || intrinsic.contains(&r) {
                 continue;
             }
             let Some(params) = ps.iter().map(|&p| self.resolve(p)).collect::<Option<Vec<Ty>>>() else { continue };

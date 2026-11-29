@@ -2531,9 +2531,10 @@ impl Cx<'_> {
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
         let Expr::Path(_, p) = e else { unreachable!() };
-        // (`mem::transmute` is an intrinsic in std, which has no fn pointer: where one is expected, `let f: fn(i64) ->
-        // i64 = transmute;` or an `if` / `else` of it and another fn whose calls give the type, E0308. Not the fn item
-        // itself, `const { transmute::<u8, u8> }`)
+        // (`mem::transmute` is an intrinsic in std, which has no fn pointer: where the program asks for one, `let f:
+        // fn(i64) -> i64 = transmute;`, a parameter or field of a fn pointer type, or an `if` / `else` of it and
+        // another fn, E0308. Not the fn item itself, `let f = transmute::<u32, f32>;`: inference gives it no fn
+        // pointer type (Solver::intrinsic_vals))
         if matches!(expected, Some(Ty::Fn(_))) && self.prog.names[id as usize] == "__core_transmute" {
             return err(SP, "cannot coerce intrinsics to function pointers");
         }

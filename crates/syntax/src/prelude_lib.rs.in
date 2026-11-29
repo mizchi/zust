@@ -1128,9 +1128,9 @@ impl<T> Vec<T> {
         self.len -= hi - lo;
         r.into_iter()
     }
-    // `v.splice(a..b, it)`: the range's elements as an iterator, it put in their place. Here at once, not when the
-    // iterator is dropped: the Vec is borrowed while it lives, so nothing sees the difference
-    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> IntoIter<T> {
+    // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
+    // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
+    pub fn splice<I>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
         if r.start > r.end {
             panic!("slice index starts at {} but ends at {}", r.start, r.end);
         }
@@ -1138,14 +1138,8 @@ impl<T> Vec<T> {
             panic!("range end index {} out of range for slice of length {}", r.end, self.len);
         }
         let mut removed = self.split_off(r.start);
-        let rest = removed.split_off(r.end - r.start);
-        for x in replace_with {
-            self.push(x);
-        }
-        for x in rest {
-            self.push(x);
-        }
-        removed.into_iter()
+        let tail = removed.split_off(r.end - r.start);
+        __VecSplice { vec: self as *mut Vec<T>, removed: removed.into_iter(), replace: Some(replace_with), tail: Some(tail) }
     }
     pub fn __flat_prep(&mut self) {
         self.reverse();
@@ -4145,6 +4139,39 @@ impl<T> IntoIter<T> {
             Some(unsafe { self.v.ptr.add(self.v.len).read() })
         } else {
             None
+        }
+    }
+}
+
+// `Vec::splice`'s iterator: the removed elements. On its drop the ones not taken are dropped, then the replacement
+// and the tail go back into the Vec
+pub struct __VecSplice<T, I> {
+    vec: *mut Vec<T>,
+    removed: IntoIter<T>,
+    replace: Option<I>,
+    tail: Option<Vec<T>>,
+}
+
+impl<T, I> Iterator for __VecSplice<T, I> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.removed.next()
+    }
+}
+
+impl<T, I> Drop for __VecSplice<T, I> {
+    fn drop(&mut self) {
+        while let Some(_x) = self.removed.next() {}
+        let v = unsafe { &mut *self.vec };
+        if let Some(it) = self.replace.take() {
+            for x in it {
+                v.push(x);
+            }
+        }
+        if let Some(tail) = self.tail.take() {
+            for x in tail {
+                v.push(x);
+            }
         }
     }
 }
