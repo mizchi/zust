@@ -13616,7 +13616,7 @@ impl Session {
                 }
                 keep
             });
-            self.type_table = rec.table(&a);
+            self.type_table = rec.table(&a, src);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
@@ -14193,7 +14193,7 @@ impl RecState {
     /// The table of the analyzed source: each top-level fn's part, at its place now (lines from its item's line base,
     /// put back where the source wrote them as its errors are, unhoist_err). A part is made again only for a fn whose
     /// records changed; the others' are placed again, not copied
-    fn table(&mut self, a: &Analysis) -> Vec<TypeSeg> {
+    fn table(&mut self, a: &Analysis, orig: &str) -> Vec<TypeSeg> {
         let mut by_root: FxMap<&str, Vec<&Vec<(u32, u32, std::sync::Arc<str>)>>> = FxMap::default();
         for (root, _, v) in self.types.values() {
             if !root.is_empty() && !v.is_empty() {
@@ -14223,9 +14223,20 @@ impl RecState {
             let lb = a.items[ii as usize].line as i64 - 1;
             let at = |line: usize| if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
             let off = at((lb + 1) as usize) as i64 - 1;
-            // (the item's start's column, in characters)
+            // (the item's start's column where it was written, in characters: a hoisted item's (past its mark, moved
+            // to its own line) found in the line it was written on, as item_pos finds it)
             let it = &a.items[ii as usize];
-            let col0 = a.src.get(..it.start).map_or(0, |b| b[b.rfind('\n').map_or(0, |p| p + 1)..].chars().count()) as u32;
+            let col0 = match crate::prep::hoisted_at(&marks, it.line) {
+                Some(at) => {
+                    let text = a.src.get(it.start..it.end).unwrap_or("");
+                    let first = &text[..text.find('\n').unwrap_or(text.len())];
+                    let end = (0..=first.len().min(40)).rev().find(|&n| first.is_char_boundary(n)).unwrap_or(0);
+                    let head = &first[..end];
+                    let l = orig.split('\n').nth(at.wrapping_sub(1)).unwrap_or("");
+                    l.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |f| l[..f].chars().count())
+                }
+                None => a.src.get(..it.start).map_or(0, |b| b[b.rfind('\n').map_or(0, |p| p + 1)..].chars().count()),
+            } as u32;
             let (start, end) = ((first.0 as i64 + off) as u32, (last.0 as i64 + off) as u32);
             out.push(TypeSeg { root: name, start, end, reach: end, off, col0, ents });
         }

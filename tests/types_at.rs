@@ -108,3 +108,14 @@ fn types_at_overlapping_fns() {
     let bad = table(&s, src, &[("-> u8 { x }", "x", "u8"), ("-> u16 { y }", "y", "u16"), ("        z", "z", "u64"), ("    w", "w", "u32")]);
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// A fn written in another's body (hoisted): its first line's types at the columns it was written at
+#[test]
+fn types_at_hoisted_first_line() {
+    let src = "fn h() -> u32 {\nfn inner(z: u64) -> u64 { z }\n    fn inner2(q: u8) -> u8 { q }\n    inner(1) as u32 + inner2(2) as u32\n}\nfn main() {\n    println!(\"{}\", h());\n}\n";
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    assert!(s.check(src).is_empty());
+    let bad = table(&s, src, &[("-> u64 { z }", "z }", "u64"), ("-> u8 { q }", "q }", "u8")]);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
