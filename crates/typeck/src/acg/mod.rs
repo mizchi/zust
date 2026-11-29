@@ -454,9 +454,18 @@ fn record_types(prog: &Program, inl: &Inline, body_id: u32, root: u32, line_base
                 _ => false,
             }
     }
-    let mut v: Vec<(u32, u32, String)> = rec.into_iter().filter(|&(_, t)| !holds_closure(prog, t, 0)).map(|(p, t)| (p.line, p.col, crate::traits::display_ty(prog, t).replace('#', ""))).collect();
-    v.sort();
-    v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    // (one place once, the first type recorded there; each type shown once)
+    let mut rec: Vec<(u32, u32, Ty)> = rec.into_iter().map(|(p, t)| (p.line, p.col, t)).collect();
+    rec.sort_by_key(|x| (x.0, x.1));
+    rec.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    let mut shown: crate::fxhash::FxMap<Ty, Option<std::sync::Arc<str>>> = crate::fxhash::FxMap::default();
+    let v: Vec<(u32, u32, std::sync::Arc<str>)> = rec
+        .into_iter()
+        .filter_map(|(l, c, t)| {
+            let s = shown.entry(t).or_insert_with(|| (!holds_closure(prog, t, 0)).then(|| crate::traits::display_ty(prog, t).replace('#', "").into()));
+            Some((l, c, s.clone()?))
+        })
+        .collect();
     sink.lock().unwrap().insert(prog.names[body_id as usize].clone(), (prog.names[root as usize].clone(), v));
 }
 

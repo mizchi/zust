@@ -503,7 +503,7 @@ fn crate_level_diagnostics() {
     assert!(r.contains(&(uri("src/c.rs"), vec![])), "{r:?}");
     // (a check's result for a version older than the document's is dropped: the newer one's check follows)
     let b = dir.join("src/b.rs").canonicalize().unwrap();
-    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1))]);
+    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1), 0)], Default::default());
     assert!(srv.on_event(stale).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -616,4 +616,77 @@ fn types_from_the_check() {
     open(&mut srv, &text2, 2);
     assert!(ask(&mut srv, &text2, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
     assert_eq!(ask(&mut srv, &text2, "zustc/typeAt", "    t.clone()", "clone"), "T");
+}
+
+/// In a Cargo workspace: hover and zustc/typeAt take the types the crate's check gave a document's expressions (its
+/// module's, a dependency's fn's result), and those of its newer text after a change
+#[test]
+fn types_from_the_crate_check() {
+    use zust_analyzer::Server;
+    let dir = std::env::temp_dir().join(format!("zust_analyzer_ws_types_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { path = \"util\" }\n");
+    put("src/main.rs", "mod a;\nmod b;\nfn main() {\n    let k = util::g(3);\n    println!(\"{} {} {}\", a::f(), a::h(&k), b::w(&k));\n}\n");
+    let b = "pub fn w<T: Clone>(t: &T) -> T {\n    let u = t.clone();\n    u\n}\npub fn z() -> u64 {\n    let v = \"7\".parse().unwrap();\n    let n: u64 = v;\n    n\n}\npub fn y() -> u64 {\n    let q = z() + 0; let p = q.into(); let r: u128 = p; r as u64\n}\n";
+    put("src/b.rs", b);
+    let a = "pub fn f() -> u64 {\n    let s = \"7\";\n    let v = s.parse().unwrap();\n    let n: u64 = v;\n    n\n}\npub fn h<T: Clone>(t: &T) -> T {\n    t.clone()\n}\npub fn z() -> u32 {\n    1\n}\n";
+    put("src/a.rs", a);
+    put("util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    put("util/src/lib.rs", "pub fn g(x: u16) -> u16 {\n    x + 1\n}\n");
+    put("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    let mut srv = Server::new();
+    let root = format!("file://{}", dir.display());
+    srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": root}}).to_string());
+    let uri = |p: &str| format!("file://{}", dir.join(p).display());
+    let mut id = 10;
+    let mut ask = |srv: &mut Server, p: &str, text: &str, method: &str, line_has: &str, tok: &str| -> String {
+        let (li, l) = text.lines().enumerate().find(|(_, l)| l.contains(line_has)).unwrap();
+        let ch = l.find(line_has).unwrap() + line_has.find(tok).unwrap();
+        id += 1;
+        let r = srv.handle(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"textDocument": {"uri": uri(p)}, "position": {"line": li, "character": ch}}}).to_string());
+        let r: Value = serde_json::from_str(&r[0]).unwrap();
+        if method == "textDocument/hover" { r["result"]["contents"]["value"].as_str().unwrap_or("").to_string() } else { r["result"].as_str().unwrap_or("").to_string() }
+    };
+    let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/main.rs"), "languageId": "rust", "version": 1, "text": main}}}).to_string());
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/a.rs"), "languageId": "rust", "version": 1, "text": a}}}).to_string());
+    // (a module's: v's type from its use, the guess cannot tell it; a generic fn's in its parameter's name)
+    assert!(ask(&mut srv, "src/a.rs", a, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    assert_eq!(ask(&mut srv, "src/a.rs", a, "zustc/typeAt", "    t.clone()", "clone"), "T");
+    // (the crate root's: a dependency's fn's result)
+    assert_eq!(ask(&mut srv, "src/main.rs", &main, "zustc/typeAt", "a::h(&k)", "k"), "u16");
+    // (a change, lines put above: the table of the new text)
+    let a2 = format!("// a comment\n\n{a}");
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri("src/a.rs"), "version": 2}, "contentChanges": [{"text": a2}]}}).to_string());
+    assert!(ask(&mut srv, "src/a.rs", &a2, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    assert_eq!(ask(&mut srv, "src/a.rs", &a2, "zustc/typeAt", "    t.clone()", "clone"), "T");
+    // (a file opened later: its generic fn's types in its parameter's name too (they are made for the open
+    // documents' fns only))
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/b.rs"), "languageId": "rust", "version": 1, "text": b}}}).to_string());
+    assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "t.clone()", "clone"), "T");
+    assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "    u", "u").contains("u: T"));
+    assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    // (on a line where the combined source's columns are not the file's (`z`, named in two modules, renamed): at the
+    // file's column)
+    assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "p = q.into", "q"), "u64");
+    assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "r as u64", "r"), "u128");
+    // (a check's table from an earlier opening of the uri, at the same version: not this text's)
+    let bp = dir.join("src/b.rs").canonicalize().unwrap();
+    let (li, l) = b.lines().enumerate().find(|(_, l)| l.contains("let n: u64 = v")).unwrap();
+    let at = li as u32 + 1;
+    let fake: zust_analyzer::ws::Types = vec![zust_analyzer::ws::TypeSeg { root: "z".into(), start: at, end: at, reach: at, off: 0, col0: 0, ents: std::sync::Arc::new(vec![(at, l.rfind('v').unwrap() as u32, "bool".into())]) }];
+    let old = zust_analyzer::Ev::Shown(vec![], vec![(bp.clone(), json!(1), 0)], [(bp.clone(), Some(fake))].into_iter().collect());
+    srv.on_event(old);
+    assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    // (`mod b;` taken out of the crate: b.rs's table is not its crate's any more)
+    let main2 = main.replace("mod b;\n", "").replace(", b::w(&k)", "").replace("{} {} {}", "{} {}");
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/main.rs"), "languageId": "rust", "version": 1, "text": main}}}).to_string());
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri("src/main.rs"), "version": 2}, "contentChanges": [{"text": main2}]}}).to_string());
+    assert!(!ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
