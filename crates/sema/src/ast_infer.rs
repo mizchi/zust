@@ -2279,6 +2279,41 @@ impl Inf<'_> {
                 return self.known(Ty::Usize);
             }
         }
+        // (`slice::from_raw_parts(p, n)` / `_mut` (`ptr::slice_from_raw_parts` too): a slice of p's pointee, so a
+        // `p.cast()` without a turbofish points to what the use wants: hashbrown's
+        // `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]`. And
+        // `ptr::without_provenance(n)` / `_mut` / `ptr::dangling()` / `_mut`: a pointer to what the use wants
+        // (hashbrown's `if T::IS_ZERO_SIZED { ptr::without_provenance_mut(index + 1) } else { base.sub(index) }`)
+        if let Expr::Path(None, p) = f {
+            let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
+            let in_ptr = p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "ptr");
+            let in_slice = p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "slice");
+            let raw = matches!(last, "slice_from_raw_parts" | "slice_from_raw_parts_mut") && in_ptr;
+            if (raw || (matches!(last, "from_raw_parts" | "from_raw_parts_mut") && in_slice)) && args.len() == 2 && self.fn_by_name_absent(p) {
+                let m = last.ends_with("_mut");
+                let e = self.var();
+                let pv = self.with(crate::solver::Shape::Ptr(m, e));
+                let av = self.expr(&args[0]);
+                self.unify(av, pv);
+                let nv = self.expr(&args[1]);
+                let u = self.known(Ty::Usize);
+                self.unify(nv, u);
+                let sl = self.with(crate::solver::Shape::Slc(e));
+                return if raw { self.with(crate::solver::Shape::Ptr(m, sl)) } else { self.with(crate::solver::Shape::Ref(m, sl)) };
+            }
+            if matches!(last, "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut") && in_ptr && self.fn_by_name_absent(p) {
+                for a in args {
+                    let av = self.expr(a);
+                    let u = self.known(Ty::Usize);
+                    self.unify(av, u);
+                }
+                let e = match p.segs.last().and_then(|s| s.args.first()) {
+                    Some(crate::parse::GArg::Ty(t)) => self.ty_var(t),
+                    _ => self.var(),
+                };
+                return self.with(crate::solver::Shape::Ptr(last.ends_with("_mut"), e));
+            }
+        }
         if let Some(x) = self.prim_method_call(f, args) {
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
@@ -3888,6 +3923,19 @@ impl Inf<'_> {
                     let b = self.known(Ty::U8);
                     let k = self.known(Ty::Usize);
                     self.unify(avs[0], b);
+                    self.unify(avs[1], k);
+                    self.known(Ty::Unit)
+                }
+                // (`p.addr()`: the address; `p.is_aligned()`)
+                "addr" => self.known(Ty::Usize),
+                "is_aligned" => self.known(Ty::Bool),
+                // (`p.copy_to(dst, count)` / `copy_from(src, count)` / `_nonoverlapping`: a pointer of the same
+                // pointee (either mutability) and a usize)
+                "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping" if avs.len() == 2 => {
+                    let ev = self.known(*e);
+                    let q = self.with(crate::solver::Shape::Ptr(m, ev));
+                    self.unify(avs[0], q);
+                    let k = self.known(Ty::Usize);
                     self.unify(avs[1], k);
                     self.known(Ty::Unit)
                 }
