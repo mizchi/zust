@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795928031774,
+  "lastUpdate": 1795936324216,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -71708,6 +71708,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.755,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6ab705dd7a5f4209a403e9d803709fda07399200",
+          "message": "collect() into a type of the program's that implements FromIterator (#394)\n\n`trees.into_iter().collect::<TokenStream>()` failed with \"the trait bound `TokenStream: __FromIter` is not satisfied\": the prelude's collect goes through its own __FromIter, which no program implements. proc-macro2's TokenStream is collected this way.\n\nA `collect()` whose target (turbofish, else expected or inferred) is a type of the program's with a FromIterator impl is now `<C>::from_iter(it)`, as std's collect is:\n- the impl for that exact instance (`Bucket<u16>`'s, not `Bucket<u8>`'s), looked up in the `from_iter` overload group;\n- only FromIterator impls are candidates, chosen by the iterator's Item (pick_overload with FromIterator as the named trait), never an inherent `from_iter`;\n- not when the receiver has a `collect` of the program's (an inherent method or a trait's), which the call is.\n\ntests/acg/collect_user_from_iter.rs covers TokenStream's two impls, a generic MyVec<T>, `&str` items, targets from a turbofish, an annotation, a result and a parameter, and the three cases above; its output matches rustc's, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:05:19+09:00",
+          "tree_id": "b640c83cca476e8be29a54e56a642b02cd5ef339",
+          "url": "https://github.com/mizchi/zust/commit/6ab705dd7a5f4209a403e9d803709fda07399200"
+        },
+        "date": 1795936323557,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 165.713,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.192,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 26.075,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 70.81,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.188,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 125.591,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.529,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 726.614,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.192,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 89.245,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 318.456,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.324,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 597.477,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.608,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.74,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 114.657,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.139,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.588,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.677,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 233.597,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 77.66,
             "unit": "ms"
           }
         ]
