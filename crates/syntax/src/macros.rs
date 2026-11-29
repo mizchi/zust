@@ -847,6 +847,11 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>) -> Option<(usi
             if kind == "tt" && matches!((first, toks.get(1)), (TokenTree::Punct(p), Some(TokenTree::Ident(_))) if p.as_char() == '\'' && p.spacing() == Spacing::Joint) {
                 return Some((2, false));
             }
+            // (and an operator rustc's lexer glues, `->` / `=>` / `::` / `..=`, one token too: quote's
+            // `quote_token!` matches `($tokens:ident ->)` for `push_rarrow`, not `-` then `>`)
+            if kind == "tt" && matches!(first, TokenTree::Punct(_)) {
+                return Some((op_len(toks, 0).max(1), false));
+            }
             Some((1, false))
         }
         // (`pub` / `pub(crate)` / `pub(in path)` or nothing)
@@ -1018,7 +1023,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree]) -> usize {
         match (p, toks.get(i)) {
             (Pt::Tok(t), Some(x)) if same_tok(t, x) => i += 1,
             (Pt::Group(d, _), Some(TokenTree::Group(g))) if g.delimiter() == *d => i += 1,
-            (Pt::Var(_, k), Some(_)) if k == "tt" => i += 1,
+            (Pt::Var(_, k), Some(_)) if k == "tt" => i += take_frag(&toks[i..], "tt", None).map_or(1, |x| x.0),
             _ => break,
         }
     }
@@ -1260,13 +1265,16 @@ fn tt_text(t: &TokenTree, out: &mut String) {
 }
 
 /// Whether every attribute in an expansion is `#[cfg(..)]` / `#[cfg_attr(..)]` (cfg-if's): evaluated with what they are
-/// on, they leave nothing behind, so the expansion may be spliced into a block as statements
+/// on, they leave nothing behind, so the expansion may be spliced into a block as statements. A lint's, `#[allow(..)]`
+/// and the like, likewise: quote's `#[allow(unused_mut)] let (mut x, i) = x.quote_into_iter();`, whose `let`s shadow
+/// the caller's names, as they do in the block
 fn only_cfg_attrs(body: &str) -> bool {
     body.match_indices('#').all(|(k, _)| {
         let r = body[k + 1..].trim_start();
         r.strip_prefix('[').is_some_and(|r| {
             let r = r.trim_start();
-            r.starts_with("cfg(") || r.starts_with("cfg (") || r.starts_with("cfg_attr")
+            r.starts_with("cfg_attr")
+                || ["cfg", "allow", "warn", "deny", "expect", "forbid"].iter().any(|a| r.strip_prefix(a).is_some_and(|x| x.trim_start().starts_with('(')))
         })
     })
 }
@@ -2033,14 +2041,17 @@ fn split_items(body: &str) -> Option<(String, String)> {
 /// statements likewise: bitflags' `__impl_internal_bitflags!` gives items and three `$crate::m! { .. }`, and the
 /// `__impl_external_bitflags! { .. }` after it nothing, which as `({ .. }) ({ })` would be a call. A call an expression
 /// goes on after keeps its block: `outer!() * 3` with `outer!()` giving `inner! {}` is `({ inner! {} }) * 3`
-fn stmt_expansion(body: String, alone: bool) -> String {
+/// (`more`: a braced call with more of the block after it, not `;`: its `({ .. })` takes the `;` that ends it as a
+/// statement: quote's `{ let mut _s = ..; quote_each_token! {_s #(#x),*} _s }`, whose repetition is one block)
+fn stmt_expansion(body: String, alone: bool, more: bool) -> String {
+    let semi = if more { ";" } else { "" };
     match split_items(&body) {
         Some((items, rest)) if alone && rest.trim().is_empty() => items,
         Some((items, rest)) if alone && calls_only(&rest) => format!("{items} {rest}"),
-        Some((items, rest)) => format!("{items} ({{ {rest} }})"),
+        Some((items, rest)) => format!("{items} ({{ {rest} }}){semi}"),
         // (nothing, too: `({ })` before an item would need a `;`)
         None if alone && calls_only(&body) => body,
-        None => format!("({{ {body} }})"),
+        None => format!("({{ {body} }}){semi}"),
     }
 }
 
@@ -2740,7 +2751,9 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             //  A braced call followed by `.` / `?` is an expression's operand, `outer! {}.abs()`: kept in its block. A
             //  `..` / `..=` after it is no such `.`: `{ noop! {} .. }` is `..`)
             let dot = sym(ge + 1, b'.') && !(sym(ge + 2, b'.') && toks[ge + 2].1 == toks[ge + 1].2);
-            let alone = ge + 1 >= toks.len() || sym(ge + 1, b';') || sym(ge + 1, b'}') || (sym(ge, b'}') && !dot && !sym(ge + 1, b'?'));
+            let ends = ge + 1 >= toks.len() || sym(ge + 1, b';') || sym(ge + 1, b'}');
+            let more = !ends && sym(ge, b'}') && !dot && !sym(ge + 1, b'?');
+            let alone = ends || more;
             let spliced = !top && stmt_pos && alone && only_cfg_attrs(&body);
             // (the call's own `;` goes when the expansion ends a statement itself: no stray `;` after attributes)
             let drop_semi = spliced && sym(ge + 1, b';') && body.trim_end().ends_with(';');
@@ -2753,7 +2766,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
                 // expansion's own `let`s are already renamed for hygiene, so they do not capture names)
                 body
             } else if stmt_pos {
-                stmt_expansion(body, alone)
+                stmt_expansion(body, alone, more)
             } else {
                 format!("({{ {body} }})")
             };
@@ -3083,7 +3096,8 @@ fn find_calls(
                                 // not one followed by `..` / `..=`)
                                 let postfix = matches!(toks.get(i + 3), Some(TokenTree::Punct(q)) if q.as_char() == '?'
                                     || (q.as_char() == '.' && op_len(&toks, i + 3) == 1));
-                                let alone = next_semi || toks.get(i + 3).is_none() || (braced && !postfix);
+                                let more = braced && !postfix && !next_semi && toks.get(i + 3).is_some();
+                                let alone = next_semi || toks.get(i + 3).is_none() || more;
                                 let spliced = depth > 0 && stmt_pos && alone && only_cfg_attrs(&body);
                                 let drop_semi = spliced && next_semi && body.trim_end().ends_with(';');
                                 // (as expand_cfg: at the top, an item only where an item starts (after an attribute
@@ -3099,7 +3113,7 @@ fn find_calls(
                                 } else if top || spliced {
                                     body
                                 } else if stmt_pos {
-                                    stmt_expansion(body, alone)
+                                    stmt_expansion(body, alone, more)
                                 } else {
                                     format!("({{ {body} }})")
                                 };
