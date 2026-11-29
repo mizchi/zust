@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795957732400,
+  "lastUpdate": 1795959125060,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -76001,6 +76001,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.556,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d4671c0717b0bc9c81364445003ab5b648ac267a",
+          "message": "#[track_caller] for user fns and methods: a panic reports where they were called (#427)\n\n- SigSyn::track_caller (from the attribute) -> Program::track_caller; such a fn is a caller_loc body, as\n  std's unwrap is: on entry it keeps __EXR_CALLER (and its table), and puts them back before its panics\n  (panic!, assert!/assert_eq!, an index, a trap) and before the track_caller calls it makes (unwrap, its\n  own), so a nested one reports the outermost caller\n- a call to one stores its location: a method's name, a path call's start (rustc's columns), computed\n  only where a store is made, so a fn's code depends on its lines only then\n- across crates: such a call's location is marked (bit 63) and names the panic table of the crate it is\n  in (__EXR_CALLER_TAB), which the trap handler and the formatted panic read\n- the summary cache encodes the flag (types_enc)\n- tests/probe/track_caller.rs (each case in a thread, checked against rustc); tests/workspace: a\n  dependency's track_caller fn and method panicking at the bin's calls\n- budget: shared.cache_bytes 105297 -> 110669 (+175 bytes: the two runtime readers and the new static)\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:25:21+09:00",
+          "tree_id": "19b04fed2d29340f11ad33d01d5705019c4a11b0",
+          "url": "https://github.com/mizchi/zust/commit/d4671c0717b0bc9c81364445003ab5b648ac267a"
+        },
+        "date": 1795959124069,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 164.94,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.953,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 25.572,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 69.239,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.309,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.855,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.81,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 725.326,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.917,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 90.613,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 315.492,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.504,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.278,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.061,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.559,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 112.078,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.923,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.34,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.15,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 235.216,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.255,
             "unit": "ms"
           }
         ]
