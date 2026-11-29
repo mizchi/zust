@@ -6109,29 +6109,64 @@ impl Cx<'_> {
         let fresh = |base: &str| (0..).map(|i| format!("{base}{i}")).find(|n| !text.contains(n.as_str())).unwrap_or_default();
         let (qn, on) = (fresh("__ufcs_q"), fresh("__ufcs_o"));
         let (qn, on) = (qn.as_str(), on.as_str());
-        // (an argument that already is `&Q` needs no binding to coerce it: it is used in place, so a temporary it
-        // borrows lives to the end of the call's statement, `S::clone(&make_s())`, as in rustc's call)
-        let exact = |e: &Expr, t: &crate::parse::Ty| match (self.peek(e), self.parse_ty(t)) {
-            (Some(Ty::Ref(_, a)), Ok(b)) => *a == b,
-            _ => false,
+        // (an argument `&Q`, or a reference that reaches Q by derefs (`&Box<S>`, a guard's), needs no binding to
+        // coerce it: it is used in place as `*e` / `**e`, so a temporary it borrows lives to the end of the call's
+        // statement, `S::clone(&make_s())`, as in rustc's call)
+        let unary = |x: Expr| Expr::Unary("*".to_string(), Box::new(Expr::Paren(Box::new(x))), Default::default());
+        let reach = |e: &Expr, t: &crate::parse::Ty| -> Option<Expr> {
+            let (Some(Ty::Ref(_, a)), Ok(b)) = (self.peek(e), self.parse_ty(t)) else { return None };
+            let (mut a, mut place) = (*a, unary(e.clone()));
+            for _ in 0..4 {
+                if a == b {
+                    return Some(place);
+                }
+                a = match a {
+                    Ty::Box(i) if !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
+                    // (a Deref to a sized target, as a place's deref takes one; `Deref<Target = [u8]>` is bound)
+                    Ty::Struct(sid) => match self.prog.method(sid, "deref").map(|d| self.prog.sigs[d as usize].ret) {
+                        Some(Ty::Ref(_, i)) if !self.prog.has_param(*i) && !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                place = unary(place);
+            }
+            None
         };
-        let q_in_place = by_ref && exact(first, q);
-        let use_q = || if q_in_place { Expr::Paren(Box::new(first.clone())) } else { crate::acg::path_expr(qn) };
-        let deref_q = || Expr::Unary("*".to_string(), Box::new(use_q()), Default::default());
-        let mut stmts = if q_in_place { vec![] } else { vec![bind(qn, ann, first)] };
+        let mut q_place = if by_ref { reach(first, q) } else { None };
+        let cmp = matches!((tr.name.as_str(), m.name.as_str()), ("PartialEq", "eq" | "ne") | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge") | ("Ord", "cmp"));
+        let rhs = match tr.args.first() {
+            Some(crate::parse::GArg::Ty(t)) => t.clone(),
+            _ => q.clone(),
+        };
+        let o_place = if cmp && by_ref && rest.len() == 1 { reach(&rest[0], &rhs) } else { None };
+        // (the arguments in their order: when the other operand is bound, the first is bound before it)
+        if cmp && by_ref && rest.len() == 1 && o_place.is_none() {
+            q_place = None;
+        }
+        let use_q = || match &q_place {
+            Some(p) => Expr::Ref(false, Box::new(p.clone())),
+            None => crate::acg::path_expr(qn),
+        };
+        let deref_q = || match &q_place {
+            Some(p) => p.clone(),
+            None => Expr::Unary("*".to_string(), Box::new(crate::acg::path_expr(qn)), Default::default()),
+        };
+        let mut stmts = if q_place.is_some() { vec![] } else { vec![bind(qn, ann, first)] };
         let mut margs = rest.to_vec();
         // (a comparison's other operand as `&Rhs`, Rhs the trait's argument or Q: `&[u8; 2]` coerces to `&[u8]`)
-        let cmp = matches!((tr.name.as_str(), m.name.as_str()), ("PartialEq", "eq" | "ne") | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge") | ("Ord", "cmp"));
         if cmp && by_ref && rest.len() == 1 {
-            let rhs = match tr.args.first() {
-                Some(crate::parse::GArg::Ty(t)) => t.clone(),
-                _ => q.clone(),
+            let deref_o = match &o_place {
+                Some(p) => p.clone(),
+                None => {
+                    stmts.push(bind(on, crate::parse::Ty::Ref(None, false, Box::new(rhs.clone())), &rest[0]));
+                    Expr::Unary("*".to_string(), Box::new(crate::acg::path_expr(on)), Default::default())
+                }
             };
-            let o_in_place = exact(&rest[0], &rhs);
-            let use_o = if o_in_place { Expr::Paren(Box::new(rest[0].clone())) } else { crate::acg::path_expr(on) };
-            if !o_in_place {
-                stmts.push(bind(on, crate::parse::Ty::Ref(None, false, Box::new(rhs)), &rest[0]));
-            }
+            let use_o = match &o_place {
+                Some(p) => Expr::Ref(false, Box::new(p.clone())),
+                None => crate::acg::path_expr(on),
+            };
             // (`==` / `<` ..: a slice has no `eq` / `lt` method of its own)
             let op = match m.name.as_str() {
                 "eq" => Some("=="),
@@ -6143,7 +6178,7 @@ impl Cx<'_> {
                 _ => None,
             };
             if let Some(op) = op {
-                let b = Expr::Binary(op.to_string(), Box::new(deref_q()), Box::new(Expr::Unary("*".to_string(), Box::new(use_o), Default::default())), span);
+                let b = Expr::Binary(op.to_string(), Box::new(deref_q()), Box::new(deref_o), span);
                 stmts.push(Stmt::Expr(b, false));
                 return fin(stmts);
             }

@@ -145,6 +145,34 @@ fn consume(n: Noisy, k: u8) {
     println!("consume {} {}", n.0, k);
 }
 
+// (a receiver reached by derefs, `&Box<S>` / a guard: in place, its temporary to the end of the statement; the
+// operands in their order when only the other one coerces)
+#[derive(Clone, PartialEq)]
+struct Loud(u8);
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("drop loud {}", self.0);
+    }
+}
+fn take(n: Loud, k: u8) {
+    println!("take {} {}", n.0, k);
+}
+fn left() -> &'static [u8] {
+    println!("left");
+    &[1]
+}
+fn right() -> &'static [u8; 1] {
+    println!("right");
+    &[1]
+}
+fn coerced() {
+    take(Loud::clone(&Box::new(Loud(7))), observe());
+    let m = std::sync::Mutex::new(Loud(3));
+    take(Loud::clone(&m.lock().unwrap()), observe());
+    println!("{}", <[u8] as PartialEq>::eq(left(), right()));
+    println!("{}", Loud::eq(&Box::new(Loud(4)), &Loud(4)));
+}
+
 // (a reader whose custom Interrupted error read_to_end / bytes() read again, as std's do by kind)
 struct Flaky {
     left: u8,
@@ -225,6 +253,7 @@ fn main() {
     println!("{:?} {:?}", u128::from_str_radix("340282366920938463463374607431768211456?", 10), u64::from_str_radix("99999999999999999999x", 10));
     consume(Noisy::clone(&noisy()), observe());
     println!("end");
+    coerced();
     let mut all = vec![];
     let n = io::Read::read_to_end(&mut Flaky { left: 3, hiccup: true }, &mut all);
     let bs: Vec<u8> = io::Read::bytes(Flaky { left: 2, hiccup: false }).map(|b| b.unwrap()).collect();
