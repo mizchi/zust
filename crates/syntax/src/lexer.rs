@@ -4640,12 +4640,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         // (a field or method after `.`; not a range's end, `a..name()`)
         let prev_dot = k >= 1 && is_sym(k - 1, b'.') && !(k >= 2 && is_sym(k - 2, b'.'));
         // (`::name` at a path's start, `::re::label` / `<T as ::re::Tr>`, is a path from the extern crate `name`: read as
-        // `re::label` is)
+        // `re::label` is. After `=>` / `->` too, whose `>` closes no generics: a match arm's `Some(x) =>
+        // ::quote::__private::RepInterp(x)`, `$crate`'s from a dependency's macro)
+        let arrow = |j: usize| j >= 1 && (is_sym(j - 1, b'=') || is_sym(j - 1, b'-')) && toks[j - 1].2 == toks[j].1;
         let leading = k >= 2
             && is_sym(k - 1, b':')
             && is_sym(k - 2, b':')
             && (k == 2
-                || !(toks[k - 3].0 == 0 || is_sym(k - 3, b'>'))
+                || !(toks[k - 3].0 == 0 || (is_sym(k - 3, b'>') && !arrow(k - 3)))
                 || (toks[k - 3].0 == 0
                     && matches!(tok(k - 3), b"as" | b"dyn" | b"impl" | b"for" | b"in" | b"return" | b"let" | b"mut" | b"ref" | b"box" | b"where" | b"use" | b"pub" | b"else" | b"match" | b"if" | b"while" | b"move" | b"break" | b"yield" | b"const" | b"static" | b"unsafe")));
         let prev_path = k >= 2 && is_sym(k - 1, b':') && is_sym(k - 2, b':') && !leading;

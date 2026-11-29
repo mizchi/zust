@@ -401,6 +401,35 @@ fn renamed_dependency_absolute_paths_past_a_module_of_its_name() {
     assert_eq!(got, want);
 }
 
+/// A dependency's macro (quote's `quote!` on proc-macro2): its `$crate` is that crate, by its name, also in a match
+/// arm after `=>` (`Some(_x) => $crate::__private::RepInterp(_x)`) and through its alias of another crate's type
+/// (`$crate::__private::TokenStream::new()`). And a crate's trait impl for another crate's type, with a method of the
+/// name of the type's inherent one (quote's `IdentFragment::span` for proc-macro2's `Ident::span`): a symbol each,
+/// the same in every crate's build
+#[test]
+fn dependency_macro_crate_paths_and_foreign_trait_impls() {
+    let (got, want) = zustc_and_rustc(
+        "dep_macro_paths",
+        &[
+            (
+                "inner.rs",
+                "#[derive(Debug, Default)]\npub struct TokenStream(pub Vec<u8>);\nimpl TokenStream {\n    pub fn new() -> TokenStream {\n        TokenStream(vec![])\n    }\n}\npub struct Ident(pub u32);\nimpl Ident {\n    pub fn span(&self) -> u32 {\n        self.0 + 1\n    }\n}\n",
+            ),
+            (
+                "outer.rs",
+                "pub mod __private {\n    pub type TokenStream = inner::TokenStream;\n    pub struct Wrap<T>(pub T);\n    pub fn push(s: &mut TokenStream, b: u8) {\n        s.0.push(b);\n    }\n}\npub trait Frag {\n    fn span(&self) -> Option<u32>;\n}\nimpl Frag for inner::Ident {\n    fn span(&self) -> Option<u32> {\n        Some(inner::Ident::span(self) * 10)\n    }\n}\npub fn both(i: &inner::Ident) -> (u32, Option<u32>) {\n    (i.span(), Frag::span(i))\n}\n#[macro_export]\nmacro_rules! mk {\n    ($($x:expr),*) => {{\n        let mut _s = $crate::__private::TokenStream::new();\n        let mut it = vec![$($x),*].into_iter();\n        loop {\n            let w = match it.next() {\n                Some(_x) => $crate::__private::Wrap(_x),\n                None => break,\n            };\n            $crate::__private::push(&mut _s, w.0);\n        }\n        _s\n    }};\n}\n",
+            ),
+            (
+                "app.rs",
+                "use outer::Frag;\nfn main() {\n    let t = outer::mk!(7u8, 8);\n    println!(\"{:?}\", t);\n    let i = inner::Ident(4);\n    println!(\"{} {:?} {:?}\", inner::Ident::span(&i), Frag::span(&i), outer::both(&i));\n}\n",
+            ),
+            ("ws.txt", "lib inner inner.rs\nlib outer outer.rs inner\nbin app app.rs outer inner\n"),
+        ],
+    );
+    assert_eq!(want, "TokenStream([7, 8])\n5 Some(50) (5, Some(50))\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {
