@@ -1104,6 +1104,14 @@ impl Cx<'_> {
         }
         // `s.as_mut()` (AsMut<str> of std's String / str): `s.as_mut_str()` / `&mut *s`, of a receiver that is one of
         // them or `&mut` to one (a Vec's / array's / slice's below: as_mut_of_vec)
+        // (`it.flatten()` of the program's IntoIterator values: `it.map(S::into_iter).flatten()`, as inferred)
+        if method == "flatten" && margs.is_empty() {
+            let item = self.peek(recv).and_then(|t| self.prog.assoc_of(t, "Item"));
+            if let Some(name) = item.and_then(|t| crate::ast_infer::flatten_item_name(self.prog, t)) {
+                let ne = self.keep_expr(crate::ast_infer::flatten_into_iter(recv, &name));
+                return self.expr(ne, expected);
+            }
+        }
         if method == "as_mut" && margs.is_empty() {
             if let Some(ne) = self.as_mut_of_text(recv) {
                 let ne = self.keep_expr(ne);
@@ -6006,7 +6014,8 @@ impl Cx<'_> {
                         let ref_tr = self.prog.ref_impls_of.contains_key(tr.as_str());
                         let recv = match a0 {
                             _ if ref_tr => crate::ast_infer::ufcs_ref_recv(a0, self.prog.trait_recv_kind(&tr, &ms).flatten()),
-                            Expr::Ref(_, e) if !std_fmt => paren((**e).clone()),
+                            // (`Display::fmt(&id[..], f)`: a range index is unsized, a place only behind its `&`)
+                            Expr::Ref(_, e) if !std_fmt && !matches!(strip_paren(e), Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..))) => paren((**e).clone()),
                             _ => paren(a0.clone()),
                         };
                         // (a primitive receiver with an impl of this trait: `<u32 as Tr>::m(&x)`, which a builtin

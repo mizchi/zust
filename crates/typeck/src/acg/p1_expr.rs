@@ -1077,9 +1077,11 @@ impl Cx<'_> {
             // `ToolA::from(&path_buf)` with impls of `From<&Path>` and `From<&str>` is rustc's E0277, no coercion)
             // (an Rc's to a `&` only: it has no DerefMut, so a `&mut Rc<T>` is no `&mut T`)
             let base = self.prog.base_of(*sid0);
+            // (and a CString's to a `&CStr`, quote's `Literal::c_string(self)` with `self: &CString`)
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
-                || (!m2 && self.prog.is_prelude_rc(base));
-            if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && self.prog.method(*sid0, "deref").is_some() {
+                || (!m2 && self.prog.is_prelude_rc(base))
+                || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"));
+            if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
                 }
@@ -1105,7 +1107,15 @@ impl Cx<'_> {
     pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
         for _ in 0..8 {
-            let name = if m && self.prog.method(s, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+            // (the prelude's CString, whose Deref to CStr is its `as_c_str`)
+            let cstring = !m && self.prog.structs[self.prog.base_of(s) as usize].name == "CString" && self.prog.method(s, "as_c_str").is_some();
+            let name = if cstring {
+                "as_c_str"
+            } else if m && self.prog.method(s, "deref_mut").is_some() {
+                "deref_mut"
+            } else {
+                "deref"
+            };
             if m && name == "deref" {
                 return Ok(None);
             }

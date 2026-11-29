@@ -1,0 +1,5 @@
+true 4
+[abc] [type]
+5 "hello"
+[Tree(7)]
+Outer { inner: Inner([1, 2, 7, 8, 5, 6, 7, 8, 7, 8]) }
