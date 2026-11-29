@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795916402663,
+  "lastUpdate": 1795928022101,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -71549,6 +71549,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.146,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8945bbb6b18e82c0c4ebaed6b83ee3b018c19ccd",
+          "message": "Overloads by the argument's Item: FromIterator / Extend impls for one type (#393)\n\nOne type can have two impls of the same trait with different arguments (`impl FromIterator<A> for S` / `impl FromIterator<B> for S`, the same for Extend or a program's trait, as in proc-macro2's fallback TokenStream). zustc always called the first impl, whatever the argument held.\n\n- Program::bindings_fit (new): whether a type fits a bound's bindings as far as they are known (binding_mismatch's, plus std's Iterator / IntoIterator Item, read from an Iterator / IntoIterator impl whose self type matches exactly, else std's element type).\n- pick_overload (codegen): the candidates' generics are solved from every argument, and bounds_hold asks bindings_fit; an unsolved generic stands for itself and is unknown, not a mismatch. A call that names the trait (`Tag::tag(&w, v)`, `<W<u8> as Tag<char>>::tag(..)`) prefers the impl whose arguments fit and whose bounds hold, receiver's own type first.\n- pick_by_trait_args (inference): the same check, so the result is typed by the impl that is called.\n\ntests/acg/overloads_by_item.rs covers TokenStream from_iter / extend, Conv<u8> / Conv<char>, a generic receiver, named-trait and qualified calls, an unrelated trait's Item, and &Bag / &mut Bag impls; its output matches rustc's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T13:47:45+09:00",
+          "tree_id": "773d7d89e817d52f984aeaf046ee3cb5385b2810",
+          "url": "https://github.com/mizchi/zust/commit/8945bbb6b18e82c0c4ebaed6b83ee3b018c19ccd"
+        },
+        "date": 1795928021547,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 128.83,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.68,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.461,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.506,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.367,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 125.59,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.51,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 584.789,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.662,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 65.555,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 188.239,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.676,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 597.721,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.485,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.335,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 81.698,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 41.697,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.703,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.571,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 131.79,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.755,
             "unit": "ms"
           }
         ]
