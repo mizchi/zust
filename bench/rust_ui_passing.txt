@@ -140,6 +140,7 @@ compile-fail	associated-consts/associated-const-private-impl.rs
 run-pass	associated-consts/associated-const-public-impl.rs
 run-pass	associated-consts/associated-const-resolution-order.rs
 run-pass	associated-consts/associated-const-self-type.rs
+run-pass	associated-consts/associated-const-type-parameters.rs
 run-pass	associated-consts/associated-const-ufcs-infer-trait.rs
 run-pass	associated-consts/associated-const-use-default.rs
 run-pass	associated-consts/associated-const-use-impl-of-same-trait.rs
