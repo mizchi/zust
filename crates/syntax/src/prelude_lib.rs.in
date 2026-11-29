@@ -886,17 +886,20 @@ impl<T> Vec<T> {
         self.cap
     }
     pub fn truncate(&mut self, n: usize) {
-        // (drop の要らない要素 (`Vec<u8>` など) は長さを変えるだけ)
-        if !core::mem::needs_drop::<T>() {
-            if n < self.len {
-                self.len = n;
-            }
+        // (the elements past n, first to last, as std's `drop_in_place` of the slice: a Vec's drop and clear too. With
+        // elements that need no drop (`Vec<u8>`), only the length changes)
+        let old = self.len;
+        if n >= old {
             return;
         }
-        while self.len > n {
-            self.len -= 1;
-            unsafe {
-                __exr_drop_in_place(self.ptr.add(self.len));
+        self.len = n;
+        if core::mem::needs_drop::<T>() {
+            let mut i = n;
+            while i < old {
+                unsafe {
+                    __exr_drop_in_place(self.ptr.add(i));
+                }
+                i += 1;
             }
         }
     }
@@ -1395,16 +1398,17 @@ impl<T: Clone> Vec<T> {
         }
         v
     }
+    // (as std's: a truncate, value dropped after; or a clone of value for each new element but the last, which is
+    // value itself. `vec![x; n]` comes here too)
     pub fn resize(&mut self, n: usize, value: T) {
-        while self.len > n {
-            self.len -= 1;
-            unsafe {
-                __exr_drop_in_place(self.ptr.add(self.len));
-            }
+        if n <= self.len {
+            self.truncate(n);
+            return;
         }
-        while self.len < n {
+        while self.len + 1 < n {
             self.push(value.clone());
         }
+        self.push(value);
     }
     pub fn fill(&mut self, value: T) {
         let mut i = 0;
@@ -3558,9 +3562,27 @@ impl<I: Iterator, F: FnMut(I::Item) -> U, U, B> Iterator for FlatMap<I, F, U, B>
     }
 }
 
+// (a Vec being gone through is reversed, its elements popped: the ones not taken are turned back before they are
+// dropped, so that they go first to last, as std's. The rest of `iter` goes first, as std's)
+impl<I, F, U, B> Drop for FlatMap<I, F, U, B> {
+    fn drop(&mut self) {
+        if let Some(u) = &mut self.cur {
+            u.__flat_prep();
+        }
+    }
+}
+
 pub struct Flatten<I, U, B> {
     iter: I,
     cur: Option<U>,
+}
+
+impl<I, U, B> Drop for Flatten<I, U, B> {
+    fn drop(&mut self) {
+        if let Some(u) = &mut self.cur {
+            u.__flat_prep();
+        }
+    }
 }
 
 impl<I: Iterator, U, B> Iterator for Flatten<I, U, B> {
@@ -15251,10 +15273,19 @@ impl<T> VecDeque<T> {
             self.push_back(x);
         }
     }
+    // (the elements past n, first to last, as std's)
     pub fn truncate(&mut self, n: usize) {
-        while self.len > n {
-            let x = self.pop_back();
-            drop(x);
+        let old = self.len;
+        if n >= old {
+            return;
+        }
+        self.len = n;
+        let mut i = n;
+        while i < old {
+            unsafe {
+                __exr_drop_in_place(self.dq_at(i));
+            }
+            i += 1;
         }
     }
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {

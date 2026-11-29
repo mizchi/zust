@@ -1,0 +1,31 @@
+1 2 3 | scope
+1 2 3 | drop
+1 2 3 | array
+1 2 | tuple
+assign: 1 2 / 3 | assign
+3 4 5 / 1 2 | truncate
+1 2 3 / 0 | clear
+1 / 2 3 4 / 0 | drain(..)
+2 3 4 / 1 5 | drain(1..4)
+3 2 1 / | pop
+1 3 5 / 2 4 | retain
+1 2 / 3 4 | split_off
+/ 1 2 3 4 | append
+1 2 3 5 | return
+late 1 2 3 6 | no return
+1 2 3 4 5 | Vec<Vec<P>>
+1 2 3 4 | Vec<(P, P)>
+1 2 3 4 | Vec<[P; 2]>
+1 2 3 | Option<Vec<P>>
+1 2 | Box<Vec<P>>
+S 0 1 2 3 | struct field
+1 2 3 4 | pushed
+2 3 4 9 / 1 | resize shrink
+/ 1 9 9 | resize grow
+/ 9 9 9 8 / 0 | vec![x; n]
+1 / 2 3 4 | array IntoIter
+/ 2 3 1 | Peekable
+1 2 / 3 4 | mem::replace
+1 2 3 4 / | drain break
+1 2 | Vec<Box<C>>
+1 2 | Result<Vec<C>>
