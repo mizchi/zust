@@ -9183,6 +9183,7 @@ run-pass	where-clauses/where-clauses-unboxed-closures.rs
 run-pass	where-clauses/where-clauses.rs
 compile-fail	where-clauses/where-for-self-2.rs
 compile-fail	where-clauses/where-for-self.rs
+compile-fail	where-clauses/where-lifetime-resolution.rs
 run-pass	whitespace/ascii_whitespace_excludes_vertical_tab.rs
 run-pass	whitespace/vertical_tab_lexer.rs
 run-pass	windows-subsystem/console.rs
