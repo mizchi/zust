@@ -32,6 +32,8 @@ pub struct Ws {
     failed: Vec<(String, String)>,
     /// The workspace's crates that are checked (test crates), by name → the files each reads
     files_of: HashMap<String, Vec<PathBuf>>,
+    /// Their indices in `crates`
+    checked: Vec<usize>,
     /// A file → the checked crates that read it
     owners: HashMap<PathBuf, Vec<String>>,
     out: PathBuf,
@@ -54,12 +56,21 @@ impl Ws {
         let o = zago::compile::BuildOpts { test: true, ..Default::default() };
         let (crates, labels, failed) = zago::compile::plan_for_check(&g, &o)?;
         let dir = norm(&g.ws_dir);
+        let checked: Vec<usize> = labels.iter().map(|l| l.0).filter(|&i| norm(&crates[i].root).starts_with(&dir)).collect();
+        let out = zago::compile::target_dir(&g).join("zust").join("analyzer");
+        let s = Session::new(Options { jobs: 1, ..Default::default() });
+        let mut w = Ws { dir, crates, failed, files_of: HashMap::default(), checked, owners: HashMap::default(), out, s, shown: HashSet::default() };
+        w.refresh(None, &[]);
+        Ok(w)
+    }
+
+    /// Finds again which files the checked crates read (all of them, or those named), with `overlay` read in place
+    /// of its files: a `mod b;` added or taken out since the plan
+    pub fn refresh(&mut self, only: Option<&[String]>, overlay: &[(PathBuf, String)]) {
         let opts = Options::default();
-        let mut files_of: HashMap<String, Vec<PathBuf>> = HashMap::default();
-        let mut owners: HashMap<PathBuf, Vec<String>> = HashMap::default();
-        for (i, ..) in &labels {
-            let c = &crates[*i];
-            if !norm(&c.root).starts_with(&dir) {
+        for &i in &self.checked {
+            let c = &self.crates[i];
+            if only.is_some_and(|o| !o.contains(&c.name)) {
                 continue;
             }
             let mut cfgs = c.cfgs.clone();
@@ -67,22 +78,27 @@ impl Ws {
                 cfgs.push(("test".to_string(), None));
             }
             let cfg = opts.cfg_of(&c.features, &cfgs, &c.env);
-            let mut fs = match zust_core::srcmap::load_crate(&c.root, &c.display, &cfg) {
+            let mut fs = match zust_core::srcmap::load_crate_overlay(&c.root, &c.display, &cfg, overlay) {
                 Ok((_, map)) => map.inputs.iter().map(|p| norm(p)).collect::<Vec<_>>(),
-                Err(_) => vec![],
+                // (a file it cannot read now, such as a `mod b;` whose file is not written yet: what it read before)
+                Err(_) => match self.files_of.get(&c.name) {
+                    Some(v) => v.clone(),
+                    None => vec![],
+                },
             };
             let root = norm(&c.root);
             if !fs.contains(&root) {
                 fs.push(root);
             }
-            for f in &fs {
-                owners.entry(f.clone()).or_default().push(c.name.clone());
-            }
-            files_of.insert(c.name.clone(), fs);
+            self.files_of.insert(c.name.clone(), fs);
         }
-        let out = zago::compile::target_dir(&g).join("zust").join("analyzer");
-        let s = Session::new(Options { jobs: 1, ..Default::default() });
-        Ok(Ws { dir, crates, failed, files_of, owners, out, s, shown: HashSet::default() })
+        self.owners.clear();
+        for &i in &self.checked {
+            let name = &self.crates[i].name;
+            for f in self.files_of.get(name).map(Vec::as_slice).unwrap_or(&[]) {
+                self.owners.entry(f.clone()).or_default().push(name.clone());
+            }
+        }
     }
 
     /// Whether one of the checked crates reads the file
@@ -111,6 +127,8 @@ impl Ws {
             // (an error of the whole check, such as a cycle: nothing to show at a file)
             Err(_) => vec![],
         };
+        // (the module tree may have changed with the edit: which files these crates read now)
+        self.refresh(Some(&only), overlay);
         let mut found: HashMap<PathBuf, Vec<Diag>> = HashMap::default();
         for c in &checks {
             for e in &c.errors {

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
-mod ws;
+pub mod ws;
 use zust_ide::navigate::{self, FileIndex, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
 
@@ -80,8 +80,9 @@ pub enum Ev {
     Eof,
     /// The workspace's plan is ready, or could not be made (the documents are then checked alone)
     Planned(Result<(), String>),
-    /// Files to show, with their errors
-    Shown(Vec<(PathBuf, Vec<ws::Diag>)>),
+    /// Files to show, with their errors, and the version of each open document the check read (a result for an
+    /// older version than the document's is dropped: the check of the newer one follows)
+    Shown(Vec<(PathBuf, Vec<ws::Diag>)>, Vec<(PathBuf, Value)>),
     /// Files no crate of the workspace reads (checked alone)
     NotOwned(Vec<PathBuf>),
     /// A request is done
@@ -115,6 +116,8 @@ struct WsLink {
 struct WsReq {
     changed: Vec<PathBuf>,
     overlay: Vec<(PathBuf, String)>,
+    /// The versions of the overlay's documents
+    versions: Vec<(PathBuf, Value)>,
 }
 
 /// The worker: plans the workspace, then answers each batch of requests (those queued while it was busy, as one)
@@ -138,14 +141,19 @@ fn ws_worker(manifest: PathBuf, rx: std::sync::mpsc::Receiver<WsReq>, ev: std::s
                 }
             }
             r.overlay = m.overlay;
+            r.versions = m.versions;
             n += 1;
+        }
+        // (a file no crate read at the last look: look again, a `mod` may have been added since)
+        if r.changed.iter().any(|p| !w.owns(p)) {
+            w.refresh(None, &r.overlay);
         }
         let (own, not): (Vec<PathBuf>, Vec<PathBuf>) = r.changed.into_iter().partition(|p| w.owns(p));
         if !not.is_empty() {
             let _ = ev.send(Ev::NotOwned(not));
         }
         if let Some(v) = w.check(&own, &r.overlay) {
-            let _ = ev.send(Ev::Shown(v));
+            let _ = ev.send(Ev::Shown(v, r.versions));
         }
         for _ in 0..n {
             let _ = ev.send(Ev::Done);
@@ -208,12 +216,15 @@ impl Server {
             self.ws.state = WsState::On;
         }
         let root = self.root.clone().map(|r| ws::norm(&r));
-        let overlay: Vec<(PathBuf, String)> = self
-            .docs
-            .iter()
-            .filter_map(|(u, d)| uri_path(u).filter(|q| root.as_ref().is_some_and(|r| ws::norm(q).starts_with(r))).map(|q| (q, d.text.clone())))
-            .collect();
-        let sent = self.ws.tx.as_ref().is_some_and(|t| t.send(WsReq { changed: vec![p], overlay }).is_ok());
+        let mut overlay: Vec<(PathBuf, String)> = vec![];
+        let mut versions: Vec<(PathBuf, Value)> = vec![];
+        for (u, d) in &self.docs {
+            if let Some(q) = uri_path(u).filter(|q| root.as_ref().is_some_and(|r| ws::norm(q).starts_with(r))) {
+                versions.push((ws::norm(&q), d.version.clone()));
+                overlay.push((q, d.text.clone()));
+            }
+        }
+        let sent = self.ws.tx.as_ref().is_some_and(|t| t.send(WsReq { changed: vec![p], overlay, versions }).is_ok());
         if !self.ws.sync || !sent {
             return vec![];
         }
@@ -247,16 +258,20 @@ impl Server {
                 let uris: Vec<String> = ps.iter().map(|p| path_uri(p)).filter(|u| self.docs.contains_key(u)).collect();
                 uris.into_iter().filter_map(|u| self.check_alone(&u)).collect()
             }
-            Ev::Shown(v) => v
+            Ev::Shown(v, versions) => v
                 .into_iter()
-                .map(|(f, ds)| {
+                .filter_map(|(f, ds)| {
                     let uri = self.docs.keys().find(|u| uri_path(u).is_some_and(|q| ws::norm(&q) == f)).cloned().unwrap_or_else(|| path_uri(&f));
-                    let version = self.docs.get(&uri).map(|d| d.version.clone()).unwrap_or(Value::Null);
-                    let diags: Vec<Value> = ds.iter().map(|d| diag_json(d.line as u32, d.col as u32, &d.msg)).collect();
+                    // (the version the check read; an open document that has a newer one since waits for its own check)
+                    let checked = versions.iter().find(|x| x.0 == f).map(|x| x.1.clone()).unwrap_or(Value::Null);
+                    let diags: Vec<Value> = ds.iter().map(|d| diag_json(d.line, d.col, &d.msg)).collect();
                     if let Some(doc) = self.docs.get_mut(&uri) {
+                        if doc.version != checked {
+                            return None;
+                        }
                         doc.diags = diags.clone();
                     }
-                    publish(&uri, version, diags)
+                    Some(publish(&uri, checked, diags))
                 })
                 .collect(),
         }

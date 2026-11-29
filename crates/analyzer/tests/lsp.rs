@@ -484,6 +484,20 @@ fn crate_level_diagnostics() {
     assert!(r.iter().any(|(u, d)| *u == uri("src/a.rs") && d.iter().any(|m| m.starts_with("7: mismatched types"))), "{r:?}");
     // (the dependency's own error is never shown)
     assert!(r.iter().all(|(u, _)| !u.contains("/util/")), "{r:?}");
+    // (a module added after the plan: `mod b;` in the unsaved main.rs, b.rs written since; b.rs is checked with its
+    // crate, not alone (`no main function`))
+    put("src/b.rs", "pub fn h() -> u32 {\n    3\n}\n");
+    let main2 = "mod a;\nmod b;\nfn main() {\n    println!(\"{}\", a::f() + b::h() + util::g());\n}\n";
+    let r = shown(change(&mut srv, "src/main.rs", main2, 2));
+    assert!(r.contains(&(uri("src/main.rs"), vec![])), "{r:?}");
+    let r = shown(open(&mut srv, "src/b.rs", "pub fn h() -> u32 {\n    3\n}\n", 1));
+    assert!(r.contains(&(uri("src/b.rs"), vec![])) && r.iter().all(|(_, d)| d.iter().all(|m| !m.contains("main"))), "{r:?}");
+    let r = shown(change(&mut srv, "src/b.rs", "pub fn h() -> u32 {\n    \"three\"\n}\n", 2));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/b.rs") && d.len() == 1 && d[0].starts_with("1: mismatched types")), "{r:?}");
+    // (a check's result for a version older than the document's is dropped: the newer one's check follows)
+    let b = dir.join("src/b.rs").canonicalize().unwrap();
+    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1))]);
+    assert!(srv.on_event(stale).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
