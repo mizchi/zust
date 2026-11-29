@@ -898,7 +898,8 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     // And the trait of an impl of one crate's trait for another's type (quote's `impl IdentFragment for
     // proc_macro2::Ident`): the type's crate may have an inherent method of the name (`Ident::span`), with its plain
     // symbol in that crate's build, where an overload's number (`span#1`) would land on whichever comes later in each
-    // build (a crate's own items come before its dependencies'). The crates by the flattened names' first parts
+    // build (a crate's own items come before its dependencies'). The crates by the flattened names' first parts (not
+    // the prelude's own `__FromIter`, whose first part is empty)
     let disc = match owner.and_then(|o| o.impl_trait.as_deref().map(|t| (t, &o.trait_args, o.base.as_str()))) {
         Some((t, _, _)) if t == "Display" || t == "Debug" => format!("{t}."),
         Some((t, _, _)) if t.starts_with("PartialEq<") || t.starts_with("PartialOrd<") => {
@@ -913,7 +914,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             }
             format!("{m}.")
         }
-        Some((t, _, base)) if t.contains("__") && t.split("__").next() != base.split("__").next() => {
+        Some((t, _, base)) if t.split_once("__").is_some_and(|(c, _)| !c.is_empty() && base.split("__").next() != Some(c)) => {
             let t: String = t.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             format!("{t}.")
         }
