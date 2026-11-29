@@ -252,6 +252,9 @@ struct Inf<'p> {
     asref: Vec<String>,
     /// the same of the `AsMut<X>` bounds
     asmut: Vec<String>,
+    /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
+    /// `iter::once(token.into())` with `U: Into<TokenTree>`)
+    into_of: Vec<(u32, Ty)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -368,6 +371,7 @@ pub fn infer_ctx_margs(
         mbase: Default::default(),
         asref,
         asmut,
+        into_of: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -409,6 +413,32 @@ pub fn infer_ctx_margs(
     for (n, t) in gen_params {
         if let Some(v) = s.lookup(n) {
             s.gen_vars.push((v, *t));
+        }
+    }
+    // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
+    let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
+    let into_bound = sig.generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
+        let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
+        let [seg] = &tp.segs[..] else { continue };
+        let Some((_, bs)) = sig.generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let targets: Vec<Ty> = bs
+            .iter()
+            .filter_map(|b| {
+                let c: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                let (n, rest) = c.split_once('<')?;
+                if n.rsplit("::").next() != Some("Into") {
+                    return None;
+                }
+                let x = rest.strip_suffix('>')?;
+                let f = crate::parse::parse_file(&format!("type __B = {x};")).ok()?;
+                let Some(crate::parse::ItemKind::Type(_, _, _, Some(t))) = f.items.first().map(|i| &i.kind) else { return None };
+                let ts = crate::ast_types::tysyn(t, None).ok()?;
+                prog.resolve_env(&ts, env).ok().filter(|t| !prog.has_param(*t))
+            })
+            .collect();
+        if let ([t], Some(&v)) = (&targets[..], pvars.get(k + recv as usize)) {
+            s.into_of.push((v, *t));
         }
     }
     let tail = s.block(body);
@@ -1679,7 +1709,9 @@ impl Inf<'_> {
                                 {
                                     self.adt_ctor(sid, None, vec![])
                                 }
-                                // (`map(PathBuf::as_path)`: a fn through its type's or module's path)
+                                // (`map(PathBuf::as_path)`, `it.map(TokenStream::unwrap_stable)`: a fn through its
+                                // type's or module's path, as a one-segment path's, so that a bound `F: FnMut(T) -> B`
+                                // learns B from it (proc-macro2's Extend<TokenStream>, which quote calls))
                                 _ => self.fn_path_value(p),
                             },
                         }
@@ -1759,9 +1791,14 @@ impl Inf<'_> {
                     let v = self.expr(x);
                     args.push((n.clone(), v));
                 }
+                // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+                let aliased = || match p.segs.as_slice() {
+                    [s] if s.args.is_empty() => self.prog.alias_struct(&s.name),
+                    _ => None,
+                };
                 if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
-                } else if let Some(sid) = self.struct_by(p) {
+                } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
                     self.adt_ctor(sid, None, args)
                 } else if let Some(sid) = self.struct_by_turbofish(p) {
                     // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
@@ -2915,6 +2952,23 @@ impl Inf<'_> {
     fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
+        // (`x.into()` of a parameter `x: U` with `U: Into<X>`: X)
+        if n == "into" && args.is_empty() && !self.into_of.is_empty() {
+            if let Expr::Path(None, p) = recv {
+                if let [seg] = &p.segs[..] {
+                    if let Some(v) = self.lookup(&seg.name) {
+                        let rv = self.find(v);
+                        let into_of = std::mem::take(&mut self.into_of);
+                        let hit = into_of.iter().find(|(pv, _)| self.find(*pv) == rv).map(|x| x.1);
+                        self.into_of = into_of;
+                        if let Some(t) = hit {
+                            let _ = self.expr(recv);
+                            return self.known(t);
+                        }
+                    }
+                }
+            }
+        }
         // (a Vec's `as_ref()` / `as_mut()`: `&[T]` / `&mut [T]` where the bounds in scope ask for slices alone, as the
         // code generator's (a Vec is AsRef<Vec<T>> / AsMut<Vec<T>> too))
         if matches!(n, "as_ref" | "as_mut") && args.is_empty() {
@@ -2976,6 +3030,17 @@ impl Inf<'_> {
                     let ib = self.prog.struct_index["IntoIter"];
                     let el = self.known(*e);
                     return self.adt(ib, vec![el]);
+                }
+                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
+                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
+                let root = self.find(r);
+                let sid = match self.shape[root as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                    Some(Shape::Adt(b, _, _)) => Some(b),
+                    _ => None,
+                };
+                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                    return r;
                 }
             }
         }
@@ -3164,12 +3229,16 @@ impl Inf<'_> {
             dt = Some(*i);
         }
         if let Some(Ty::Dyn(tr)) = dt {
-            // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`)
-            let decl = self
-                .prog
-                .traits
-                .get(crate::types::dyn_autos(tr).0)
-                .and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)))
+            // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`. A generic
+            // trait's by its name, its arguments written after it: `dyn FnLike<isize, isize>`)
+            let obj = crate::types::dyn_autos(tr).0;
+            // (an object that writes no type argument (`dyn Iterator<Item = u32>`) as before: by the whole text)
+            let (trn, written) = match obj.split_once('<').map(|(t, rest)| (t, rest.trim_end().strip_suffix('>').unwrap_or(rest))) {
+                Some((t, w)) if !t.trim().contains(' ') && !t.trim().is_empty() && !crate::program::written_type_args(w).is_empty() => (t.trim(), Some(w)),
+                _ => (obj, None),
+            };
+            let own = self.prog.traits.get(trn).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
+            let decl = own
                 .or_else(|| self.prog.prim_method(Ty::Dyn(tr), n).filter(|&d| self.prog.sigs[d as usize].has_self))
                 // (or a default method of a trait the object implements, `impl MyTrait for dyn Tr {}`)
                 .or_else(|| {
@@ -3187,6 +3256,16 @@ impl Inf<'_> {
                 let mut sol = vec![None; sig.generics.len()];
                 if let (false, Some(&p0 @ Ty::Ref(m, _))) = (sol.is_empty(), sig.params.first()) {
                     self.prog.match_ty(p0, Ty::Ref(m, crate::types::intern(Ty::Dyn(tr))), &mut sol);
+                }
+                // (the trait's parameters from the object's arguments, its lifetimes and bindings left out: `dyn
+                // FnLike<isize, isize>` gives A and R isize)
+                if let (Some(w), Some(_)) = (written.filter(|_| own == Some(d)), sig.trait_of.as_deref()) {
+                    let tys = crate::program::written_type_args(w);
+                    for (i, a) in tys.into_iter().enumerate() {
+                        if let (Some(x @ None), Ok(Expr::Cast(_, pt))) = (sol.get_mut(1 + i), crate::parse::parse_expr(&format!("0 as {a}"))) {
+                            *x = self.parse_ty(&pt).filter(|&t| !self.prog.has_param(t));
+                        }
+                    }
                 }
                 // (a default's trait parameters from the one impl for the object: `impl<T> Get<T> for dyn Obj<T>`
                 // through `dyn Obj<u8>`, T u8)

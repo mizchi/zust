@@ -1077,9 +1077,11 @@ impl Cx<'_> {
             // `ToolA::from(&path_buf)` with impls of `From<&Path>` and `From<&str>` is rustc's E0277, no coercion)
             // (an Rc's to a `&` only: it has no DerefMut, so a `&mut Rc<T>` is no `&mut T`)
             let base = self.prog.base_of(*sid0);
+            // (and a CString's to a `&CStr`, quote's `Literal::c_string(self)` with `self: &CString`)
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
-                || (!m2 && self.prog.is_prelude_rc(base));
-            if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && self.prog.method(*sid0, "deref").is_some() {
+                || (!m2 && self.prog.is_prelude_rc(base))
+                || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"));
+            if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
                 }
@@ -1105,7 +1107,15 @@ impl Cx<'_> {
     pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
         for _ in 0..8 {
-            let name = if m && self.prog.method(s, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+            // (the prelude's CString, whose Deref to CStr is its `as_c_str`)
+            let cstring = !m && self.prog.structs[self.prog.base_of(s) as usize].name == "CString" && self.prog.method(s, "as_c_str").is_some();
+            let name = if cstring {
+                "as_c_str"
+            } else if m && self.prog.method(s, "deref_mut").is_some() {
+                "deref_mut"
+            } else {
+                "deref"
+            };
             if m && name == "deref" {
                 return Ok(None);
             }
@@ -2630,7 +2640,12 @@ impl Cx<'_> {
         // (`S::<u32> { t: 1 }`: the struct without the turbofish, which gives its type arguments)
         let (pp, targs) = self.turbofish_split(path);
         let mut written = None;
-        let found = match self.prog.struct_by_p(&PPath::of(path), self.self_sid) {
+        // (or through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+        let aliased = || match path.segs.as_slice() {
+            [s] if s.args.is_empty() => self.prog.alias_struct(&s.name),
+            _ => None,
+        };
+        let found = match self.prog.struct_by_p(&PPath::of(path), self.self_sid).or_else(aliased) {
             Some(s) => Some(s),
             None => match targs {
                 Some(ta) => match self.prog.struct_by_p(&pp, self.self_sid) {
@@ -3988,6 +4003,33 @@ impl Cx<'_> {
         }
         let own: Vec<String> = prog.sigs.get(self.root as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.clone()).unwrap_or_default();
         fs.params.iter().zip(ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0))
+    }
+
+    /// `&id` as `&dyn for<'a> Fn(&'a u8) -> &'a u8`: the generic fn of the program's fid, whose parameter is one of its
+    /// type parameters itself where the trait object's `Fn(..)` (its text d) gives a type with a region it binds
+    /// (generic_fn_hr, of a trait object: its elided lifetimes and its binder's, not the function's). The object's
+    /// trait (`Fn`), else None
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn generic_fn_dyn_hr(&self, fid: u32, d: &str) -> Option<String> {
+        let prog = self.prog;
+        let fs = &prog.sigs[fid as usize];
+        let user = prog.item_of.get(fid as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
+        if !user || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() {
+            return None;
+        }
+        let text = crate::types::dyn_autos(d).0;
+        let f = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(crate::parse::Ty::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return None };
+        let Some(crate::parse::Bound::Trait(_, p)) = bs.first() else { return None };
+        let seg = p.segs.last()?;
+        let (ps, _) = seg.fn_args.clone()?;
+        if ps.len() != fs.params.len() || !matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+            return None;
+        }
+        let own: Vec<String> = prog.sigs.get(self.root as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.clone()).unwrap_or_default();
+        let hit = fs.params.iter().zip(&ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0));
+        hit.then(|| seg.name.clone())
     }
 
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {

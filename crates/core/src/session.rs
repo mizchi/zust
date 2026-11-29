@@ -13544,7 +13544,9 @@ impl Session {
                                         !expected.contains("*const") && !expected.contains("*mut") && !tys.split('`').skip(1).step_by(2).any(|t| unsized_ty(t) || derefs(t))
                                     }))
                                     // (`const BAD: i8 = -129;`: overflowing_literals, denied)
-                                    .or_else(|| e.find("literal out of range for"));
+                                    .or_else(|| e.find("literal out of range for"))
+                                    // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
+                                    .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
                                         errs.push(format!("{l}:1: {}", &e[m..]));
                                     }

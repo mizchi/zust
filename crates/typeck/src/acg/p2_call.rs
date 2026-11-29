@@ -6006,7 +6006,8 @@ impl Cx<'_> {
                         let ref_tr = self.prog.ref_impls_of.contains_key(tr.as_str());
                         let recv = match a0 {
                             _ if ref_tr => crate::ast_infer::ufcs_ref_recv(a0, self.prog.trait_recv_kind(&tr, &ms).flatten()),
-                            Expr::Ref(_, e) if !std_fmt => paren((**e).clone()),
+                            // (`Display::fmt(&id[..], f)`: a range index is unsized, a place only behind its `&`)
+                            Expr::Ref(_, e) if !std_fmt && !matches!(strip_paren(e), Expr::Index(_, ix, _) if matches!(**ix, Expr::Range(..))) => paren((**e).clone()),
                             _ => paren(a0.clone()),
                         };
                         // (a primitive receiver with an impl of this trait: `<u32 as Tr>::m(&x)`, which a builtin

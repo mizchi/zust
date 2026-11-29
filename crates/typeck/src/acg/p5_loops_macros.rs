@@ -2563,6 +2563,13 @@ impl Cx<'_> {
         }
         let (target, sig) = if sig0.is_generic() {
             if let Some(i) = sol.iter().position(|s| s.is_none()) {
+                // (a generic fn as a higher-ranked `dyn Fn` (`&id` as `&dyn for<'a> Fn(&'a u8) -> &'a u8`): its type
+                // parameter is one type, of one region, which the trait object's parameter is not)
+                if let (Some(Ty::Dyn(d)), true) = (expected, self.user_code) {
+                    if let Some(k) = self.generic_fn_dyn_hr(id, d) {
+                        return err(SP, format!("implementation of `{k}` is not general enough (the fn's type parameter is one type for one lifetime; the trait object's parameter is of every lifetime)"));
+                    }
+                }
                 return err(SP, format!("cannot infer type parameter `{}`; use turbofish (`f::<T>`) or annotate the fn pointer type", sig0.generics[i].0));
             }
             let ats: Vec<Ty> = sig0.params.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
