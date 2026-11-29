@@ -225,6 +225,13 @@ changed file, and their unchanged functions are not checked again.
   (no Cargo.lock, two versions of one crate: the reason is written to stderr), or when no crate of the workspace reads
   the file.
 
+### Types in hover
+
+In a document checked alone, hover on a use of a local and `zustc/typeAt` show the type zustc's check gave the
+expression: `v: u64` for `let v = s.parse().unwrap(); let n: u64 = v;`, where reading the tokens cannot tell. A
+generic function's are in its parameters' names (`t: &T`). Elsewhere (a binding's own place, a document checked with
+its crate, a function the check could not go through) hover guesses the type from the tokens, as before.
+
 ### Configuration (environment variables)
 
 | variable | meaning |

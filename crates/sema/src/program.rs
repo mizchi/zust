@@ -1068,6 +1068,10 @@ pub struct Insts {
     /// that its well-formedness needs (E0310), nothing else (an instance's T may be a type with a region the check
     /// takes as fresh)
     pub recheck_static: FxSet<u32>,
+    /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
+    /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
+    /// so are the closures they request
+    pub record_only: FxSet<u32>,
     /// Of those, the instances of fns that a where clause bounds (the fn's, its impl's): a parameter's bounds there
     /// may not be its own (`where &'a T: Trait`)
     pub where_bound: FxSet<u32>,
@@ -1201,6 +1205,7 @@ impl Insts {
             lenient: false,
             recheck: FxSet::default(),
             recheck_static: FxSet::default(),
+            record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),
             fx_log: vec![],
