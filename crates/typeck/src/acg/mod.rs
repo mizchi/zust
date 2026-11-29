@@ -594,7 +594,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         caps,
         fake_reads: prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default(),
         root,
-        generic_args: generic_args_of(prog, &f.sig.params, root),
+        generic_args: {
+            let mut g = generic_args_of(prog, &f.sig.params, root);
+            if root != body_id {
+                g.extend(capture_generic_args(prog, root, body_id));
+            }
+            g
+        },
         gen_params,
         gen_lets: vec![],
         gen_pending: None,
@@ -4054,6 +4060,26 @@ pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crat
             };
             let crate::parse::Ty::Path(None, tp) = t else { return None };
             (tp.segs.len() == 1 && tp.segs[0].args.is_empty() && rs.generics.iter().any(|g| g.0 == tp.segs[0].name)).then(|| (n.clone(), tp.segs[0].name.clone()))
+        })
+        .collect()
+}
+
+/// A closure's captures that are root's parameters declared as one of its type parameters (`q: &Q` captured by `|k|
+/// q.equivalent(k)`): (name, type parameter), as generic_args_of gives root's own (bound_method_call, borrow_rewrite)
+pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> Vec<(String, String)> {
+    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
+    let Some(cd) = prog.closures.get(&body_id) else { return vec![] };
+    cd.captures
+        .iter()
+        .zip(&cd.param_caps)
+        .filter_map(|(n, &pc)| {
+            let t = *pc.checked_sub(1).and_then(|i| rs.params.get(i as usize))?;
+            let t = match t {
+                Ty::Ref(_, i) => *i,
+                t => t,
+            };
+            let Ty::Param(g) = t else { return None };
+            Some((n.clone(), rs.generics.get(g as usize)?.0.clone()))
         })
         .collect()
 }

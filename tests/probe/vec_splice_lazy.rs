@@ -19,8 +19,8 @@ fn main() {
     println!("took {:?}", s.next().map(|x| x.0));
     drop(s);
     println!("{:?}", d.iter().map(|x| x.0).collect::<Vec<_>>());
-    // (not dropped here: zustc drops a Vec's elements in another order than std's, a matter of its own)
-    std::mem::forget(d);
+    // (first to last, as std's (#446))
+    drop(d);
     let mut w = vec![1u32, 2, 3];
     for x in w.splice(0..2, std::iter::repeat(5u32).take(3)) {
         println!("out {}", x);
