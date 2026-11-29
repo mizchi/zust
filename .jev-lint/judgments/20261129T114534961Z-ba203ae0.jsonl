@@ -1,0 +1,2 @@
+{"schema":"jev-lint-ledger-1","namespace":"jev-lint-documents-judgments-1","written":"2026-11-29T11:45:34.962Z","model":"jev-1.14.0"}
+{"key":"47cb237272929a2ba0c20b31b656bc3aa2f1a4ebd975f30703dab7cb85230933","at":"2026-11-29T11:45:34.950Z","value":{"judgment":{"choice":"supports","confidence":0.48,"probabilities":{"supports":0.61,"contradicts":0.38,"unrelated":0,"insufficient_context":0.01}},"comparisonId":"docs_reports_README","target":"docs/ja/reports/README.md"}}
