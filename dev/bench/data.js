@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795941389584,
+  "lastUpdate": 1795941392726,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -140168,6 +140168,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/000c689485478ebd0e448fb388850357e7fae69d"
         },
         "date": 1795938931214,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5dce26c59a7adbebf3104d9aac90805d0495d7d2",
+          "message": "Rc::get_mut, Rc::make_mut, Rc::as_ptr (proc-macro2's rcvec.rs) (#399)\n\nproc-macro2's RcVec failed with \"cannot find value `Rc::get_mut` (unsupported path)\": the prelude's Rc had no get_mut, make_mut or as_ptr.\n\n- `Rc::get_mut`: `Some(&mut T)` while this is the one Rc (zustc has no Weak: the strong count tells).\n- `Rc::make_mut` (T: Clone): the value in place while this is the one Rc, else a clone of it in a new Rc this one becomes. Taking it also takes the clone helper codegen calls for it, for a program that writes no `clone` itself.\n- `Rc::as_ptr`: the value's address.\n\nThe prelude takes the three only when the program's source writes their names (asked once per name): other prelude items name `as_ptr` / `get_mut`, so every program using Rc would take them for nothing (examples/shared.rs's cache went past its size budget).\n\ntests/acg/rc_get_mut.rs (rcvec.rs's shape) and tests/acg/rc_make_mut_no_clone.rs match rustc's output, with and without -O, and are clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T17:30:09+09:00",
+          "tree_id": "286fed9a6f54f3dbb0ae22abbd6a92e37fdfb775",
+          "url": "https://github.com/mizchi/zust/commit/5dce26c59a7adbebf3104d9aac90805d0495d7d2"
+        },
+        "date": 1795941392187,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
