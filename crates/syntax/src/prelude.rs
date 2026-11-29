@@ -1732,8 +1732,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
     let user_kind = need.contains("kind");
-    // (`io::Error::new(kind, e)` names an ErrorKind; `Error::other(e)` its own name)
-    let user_io_new = need.contains("ErrorKind") || need.contains("other");
+    // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
+    // own name)
+    let user_io_new = need.contains("ErrorKind") || need.contains("other") || user_kind;
     let user_align = need.contains("align") || need.contains("Alignment");
     let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
