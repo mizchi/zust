@@ -2,3 +2,4 @@ Some("b") None
 3
 Some(7) None
 Some(1) Some(0) Some(1)
+4 false

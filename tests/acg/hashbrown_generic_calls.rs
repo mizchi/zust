@@ -5,8 +5,10 @@
 //   Equivalent<K> for Q where K: Borrow<Q>`: Self is Q (`str`, `String`), not the reference, also in a closure that
 //   captures q
 // - `get(&3)` of a table of u64 keys: the literal is a u64, as `Q: Equivalent<K>` (and `K: Borrow<Q>`) select it
+// - `NonNull<[u8]>::len` (what hashbrown's allocator gives)
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::ptr::NonNull;
 
 trait Equivalent<K: ?Sized> {
     fn equivalent(&self, key: &K) -> bool;
@@ -96,4 +98,7 @@ fn main() {
     println!("{:?} {:?}", s.get("x"), s.get(&String::from("y")));
     let ks = vec![String::from("a"), String::from("b")];
     println!("{:?} {:?} {:?}", find("b", &ks), find(&String::from("a"), &ks), find(&3u64, &[1u64, 3]));
+    let mut buf = [1u8, 2, 3, 4];
+    let block: NonNull<[u8]> = NonNull::new(&mut buf[..] as *mut [u8]).unwrap();
+    println!("{} {}", block.len(), block.is_empty());
 }
