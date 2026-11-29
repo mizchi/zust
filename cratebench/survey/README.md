@@ -6,7 +6,7 @@ results are in [CRATES_SUPPORT.md](../../CRATES_SUPPORT.md) and on the [dashboar
 Nothing is vendored: the sources come from crates.io, and each probe is laid out in a temporary directory.
 
 ```bash
-cargo build --release -p zustc -p zurgo
+cargo build --release -p zustc -p zago
 python3 cratebench/survey/survey.py run                 # every crate of crates.tsv (about an hour on 4 cores)
 python3 cratebench/survey/survey.py run tokio serde     # some of them (the others' results are kept)
 python3 cratebench/survey/survey.py run --tests         # also the own tests of the crates that build
@@ -51,12 +51,12 @@ with a copy of `Cargo.lock` (cargo drops the packages the probe does not use and
 x86_64 Linux:
 
 1. `cargo metadata`: the graph. zustc compiles the packages reached by normal dependencies, not through a proc macro.
-2. `zurgo check`: each package's errors. A package's errors do not stop the check of the others, so the count is per
+2. `zago check`: each package's errors. A package's errors do not stop the check of the others, so the count is per
    package. It is a lower bound: zustc stops reading a crate at a syntax or macro error, and checks each function
    only up to its first error.
-3. `zurgo build`, when the check found nothing: the crate and its dependencies compiled and linked.
+3. `zago build`, when the check found nothing: the crate and its dependencies compiled and linked.
 4. With `--tests`, for the crates that build: the package's own tests (lib, bins, `tests/`; not doc tests), copied
-   from the crates.io package to `<work>/tests/x/`, under `cargo test` and `zurgo test`, compared test by test.
+   from the crates.io package to `<work>/tests/x/`, under `cargo test` and `zago test`, compared test by test.
 
 The probe's target directory is deleted after it; `check.log` and `build.log` stay in the probe's directory.
 
@@ -66,11 +66,11 @@ The first that applies:
 
 | status | meaning |
 |---|---|
-| graph-fail | zurgo cannot plan the graph (two versions of one crate, mizchi/zust#28, and others) |
+| graph-fail | zago cannot plan the graph (two versions of one crate, mizchi/zust#28, and others) |
 | errors | zustc reports errors in the crate's own code |
 | blocked | the crate's own code checks, or is not read, and a dependency's does not |
 | build-fail | the check finds nothing; the build fails (code generation, linking) |
-| builds | zurgo builds the crate and every dependency |
+| builds | zago builds the crate and every dependency |
 | timeout / fetch-fail | over 900 s / cargo could not resolve or fetch it |
 
 Proc-macro crates are not probed: they run on the host, where rustc builds them, and the crates that use them test
@@ -84,7 +84,7 @@ in crates.tsv, so a category corrected by hand stays.
 
 ## What to fix, by importance
 
-Every error (and every reason zurgo cannot plan or build a crate) is given the fix it needs:
+Every error (and every reason zago cannot plan or build a crate) is given the fix it needs:
 
 1. The first row of `issues.tsv` whose regex matches the error's text, which gives its issue.
 2. Otherwise, a name zustc cannot find:

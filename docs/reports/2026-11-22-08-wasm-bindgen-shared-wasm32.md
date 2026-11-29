@@ -1,18 +1,18 @@
-# W0: wasm-bindgen-shared for wasm32, with zurgo
+# W0: wasm-bindgen-shared for wasm32, with zago
 
 Date: 2026-11-22
 
-Step W0 of the wasm-bindgen roadmap (mizchi/zust#38) was to build wasm-bindgen-shared for wasm32 with zurgo.
+Step W0 of the wasm-bindgen roadmap (mizchi/zust#38) was to build wasm-bindgen-shared for wasm32 with zago.
 wasm-bindgen-shared is the part of wasm-bindgen with no proc macro. The step is done: an app that calls the whole
-public API of wasm-bindgen-shared 0.2.130 is built with `zurgo run --target wasm32-unknown-unknown`, and under node it
-prints what its cargo build prints. The previous milestone is the [zurgo M1 report](2026-11-22-04-zurgo-build-scripts.md).
-Usage: [zurgo.md](../zurgo.md).
+public API of wasm-bindgen-shared 0.2.130 is built with `zago run --target wasm32-unknown-unknown`, and under node it
+prints what its cargo build prints. The previous milestone is the [zago M1 report](2026-11-22-04-zago-build-scripts.md).
+Usage: [zago.md](../zago.md).
 
 ## 1. What changed
 
 ### 1.1 Workspace builds for wasm32
 
-`zustc build --target wasm32-unknown-unknown` and `zurgo --target wasm32-unknown-unknown` used to stop with "workspace
+`zustc build --target wasm32-unknown-unknown` and `zago --target wasm32-unknown-unknown` used to stop with "workspace
 builds are not supported yet".
 
 - **The problem.** On x86-64, each crate is an ELF object and the system linker joins them. There is no wasm linker
@@ -25,7 +25,7 @@ builds are not supported yet".
   - It then calls the module writer once and writes `<bin>.wasm`.
 - **The cache and incremental builds** work as on x86-64. An edit in one crate rewrites that crate's parts, and the
   bin is linked again.
-- **`zurgo run`** runs a wasm bin as cargo does: with the program in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER`,
+- **`zago run`** runs a wasm bin as cargo does: with the program in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER`,
   then the module and the arguments. In this repository the runner is `node tests/wasm/run.mjs`. Without the variable
   it is an error that says so.
 - **Build scripts** are still built for the host and run on it. They see wasm32's `CARGO_CFG_*`, as under cargo.
@@ -66,7 +66,7 @@ wasm-bindgen-shared hit the first three. The UI report lists the others for the 
 
 ## 2. Results
 
-- `crates/zurgo/tests/zurgo.rs`:
+- `crates/zago/tests/zago.rs`:
   - **`registry_crates_run_like_cargo`** now includes wasm-bindgen-shared 0.2.130. The app calls its whole public
     API, and on x86-64 it prints what its cargo build prints. Its build script is compiled by zustc.
   - **`wasm32_runs_like_native`** (new). Each fixture is built with `--target wasm32-unknown-unknown` and run under
@@ -98,11 +98,11 @@ unicode-ident:
 
 | build | time | output |
 |---|---:|---|
-| zurgo, x86-64 | 0.19 s | an executable of 59 KB |
-| zurgo, wasm32 | 0.14 s | a module of 164 KB |
+| zago, x86-64 | 0.19 s | an executable of 59 KB |
+| zago, wasm32 | 0.14 s | a module of 164 KB |
 | cargo, x86-64 (debug) | 0.59 s | an executable of 5.4 MB |
 
-The wasm32 build is the faster of the two zurgo builds: it does not run the system linker.
+The wasm32 build is the faster of the two zago builds: it does not run the system linker.
 
 The KPI is the no-op rebuild of each crate of cratebench, in instructions, measured as `bench/ci_bench.py` measures
 it. Over all the crates, main takes 10.102 billion instructions and this branch 10.057 (−0.4%). No crate moved by

@@ -114,7 +114,7 @@ Coming next (2026 goals, nightly): reflection (`TypeId::info`, a const-eval-only
 - **Supply chain.**
   - In September 2026 the Rust blog warned of targeted attacks on rust-lang members and owners of popular crates, and `arrayref` was briefly compromised.
   - 1.100 added a minimum publish age setting to Cargo (dependency cooldowns), and "crates.io hardening against supply chain attacks" is a 2026 goal.
-  - zurgo reads crates.io sources, so it should follow Cargo's cooldown setting.
+  - zago reads crates.io sources, so it should follow Cargo's cooldown setting.
 - **Outside the compiler:** Ubuntu's move to the Rust coreutils (uutils): licensing (MIT against GPL), compatibility bugs, pace.
 
 ## 6. What to do, in order

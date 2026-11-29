@@ -2,11 +2,11 @@
 """Compare the KPIs of a pull request with its base, and keep one comment on the PR up to date with the result.
 
 usage (from .github/workflows/kpi.yml):
-  python3 bench/kpi_pr.py --base base.txt --head head.txt --base-sha SHA --head-sha SHA [--pr N --repo OWNER/NAME]
+  python3 bench/kpi_pr.py --base base.txt --head head.txt --base-sha SHA --head-sha SHA [--merge-sha SHA] [--pr N --repo OWNER/NAME]
                           [--threshold 1.0] [--out summary.md]
 
-base.txt / head.txt are what `python3 bench/kpi_track.py <label> --lsp --dry-run` printed (or its parts, `--only`, put together) for the base (the merge base of
-the PR) and for the PR head, measured on runners of the same image. The instruction counts are deterministic to about 0.1%,
+base.txt / head.txt are what `python3 bench/kpi_track.py <label> --lsp --dry-run` printed (or its parts, `--only`, put together) for the base (main as it is,
+the first parent of the PR's merge commit) and for the head (the PR merged into it, --merge-sha), measured on runners of the same image. The instruction counts are deterministic to about 0.1%,
 so a difference past --threshold (in %, default 1.0) is reported as a regression (a ::warning:: line).
 
 With --ratchet (bench/kpi_ratchet.txt, and --env, the environment of the measurements), the head is checked against
@@ -114,8 +114,9 @@ def render(hist, threshold, ratchet=None):
     last = hist[-1]
     lines = [MARKER, "## KPI: this PR against its base", ""]
     lines.append(
-        f"Measured by the `KPI` workflow on runners of one image: the merge base `{last['base_sha'][:7]}` and the head "
-        f"`{last['head_sha'][:7]}`, each with `bench/kpi_track.py --dry-run --only <sections>` in parts side by side (instruction counts of zustc, M = millions; "
+        f"Measured by the `KPI` workflow on runners of one image: " + (
+            f"main at `{last['base_sha'][:7]}` and the head `{last['head_sha'][:7]}` merged into it (`{last['merge_sha'][:7]}`)" if last.get("merge_sha")
+            else f"the merge base `{last['base_sha'][:7]}` and the head `{last['head_sha'][:7]}`") + ", each with `bench/kpi_track.py --dry-run --only <sections>` in parts side by side (instruction counts of zustc, M = millions; "
         f"of one zust-analyzer session, G = billions; deterministic to about 0.1%). A change past +{threshold:g}% is marked ⚠️. "
         f"The last column is the head against its ceiling in `bench/kpi_ratchet.txt` (with the tolerance): above it, the job fails. This comment is updated on every push.")
     rows = {r["kpi"]: r for r in (ratchet or {}).get("rows", [])}
@@ -153,6 +154,8 @@ def main():
     ap.add_argument("--head", required=True)
     ap.add_argument("--base-sha", required=True)
     ap.add_argument("--head-sha", required=True)
+    # (the commit measured as the head: the pull request merged into main)
+    ap.add_argument("--merge-sha")
     ap.add_argument("--pr")
     ap.add_argument("--repo")
     ap.add_argument("--threshold", type=float, default=1.0)
@@ -162,6 +165,8 @@ def main():
     ap.add_argument("--env")
     a = ap.parse_args()
     row = {"base_sha": a.base_sha, "head_sha": a.head_sha, "base": parse(a.base), "head": parse(a.head)}
+    if a.merge_sha:
+        row["merge_sha"] = a.merge_sha
     if not row["base"] or not row["head"]:
         sys.exit("no KPI values in the kpi_track.py output")
     comment = None

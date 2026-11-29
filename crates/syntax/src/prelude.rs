@@ -66,6 +66,18 @@ fn iter_chain(src: &str) -> bool {
     for s in starts {
         let mut i = 0;
         while let Some(k) = src[i..].find(s) {
+            let mut j = i + k + s.len();
+            // (one kept in a binding, `let it = v.into_iter();`: what it is used for comes later, as an iterator. Not
+            // a statement of its own, `TAB[0].iter_mut();`, which the code generator checks as it is)
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b';' {
+                let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+                if src[st..i + k].trim_start().starts_with("let ") {
+                    return true;
+                }
+            }
             found.push(i + k + s.len());
             i += k + s.len();
         }
@@ -1685,9 +1697,21 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    if sc.has("catch_unwind") {
+        need.insert("__exr_panic_catch_unwind");
+    }
+    if sc.has("format_args") {
+        need.insert("__exr_fmt_arguments");
+    }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && box_from_path(sc.src) {
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
+        // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
+        need.extend(["to_string", "String", "into_boxed_str"]);
+    }
+    // (a `Box<str>`'s `into_string` / `clone`: the bytes back as a String, a String's copy boxed again)
+    if sc.has("Box<str>") || need.contains("into_boxed_str") {
+        need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
     if need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into") {
@@ -1773,7 +1797,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let iter_helper = found.iter().any(|f| {
         matches!(
             *f,
-            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default"
+            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
         )
     });
     // (codegen turns a char passed for a helper's &str argument into UTF-8)
@@ -2348,6 +2372,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
+    // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
+    let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
     loop {
         let mut changed = false;
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
@@ -2455,6 +2481,28 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if let Some(tn) = gated_impl(h as usize) {
                     if !need.contains(tn) {
                         continue;
+                    }
+                }
+            }
+            // (Rc's associated fns of common names, called as paths (`Rc::get_mut(&mut rc)`, `Rc::as_ptr(&rc)`,
+            // `Rc::make_mut(&mut rc)`): only when the program writes the name, not when another prelude item does (a
+            // Vec's `as_ptr`), so that a program using Rc does not take them for nothing)
+            if let ItemKind::ImplMember(h) = it.kind {
+                if let Some(n @ ("get_mut" | "as_ptr" | "make_mut")) = name.as_deref() {
+                    if owner(h as usize) == Some("Rc") {
+                        let k = match n {
+                            "get_mut" => 0,
+                            "as_ptr" => 1,
+                            _ => 2,
+                        };
+                        if !*rc_fn_text[k].get_or_insert_with(|| sc.has(n)) {
+                            continue;
+                        }
+                        // (make_mut clones the value: codegen calls __exr_clone for it, which the rule before this loop
+                        // took only from a `clone` of the program's own)
+                        if k == 2 {
+                            need.insert("__exr_clone");
+                        }
                     }
                 }
             }

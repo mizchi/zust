@@ -2349,6 +2349,12 @@ impl<T> Drop for Vec<T> {
     }
 }
 
+// (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
+pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
+    let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };
+    String { vec: Vec { ptr: p, cap: n, len: n } }
+}
+
 pub struct String {
     vec: Vec<u8>,
 }
@@ -2648,6 +2654,13 @@ impl String {
     pub fn into_bytes(self) -> Vec<u8> {
         self.vec
     }
+    // (the bytes as a `Box<str>`: its pointer and length, as `Vec::into_boxed_slice` makes a `Box<[T]>`)
+    pub fn into_boxed_str(self) -> Box<str> {
+        let p = self.vec.ptr;
+        let n = self.vec.len;
+        __core_forget(self);
+        unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
+    }
     pub fn replace_range(&mut self, r: Range<usize>, with: &str) {
         let b = self.as_bytes();
         if r.start > r.end || r.end > b.len() {
@@ -2709,6 +2722,10 @@ pub trait FusedIterator {
 pub trait Iterator {
     type Item;
     fn next(&mut self) -> Option<Self::Item>;
+    // (std's default; the prelude's iterators give std's bounds, in each impl or inherent: slice::Iter's)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
     fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F, B> {
         Map { iter: self, f: f }
     }
@@ -3131,6 +3148,9 @@ pub struct Map<I, F, B> {
 
 impl<I: Iterator, F: FnMut(I::Item) -> B, B> Iterator for Map<I, F, B> {
     type Item = B;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<B> {
         match self.iter.next() {
             Some(x) => Some((self.f)(x)),
@@ -3146,6 +3166,9 @@ pub struct Filter<I, P> {
 
 impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for Filter<I, P> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
     fn next(&mut self) -> Option<I::Item> {
         while let Some(x) = self.iter.next() {
             if (self.p)(&x) {
@@ -3163,6 +3186,9 @@ pub struct FilterMap<I, F, B> {
 
 impl<I: Iterator, F: FnMut(I::Item) -> Option<B>, B> Iterator for FilterMap<I, F, B> {
     type Item = B;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
     fn next(&mut self) -> Option<B> {
         while let Some(x) = self.iter.next() {
             if let Some(y) = (self.f)(x) {
@@ -3180,6 +3206,9 @@ pub struct Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<(usize, I::Item)> {
         match self.iter.next() {
             Some(x) => {
@@ -3199,6 +3228,16 @@ pub struct Take<I> {
 
 impl<I: Iterator> Iterator for Take<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.n == 0 {
+            return (0, Some(0));
+        }
+        let (lo, hi) = self.iter.size_hint();
+        (if lo < self.n { lo } else { self.n }, match hi {
+            Some(h) if h < self.n => Some(h),
+            _ => Some(self.n),
+        })
+    }
     fn next(&mut self) -> Option<I::Item> {
         if self.n == 0 {
             return None;
@@ -3281,6 +3320,12 @@ pub struct Fuse<I> {
 }
 impl<I: Iterator> Iterator for Fuse<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.iter {
+            Some(it) => it.size_hint(),
+            None => (0, Some(0)),
+        }
+    }
     fn next(&mut self) -> Option<I::Item> {
         let r = match &mut self.iter {
             Some(it) => it.next(),
@@ -3300,6 +3345,13 @@ pub struct Skip<I> {
 
 impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lo, hi) = self.iter.size_hint();
+        (lo.saturating_sub(self.n), match hi {
+            Some(h) => Some(h.saturating_sub(self.n)),
+            None => None,
+        })
+    }
     fn next(&mut self) -> Option<I::Item> {
         while self.n > 0 {
             self.n -= 1;
@@ -3319,6 +3371,13 @@ pub struct TakeWhile<I, P> {
 
 impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done {
+            (0, Some(0))
+        } else {
+            (0, self.iter.size_hint().1)
+        }
+    }
     fn next(&mut self) -> Option<I::Item> {
         if self.done {
             return None;
@@ -3344,6 +3403,16 @@ pub struct Zip<A, B> {
 
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (al, ah) = self.a.size_hint();
+        let (bl, bh) = self.b.size_hint();
+        (if al < bl { al } else { bl }, match (ah, bh) {
+            (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        })
+    }
     fn next(&mut self) -> Option<(A::Item, B::Item)> {
         match self.a.next() {
             Some(x) => match self.b.next() {
@@ -3363,6 +3432,17 @@ pub struct Chain<A, B> {
 
 impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> {
     type Item = A::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (bl, bh) = self.b.size_hint();
+        if !self.first {
+            return (bl, bh);
+        }
+        let (al, ah) = self.a.size_hint();
+        (al.saturating_add(bl), match (ah, bh) {
+            (Some(x), Some(y)) => x.checked_add(y),
+            _ => None,
+        })
+    }
     fn next(&mut self) -> Option<A::Item> {
         if self.first {
             match self.a.next() {
@@ -3496,6 +3576,9 @@ pub struct Rev<I> {
 
 impl<I: Iterator> Iterator for Rev<I> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<I::Item> {
         self.iter.next_back()
     }
@@ -3533,6 +3616,20 @@ pub struct Peekable<I, T> {
 
 impl<I: Iterator, T> Iterator for Peekable<I, T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let k = if !self.has {
+            0
+        } else if self.peeked.is_none() {
+            return (0, Some(0));
+        } else {
+            1
+        };
+        let (lo, hi) = self.iter.size_hint();
+        (lo.saturating_add(k), match hi {
+            Some(h) => h.checked_add(k),
+            None => None,
+        })
+    }
     fn next(&mut self) -> Option<T> {
         if self.has {
             self.has = false;
@@ -3568,6 +3665,9 @@ pub struct SkipWhile<I, P> {
 
 impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
     fn next(&mut self) -> Option<I::Item> {
         loop {
             let x = self.iter.next()?;
@@ -3602,6 +3702,9 @@ pub struct Inspect<I, F> {
 
 impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
     type Item = I::Item;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<I::Item> {
         let x = self.iter.next()?;
         (self.f)(&x);
@@ -3673,6 +3776,9 @@ pub struct Cloned<I, T> {
 
 impl<I: Iterator, T> Iterator for Cloned<I, T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<T> {
         match self.iter.next() {
             Some(x) => Some(x.clone()),
@@ -3692,6 +3798,9 @@ impl<I: Iterator, T> Cloned<I, T> {
 
 impl<I: Iterator, T: Copy> Iterator for Copied<I, T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
     fn next(&mut self) -> Option<T> {
         match self.iter.next() {
             Some(x) => Some(*x),
@@ -3959,6 +4068,9 @@ impl<T> IterMut<T> {
 
 impl<T> Iterator for IterMut<T> {
     type Item = &mut T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len - self.i, Some(self.len - self.i))
+    }
     fn next(&mut self) -> Option<&mut T> {
         if self.i < self.len {
             let p = unsafe { &mut *self.ptr.add(self.i) };
@@ -3993,6 +4105,9 @@ pub struct IntoIter<T> {
 
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.v.len - self.i, Some(self.v.len - self.i))
+    }
     fn next(&mut self) -> Option<T> {
         if self.i < self.v.len {
             let x = unsafe { self.v.ptr.add(self.i).read() };
@@ -4075,6 +4190,9 @@ pub struct Chars {
 
 impl Iterator for Chars {
     type Item = char;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        ((self.len - self.i + 3) / 4, Some(self.len - self.i))
+    }
     fn next(&mut self) -> Option<char> {
         if self.i >= self.len {
             return None;
@@ -8725,6 +8843,29 @@ impl<T> Rc<T> {
     }
 }
 
+// (Rc's `get_mut` / `as_ptr` and `make_mut`, proc-macro2's rcvec.rs: `&mut T` while this is the one Rc, there being no
+// weak ones, so the strong count tells; the value's address; and the value in place while this is the one Rc, else a
+// clone of it in a new Rc that this one becomes, the others keeping the old value. The prelude takes them only when the
+// program writes their names)
+impl<T> Rc<T> {
+    pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
+        if unsafe { (*this.__bx()).strong } == 1 { Some(unsafe { &mut (*this.__bx()).val }) } else { None }
+    }
+    pub fn as_ptr(this: &Rc<T>) -> *const T {
+        unsafe { &(*this.__bx()).val as *const T }
+    }
+}
+
+impl<T: Clone> Rc<T> {
+    pub fn make_mut(this: &mut Rc<T>) -> &mut T {
+        if unsafe { (*this.__bx()).strong } != 1 {
+            let v = unsafe { (*this.__bx()).val.clone() };
+            *this = Rc::new(v);
+        }
+        unsafe { &mut (*this.__bx()).val }
+    }
+}
+
 impl<T> Drop for Rc<T> {
     fn drop(&mut self) {
         // (a null pointer is a moved-out Rc: codegen zeroes a value moved out of a closure's captures)
@@ -10612,6 +10753,11 @@ impl<'a> Arguments<'a> {
     pub fn as_str(&self) -> Option<&'static str> {
         None
     }
+}
+
+// (`format_args!(..)`: an Arguments of the formatted text)
+fn __exr_fmt_arguments<G>(s: String) -> Arguments<'static> {
+    Arguments { __args_s: s, __args_p: PhantomData }
 }
 
 impl<'a> Display for Arguments<'a> {
@@ -13101,6 +13247,13 @@ impl<T: 'static> LocalKey<T> {
     pub fn try_with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> Result<R, ()> {
         Ok(f((self.__get)()))
     }
+}
+
+/// `std::panic::catch_unwind(f)`: f's value, as `Ok`. zustc does not unwind: a panic in f ends the process with
+/// the panic's message and exit code 101, where std would give `Err` with the payload (proc-macro2's fallback.rs
+/// guards a call that does not panic with it)
+fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any + Send>> {
+    Ok(f())
 }
 
 /// `std::panic::AssertUnwindSafe` (the value as it is: a type that wraps it, with its own impls, `impl Tr for
@@ -15792,6 +15945,9 @@ pub struct Bytes {
 
 impl Iterator for Bytes {
     type Item = u8;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len - self.i, Some(self.len - self.i))
+    }
     fn next(&mut self) -> Option<u8> {
         if self.i >= self.len {
             return None;
@@ -16463,6 +16619,44 @@ fn __exr_char_escape_default<G>(c: char) -> CharEscape {
         s.push(c);
     } else {
         __exr_push_unicode_escape::<()>(&mut s, v);
+    }
+    __exr_char_esc_of::<()>(s.as_str())
+}
+
+// `c.escape_debug()`: std's escapes of `{:?}` (`\0`, `\t`, `\r`, `\n`, `\\`, `\'`, `\"`), `\u{..}` for what std
+// does not print as itself, approximated by the runs of its tables in the common ranges (controls, the non-ASCII
+// spaces, the soft hyphen, the combining marks U+0300..U+036F, the zero-width and bidi marks and separators, the
+// variation selectors, the BOM, the specials): the character itself otherwise
+fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
+    let mut s = String::new();
+    let v = c as u32;
+    if c == '\0' {
+        s.push_str("\\0");
+    } else if c == '\t' {
+        s.push_str("\\t");
+    } else if c == '\r' {
+        s.push_str("\\r");
+    } else if c == '\n' {
+        s.push_str("\\n");
+    } else if c == '\'' || c == '"' || c == '\\' {
+        s.push('\\');
+        s.push(c);
+    } else if v < 0x20
+        || (v >= 0x7f && v <= 0xa0)
+        || v == 0xad
+        || (v >= 0x300 && v <= 0x36f)
+        || (v >= 0x2000 && v <= 0x200f)
+        || (v >= 0x2028 && v <= 0x202f)
+        || (v >= 0x205f && v <= 0x206f)
+        || v == 0x3000
+        || (v >= 0xfe00 && v <= 0xfe0f)
+        || v == 0xfeff
+        || (v >= 0xfff9 && v <= 0xfffb)
+        || (v >= 0xfffe && v <= 0xffff)
+    {
+        __exr_push_unicode_escape::<()>(&mut s, v);
+    } else {
+        s.push(c);
     }
     __exr_char_esc_of::<()>(s.as_str())
 }

@@ -75,3 +75,35 @@ fn panic_locations_like_rustc() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// The message of a panic: the line after `panicked at <location>:`
+fn message(stderr: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(stderr);
+    let mut lines = s.lines().skip_while(|l| !l.contains("panicked at "));
+    lines.next()?;
+    lines.next().map(str::to_string)
+}
+
+/// Panics std raises in its own source, whose location rustc gives in library/core: their messages and exit codes are
+/// rustc's (tests/panic_loc/messages.rs; the last case does not panic)
+#[test]
+fn std_panic_messages_like_rustc() {
+    let dir = private_dir("panic_msg");
+    let src_path = "tests/panic_loc/messages.rs";
+    let src = std::fs::read_to_string(src_path).unwrap();
+    let r = dir.join("r");
+    let st = std::process::Command::new("rustc").args(["-Awarnings", "--edition", "2024", src_path, "-o"]).arg(&r).status().unwrap();
+    assert!(st.success());
+    let d = dir.join("d");
+    zustc::session::build(&src, &d, false, None).unwrap();
+    let mut bad = vec![];
+    for k in 0..3 {
+        let a = std::process::Command::new(&r).arg(k.to_string()).output().unwrap();
+        let b = std::process::Command::new(&d).arg(k.to_string()).output().unwrap();
+        let (ma, mb) = (message(&a.stderr), message(&b.stderr));
+        if ma != mb || a.stdout != b.stdout || a.status.code() != b.status.code() {
+            bad.push(format!("case {k}: rustc {ma:?} (exit {:?}) vs session {mb:?} (exit {:?})", a.status.code(), b.status.code()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

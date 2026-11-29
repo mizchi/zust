@@ -28,12 +28,15 @@ pub struct SrcMap {
     /// The root file's first `cfg` predicate rustc cannot read (cfg::malformed_cfg), found before the configuring
     /// takes the attributes away; kept with `externs`
     pub cfg_err: Option<String>,
+    /// While loading (load_crate_overlay): texts read in place of the files' (an editor's unsaved documents), as
+    /// (file_key of the path, text). Empty once loaded
+    pub overlay: Vec<(String, String)>,
 }
 
 impl SrcMap {
     /// A single file (one range)
     pub fn single(name: &str) -> SrcMap {
-        SrcMap { segs: vec![(1, 0, 1)], files: vec![name.to_string()], inputs: vec![], probes: vec![], volatile: false, colfix: vec![], externs: vec![], keep_externs: false, cfg_err: None }
+        SrcMap { segs: vec![(1, 0, 1)], files: vec![name.to_string()], inputs: vec![], probes: vec![], volatile: false, colfix: vec![], externs: vec![], keep_externs: false, cfg_err: None, overlay: vec![] }
     }
 
     /// A line of the combined source → (file name, line in the file)
@@ -136,6 +139,15 @@ pub fn load_crate_keeping_externs(root: &Path, display: &str, cfg: &crate::cfg::
     load_crate_in(root, display, cfg, SrcMap { keep_externs: true, ..SrcMap::default() })
 }
 
+/// [`load_crate`], reading each of `overlay`'s files (path, text) as that text instead of what is on disk: an editor's
+/// documents not saved yet (zust-analyzer). A file only in the overlay is not looked for: `mod x;` finds files on disk
+pub fn load_crate_overlay(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, overlay: &[(std::path::PathBuf, String)]) -> Result<(String, SrcMap), String> {
+    let overlay = overlay.iter().map(|(p, t)| (file_key(p), t.clone())).collect();
+    let (text, mut map) = load_crate_in(root, display, cfg, SrcMap { overlay, ..SrcMap::default() })?;
+    map.overlay = vec![];
+    Ok((text, map))
+}
+
 fn load_crate_in(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, mut map: SrcMap) -> Result<(String, SrcMap), String> {
     let dir = root.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let disp_dir = match display.rfind('/') {
@@ -221,7 +233,11 @@ fn env_values(src: String, cfg: &crate::cfg::CfgSet) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>) -> Result<String, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key = if map.overlay.is_empty() { String::new() } else { file_key(path) };
+    let src = match map.overlay.iter().find(|o| o.0 == key) {
+        Some(o) => o.1.clone(),
+        None => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+    };
     // (edition 2021's reserved prefixes, before any macro takes the tokens as its input: `m!(foo#bar)`)
     if cfg.edition >= 2021 {
         if let Some(e) = crate::lexer::unknown_prefix(&src) {
@@ -264,7 +280,18 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         map.volatile = true;
         changed = crate::macros::expand_env(&raw, cfg);
     }
-    match crate::macros::expand_includes(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new("."))) {
+    // (an included file in the overlay is read from it, as a module's file is)
+    let read = |p: &Path| -> std::io::Result<Vec<u8>> {
+        if !map.overlay.is_empty() {
+            let k = file_key(p);
+            if let Some(o) = map.overlay.iter().find(|o| o.0 == k) {
+                return Ok(o.1.clone().into_bytes());
+            }
+        }
+        std::fs::read(p)
+    };
+    let inc = crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read);
+    match inc {
         Ok(Some(s)) => {
             map.volatile = true;
             // (and the `env!` of what `include!` put in: before it, `env!` gave the include's path)
@@ -1022,6 +1049,33 @@ mod missing_mod_tests {
         std::fs::write(dir.join("main.rs"), "fn main() {}\nextern \"C\" mod nowhere;\n").unwrap();
         let e = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
         assert_eq!(e, "src/main.rs:2:12: expected `{`, found keyword `mod`");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The overlay's texts are read in place of the files', a module's too, and are not kept in the map
+    #[test]
+    fn overlay_texts() {
+        let dir = std::env::temp_dir().join(format!("srcmap_overlay_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "mod a;\nfn main() {}\n").unwrap();
+        std::fs::write(dir.join("a.rs"), "pub fn on_disk() {}\n").unwrap();
+        let cfg = crate::cfg::CfgSet::default();
+        let ov = vec![(dir.join("a.rs"), "pub fn unsaved() {}\n".to_string())];
+        let (text, map) = super::load_crate_overlay(&dir.join("main.rs"), "src/main.rs", &cfg, &ov).unwrap();
+        assert!(text.contains("unsaved") && !text.contains("on_disk"), "{text}");
+        assert!(map.overlay.is_empty());
+        assert_eq!(map.files, ["src/main.rs", "src/a.rs"]);
+        let (text, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
+        assert!(text.contains("on_disk"), "{text}");
+        // (and a file `include!` / `include_str!` reads)
+        std::fs::write(dir.join("main.rs"), "include!(\"inc.rs\");\nconst S: &str = include_str!(\"s.txt\");\nfn main() {}\n").unwrap();
+        std::fs::write(dir.join("inc.rs"), "pub fn inc_on_disk() {}\n").unwrap();
+        std::fs::write(dir.join("s.txt"), "disk text").unwrap();
+        let ov = vec![(dir.join("inc.rs"), "pub fn inc_unsaved() {}\n".to_string()), (dir.join("s.txt"), "unsaved text".to_string())];
+        let (text, _) = super::load_crate_overlay(&dir.join("main.rs"), "src/main.rs", &cfg, &ov).unwrap();
+        assert!(text.contains("inc_unsaved") && !text.contains("inc_on_disk"), "{text}");
+        assert!(text.contains("unsaved text") && !text.contains("disk text"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

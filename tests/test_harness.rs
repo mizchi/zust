@@ -48,7 +48,7 @@ fn harness_like_rustc() {
     assert_eq!(zc, rc);
     let tail = |s: &str| s.lines().rfind(|l| l.starts_with("test result:")).map(|l| l.split("; finished").next().unwrap().to_string());
     assert_eq!(tail(&zo), tail(&ro));
-    // (one test, as nextest and zurgo run them: the exit code says it)
+    // (one test, as nextest and zago run them: the exit code says it)
     for (name, extra) in [("tests::adds", &[][..]), ("tests::fails", &[]), ("tests::panics", &[]), ("tests::panics_wrong", &[]), ("tests::result", &[]), ("tests::slow", &["--ignored"][..])] {
         let mut a = vec![name, "--exact", "--nocapture"];
         a.extend(extra);

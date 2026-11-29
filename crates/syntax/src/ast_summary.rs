@@ -891,11 +891,23 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     };
     // (the trait's part of the symbol where two traits of one type have a method of one name: Display / Debug's
     // `fmt`, PartialEq<X> / PartialOrd<X>; for an impl for a reference too, `_xS.Debug.__ref_fmt`)
-    let disc = match owner.and_then(|o| o.impl_trait.as_deref()) {
-        Some(t) if t == "Display" || t == "Debug" => format!("{t}."),
-        Some(t) if t.starts_with("PartialEq<") || t.starts_with("PartialOrd<") => {
+    // And the trait's arguments of any other impl of a trait with them (`impl From<TokenTree> for TokenStream`): two
+    // crates' impls of `From<..>` for one type (zago's proc_macro has `From<TokenTree> for TokenStream`, proc-macro2
+    // `From<fallback::TokenStream> for proc_macro::TokenStream`) have a symbol each, the same in every build that
+    // compiles or calls them, where an overload's number (`from#1`) depends on which crates and items the build has)
+    let disc = match owner.and_then(|o| o.impl_trait.as_deref().map(|t| (t, &o.trait_args))) {
+        Some((t, _)) if t == "Display" || t == "Debug" => format!("{t}."),
+        Some((t, _)) if t.starts_with("PartialEq<") || t.starts_with("PartialOrd<") => {
             let t: String = t.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             format!("{t}.")
+        }
+        Some((t, args)) if !args.is_empty() && !matches!(t, "PartialEq" | "PartialOrd") => {
+            let mut m = format!("{t}_");
+            for a in args {
+                syn_mangle(a, &mut m);
+                m.push('_');
+            }
+            format!("{m}.")
         }
         _ => String::new(),
     };
@@ -932,6 +944,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),
+        hr_outlives: if HRTB_TEXT.get() { hr_outlives_preds(&sig.generics, owner.and_then(|o| o.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[])) } else { vec![] },
     })
 }
 
@@ -964,10 +977,45 @@ fn other_preds(g: &Generics, self_ty: Option<&TySyn>, params: &[&str]) -> Vec<(T
     out
 }
 
+/// SigSyn::hr_outlives of a fn's generics g (outer: the lifetimes its impl or trait declares). A lifetime of the
+/// predicate's type that neither declares is its binder's: the parser keeps no `for<..>`, and the item writes one
+/// (HRTB_TEXT). (A binder's lifetime as the bound, `for<'a> T: 'a`, was read as 'static)
+fn hr_outlives_preds(g: &Generics, outer: &[String]) -> Vec<String> {
+    let declared: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).chain(outer.iter().map(|s| s.as_str())).collect();
+    let mut out = vec![];
+    for (t, bs) in &g.preds {
+        if !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))) {
+            continue;
+        }
+        let mut ls = vec![];
+        named_lifetimes(t, &mut ls);
+        let mut bound: Vec<String> = ls.into_iter().filter(|l| l != "'static" && l != "'_" && !declared.contains(&l.as_str())).collect();
+        bound.dedup();
+        if bound.is_empty() {
+            continue;
+        }
+        // (a bound 'static only may be the binder's lifetime, as the parser reads `for<'a> &'a T: 'a`: that holds where
+        // the type's other parts outlive every region (`for<'a> &'a (): 'a`, of `T = u8` at a call), not of a type
+        // parameter in the fn (a closure's: "`S` does not live long enough"). `?`: only a closure reports it)
+        let tparams: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        let only_static = bs.iter().all(|b| !matches!(b, Bound::Lifetime(l) if l != "'static"));
+        let of_param = tparams.iter().any(|n| crate::regions::mentions_ty(t, n));
+        if only_static && !of_param && !STATIC_TEXT.get() {
+            continue;
+        }
+        let maybe = only_static && (of_param || !STATIC_TEXT.get());
+        out.push(format!("{}for<{}> {}: '_", if maybe { "?" } else { "" }, bound.join(", "), crate::parse::ty_text(t)));
+    }
+    out
+}
+
 thread_local! {
     /// The item being summarized writes `for<..>` (a higher-ranked binder, which the parser does not keep): the
     /// lifetimes in its `impl` and `dyn` types may be the binder's, and are not checked against the declared ones
     static HRTB_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The item being summarized writes `'static`: a bound 'static of a where clause may be written, not a binder's
+    /// lifetime the parser read so (`for<'a> &'a (): 'a`)
+    static STATIC_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// named_lifetimes, and in `impl` and `dyn` types too (their bounds, associated type bindings, `Fn(..)` sugar)
@@ -2637,6 +2685,65 @@ fn pat_name(p: &Pat) -> Option<&str> {
     }
 }
 
+/// A type's part of a symbol (the trait's arguments of an impl's methods): letters, digits and `_` only
+fn syn_mangle(t: &TySyn, out: &mut String) {
+    let name = |n: &str, out: &mut String| out.extend(n.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+    match t {
+        TySyn::Prim(p) => name(&format!("{p:?}"), out),
+        TySyn::Named(n) => name(n, out),
+        TySyn::Str => out.push_str("str"),
+        TySyn::Infer => out.push('I'),
+        TySyn::Ref(m, i) | TySyn::Ptr(m, i) => {
+            out.push_str(match (matches!(t, TySyn::Ptr(..)), m) {
+                (false, false) => "R",
+                (false, true) => "M",
+                (true, false) => "P",
+                (true, true) => "Q",
+            });
+            syn_mangle(i, out);
+        }
+        TySyn::Slice(i) => {
+            out.push('S');
+            syn_mangle(i, out);
+        }
+        TySyn::Array(i, n) => {
+            out.push('A');
+            match n {
+                crate::types::ArrLen::Lit(k) => out.push_str(&k.to_string()),
+                crate::types::ArrLen::Const(c) => name(c, out),
+            }
+            out.push('_');
+            syn_mangle(i, out);
+        }
+        TySyn::App(n, xs) => {
+            name(n, out);
+            out.push_str("_L");
+            for x in xs {
+                syn_mangle(x, out);
+                out.push('_');
+            }
+            out.push('J');
+        }
+        TySyn::Tuple(xs) | TySyn::FnPtr(xs) => {
+            out.push_str(if matches!(t, TySyn::Tuple(_)) { "T_" } else { "F_" });
+            for x in xs {
+                syn_mangle(x, out);
+                out.push('_');
+            }
+            out.push('J');
+        }
+        TySyn::Assoc(b, n) => {
+            syn_mangle(b, out);
+            out.push_str("_X");
+            name(n, out);
+        }
+        TySyn::Dyn(d) => {
+            out.push('D');
+            name(d, out);
+        }
+    }
+}
+
 fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, self_ty: Option<&TySyn>, sm: &mut Summary) -> R<()> {
     let cs = ast_closure::closures_of(body);
     if cs.is_empty() {
@@ -3170,7 +3277,7 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
         let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.clone(), r.self_slots.as_slice())).unwrap_or_default();
         {
             let tps: Vec<&str> = ow.generics.iter().map(|g| g.0.as_str()).collect();
-            let mut s = crate::regions::Slots { lts, tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None };
+            let mut s = crate::regions::Slots { lts, tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut v = vec![];
             s.slots(t, false, &mut v);
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
@@ -3702,7 +3809,7 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
     // (an impl's whose type names the impl's lifetimes: its codes against them)
     if let Some(r) = owner.and_then(|o| o.regions.as_deref()).filter(|r| !r.lts.is_empty() && crate::regions::names_lt(t)) {
         let tps: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
-        let mut s = crate::regions::Slots { lts: r.lts.clone(), tparams: tps, self_slots: &r.self_slots, self_paths: &[], any: false, in_fn: 0, derived: None };
+        let mut s = crate::regions::Slots { lts: r.lts.clone(), tparams: tps, self_slots: &r.self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut v = vec![];
         s.slots(t, false, &mut v);
         if s.any && !v.contains(&crate::types::R_UNKNOWN) && v.iter().any(|&c| (c as usize) < r.lts.len()) {
@@ -3978,7 +4085,10 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
     };
     let f = parse_file(&text)?;
     // (`for<`, also with spaces or a line break before the `<`)
-    HRTB_TEXT.with(|c| c.set(text.match_indices("for").any(|(i, _)| text[i + 3..].trim_start().starts_with('<'))));
+    let hrtb = text.match_indices("for").any(|(i, _)| text[i + 3..].trim_start().starts_with('<'));
+    HRTB_TEXT.with(|c| c.set(hrtb));
+    // (read only where a `for<..>` is: hr_outlives_preds)
+    STATIC_TEXT.with(|c| c.set(hrtb && text.contains("'static")));
     let Some(item) = f.items.first() else { return Ok(Summary::default()) };
     // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
     // `trait Shadow<'a>`)
@@ -4042,7 +4152,14 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
                     sig.ret = TySyn::Named(OPAQUE_RET.into());
                 }
                 let mut sm = Summary::default();
-                sm.fns.push((format!("{}::{}", ow.base, fs.name), sig));
+                let name = format!("{}::{}", ow.base, fs.name);
+                // (the closures in a default method's body, as an impl's method's: each its own fn and struct, with the
+                // trait's `Self` among their generics (proc-macro2's `FromStr2::from_str_checked` calls
+                // `panic::catch_unwind(|| Self::from_str(src))`))
+                if let Some(body) = body {
+                    lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), &mut sm)?;
+                }
+                sm.fns.push((name, sig));
                 where_types(item, Some(ow), &mut sm.where_types);
                 return Ok(sm);
             }
@@ -4063,6 +4180,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
                 self_ty: hs.impl_self_ty.clone().unwrap_or(TySyn::Named(n.clone())),
                 base: n,
                 impl_trait: hs.impl_trait.clone(),
+                trait_args: hs.impl_trait_args.clone(),
                 generics: hs.impl_generics.clone(),
                 is_trait: false,
                 regions: hs.hdr_regions.clone(),
@@ -4073,6 +4191,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
             generics: std::iter::once(("Self".to_string(), vec![n.clone()])).chain(sums[h as usize].trait_generics.iter().filter(|g| !g.0.starts_with('#')).cloned()).collect(),
             base: n,
             impl_trait: None,
+            trait_args: vec![],
             is_trait: true,
             regions: sums[h as usize].hdr_regions.clone(),
         }),

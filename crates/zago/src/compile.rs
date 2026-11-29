@@ -1,0 +1,816 @@
+//! `zago build`: the packages the selected members need on the target side, as one zustc workspace
+//! (`Session::build_workspace`): a library per package in dependency order, then the members' binaries.
+//!
+//! Build scripts run first (build_script.rs); their cfgs and environment, and cargo's `CARGO_PKG_*`, go to each
+//! crate. A proc-macro dependency is a stub library (proc_macro_stub.rs): using one of its macros is an error
+//! (mizchi/zust#29). A renamed dependency (`common = { package = "crypto-common" }`) is the library under another
+//! name in its dependent alone (CrateSpec::aliases, rustc's `--extern common=..`). Not yet (mizchi/zust#28): two
+//! versions of one library (zustc's workspace has one name per crate).
+
+use crate::build_script::{self, Compiler, Runner};
+use crate::proc_macro_stub;
+use crate::metadata::extern_name;
+use crate::platform::Target;
+use crate::resolve::{self, Graph, Mode, Node, Opts};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use zust_core::session::{CrateCheck, CrateSpec, Options, Session};
+
+type R<T> = Result<T, String>;
+
+#[derive(Clone, Debug, Default)]
+pub struct BuildOpts {
+    pub release: bool,
+    pub target: Option<String>,
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default: bool,
+    /// only these binaries (all of the selected packages' when empty)
+    pub bins: Vec<String>,
+    pub jobs: Option<usize>,
+    pub verbose: bool,
+    pub time: bool,
+    pub no_cache: bool,
+    /// `--build-script-compiler`
+    pub bs_compiler: Compiler,
+    /// `zago test`: also the selected packages' test crates (their lib's and bins' unit tests, their integration
+    /// tests), with the dev-dependencies
+    pub test: bool,
+    /// `zago test --lib` / `--bin x` / `--test x` ..: only the test crates whose label contains one of these
+    /// (`(lib)`, `(bin x)`, `(test x)`; empty: every one)
+    pub test_targets: Vec<String>,
+}
+
+pub struct Built {
+    pub out_dir: PathBuf,
+    /// (binary name, executable)
+    pub bins: Vec<(String, PathBuf)>,
+    /// `zago test`'s test executables
+    pub tests: Vec<crate::test_runner::TestExe>,
+    pub crates: Vec<CrateSpec>,
+}
+
+/// The packages a command works on, as cargo chooses them: a member's own manifest selects that member; the root
+/// manifest of a workspace selects its default members (`default-members`, else the root package, else every member)
+pub fn selection(g: &Graph) -> Vec<usize> {
+    match g.root {
+        Some(r) if crate::manifest::normalize(&g.pkgs[r].m.dir) != g.ws_dir => vec![r],
+        _ => g.default_members.clone(),
+    }
+}
+
+/// The target directory (`CARGO_TARGET_DIR`, relative to where zago runs, else the workspace's `target/`), absolute:
+/// build scripts and rustc run in other directories
+pub fn target_dir(g: &Graph) -> PathBuf {
+    let d = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| g.ws_dir.join("target"));
+    if d.is_absolute() {
+        d
+    } else {
+        std::env::current_dir().map(|c| c.join(&d)).unwrap_or(d)
+    }
+}
+
+pub fn out_dir(g: &Graph, o: &BuildOpts) -> PathBuf {
+    let mut d = target_dir(g).join("zust");
+    if let Some(t) = &o.target {
+        d = d.join(t);
+    }
+    d.join(if o.release { "release" } else { "debug" })
+}
+
+/// The workspace for zustc (also written by `-v`, in the format of `zustc build`)
+pub fn plan(g: &Graph, o: &BuildOpts) -> R<Vec<CrateSpec>> {
+    plan_labeled(g, o).map(|p| p.0)
+}
+
+/// plan, and each test crate: its index in the crates, its label (`pkg (lib)`, `pkg (bin x)`, `pkg (test x)`), and
+/// whether it has the harness (`harness = false`: no)
+pub fn plan_labeled(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
+    plan_keeping(g, o, None)
+}
+
+/// The plan of a check from an editor (zust-analyzer): plan_labeled, with the crates' own errors kept as `zago check`
+/// keeps them, (crate, error)
+pub fn plan_for_check(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>, Vec<(String, String)>)> {
+    let mut errs = vec![];
+    let (crates, labels) = plan_keeping(g, o, Some(&mut errs))?;
+    Ok((crates, labels, errs))
+}
+
+/// plan_labeled; with `errs` (a check), a crate the proc-macro stubs' check cannot read, or that uses a stub's
+/// macro, is not an error of the plan but the crate's own: (crate, error) in errs
+/// The `proc_macro` crate outside a procedural macro (its API, every function of which panics but `is_available`)
+const PROC_MACRO_API: &str = include_str!("proc_macro_api.rs.in");
+
+/// Whether a crate's root writes `extern crate proc_macro;` (by zustc's tokens: not in a comment or a string)
+fn uses_proc_macro(root: &Path) -> bool {
+    let Ok(src) = std::fs::read_to_string(root) else { return false };
+    if !src.contains("proc_macro") {
+        return false;
+    }
+    let toks = zust_core::lexer::tokenize(src.as_bytes());
+    let t = |k: usize| toks.get(k).map_or("", |x| &src[x.1..x.2]);
+    (0..toks.len()).any(|k| t(k) == "extern" && t(k + 1) == "crate" && t(k + 2) == "proc_macro")
+}
+
+fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
+    let host = Target::host();
+    let target = match &o.target {
+        Some(t) => Target::by_triple(t).ok_or_else(|| format!("unknown target `{t}` (x86_64-unknown-linux-gnu, wasm32-unknown-unknown)"))?,
+        None => host.clone(),
+    };
+    // (the members to build. Their features alone are activated: another member's do not leak into this build)
+    let selected = selection(g);
+    let r = resolve::features(
+        g,
+        &Opts {
+            mode: Mode::Split,
+            dev: o.test,
+            target: Some(&target),
+            host: &host,
+            features: o.features.clone(),
+            all_features: o.all_features,
+            no_default: o.no_default,
+            only: Some(selected.clone()),
+        },
+    );
+    r.check_sources(g)?;
+    // (the target side, dependencies first)
+    let mut order: Vec<Node> = vec![];
+    let mut state: BTreeMap<Node, u8> = BTreeMap::new();
+    // (proc-macro dependencies: stubs, before the crates that use them)
+    let mut pms: Vec<Node> = vec![];
+    fn visit(g: &Graph, r: &resolve::Resolved, n: Node, order: &mut Vec<Node>, state: &mut BTreeMap<Node, u8>, pms: &mut Vec<Node>) -> R<()> {
+        match state.get(&n) {
+            Some(2) => return Ok(()),
+            Some(_) => return Err(format!("dependency cycle at `{}`", g.pkgs[n.0].m.name)),
+            None => {}
+        }
+        state.insert(n, 1);
+        for &(ei, t) in &r.nodes[&n].edges {
+            let d = g.decl(n.0, &g.edges[n.0][ei]);
+            if d.kind != crate::manifest::DepKind::Normal {
+                continue;
+            }
+            if g.pkgs[t.0].m.is_proc_macro() {
+                if !pms.iter().any(|p| p.0 == t.0) {
+                    pms.push(t);
+                }
+                continue;
+            }
+            visit(g, r, t, order, state, pms)?;
+        }
+        state.insert(n, 2);
+        order.push(n);
+        Ok(())
+    }
+    for &m in &selected {
+        visit(g, &r, (m, false), &mut order, &mut state, &mut pms)?;
+    }
+    // (`zago test`: the members' dev-dependencies too, and what they need)
+    if o.test {
+        for &m in &selected {
+            let n = (m, false);
+            for &(ei, t) in &r.nodes[&n].edges {
+                let d = g.decl(n.0, &g.edges[n.0][ei]);
+                if d.kind != crate::manifest::DepKind::Dev || t.0 == m {
+                    continue;
+                }
+                if g.pkgs[t.0].m.is_proc_macro() {
+                    if !pms.iter().any(|p| p.0 == t.0) {
+                        pms.push(t);
+                    }
+                    continue;
+                }
+                visit(g, &r, t, &mut order, &mut state, &mut pms)?;
+            }
+        }
+    }
+    let display = |p: &Path| -> String {
+        // (cargo gives rustc the members' paths from the workspace root, and the others' as they are)
+        p.strip_prefix(&g.ws_dir).map(|x| x.display().to_string()).unwrap_or_else(|_| p.display().to_string())
+    };
+    // (the bins asked for: they exist and their required features are on, before any build script runs)
+    if !o.bins.is_empty() {
+        let mut seen: Vec<&String> = vec![];
+        for &m in &selected {
+            for b in g.pkgs[m].m.bins.iter().filter(|b| o.bins.contains(&b.name)) {
+                seen.push(&b.name);
+                let missing = missing_features(g, &r, (m, false), b);
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "the bin `{}` needs the features `{}` (`required-features`): turn them on with `--features`",
+                        b.name,
+                        missing.iter().map(|f| f.as_str()).collect::<Vec<_>>().join("`, `")
+                    ));
+                }
+            }
+        }
+        let missing: Vec<&String> = o.bins.iter().filter(|b| !seen.contains(b)).collect();
+        if !missing.is_empty() {
+            return Err(format!("no bin target named `{}`", missing.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("`, `")));
+        }
+    }
+    // (two packages of one library name, found before the build scripts run: what follows would stop at it anyway,
+    //  after seconds of building them)
+    {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in order.iter().map(|n| n.0).chain(pms.iter().map(|n| n.0)) {
+            let Some(lib) = &g.pkgs[p].m.lib else { continue };
+            match seen.get(lib.name.as_str()) {
+                Some(&other) if other != p => {
+                    return Err(format!(
+                        "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
+                        lib.name,
+                        g.pkgs[other].display(),
+                        g.pkgs[p].display()
+                    ));
+                }
+                _ => {
+                    seen.insert(lib.name.as_str(), p);
+                }
+            }
+        }
+    }
+    // (build scripts, dependencies first)
+    let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
+    let mut bs_out: BTreeMap<Node, build_script::Output> = BTreeMap::new();
+    // (a check: a build script that fails is the error of its package's crates (below))
+    let mut bs_err: BTreeMap<Node, String> = BTreeMap::new();
+    for &n in &order {
+        match bs.run(n) {
+            Ok(Some(x)) => {
+                bs_out.insert(n, x);
+            }
+            Ok(None) => {}
+            Err(e) if errs.is_some() => {
+                bs_err.insert(n, e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut crates: Vec<CrateSpec> = vec![];
+    let mut lib_of: BTreeMap<String, usize> = BTreeMap::new();
+    // (a stub for each proc-macro dependency; a crate of the build that uses one of their derives or attributes is
+    //  an error, as zustc would drop the attribute)
+    // (the proc macros of each stub, checked against the crates once they are all planned)
+    let mut pm_macros: Vec<(usize, proc_macro_stub::Macros)> = vec![];
+    // (`proc_macro` for the crates that write `extern crate proc_macro;` and are no proc-macro crates themselves,
+    //  proc-macro2's `wrap_proc_macro`: the API outside a procedural macro, which is not available there
+    //  (proc_macro_api.rs.in). Not when a package of the graph gives a library of that name. An integration test's
+    //  root counts too where tests are built: it may be the only one that uses it)
+    let pm_api = !g.pkgs.iter().any(|p| p.m.lib.as_ref().is_some_and(|l| l.name == "proc_macro"))
+        && order.iter().any(|n| {
+            let m = &g.pkgs[n.0].m;
+            !m.is_proc_macro()
+                && (m.lib.as_ref().is_some_and(|l| uses_proc_macro(&l.path))
+                    || m.bins.iter().any(|b| uses_proc_macro(&b.path))
+                    || (o.test && m.tests.iter().any(|t| uses_proc_macro(&t.path))))
+        });
+    if pm_api {
+        let dir = out_dir(g, o).join("proc-macro-api");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let root = dir.join("lib.rs");
+        if std::fs::read_to_string(&root).ok().as_deref() != Some(PROC_MACRO_API) {
+            std::fs::write(&root, PROC_MACRO_API).map_err(|e| format!("{}: {e}", root.display()))?;
+        }
+        crates.push(CrateSpec {
+            name: "proc_macro".into(),
+            display: root.display().to_string(),
+            root,
+            lib: true,
+            deps: vec![],
+            aliases: vec![],
+            features: vec![],
+            exe: None,
+            cfgs: vec![],
+            env: vec![],
+            proc_macro: None,
+            test: false,
+        });
+    }
+    if !pms.is_empty() {
+        let run_pm = zust_core::pm::server_path().is_some();
+        let stub_dir = out_dir(g, o).join("proc-macro-stubs");
+        std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
+        for &pn in &pms {
+            let p = pn.0;
+            let pk = &g.pkgs[p].m;
+            let Some(lib) = &pk.lib else { continue };
+            // (two proc-macro packages of one library name: one stub cannot stand for both)
+            if let Some(&other) = lib_of.get(&lib.name) {
+                return Err(format!(
+                    "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
+                    lib.name,
+                    g.pkgs[other].display(),
+                    g.pkgs[p].display()
+                ));
+            }
+            // (a check: one whose root cannot be read, or that does not build, is its crate's error; it is not a stub
+            //  then, whose uses would be errors of their own)
+            let mut failed = false;
+            let src = match std::fs::read_to_string(&lib.path) {
+                Ok(t) => t,
+                Err(e) => {
+                    let e = format!("{}: {e}", lib.path.display());
+                    match errs.as_mut() {
+                        Some(v) => {
+                            v.push((lib.name.clone(), e));
+                            failed = true;
+                            String::new()
+                        }
+                        None => return Err(e),
+                    }
+                }
+            };
+            // (its root with its features: `#[cfg_attr(feature = "x", proc_macro_attribute)]`)
+            let cfg = zust_core::cfg::CfgSet { features: r.nodes[&pn].features.iter().cloned().collect(), debug_assertions: !o.release, ..Default::default() };
+            let m = proc_macro_stub::macros_of(&zust_core::cfg::strip(&src, &cfg).unwrap_or(src));
+            let stub = stub_dir.join(format!("{}.rs", lib.name));
+            // (its macros run when rustc builds it and the toolchain's proc-macro server is there: zustc asks the
+            //  server. Otherwise its uses are errors, below)
+            let dylib = match (run_pm && !failed).then(|| bs.proc_macro_dylib(pn)) {
+                Some(Ok(d)) => Some(d),
+                Some(Err(e)) => match errs.as_mut() {
+                    Some(v) => {
+                        v.push((lib.name.clone(), e));
+                        failed = true;
+                        None
+                    }
+                    None => return Err(e),
+                },
+                None => None,
+            };
+            let text = match &dylib {
+                Some(_) => format!("// (zago: `{}` is a proc-macro crate: rustc builds it, the toolchain's proc-macro server runs its macros)\n", pk.name),
+                None => proc_macro_stub::stub_text(&pk.name, &m),
+            };
+            if std::fs::read_to_string(&stub).ok().as_deref() != Some(text.as_str()) {
+                std::fs::write(&stub, &text).map_err(|e| format!("{}: {e}", stub.display()))?;
+            }
+            if o.verbose {
+                match &dylib {
+                    Some(d) => eprintln!("note: `{} v{}` is a proc-macro crate: {}", pk.name, pk.version, d.display()),
+                    None => eprintln!("note: `{} v{}` is a proc-macro crate: built as a stub, as the toolchain has no proc-macro server (mizchi/zust#29)", pk.name, pk.version),
+                }
+            }
+            lib_of.insert(lib.name.clone(), p);
+            crates.push(CrateSpec {
+                name: lib.name.clone(),
+                root: stub.clone(),
+                display: stub.display().to_string(),
+                lib: true,
+                deps: vec![],
+                aliases: vec![],
+                features: vec![],
+                exe: None,
+                cfgs: vec![],
+                env: vec![],
+                proc_macro: dylib.clone(),
+                test: false,
+            });
+            if dylib.is_none() && !failed {
+                pm_macros.push((p, m));
+            }
+        }
+    }
+    let n_stubs = crates.len();
+    // (the node of each crate after the stubs)
+    let mut node_of: Vec<Node> = vec![];
+    for &n in &order {
+        let pk = &g.pkgs[n.0];
+        let Some(lib) = &pk.m.lib else { continue };
+        if let Some(&other) = lib_of.get(&lib.name) {
+            return Err(format!(
+                "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
+                lib.name,
+                g.pkgs[other].display(),
+                pk.display()
+            ));
+        }
+        lib_of.insert(lib.name.clone(), n.0);
+        let (cfgs, env) = build_script::crate_env(&pk.m, &lib.name, bs_out.get(&n));
+        let (mut deps, aliases) = deps_of(g, &r, n, false);
+        if pm_api && uses_proc_macro(&lib.path) {
+            deps.push("proc_macro".into());
+        }
+        node_of.push(n);
+        crates.push(CrateSpec {
+            name: lib.name.clone(),
+            root: lib.path.clone(),
+            display: display(&lib.path),
+            lib: true,
+            deps,
+            aliases,
+            features: r.nodes[&n].features.iter().cloned().collect(),
+            exe: None,
+            cfgs,
+            env,
+            proc_macro: None,
+            test: false,
+        });
+    }
+    // (the requested binaries, over all the selected packages)
+    let mut found: Vec<&String> = vec![];
+    for &m in &selected {
+        let pk = &g.pkgs[m];
+        let n = (m, false);
+        for b in &pk.m.bins {
+            let asked = o.bins.contains(&b.name);
+            if !o.bins.is_empty() && !asked {
+                continue;
+            }
+            found.extend(o.bins.iter().filter(|x| **x == b.name));
+            // (`required-features`: a bin is built only when they are all on; asking for it by name says which miss:
+            //  checked before any build script runs, with the names asked for)
+            if !missing_features(g, &r, n, b).is_empty() {
+                continue;
+            }
+            let (mut deps, aliases) = deps_of(g, &r, n, false);
+            if let Some(l) = &pk.m.lib {
+                deps.insert(0, l.name.clone());
+            }
+            if pm_api && uses_proc_macro(&b.path) {
+                deps.push("proc_macro".into());
+            }
+            // (a crate name of its own when another crate has the bin's name: the package's library, or another
+            //  bin's crate name)
+            let mut name = b.name.clone();
+            let mut k = 0;
+            while lib_of.contains_key(&name) || crates.iter().any(|c| c.name == name) {
+                k += 1;
+                name = if k == 1 { format!("{}-bin", b.name) } else { format!("{}-bin{k}", b.name) };
+            }
+            let (cfgs, mut env) = build_script::crate_env(&pk.m, &b.name, bs_out.get(&n));
+            env.push(("CARGO_BIN_NAME".into(), b.name.clone()));
+            env.push(("CARGO_PRIMARY_PACKAGE".into(), "1".into()));
+            node_of.push(n);
+            crates.push(CrateSpec {
+                name,
+                root: b.path.clone(),
+                display: display(&b.path),
+                lib: false,
+                deps,
+                aliases,
+                features: r.nodes[&n].features.iter().cloned().collect(),
+                exe: Some(b.name.clone()),
+                cfgs,
+                env,
+                proc_macro: None,
+                test: false,
+            });
+        }
+    }
+    let missing: Vec<&String> = o.bins.iter().filter(|b| !found.contains(b)).collect();
+    if !missing.is_empty() {
+        return Err(format!("no bin target named `{}`", missing.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("`, `")));
+    }
+    // (`zago test`: a test crate for the lib's unit tests, each bin's, and each integration test. Each is a bin
+    //  crate built with `test` (zustc's harness), with the dev-dependencies; an integration test also with the lib)
+    // (each test crate: its index in crates, its label, whether it has the harness)
+    let mut labels: Vec<(usize, String, bool, String)> = vec![];
+    if o.test {
+        let built_bins: Vec<(String, String)> = crates.iter().filter_map(|c| c.exe.clone().map(|e| (e.clone(), e))).collect();
+        for &m in &selected {
+            let pk = &g.pkgs[m];
+            let n = (m, false);
+            let (dev, dev_aliases) = deps_of(g, &r, n, true);
+            let lib = pk.m.lib.as_ref().filter(|l| !l.is_proc_macro());
+            let mut units: Vec<(String, &crate::manifest::Target, bool)> = vec![];
+            if let Some(l) = lib {
+                units.push((format!("{} (lib)", pk.m.name), l, false));
+            }
+            for b in &pk.m.bins {
+                if missing_features(g, &r, n, b).is_empty() {
+                    units.push((format!("{} (bin {})", pk.m.name, b.name), b, true));
+                }
+            }
+            for t in &pk.m.tests {
+                if missing_features(g, &r, n, t).is_empty() {
+                    units.push((format!("{} (test {})", pk.m.name, t.name), t, true));
+                }
+            }
+            // (`--lib`, `--bin x`, `--test x` ..: only those are built. `test = false` leaves a target out, unless it is
+            //  named (`--lib`, `--bin x`, `--test x`), as cargo runs it then; `--bins` and `--tests` do not name one)
+            let named = |w: &str| w == "(lib)" || (w.ends_with(')') && (w.starts_with("(bin ") || w.starts_with("(test ")));
+            units.retain(|u| {
+                if o.test_targets.is_empty() {
+                    return u.1.test;
+                }
+                o.test_targets.iter().any(|w| u.0.contains(w.as_str()) && (u.1.test || named(w)))
+            });
+            for (label, t, with_lib) in units {
+                let mut deps = dev.clone();
+                if with_lib {
+                    if let Some(l) = lib {
+                        deps.retain(|d| *d != l.name);
+                        deps.insert(0, l.name.clone());
+                    }
+                } else if let Some(l) = lib {
+                    // (the lib's own unit tests are the lib: a dev-dependency on the package itself is left out)
+                    deps.retain(|d| *d != l.name);
+                }
+                // (a test crate whose root writes `extern crate proc_macro;`: the API too, as its lib or bin has it)
+                if pm_api && uses_proc_macro(&t.path) && !deps.iter().any(|d| d == "proc_macro") {
+                    deps.push("proc_macro".into());
+                }
+                let aliases: Vec<(String, String)> = dev_aliases.iter().filter(|x| deps.contains(&x.1)).cloned().collect();
+                let kind = if t.kind.iter().any(|k| k == "test") { "test" } else if t.kind.iter().any(|k| k == "bin") { "bin" } else { "lib" };
+                let mut name = format!("{}_{kind}_test", t.name.replace('-', "_"));
+                while lib_of.contains_key(&name) || crates.iter().any(|c| c.name == name) {
+                    name.push('_');
+                }
+                // (the executable is named after the crate's unique name: two packages' targets cannot share it)
+                let exe = name.clone();
+                let (mut cfgs, mut env) = build_script::crate_env(&pk.m, &t.name, bs_out.get(&n));
+                // (`cfg(test)` with the harness or without it (`harness = false`), as cargo builds a test target)
+                if !t.harness {
+                    cfgs.push(("test".into(), None));
+                }
+                if kind == "bin" {
+                    env.push(("CARGO_BIN_NAME".into(), t.name.clone()));
+                }
+                env.push(("CARGO_PRIMARY_PACKAGE".into(), "1".into()));
+                env.push(("CARGO_CRATE_NAME".into(), t.name.replace('-', "_")));
+                // (an integration test finds the package's binaries by `CARGO_BIN_EXE_<name>`)
+                if kind == "test" {
+                    let out = out_dir(g, o);
+                    for (b, e) in &built_bins {
+                        if pk.m.bins.iter().any(|x| &x.name == b) {
+                            let wasm = o.target.as_deref() == Some("wasm32-unknown-unknown");
+                            env.push((format!("CARGO_BIN_EXE_{b}"), if wasm { out.join(format!("{e}.wasm")) } else { out.join(e) }.display().to_string()));
+                        }
+                    }
+                }
+                node_of.push(n);
+                crates.push(CrateSpec {
+                    name,
+                    root: t.path.clone(),
+                    display: display(&t.path),
+                    lib: false,
+                    deps,
+                    aliases,
+                    features: r.nodes[&n].features.iter().cloned().collect(),
+                    exe: Some(format!("{exe}.test")),
+                    cfgs,
+                    env,
+                    // (`harness = false`: its own `main`; `cfg(test)` comes from `cfgs` above)
+                    proc_macro: None,
+                    test: t.harness,
+                });
+                labels.push((crates.len() - 1, label, t.harness, t.name.clone()));
+            }
+        }
+    }
+    // (a crate that uses one of a stub's derives or attributes: an error, as zustc would drop the attribute. Each crate
+    //  is read as zustc reads it: its module tree, with its features and cfgs. Only the proc-macro crates it reaches
+    //  count, directly or through the libraries that re-export them)
+    if !pm_macros.is_empty() {
+        let wasm = target.triple.starts_with("wasm32");
+        let mut reach: BTreeMap<Node, Vec<usize>> = BTreeMap::new();
+        // (the test crates, with or without a harness: they link the dev-dependencies)
+        let test_crates: Vec<usize> = labels.iter().map(|l| l.0).collect();
+        for (k, (c, &n)) in crates[n_stubs..].iter().zip(&node_of).enumerate() {
+            let is_test_crate = test_crates.contains(&(n_stubs + k));
+            let mut pm_deps = pm_reach(g, &r, n, &mut reach);
+            // (a test crate also links the package's dev-dependencies: the proc macros they are or reach count too.
+            //  Added here, not in the memo, which holds the normal dependencies' reach)
+            if is_test_crate {
+                for &(ei, t) in &r.nodes[&n].edges {
+                    if g.decl(n.0, &g.edges[n.0][ei]).kind != crate::manifest::DepKind::Dev || t.0 == n.0 {
+                        continue;
+                    }
+                    let more = if g.pkgs[t.0].m.is_proc_macro() { vec![t.0] } else { pm_reach(g, &r, t, &mut reach) };
+                    for p in more {
+                        if !pm_deps.contains(&p) {
+                            pm_deps.push(p);
+                        }
+                    }
+                }
+            }
+            if pm_deps.is_empty() {
+                continue;
+            }
+            // (a test crate is configured with `test`, as zustc builds it (one without a harness has it in its cfgs))
+            let mut cfgs = c.cfgs.clone();
+            if c.test && !cfgs.iter().any(|x| x.0 == "test" && x.1.is_none()) {
+                cfgs.push(("test".to_string(), None));
+            }
+            let cfg = zust_core::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, wasm, cfgs, env: c.env.clone(), ..Default::default() };
+            let text = match zust_core::srcmap::load_crate(&c.root, &c.display, &cfg) {
+                Ok((t, _)) => t,
+                Err(e) => match errs.as_mut() {
+                    Some(v) => {
+                        v.push((c.name.clone(), e));
+                        continue;
+                    }
+                    None => return Err(e),
+                },
+            };
+            let u = proc_macro_stub::uses_in(&text);
+            for (p, m) in pm_macros.iter().filter(|(p, _)| pm_deps.contains(p)) {
+                if let Some(h) = u.hit(m) {
+                    let pk = &g.pkgs[*p].m;
+                    let why = format!("uses {h} of the proc-macro crate `{} v{}`: proc macros cannot run yet (mizchi/zust#29)", pk.name, pk.version);
+                    match errs.as_mut() {
+                        Some(v) => {
+                            v.push((c.name.clone(), why));
+                            break;
+                        }
+                        None => return Err(format!("`{}` {why}", c.name)),
+                    }
+                }
+            }
+        }
+    }
+    if let Some(v) = errs.as_mut() {
+        for (c, n) in crates[n_stubs..].iter().zip(&node_of) {
+            if let Some(e) = bs_err.get(n) {
+                v.push((c.name.clone(), e.clone()));
+            }
+        }
+    }
+    Ok((crates, labels))
+}
+
+/// The `required-features` of a bin that are off (`dep/feat` is a feature of the dependency `dep`, on the node this
+/// package's edge reaches)
+fn missing_features<'a>(g: &Graph, r: &resolve::Resolved, n: Node, b: &'a crate::manifest::Target) -> Vec<&'a String> {
+    let on = |f: &String| -> bool {
+        match f.split_once('/') {
+            Some((dep, feat)) => r.nodes[&n].edges.iter().any(|&(ei, t)| {
+                g.decl(n.0, &g.edges[n.0][ei]).name == dep.trim_end_matches('?') && r.nodes.get(&t).is_some_and(|s| s.features.contains(feat))
+            }),
+            None => r.nodes[&n].features.contains(f),
+        }
+    };
+    b.required_features.iter().filter(|f| !on(f)).collect()
+}
+
+/// The proc-macro packages a node reaches through its normal dependencies (a library may re-export them)
+fn pm_reach(g: &Graph, r: &resolve::Resolved, n: Node, memo: &mut BTreeMap<Node, Vec<usize>>) -> Vec<usize> {
+    if let Some(v) = memo.get(&n) {
+        return v.clone();
+    }
+    let mut v: Vec<usize> = vec![];
+    for &(ei, t) in &r.nodes[&n].edges {
+        if g.decl(n.0, &g.edges[n.0][ei]).kind != crate::manifest::DepKind::Normal {
+            continue;
+        }
+        let more = if g.pkgs[t.0].m.is_proc_macro() { vec![t.0] } else { pm_reach(g, r, t, memo) };
+        for p in more {
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
+    }
+    memo.insert(n, v.clone());
+    v
+}
+
+/// A node's normal dependencies, as zustc's workspace names them (the library names), and those it renames: (the
+/// name it uses, the library's name), rustc's `--extern common=..` (`common = { package = "crypto-common" }`)
+/// (`dev`: the dev-dependencies too, for a test crate)
+fn deps_of(g: &Graph, r: &resolve::Resolved, n: Node, dev: bool) -> (Vec<String>, Vec<(String, String)>) {
+    let mut out: Vec<String> = vec![];
+    let mut aliases: Vec<(String, String)> = vec![];
+    for &(ei, t) in &r.nodes[&n].edges {
+        let d = g.decl(n.0, &g.edges[n.0][ei]);
+        if d.kind != crate::manifest::DepKind::Normal && !(dev && d.kind == crate::manifest::DepKind::Dev) {
+            continue;
+        }
+        let to = &g.pkgs[t.0].m;
+        let Some(lib) = &to.lib else { continue };
+        let name = extern_name(d, to);
+        if name != lib.name && !aliases.iter().any(|x| x.0 == name) {
+            aliases.push((name, lib.name.clone()));
+        }
+        if !out.contains(&lib.name) {
+            out.push(lib.name.clone());
+        }
+    }
+    (out, aliases)
+}
+
+/// The workspace as `zustc build` reads it (`-v`)
+pub fn ws_text(crates: &[CrateSpec]) -> String {
+    ws_text_in(crates, false)
+}
+
+/// ws_text, with the environment's values left out when `redact` (for a log: a build script's `rustc-env` may pass a
+/// secret on)
+fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
+    let mut s = String::new();
+    for c in crates {
+        let f = if c.features.is_empty() { String::new() } else { format!(" features={}", c.features.join(",")) };
+        let mut e = match &c.exe {
+            Some(e) if *e != c.name => format!(" exe={e}"),
+            _ => String::new(),
+        };
+        let esc = zust_core::session::ws_escape;
+        for (k, v) in &c.cfgs {
+            match v {
+                Some(v) => e.push_str(&format!(" cfg={}={}", esc(k), esc(v))),
+                None => e.push_str(&format!(" cfg={}", esc(k))),
+            }
+        }
+        for (k, v) in &c.env {
+            e.push_str(&format!(" env={}={}", esc(k), if redact { "…".to_string() } else { esc(v) }));
+        }
+        if let Some(p) = &c.proc_macro {
+            e.push_str(&format!(" pm={}", esc(&p.display().to_string())));
+        }
+        if c.test {
+            e.push_str(" test=true");
+        }
+        // (a dependency under another name: `extern=common=crypto_common`, in its place)
+        let deps: Vec<String> = c
+            .deps
+            .iter()
+            .map(|d| match c.aliases.iter().filter(|x| x.1 == *d).map(|x| format!("extern={}={d}", x.0)).collect::<Vec<_>>() {
+                v if v.is_empty() => d.clone(),
+                v => v.join(" "),
+            })
+            .collect();
+        s.push_str(&format!("{} {} {} {}{f}{e}\n", if c.lib { "lib" } else { "bin" }, c.name, c.root.display(), deps.join(" ")));
+    }
+    s
+}
+
+/// The backend for native code: Cranelift with the `backends` feature (the zago binary, as the zustc binary), else
+/// `None`, which is minclif, the backend zust-core has (a library user such as zust-analyzer, which does not link
+/// Cranelift)
+pub fn native_backend() -> Option<zust_core::session::Backend> {
+    #[cfg(feature = "backends")]
+    return Some(zustc::clif_backend::compile);
+    #[cfg(not(feature = "backends"))]
+    None
+}
+
+/// zustc's options for a build (or a check) with `o`: the target's backend and module writer
+fn session_opts(o: &BuildOpts) -> R<Options> {
+    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, ..Options::default() };
+    if let Some(j) = o.jobs {
+        opts.jobs = j;
+    }
+    match o.target.as_deref() {
+        None | Some("x86_64-unknown-linux-gnu") => opts.backend = native_backend(),
+        #[cfg(feature = "backends")]
+        Some("wasm32-unknown-unknown") => {
+            opts.backend = Some(zustc::wasm_backend::compile);
+            opts.module_writer = Some(zustc::wasm_backend::write_module);
+        }
+        #[cfg(not(feature = "backends"))]
+        Some("wasm32-unknown-unknown") => return Err("the target `wasm32-unknown-unknown` needs zago's `backends` feature".to_string()),
+        Some(t) => return Err(format!("unknown target `{t}`")),
+    }
+    Ok(opts)
+}
+
+/// `zago check`: the crates a build would compile (build scripts and proc macros run as for a build), each one
+/// checked (Session::check_workspace) and none compiled to an object. Each crate's errors (`file:line:col:
+/// message`), in dependency order. A crate's errors do not stop the check of the crates after it
+pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
+    let out = out_dir(g, o);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
+    let mut errs = vec![];
+    let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
+    Session::new(session_opts(o)?).check_workspace(&crates, &out, errs)
+}
+
+pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
+    let out = out_dir(g, o);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // (one zago build at a time in a target directory, as cargo locks its build directory: the OUT_DIR a build script
+    //  filled stays the one this build's crates read)
+    let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
+    let (crates, labels) = plan_labeled(g, o)?;
+    if o.verbose {
+        let ws = ws_text(&crates);
+        let p = out.join("zago-ws.txt");
+        let _ = std::fs::write(&p, &ws);
+        eprint!("{}", ws_text_in(&crates, true));
+        eprintln!("(written to {}, with the environment's values)", p.display());
+    }
+    let opts = session_opts(o)?;
+    let wasm = opts.module_writer.is_some();
+    Session::new(opts).build_workspace(&crates, &out)?;
+    // (wasm32: a bin is the module `<name>.wasm`)
+    let is_test: Vec<usize> = labels.iter().map(|l| l.0).collect();
+    let bins = crates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !is_test.contains(i))
+        .filter_map(|(_, c)| c.exe.as_ref().map(|e| (e.clone(), if wasm { out.join(format!("{e}.wasm")) } else { out.join(e) })))
+        .collect();
+    let tests = labels
+        .into_iter()
+        .filter_map(|(i, label, harness, target)| {
+            let c = &crates[i];
+            let dir = c.env.iter().find(|(k, _)| k == "CARGO_MANIFEST_DIR").map(|(_, v)| PathBuf::from(v)).unwrap_or_else(|| g.ws_dir.clone());
+            c.exe.as_ref().map(|e| crate::test_runner::TestExe { label, target, exe: if wasm { out.join(format!("{e}.wasm")) } else { out.join(e) }, dir, harness })
+        })
+        .collect();
+    Ok(Built { out_dir: out, bins, tests, crates })
+}
