@@ -414,9 +414,10 @@ pub fn infer_ctx_margs(
             s.gen_vars.push((v, *t));
         }
     }
-    // (`x: U` with `U: Into<X>`, X a type with no parameters of its own)
+    // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    for (k, (p, pty)) in params.iter().enumerate() {
+    let into_bound = sig.generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
         let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
         let [seg] = &tp.segs[..] else { continue };
         let Some((_, bs)) = sig.generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
