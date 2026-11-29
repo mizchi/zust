@@ -922,6 +922,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         other_preds(&sig.generics, self_ty, &names)
     };
     Ok(SigSyn {
+        track_caller: false,
         params: params,
         ret: ret,
         symbol: symbol,
@@ -4160,6 +4161,7 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
                     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), &mut sm)?;
                 }
                 sm.fns.push((name, sig));
+                mark_track_caller(item, &mut sm);
                 where_types(item, Some(ow), &mut sm.where_types);
                 return Ok(sm);
             }
@@ -4167,8 +4169,18 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
         }
     }
     let mut sm = summarize(item, owner)?;
+    mark_track_caller(item, &mut sm);
     where_types(item, owner, &mut sm.where_types);
     Ok(sm)
+}
+
+/// A fn's `#[track_caller]` (not its closures', which are lifted into sm.closures)
+fn mark_track_caller(item: &Item, sm: &mut Summary) {
+    if matches!(item.kind, ItemKind::Fn(..)) && has_attr(&item.attrs, "track_caller") {
+        for (_, sig) in sm.fns.iter_mut() {
+            sig.track_caller = true;
+        }
+    }
 }
 
 /// Makes the members' owner from the summary of an impl / trait header (same as driver.rs)

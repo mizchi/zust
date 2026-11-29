@@ -285,6 +285,8 @@ pub enum ArrLen {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct SigSyn {
+    /// `#[track_caller]`: a panic in it reports where it was called (Program::track_caller)
+    pub track_caller: bool,
     pub params: Vec<TySyn>,
     pub ret: TySyn,
     pub symbol: String,
