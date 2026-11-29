@@ -443,6 +443,16 @@ impl Cx<'_> {
                     _ => break,
                 }
             }
+            // (not a program's own `iter` whose result the signature says borrows nothing of its receiver
+            // (hashbrown's `fn iter(&self) -> RawIter<T>`, of raw pointers): its loan ends with the call, and
+            // `for item in self.table.iter() { self.table.erase(item) }` is fine)
+            let own_iter_free = |cx: &Self, inner: &Expr, m: bool| -> bool {
+                let Some(Ty::Struct(sid)) = cx.peek(inner).map(|t| cx.strip_refs(t)) else { return false };
+                let base = cx.prog.base_of(sid);
+                let user = cx.prog.struct_item.get(base as usize).is_some_and(|&i| i < cx.prog.prelude_from);
+                user && cx.prog.method(sid, if m { "iter_mut" } else { "iter" }).is_some_and(|id| !cx.bk_ret_from(id, 0))
+            };
+            let by_iter = by_iter.filter(|&(inner, m)| !own_iter_free(self, inner, m));
             if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0))) {
                 let t0 = self.bk.call_temps.len();
                 self.bk.recv_deref = true;
