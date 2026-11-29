@@ -2,7 +2,7 @@
 //! summaries (`TySyn`) and of the program (`Ty`) carry no regions: the region checker reads these beside them.
 
 use crate::parse::{Bound, FnSig as PSig, GArg, GParam, Generics, Path, Ty as PTy};
-use crate::types::{RAdtSyn, RImplSyn, RSigSyn, R_BOUND, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
+use crate::types::{is_bound_code, RAdtSyn, RImplSyn, RSigSyn, R_BOUND, R_BOUND_N, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
 
 const PRIMS: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str",
@@ -474,6 +474,8 @@ pub struct Slots<'a> {
     /// A fn signature's bounds: what a bound on a type implies of its parts goes here (RSigSyn::derived); None for
     /// the others, which keep the mark only
     pub derived: Option<(Vec<(String, u8, u8)>, Vec<(String, String, u8)>)>,
+    /// The lifetimes the outermost fn pointer type around (in_fn > 0) binds by name, in order (R_BOUND_N)
+    pub bound: Vec<String>,
 }
 
 impl<'a> Slots<'a> {
@@ -487,7 +489,7 @@ impl<'a> Slots<'a> {
                 GParam::Const(..) => {}
             }
         }
-        Slots { any: !lts.is_empty(), lts, tparams, self_slots: outer.map(|o| o.self_slots.as_slice()).unwrap_or(&[]), self_paths: outer.map(|o| o.self_paths.as_slice()).unwrap_or(&[]), in_fn: 0, derived: None }
+        Slots { any: !lts.is_empty(), lts, tparams, self_slots: outer.map(|o| o.self_slots.as_slice()).unwrap_or(&[]), self_paths: outer.map(|o| o.self_paths.as_slice()).unwrap_or(&[]), in_fn: 0, derived: None, bound: vec![] }
     }
 
     /// The outlives relations the well-formedness of the self types of projections in t implies
@@ -505,7 +507,24 @@ impl<'a> Slots<'a> {
     pub fn code(&mut self, l: Option<&str>) -> u8 {
         match l {
             None | Some("'_") if self.in_fn > 0 => R_BOUND,
-            Some(l) if self.in_fn > 0 && l != "'static" && !self.lts.iter().any(|x| x == l) => R_BOUND,
+            Some(l) if self.in_fn > 0 && l != "'static" && !self.lts.iter().any(|x| x == l) => {
+                let k = match self.bound.iter().position(|x| x == l) {
+                    // (named twice: its uses are one region, which elided ones are not, so the codes say something)
+                    Some(k) => {
+                        self.any = true;
+                        k
+                    }
+                    None => {
+                        self.bound.push(l.to_string());
+                        self.bound.len() - 1
+                    }
+                };
+                if k < 8 {
+                    R_BOUND_N + k as u8
+                } else {
+                    R_BOUND
+                }
+            }
             None | Some("'_") => R_ELIDED,
             Some("'static") => {
                 self.any = true;
@@ -621,6 +640,9 @@ impl<'a> Slots<'a> {
                 }
                 self.slots(r, false, out);
                 self.in_fn -= 1;
+                if self.in_fn == 0 {
+                    self.bound.clear();
+                }
             }
             PTy::Path(Some(_), _) | PTy::Impl(_) | PTy::Infer | PTy::Macro(_) => out.push(R_UNKNOWN),
             PTy::Never => {}
@@ -989,7 +1011,7 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     }
     let (mut outlives, mut ty_outlives) = (vec![], vec![]);
     s.bounds(g, &mut outlives, &mut ty_outlives);
-    let bound = self_slots.iter().chain(trait_args.iter().flatten()).any(|&c| c == R_BOUND);
+    let bound = self_slots.iter().chain(trait_args.iter().flatten()).any(|&c| is_bound_code(c));
     let fn_param = fn_ptr_param(self_ty, false, &tps, 0) || last.args.iter().any(|a| matches!(a, GArg::Ty(t) if fn_ptr_param(t, false, &tps, 0)));
     if !s.any && !bound && !fn_param && outlives.is_empty() {
         return None;

@@ -6582,3 +6582,30 @@ fn a<'a>() {
 fn main() {}
 "#, &[], "ok");
 }
+
+#[test]
+fn part50_the_identity_of_the_lifetimes_a_fn_pointer_type_binds() {
+    // (each checked with rustc 1.97. A lifetime a fn pointer type binds by name is one region wherever it is written in
+    // it: a value whose binder joins two of the place's bound regions through invariant positions is not as general)
+    errors_at("struct Inv<T>(*mut T);\nfn main() {\n    let x: for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'a ()>) = |_, _, _| ();\n    let _y: for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'b ()>) = x;\n}\n", &[(4, "one type is more general than the other (E0308)")], "let");
+    errors_at("struct Inv<T>(*mut T);\ntype A = for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'a ()>);\ntype B = for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'b ()>);\nfn f(x: A) -> B { x }\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "alias");
+    errors_at("struct Inv<T>(*mut T);\nfn f(x: for<'a> fn(Inv<&'a u8>, Inv<&'a u8>)) -> for<'a, 'b> fn(Inv<&'a u8>, Inv<&'b u8>) { x }\nfn main() {}\n", &[(2, "one type is more general than the other (E0308)")], "sig");
+    // (one named twice where the other binds two: fine one way, and where the positions are covariant; what a
+    // signature implies within its fn pointer types (`&'a fn(&'d ())`: 'd: 'a) holds)
+    errors_at(r#"struct Inv<T>(*mut T);
+fn g(x: for<'a, 'b> fn(Inv<&'a u8>, Inv<&'b u8>)) -> for<'a> fn(Inv<&'a u8>, Inv<&'a u8>) { x }
+fn h(x: for<'a> fn(&'a u8, &'a u8)) -> for<'a, 'b> fn(&'a u8, &'b u8) { x }
+fn k<'a, 'd>(x: for<'c> fn(fn(&'c fn(&'c ())))) -> fn(fn(&'a fn(&'d ()))) { x }
+fn pick<'a>(x: &'a u8, _y: &'a u8) -> &'a u8 { x }
+fn main() {
+    let f: for<'a> fn(&'a u8, &'a u8) -> &'a u8 = pick;
+    let g2: for<'a, 'b> fn(&'a u8, &'b u8) -> &'a u8 = |x, _| x;
+    let h2: for<'a> fn(&'a u8, &'a u8) -> &'a u8 = g2;
+    let a = 1;
+    let b = 2;
+    let _ = (f(&a, &b), h2(&a, &b));
+}
+"#, &[], "ok");
+    // (but a binder that names one lifetime at two levels against one that names two: `'a` must outlive `'d`)
+    errors_at("pub fn f<'a, 'd>(x: for<'c> fn(&'c fn(&'c ()))) -> fn(&'a fn(&'d ())) { x }\nfn main() {}\n", &[(1, "lifetime may not live long enough")], "two levels");
+}

@@ -20,7 +20,7 @@ use super::{Cx, Loc, Sp};
 use crate::fxhash::FxMap as HashMap;
 use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
 use crate::program::Program;
-use crate::types::{RSigSyn, Ty, R_BOUND, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
+use crate::types::{is_bound_code, RSigSyn, Ty, R_BOUND, R_BOUND_N, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
 
 /// Region variables of a value, aligned with the region slots of its type
 pub type RT = Vec<u32>;
@@ -227,6 +227,15 @@ pub struct RgSt {
     pub hr_errs: Vec<(Sp, String)>,
     /// How deep rel is in fn pointer types (rel_fn)
     pub fn_depth: u32,
+    /// The pairs of regions (the value's, the place's, the variance) rel_fn relates within the outermost fn pointer
+    /// types being related, for what their binders force on each other at its end (rel_fn_binders)
+    pub fn_pairs: Vec<(u32, u32, Var)>,
+    /// How deep inst is in fn pointer types written with codes, and the variables of the lifetimes the outermost of them
+    /// binds by name (R_BOUND_N)
+    pub fn_inst: u32,
+    pub bound_n: Vec<(u8, u32)>,
+    /// How deep imp is in fn pointer types
+    pub imp_in_fn: u32,
     /// The variables of callees' lifetimes made at calls: regions a fn pointer type that names them does not bind
     pub call_lts: Vec<u32>,
     /// The universal regions that stand for a region a fn pointer type binds (rg_call's bound_ph, a `let`'s fn item)
@@ -428,6 +437,17 @@ fn holds_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Ptr(_, i) => holds_closure(prog, *i, depth + 1),
             _ => false,
         }
+}
+
+/// An annotation that writes an alias of a fn pointer type whose binder names a lifetime twice (`let x: A` with `type
+/// A = for<'a, 'b> fn(Inv<&'a &'b ()>, ..)`): its region codes say something of the value (part 50)
+pub fn alias_binds_twice(prog: &Program, a: &crate::parse::Ty) -> bool {
+    if prog.alias_rcodes.is_empty() {
+        return false;
+    }
+    let crate::parse::Ty::Path(None, p) = a else { return false };
+    let [s] = p.segs.as_slice() else { return false };
+    prog.alias_rcodes.get(&s.name).is_some_and(|cs| cs.iter().enumerate().any(|(i, &c)| c >= R_BOUND_N && cs[i + 1..].contains(&c)))
 }
 
 pub fn debug() -> bool {
@@ -1436,6 +1456,22 @@ impl RgSt {
                         v
                     }
                 },
+                // (a lifetime the fn pointer type binds by name: one region wherever it is written in it)
+                x if x >= R_BOUND_N => match me.bound_univ {
+                    Some(u) => u,
+                    None => match me.bound_n.iter().find(|b| b.0 == x) {
+                        Some(&(_, v)) => v,
+                        None => {
+                            let v = me.var();
+                            if let Some(b) = &mut me.fn_bound {
+                                b.push(v);
+                            }
+                            me.late_bound.push(v);
+                            me.bound_n.push((x, v));
+                            v
+                        }
+                    },
+                },
                 x if (x as usize) < lts.len() => lts[x as usize],
                 _ => {
                     c.ok = false;
@@ -1541,6 +1577,9 @@ impl RgSt {
             Ty::Fn(ft) => {
                 let mut own = |me: &mut RgSt| me.var();
                 if c.next() == R_FN {
+                    // (the names the outermost fn pointer type binds are its own)
+                    let outer_n = (self.fn_inst == 0).then(|| std::mem::take(&mut self.bound_n));
+                    self.fn_inst += 1;
                     // (the regions its parameters bind; its result's are the one of them, as elision makes them, or
                     // fresh. A fn pointer within is a binder of its own)
                     let saved = (self.fn_bound.replace(vec![]), self.fn_bound_ret.take());
@@ -1554,6 +1593,10 @@ impl RgSt {
                     self.inst(prog, ft.ret, c, lts, targs, &mut own, out, depth + 1);
                     self.fn_bound = saved.0;
                     self.fn_bound_ret = saved.1;
+                    self.fn_inst -= 1;
+                    if let Some(o) = outer_n {
+                        self.bound_n = o;
+                    }
                 } else {
                     let ok = c.ok;
                     let mut none = Codes { codes: None, pos: 0, ok: true, parent: None };
@@ -1779,12 +1822,18 @@ impl RgSt {
             }
             // (contravariant in its parameters, covariant in its result)
             Ty::Fn(ft) => {
+                if self.fn_depth == 0 {
+                    self.fn_pairs.clear();
+                }
                 self.fn_depth += 1;
                 for &p in &ft.params {
                     self.rel(prog, p, sub, sup, k, v.then(Var::Contra), sp, depth + 1);
                 }
                 self.rel(prog, ft.ret, sub, sup, k, v, sp, depth + 1);
                 self.fn_depth -= 1;
+                if self.fn_depth == 0 {
+                    self.rel_fn_binders(sp);
+                }
             }
             _ => {}
         }
@@ -1797,6 +1846,9 @@ impl RgSt {
     /// with `fn foo<'a>() -> fn(&'a u32)` is "one type is more general than the other" (E0308). One inference made
     /// may be either, so it is not taken
     fn rel_fn(&mut self, a: u32, b: u32, v: Var, sp: Sp) {
+        if a != b && self.fn_pairs.len() < 256 {
+            self.fn_pairs.push((a, b, v));
+        }
         let lb = |x: u32| self.late_bound.contains(&x);
         let free = |x: u32| x == STATIC || self.call_lts.contains(&x) || (self.univ.iter().any(|u| u.0 == x) && !self.bound_univs.contains(&x));
         let bad = match v {
@@ -1807,6 +1859,58 @@ impl RgSt {
         };
         if bad {
             self.hr_errs.push((sp, "mismatched types: one type is more general than the other (E0308)".to_string()));
+        }
+    }
+
+    /// At the end of the outermost fn pointer types related: two regions the place's type binds are placeholders of
+    /// the subtyping, distinct, and the value's type's are its own for this relation only. Where the value's regions
+    /// that its type binds join two of the place's (`va` related to `pa` and to `pb` where `pa: va: pb`, through an
+    /// invariant position or a lifetime the value's binder names twice: `for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a
+    /// ()>, Inv<&'a ()>)` as one whose last is `Inv<&'b ()>`, regions/higher-ranked-implied.rs), one placeholder
+    /// would have to outlive the other: "one type is more general than the other" (E0308)
+    fn rel_fn_binders(&mut self, sp: Sp) {
+        let pairs = std::mem::take(&mut self.fn_pairs);
+        if pairs.len() < 2 {
+            return;
+        }
+        let lb = |x: u32| self.late_bound.contains(&x);
+        let subs: Vec<u32> = pairs.iter().map(|p| p.0).filter(|&a| lb(a)).collect();
+        let sups: Vec<u32> = pairs.iter().map(|p| p.1).filter(|&b| lb(b) && !subs.contains(&b)).collect();
+        if subs.is_empty() || sups.len() < 2 {
+            return;
+        }
+        // (x: y edges among them)
+        let mut edges: Vec<(u32, u32)> = vec![];
+        for &(a, b, v) in &pairs {
+            match v {
+                Var::Co => edges.push((a, b)),
+                Var::Contra => edges.push((b, a)),
+                Var::Inv => {
+                    edges.push((a, b));
+                    edges.push((b, a));
+                }
+                Var::Bi => {}
+            }
+        }
+        for &p in &sups {
+            // (from p through the value's bound regions only)
+            let mut seen = vec![p];
+            let mut st = vec![p];
+            while let Some(x) = st.pop() {
+                for &(f, t) in &edges {
+                    if f != x || seen.contains(&t) {
+                        continue;
+                    }
+                    if t != p && sups.contains(&t) && x != p {
+                        self.hr_errs.push((sp, "mismatched types: one type is more general than the other (E0308)".to_string()));
+                        return;
+                    }
+                    seen.push(t);
+                    if subs.contains(&t) {
+                        st.push(t);
+                    }
+                }
+            }
         }
     }
 
@@ -1998,6 +2102,11 @@ impl RgSt {
 
     /// x outlives y: known (implied bounds), or required (wf)
     fn imp_rel(&mut self, x: u32, y: u32) {
+        // (within a fn pointer type's parameters and result (imp): a region it binds is none of the function's,
+        // nothing is implied of it)
+        if self.imp_in_fn > 0 && (self.late_bound.contains(&x) || self.late_bound.contains(&y)) {
+            return;
+        }
         for r in self.imp_rec.iter_mut() {
             r.push((x, y));
         }
@@ -2100,7 +2209,20 @@ impl RgSt {
             }
             Ty::Dyn(_) => *k += 1,
             // (a fn pointer's types imply nothing)
-            Ty::Fn(_) => *k += count(prog, t, 0).unwrap_or(0),
+            // (a fn pointer type: rustc's well-formedness walks into its parameters' and result's types, so the regions
+            // it does not bind outlive the references around them (`&'a fn(&'d ())` implies 'd: 'a, nested in a
+            // signature's fn pointer types too: lifetimes/issue-67498.rs). Not the regions it binds (imp_rel)
+            Ty::Fn(ft) => {
+                let start = *k;
+                self.imp_in_fn += 1;
+                for &p in &ft.params {
+                    self.imp(prog, p, tree, k, outer, depth + 1);
+                }
+                self.imp(prog, ft.ret, tree, k, outer, depth + 1);
+                self.imp_in_fn -= 1;
+                // (as many as the type has, whatever the walk read)
+                *k = start + count(prog, t, 0).unwrap_or(*k - start);
+            }
             _ => {}
         }
     }
@@ -2510,7 +2632,10 @@ impl Cx<'_> {
         }
         let nuniv = rg.univ.len();
         // (or a signature that writes 'static: `fn f(x: isize) -> &'static [isize]`)
-        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some());
+        // (or one whose fn pointer type names a lifetime it binds more than once: `x: for<'a> fn(Inv<&'a u8>, Inv<&'a
+        // u8>)`, whose binder a flow may not split (rel_fn_binders))
+        let names_bound_twice = |r: &RSigSyn| r.slots.iter().any(|cs| cs.iter().enumerate().any(|(i, &c)| c >= R_BOUND_N && cs[i + 1..].contains(&c)));
+        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice);
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {
@@ -2725,7 +2850,7 @@ impl Cx<'_> {
                     return Some((to, tree));
                 }
                 let names = self.rg.lt_names.clone();
-                let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                 let mut codes = vec![];
                 s.slots(ty, false, &mut codes);
                 let lts = self.rg.lts.clone();
@@ -3042,10 +3167,7 @@ impl Cx<'_> {
         // (an annotation names the function's lifetimes; its elided ones are fresh)
         let tree = match ann {
             Some(a) => {
-                let names = self.rg.lt_names.clone();
-                let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
-                let mut codes = vec![];
-                s.slots(a, false, &mut codes);
+                let codes = self.rg_ann_codes(a);
                 ann_codes = Some(codes.clone());
                 let lts = self.rg.lts.clone();
                 self.rg.dyn_infer = true;
@@ -3089,7 +3211,7 @@ impl Cx<'_> {
             // relates its regions (`foo` of `fn foo<'a, 'b, T>(_: &'a &'b (), v: &'b T) -> &'a T` needs 'b: 'a), as
             // rustc requires where an item is made a fn pointer). Not where the type binds a region (`fn(_, &'a T,
             // &())`): rustc does not check it there (#25860, implied-bounds-on-nested-references-plus-variance-2.rs)
-            let binds = ann_codes.as_ref().is_some_and(|c| c.contains(&R_BOUND));
+            let binds = ann_codes.as_ref().is_some_and(|c| c.iter().any(|&x| is_bound_code(x)));
             if let (true, Some(_), Ty::Fn(ft), false) = (fn_item_init, ann, it, binds) {
                 let sp = Some(super::borrowck::pos(init)).filter(|s| s.line != 0).unwrap_or(self.rg.let_sp);
                 let mut k = 0;
@@ -3105,7 +3227,7 @@ impl Cx<'_> {
             // &'static S = baz;`): it must do for every region the type binds, a placeholder (as for an argument,
             // rg_call). The local keeps its own tree: each call through it takes them afresh)
             let bound = matches!(t, Ty::Fn(ft) if !ft.params.iter().chain(std::iter::once(&ft.ret)).any(|&x| has_fn_ty(x, 0)));
-            if let (true, true, Some(codes)) = (fn_item_init, bound, ann_codes.filter(|c| c.contains(&R_BOUND))) {
+            if let (true, true, Some(codes)) = (fn_item_init, bound, ann_codes.filter(|c| c.iter().any(|&x| is_bound_code(x)))) {
                 let u = self.rg.var();
                 self.rg.univ.push((u, "'_".to_string()));
                 self.rg.bound_univ = Some(u);
@@ -3161,7 +3283,7 @@ impl Cx<'_> {
                 continue;
             }
             let Ok(t) = self.parse_ty(p) else { continue };
-            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None };
+            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None, bound: vec![] };
             let mut codes = vec![];
             sl.slots(p, false, &mut codes);
             let lts = self.rg.lts.clone();
@@ -3238,7 +3360,7 @@ impl Cx<'_> {
         let (ai, sol) = found?;
         let (codes, self_slots, outlives, trait_lts) = prog.assoc_regions.get(&ai)?.clone();
         let a = &prog.assocs[ai as usize];
-        let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+        let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut written = vec![];
         sl.slots(q, false, &mut written);
         let fl = self.rg.lts.clone();
@@ -3368,7 +3490,7 @@ impl Cx<'_> {
             let tr = if crate::ast_summary::has_infer(pa) {
                 self.rg.fresh(prog, st)
             } else {
-                let mut sl = crate::regions::Slots { lts: names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                let mut sl = crate::regions::Slots { lts: names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                 let mut codes = vec![];
                 sl.slots(pa, false, &mut codes);
                 self.rg.instantiate(prog, st, Some(&codes), &lts, &[], &mut |me| me.var())
@@ -3389,10 +3511,10 @@ impl Cx<'_> {
         let prog = self.prog;
         // (a result that elides a region (`fn(&u32, _) -> &u32`): it is its parameter's, which one binder links; not
         // taken part by part (the whole is fresh, as before))
-        let mut rs = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None };
+        let mut rs = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None, bound: vec![] };
         let mut rc = vec![];
         rs.slots(r, false, &mut rc);
-        if rc.contains(&R_BOUND) {
+        if rc.iter().any(|&x| is_bound_code(x)) {
             return None;
         }
         let lts = self.rg.lts.clone();
@@ -3402,7 +3524,7 @@ impl Cx<'_> {
                 out.extend(self.rg.fresh(prog, pt)?);
                 continue;
             }
-            let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None };
+            let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None, bound: vec![] };
             let mut codes = vec![];
             s.slots(p, false, &mut codes);
             out.extend(self.rg.instantiate(prog, pt, Some(&codes), &lts, &[], &mut |me| me.var())?);
@@ -3424,7 +3546,7 @@ impl Cx<'_> {
         let mut targs = vec![];
         for pt in &tf {
             let t = self.parse_ty(pt).ok()?;
-            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut codes = vec![];
             sl.slots(pt, false, &mut codes);
             let lts = self.rg.lts.clone();
@@ -3621,7 +3743,7 @@ impl Cx<'_> {
                     t
                 }
             };
-            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut codes = vec![];
             sl.slots(pt, false, &mut codes);
             if !sl.any {
@@ -3938,7 +4060,7 @@ impl Cx<'_> {
                     let names: Vec<String> = scope.iter().map(|x| x.0.clone()).collect();
                     let vars: Vec<u32> = scope.iter().map(|x| x.1).collect();
                     for ((pt, &g), (&hx, hc)) in pts.iter().zip(ga).zip(ha.iter().zip(&h.trait_args)) {
-                        let mut sl = crate::regions::Slots { lts: names.clone(), tparams: tparams.to_vec(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                        let mut sl = crate::regions::Slots { lts: names.clone(), tparams: tparams.to_vec(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                         let mut codes = vec![];
                         sl.slots(pt, false, &mut codes);
                         let gt = rg.instantiate(prog, g, Some(&codes), &vars, targs, &mut |me| me.var());
@@ -3998,6 +4120,24 @@ impl Cx<'_> {
         }
     }
 
+    /// The region codes of a `let`'s annotation against the function's lifetimes, with those of an alias of a fn
+    /// pointer type it writes without lifetimes (`let _: &mut F2 = a;`, `let y: B = x;`) spliced in
+    pub(crate) fn rg_ann_codes(&self, ann: &PTy) -> Vec<u8> {
+        let prog = self.prog;
+        let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        s.slots(ann, false, &mut codes);
+        if !prog.alias_rcodes.is_empty() {
+            if let Ok(ts) = crate::ast_types::tysyn(ann, None) {
+                let (mut pos, mut out) = (0, vec![]);
+                if prog.splice_alias_codes(&ts, Some(&codes), &mut pos, &mut out, &[], false, 0) && pos == codes.len() {
+                    return out;
+                }
+            }
+        }
+        codes
+    }
+
     /// The tree of a value of type t written as ann (the annotation of a `let`): the regions it writes, fresh ones for
     /// a hole (`_`) and for what it elides; through tuples element by element
     fn rg_ann_tree(&mut self, ann: &PTy, t: Ty) -> Option<RT> {
@@ -4013,19 +4153,7 @@ impl Cx<'_> {
                 Some(out)
             }
             _ => {
-                let names = self.rg.lt_names.clone();
-                let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
-                let mut codes = vec![];
-                s.slots(ann, false, &mut codes);
-                // (an alias of a fn pointer type written without lifetimes (`let _: &mut F2 = a;`): its own codes)
-                if !prog.alias_rcodes.is_empty() {
-                    if let Ok(ts) = crate::ast_types::tysyn(ann, None) {
-                        let (mut pos, mut out) = (0, vec![]);
-                        if prog.splice_alias_codes(&ts, Some(&codes), &mut pos, &mut out, &[], false, 0) && pos == codes.len() {
-                            codes = out;
-                        }
-                    }
-                }
+                let codes = self.rg_ann_codes(ann);
                 let lts = self.rg.lts.clone();
                 self.rg.dyn_infer = true;
                 let tree = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
@@ -4053,7 +4181,7 @@ impl Cx<'_> {
             if !has_static_bound_adt(prog, t, 0) && (self.rg.implied_partial || !refs_placeholder(prog, t, false, 0)) {
                 continue;
             }
-            let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+            let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut codes = vec![];
             s.slots(pt, false, &mut codes);
             let lts = self.rg.lts.clone();
@@ -4076,10 +4204,7 @@ impl Cx<'_> {
         }
         let Ok(t) = self.parse_ty(ann) else { return };
         let prog = self.prog;
-        let names = self.rg.lt_names.clone();
-        let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
-        let mut codes = vec![];
-        s.slots(ann, false, &mut codes);
+        let codes = self.rg_ann_codes(ann);
         let lts = self.rg.lts.clone();
         self.rg.dyn_infer = true;
         let tree = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
@@ -4261,7 +4386,7 @@ impl Cx<'_> {
             let (all, raw): (Vec<u8>, Vec<u8>) = match codes(i).map(|c| c.iter().copied().filter(|&x| x != R_ELIDED_ADT).collect::<Vec<u8>>()) {
                 None => (vec![CLO_P; ns.iter().sum()], vec![R_BOUND; ns.iter().sum()]),
                 Some(c) if c.first() == Some(&R_FN) && Some(c.len() - 1) == count(prog, ft.ret, 0).map(|r| r + ns.iter().sum::<usize>()) => {
-                    (c[1..].iter().map(|&x| if x == R_BOUND { CLO_P } else { CLO_E }).collect(), c[1..].to_vec())
+                    (c[1..].iter().map(|&x| if is_bound_code(x) { CLO_P } else { CLO_E }).collect(), c[1..].to_vec())
                 }
                 Some(_) => continue,
             };
@@ -4373,7 +4498,7 @@ impl Cx<'_> {
                         if !crate::regions::names_lt(pt) {
                             continue;
                         }
-                        let mut sl = crate::regions::Slots { lts: names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                        let mut sl = crate::regions::Slots { lts: names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                         let mut codes = vec![];
                         sl.slots(pt, false, &mut codes);
                         let tr = rg.instantiate(prog, t, Some(&codes), &flts, &[], &mut |me| me.var());
@@ -4392,7 +4517,7 @@ impl Cx<'_> {
                 if !crate::regions::names_lt(pt) {
                     continue;
                 }
-                let mut s = crate::regions::Slots { lts: rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                let mut s = crate::regions::Slots { lts: rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                 let mut codes = vec![];
                 s.slots(pt, false, &mut codes);
                 let flts = rg.lts.clone();
@@ -4426,7 +4551,7 @@ impl Cx<'_> {
                     if crate::regions::names_lt(pt) || !crate::regions::fn_ptr_ref(pt, false, 0) {
                         continue;
                     }
-                    let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                    let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                     let mut codes = vec![];
                     s.slots(pt, false, &mut codes);
                     let flts = self.rg.lts.clone();
@@ -4470,7 +4595,7 @@ impl Cx<'_> {
             // rustc for `fn baz(x: &S) -> &S`). Not for a fn pointer type that holds another)
             let bound_ph = fn_item_args.get(i).copied().unwrap_or(false)
                 && matches!(pt, Ty::Fn(ft) if !ft.params.iter().chain(std::iter::once(&ft.ret)).any(|&t| has_fn_ty(t, 0)))
-                && codes(i).is_some_and(|c| c.contains(&R_BOUND));
+                && codes(i).is_some_and(|c| c.iter().any(|&x| is_bound_code(x)));
             if bound_ph {
                 let u = rg.var();
                 rg.univ.push((u, "'_".to_string()));
@@ -5040,7 +5165,7 @@ impl Cx<'_> {
         let mut tgts = vec![];
         let mut params = vec![];
         for p in ps {
-            let mut s = crate::regions::Slots { lts: names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None };
+            let mut s = crate::regions::Slots { lts: names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 1, derived: None, bound: vec![] };
             let mut cs = vec![];
             s.slots(p, false, &mut cs);
             let Ok(t) = self.parse_ty(p) else { return };
@@ -5050,7 +5175,7 @@ impl Cx<'_> {
             if count(self.prog, t, 0) != Some(cs.len()) {
                 return;
             }
-            codes.push(cs.iter().map(|&x| if x == R_BOUND { CLO_P } else { CLO_E }).collect::<Vec<u8>>());
+            codes.push(cs.iter().map(|&x| if is_bound_code(x) { CLO_P } else { CLO_E }).collect::<Vec<u8>>());
             // (the regions the type names: 'static, or one of the function's lifetimes)
             tgts.push(cs.iter().map(|&x| if x == R_STATIC { Some(STATIC) } else if x < R_STATIC { self.rg.lts.get(x as usize).copied() } else { None }).collect::<Vec<Option<u32>>>());
             params.push(t);
@@ -5204,7 +5329,7 @@ impl Cx<'_> {
         let written: Vec<u8> = match seg {
             Some(sg) => {
                 let t = PTy::Path(None, crate::parse::Path { global: false, segs: vec![sg.clone()], pos: Default::default() });
-                let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                 let mut v = vec![];
                 sl.slots(&t, false, &mut v);
                 v
@@ -5626,7 +5751,7 @@ impl Cx<'_> {
         let mut seg = seg.clone();
         seg.name = prog.structs[prog.base_of(sid) as usize].name.clone();
         let pt = PTy::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: path.pos });
-        let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+        let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut codes = vec![];
         s.slots(&pt, false, &mut codes);
         let lts = self.rg.lts.clone();
