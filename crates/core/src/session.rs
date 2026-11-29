@@ -14312,7 +14312,7 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             }
         }
         // (a struct's or an enum's fields: `struct S<I: for<'x> Foo<&'x isize>> { field: I::A }`)
-        if (!sm.structs.is_empty() || !sm.enums.is_empty()) && adt_shorthand_param(sm) {
+        if (!sm.structs.is_empty() || !sm.enums.is_empty()) && !prog.assoc_bounds.is_empty() && adt_shorthand_param(sm) {
             let mut found = vec![];
             for (_, fs) in &sm.structs {
                 for (_, t) in fs {
