@@ -1681,7 +1681,9 @@ impl Inf<'_> {
                         let digits: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|&c| c != '_').collect();
                         digits.parse::<u32>().ok()
                     }
-                    _ => None,
+                    // (a constant, `[0; SIZE]` with `const SIZE: usize = 2;` or `size_of::<u16>()`: its value, so the element
+                    // keeps its type's link (bytes' `let mut buf = [0; SIZE]; self.copy_to_slice(&mut buf)`, #259))
+                    x => self.prog.eval_const(x, 0).ok().and_then(|v| u32::try_from(v).ok()),
                 };
                 match n {
                     Some(n) => self.with(Shape::Arr(el, n)),
