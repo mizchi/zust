@@ -4608,6 +4608,16 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (a generic fn whose parameter is one of its type parameters, where the bound gives it a type with a
+            // region the bound binds (`w(take)` with `fn take<T>(_: T)` and `F: Fn(&u8)`, `w(id)` for `for<'a> Fn(&'a
+            // u8) -> &'a u8`): the type parameter is one type, of one region, which the bound's is not)
+            if let (Some(x), Expr::Path(None, ap)) = (&fbt, strip_paren(a)) {
+                if ap.segs.len() == 1 && (x.2.contains('&') || x.2.contains('\'')) {
+                    if let Some(k) = self.generic_fn_hr(id, a, &sig0, x.2, &x.0) {
+                        return Err(self.at(super::borrowck::pos(a), format!("implementation of `{k}` is not general enough (the fn's type parameter is one type for one lifetime; the bound's parameter is of every lifetime)")));
+                    }
+                }
+            }
             // (a fn item whose result borrows from a parameter the bound gives for any region (`FnMut(&String) -> T`),
             // where the bound's result is a type parameter: one type for every region, which the fn's is not)
             if let (Some(x), Expr::Path(..)) = (&fbt, strip_paren(a)) {

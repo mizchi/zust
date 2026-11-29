@@ -3091,7 +3091,12 @@ impl Cx<'_> {
             && matches!(c, Expr::Closure(_, _, _, b, _) if crate::regions::writes_lifetime(b));
         // (or a parameter annotated with a lifetime where a bound gives the signature (`|x: &'static u32|` for
         // `F: Fn(&u32)`): rg_closure_sig relates the two)
-        let ann_lt = bound.is_some() && self.user_code && self.bk.level >= 2 && !to_prelude && inputs.iter().any(|x| x.1.as_ref().is_some_and(crate::regions::names_lt));
+        // (or a fn pointer type where the bound writes one: `|x: fn(&u32)|` for `for<'a> FnOnce(fn(&'a u32))`)
+        let ann_lt = bound.is_some()
+            && self.user_code
+            && self.bk.level >= 2
+            && !to_prelude
+            && inputs.iter().any(|x| x.1.as_ref().is_some_and(|t| crate::regions::names_lt(t) || (crate::regions::has_fn_ptr(t, 0) && bound.as_ref().is_some_and(|b| b.0.contains("fn")))));
         if (ann_static || writes_lt || ann_lt) && !self.rg.on && self.rg.eligible && self.inline_depth == 0 && regionck::enabled() {
             self.rg_late_on();
         }
@@ -3890,6 +3895,34 @@ impl Cx<'_> {
 
     /// If the callee's parameter type pt is `F` / `&F` / `&mut F` with a bound `Fn(A) -> B` on F: (A, B) and
     /// the bound's text (with the callee signature's type parameters as Param)
+    /// `w(take)`: the generic fn of the program's that a names, passed where the bound `text` of a callee of the
+    /// program's (id, sig0) gives a parameter a type with a region the bound binds, while the fn's parameter there is
+    /// one of its type parameters itself (`fn take<T>(_: T)` for `F: Fn(&u8)`). The bound's kind (`Fn`), else None
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn generic_fn_hr(&self, id: u32, a: &Expr, sig0: &FnSig, text: &str, bps: &[Ty]) -> Option<String> {
+        let prog = self.prog;
+        let user = |i: u32| prog.item_of.get(i as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
+        if !user(id) {
+            return None;
+        }
+        let fid = self.fn_item(a)?;
+        let fs = &prog.sigs[fid as usize];
+        if !user(fid) || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != bps.len() {
+            return None;
+        }
+        let callee: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+        let f = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(crate::parse::Ty::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return None };
+        let Some(crate::parse::Bound::Trait(_, p)) = bs.first() else { return None };
+        let (ps, _) = p.segs.last()?.fn_args.clone()?;
+        if ps.len() != fs.params.len() {
+            return None;
+        }
+        let hit = fs.params.iter().zip(&ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &callee, 0));
+        hit.then(|| text.split('(').next().unwrap_or("FnOnce").trim().to_string())
+    }
+
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {
         let pt = match pt {
             Ty::Ref(_, i) => *i,
@@ -4987,8 +5020,12 @@ impl Cx<'_> {
                 None
             }
         });
-        if let Expr::Path(_, p) = &**func {
+        if let Expr::Path(q, p) = &**func {
             self.check_unsafe_call(id, p.pos)?;
+            // (`<&'a u8 as Foo>::f()`: the type must implement the trait, with its regions)
+            if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
+                self.rg_qpath_obligation(func);
+            }
         }
         // (the region check reports at the call: call_fn is given no span for it. Also when it is off, but may begin
         // at the call (a callee that requires 'static: `s::<T>()`))

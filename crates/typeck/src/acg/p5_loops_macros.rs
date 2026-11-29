@@ -2554,6 +2554,10 @@ impl Cx<'_> {
         if p.global && p.segs.first().is_some_and(|s| s.name == "crate") {
             return err(SP, "global paths cannot start with `crate` (E0433)");
         }
+        // (`<fn(&u8) as Foo>::ASSOC`: the type must implement the trait, with its regions)
+        if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
+            self.rg_qpath_obligation(e);
+        }
         // `<u64 as Integer>::MAX_STR_LEN`: the impl's associated const `u64::MAX_STR_LEN`
         if let (Some(q), Some(last)) = (q, p.segs.last()) {
             if let Ok(t) = self.parse_ty(q) {
