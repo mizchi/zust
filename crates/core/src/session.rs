@@ -13985,7 +13985,24 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
         if calls_bound {
             continue;
         }
-        let args: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(p.placeholder(id as u32, k as u32, n, bs))).collect();
+        // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
+        // the placeholder's too, marked `&` (only placeholder_method reads them: `v.t(..)` of `v: &V`, Self = &V))
+        let ref_bounds = |n: &str| -> Vec<String> {
+            p.fn_preds
+                .get(&(id as u32))
+                .map(|ps| ps.iter().filter(|(t, _, _)| matches!(t, crate::types::TySyn::Ref(_, i) if matches!(&**i, crate::types::TySyn::Named(x) if x == n))).flat_map(|(_, _, bs)| bs.iter().map(|b| format!("&{b}"))).collect())
+                .unwrap_or_default()
+        };
+        let args: Vec<Ty> = sig
+            .generics
+            .iter()
+            .enumerate()
+            .map(|(k, (n, bs))| {
+                let rb = if p.fn_preds.is_empty() { vec![] } else { ref_bounds(n) };
+                let bs = if rb.is_empty() { bs.clone() } else { bs.iter().cloned().chain(rb).collect() };
+                Ty::Struct(p.placeholder(id as u32, k as u32, n, &bs))
+            })
+            .collect();
         // (a where clause of the fn's, or of its impl's header: `impl<'a, T> Tr for &'a W<T> where &'a T: Tr`)
         let header = match a.items.get(ii).map(|it| it.kind) {
             Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => a.items.get(h as usize).and_then(|it| a.src.get(it.start..it.end)).unwrap_or(""),

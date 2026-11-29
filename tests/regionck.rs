@@ -6704,3 +6704,23 @@ fn ok5() where for<'a> &'a (): 'a { let f = || 1u8; f(); }
 fn main() { ok1(vec![1]); ok2(|_| ()); ok3(&2); ok4(1u8); ok5(); }
 "#, &[], "ok outlives");
 }
+
+#[test]
+fn part53_methods_of_impls_for_references_in_generic_bodies() {
+    // (each checked with rustc 1.97. In a generic body, `x.m()` of `x: &T` where T has no bound of the trait takes the
+    // impl for references by the autoref (Self = &T), and a where clause on a reference to a parameter (`for<'a> &'a
+    // V: Trait`) gives its trait's `&self` methods)
+    errors_at(r#"trait Tr { fn m(&self) -> u8 { 1 } fn n(&self) -> u8; }
+impl<'a, T> Tr for &'a T { fn n(&self) -> u8 { 2 } }
+fn g<T>(x: &T) -> u8 { x.m() + x.n() + (&x).m() }
+fn h<T>(x: &T) -> u8 where for<'a> &'a T: Tr { x.m() }
+pub trait Trait { fn t<F: Fn() -> u8>(&self, f: F) -> u8 { f() } }
+pub fn k<V>(v: &V) -> u8 where for<'a> &'a V: Trait { v.t(f) }
+fn f() -> u8 { 3 }
+impl Trait for &u8 {}
+fn main() { let _ = g(&1u8) + h(&2u8) + k(&3u8); }
+"#, &[], "ok");
+    // (and so the closure in such a fn proves its where clause, which no region does: higher-ranked/trait-bounds/
+    // issue-59311.rs)
+    errors_at("pub trait Trait {\n    fn t<F: Fn()>(&self, _: F) {}\n}\npub fn crash<V>(v: &V)\nwhere\n    for<'a> &'a V: Trait + 'static,\n{\n    v.t(|| {});\n}\nfn main() {}\n", &[(8, "higher-ranked lifetime error")], "closure");
+}

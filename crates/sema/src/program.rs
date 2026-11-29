@@ -4456,6 +4456,75 @@ impl Program {
     }
 
 
+    /// ref_impl_walk of a receiver that is a type parameter P (an index of gens) under k ≥ 1 references, none of whose
+    /// bounds names the trait: P has no impl of it, so an impl for references applies where Self is a reference to P
+    /// or more, as rustc's probe finds it (`x.m()` of `x: &T` with `impl<'a, T> Tr for &'a T`: Self = &T by the
+    /// autoref), where P's bounds give the impl's on its T. rt: the receiver's type in this instance
+    #[allow(clippy::too_many_arguments)]
+    pub fn ref_impl_walk_unbounded(&self, all: &[RefImplFn], rt: Ty, method: &str, param: usize, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>) -> Option<(u32, usize, Option<bool>)> {
+        if k == 0 {
+            return None;
+        }
+        let pb: &[String] = gens.get(param).map(|g| g.1.as_slice()).unwrap_or(&[]);
+        // (a bound of P's that is tr or has it as a supertrait)
+        let has = |tr: &str| {
+            pb.iter().any(|b| {
+                let b = b.trim();
+                let b = b.split('<').next().unwrap_or(b).trim();
+                let mut seen: Vec<&str> = vec![b.rsplit("::").next().unwrap_or(b)];
+                let mut i = 0;
+                while i < seen.len() && seen.len() < 32 {
+                    if seen[i] == tr {
+                        return true;
+                    }
+                    for s in self.trait_supers.get(seen[i]).map(|v| v.as_slice()).unwrap_or(&[]) {
+                        let s = s.split('<').next().unwrap_or(s).trim();
+                        let s = s.rsplit("::").next().unwrap_or(s);
+                        if !seen.contains(&s) {
+                            seen.push(s);
+                        }
+                    }
+                    i += 1;
+                }
+                false
+            })
+        };
+        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.is_none_or(|t| t == c.tr)).collect();
+        let first = cs.first()?;
+        if cs.iter().any(|c| c.tr != first.tr || has(&c.tr)) {
+            return None;
+        }
+        let meets = |c: &RefImplFn| {
+            c.bounds.iter().all(|b| {
+                let b = b.trim();
+                b.starts_with('?') || b == "Sized" || has(b.split('<').next().unwrap_or(b).trim())
+            })
+        };
+        let cs: Vec<&RefImplFn> = cs.into_iter().filter(|c| meets(c)).collect();
+        let kind = cs.first()?.recv;
+        // (the steps &^k P, .., &P: a `self` method takes Self = the step; a `&self` / `&mut self` one the step's
+        // referent where that is a reference to P or more (by value), else the step (by the autoref))
+        let (mut cur, mut s) = (rt, 0usize);
+        while s < k {
+            let Ty::Ref(mc, inner) = cur else { return None };
+            if kind == 0 {
+                return self.ref_impl_fn(&cs, method, cur).map(|f| (f, s, None));
+            }
+            let want_mut = kind == 2;
+            if mc == want_mut && s + 1 < k {
+                if let Some(f) = self.ref_impl_fn(&cs, method, *inner) {
+                    return Some((f, s, None));
+                }
+            }
+            if let Some(f) = self.ref_impl_fn(&cs, method, cur) {
+                return Some((f, s, Some(want_mut)));
+            }
+            cur = *inner;
+            s += 1;
+        }
+        None
+    }
+
     /// #144: the walk of rustc's probe steps for `recv.method()` of a receiver of type rt, among the methods all of
     /// impls for references (ref_dispatch): of a type parameter (an index of gens, the generic fn's; one past them an
     /// opaque type, every trait's) under k references, or of a type of its own (param None). (the fn, the derefs, the
