@@ -643,7 +643,7 @@ const SHADOWABLE: &[&str] = &[
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
-    "LockResult", "TryLockResult", "TryLockError",
+    "LockResult", "TryLockResult", "TryLockError", "ErrorKind",
 ];
 
 /// Whether the prelude's item of the name is renamed when the program defines one (SHADOWABLE, hashed: asked for each
@@ -2535,6 +2535,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut layout_text: Option<bool> = None;
     // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
+    let mut io_kind_text: Option<bool> = None;
     loop {
         let mut changed = false;
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
@@ -2665,6 +2666,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                             need.insert("__exr_clone");
                         }
                     }
+                }
+            }
+            // (io::Error's `kind`, and with it ErrorKind: only when the program writes `kind`, not when another prelude
+            // item does (ParseIntError's), so that a program with io errors does not take the enum for nothing)
+            if let (ItemKind::ImplMember(h), Some("kind")) = (it.kind, name.as_deref()) {
+                if owner(h as usize) == Some("IoError") && !*io_kind_text.get_or_insert_with(|| sc.has("kind")) {
+                    continue;
                 }
             }
             // The same for the methods of `impl Iterator for X` and the methods that make iterators

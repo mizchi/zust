@@ -54,7 +54,7 @@ gen1000.binary_bytes 348843
 gen1000.cache_bytes 405054
 gen1000.object_bytes 407626
 hashmap.binary_bytes 43436
-hashmap.cache_bytes 81048
+hashmap.cache_bytes 85235
 hashmap.object_bytes 60018
 hello.binary_bytes 11096
 hello.cache_bytes 8789
