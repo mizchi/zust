@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795977477922,
+  "lastUpdate": 1795977480607,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -182673,6 +182673,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 1995,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.36,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1602,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5572,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8ea5869e941126a543eb94a7575a7d16f69db1f5",
+          "message": "Region check part 57: generic supertraits through trait objects, impls told apart by the trait's arguments (higher-ranked bounds, 15) (#444)\n\nRegion check part 57: generic supertraits through trait objects, impls told apart by the trait's arguments (higher-ranked bounds, 15)",
+          "timestamp": "2026-11-30T03:30:28+09:00",
+          "tree_id": "35b097c31219d12070dfd56d1d3ae6db47213474",
+          "url": "https://github.com/mizchi/zust/commit/8ea5869e941126a543eb94a7575a7d16f69db1f5"
+        },
+        "date": 1795977480286,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1996,
             "unit": "tests"
           },
           {
