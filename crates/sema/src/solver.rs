@@ -663,6 +663,21 @@ impl Solver<'_> {
                     let ps = ps.into_iter().map(|t| self.known(t)).collect();
                     return Some((ps, self.known(r)));
                 }
+                // (a generic fn's closure, its type parameters still variables: what `fn equivalent_key<Q, K, V>(k: &Q)
+                // -> impl Fn(&(K, V)) -> bool` gives, passed to `impl FnMut(&T) -> bool` (hashbrown), whose bound
+                // then gives K and V)
+                Some(Shape::Adt(b, st, l)) => {
+                    let cid = *self.prog.closure_of_struct.get(&b)?;
+                    let s0 = &self.prog.sigs[cid as usize];
+                    if s0.params.len() != n + 1 {
+                        return None;
+                    }
+                    let (ps0, r0) = (s0.params[1..].to_vec(), s0.ret);
+                    let mut pv: Vec<Option<u32>> = self.adt_vars_of(st, l).into_iter().map(Some).collect();
+                    let ps = ps0.iter().map(|&p| self.known_g(p, &mut pv)).collect();
+                    let r = self.known_g(r0, &mut pv);
+                    return Some((ps, r));
+                }
                 None if !self.gen_fns.is_empty() => return self.gen_fn_sig(r, n),
                 _ => return None,
             }
@@ -789,6 +804,7 @@ impl Solver<'_> {
             }
         }
         self.int_lit_by_bounds(generics, pv);
+        self.int_lit_by_borrow(generics, pv);
         for (g, (_, bounds)) in generics.iter().enumerate() {
             if !bounds.iter().any(|b| b.starts_with("Fn")) {
                 continue;
@@ -811,6 +827,52 @@ impl Solver<'_> {
             }
         }
     }
+    /// `K: Borrow<Q>` with K an integer and Q an integer literal's variable: Q is K, an integer's one Borrow impl being
+    /// its own (hashbrown's `map.get(&49)` of a `HashMap<u64, _>`, `fn get<Q: ?Sized + Hash + Equivalent<K>>(&self, k:
+    /// &Q)` with `K: Borrow<Q>` through Equivalent's blanket impl), as rustc selects it, not the i32 default
+    fn int_lit_by_borrow(&mut self, generics: &[(String, Vec<String>)], pv: &[Option<u32>]) {
+        for (g, (_, bounds)) in generics.iter().enumerate() {
+            let Some(q) = bounds.iter().find_map(|b| {
+                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                let q = b.strip_prefix("Borrow<").or_else(|| b.rsplit_once("::Borrow<").map(|x| x.1))?.strip_suffix('>')?.to_string();
+                generics.iter().position(|x| x.0 == q)
+            }) else {
+                continue;
+            };
+            let (Some(kv), Some(qv)) = (pv.get(g).copied().flatten(), pv.get(q).copied().flatten()) else { continue };
+            let qr = self.find(qv);
+            if self.shape[qr as usize].is_some() || !self.int_lit.get(qr as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            if self.resolve(kv).is_some_and(|t| t.is_int()) {
+                self.unify(qv, kv);
+            }
+        }
+        // (and Q's own bound of a program's trait whose argument is that integer, `Q: Equivalent<K>` with K = u64:
+        // equivalent's blanket impl asks `K: Borrow<Q>` of it, which only Q = u64 meets)
+        let user = |tr: &str| self.prog.traits.get(tr).is_some_and(|ds| ds.iter().all(|&d| self.prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from)));
+        for (g, (_, bounds)) in generics.iter().enumerate() {
+            let Some(qv) = pv.get(g).copied().flatten() else { continue };
+            let qr = self.find(qv);
+            if self.shape[qr as usize].is_some() || !self.int_lit.get(qr as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let arg = bounds.iter().find_map(|b| {
+                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                let (tr, rest) = b.split_once('<')?;
+                if !user(tr.rsplit("::").next().unwrap_or(tr)) {
+                    return None;
+                }
+                let a = rest.strip_suffix('>')?;
+                generics.iter().position(|x| x.0 == a)
+            });
+            let Some(kv) = arg.and_then(|k| pv.get(k).copied().flatten()) else { continue };
+            if self.resolve(kv).is_some_and(|t| t.is_int()) {
+                self.unify(qv, kv);
+            }
+        }
+    }
+
     /// An integer literal's variable passed as a type parameter bounded by traits of the program's (`foo2(42)` with
     /// `fn foo2<I: Foo>` and `impl Foo for isize` only): the one integer type that implements them, as rustc selects
     /// `{integer}: Foo`, not the i32 default
