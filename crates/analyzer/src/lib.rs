@@ -1212,8 +1212,10 @@ pub fn run<R: BufRead + Send + 'static, W: Write>(mut r: R, mut w: W) -> io::Res
         let _ = tx.send(Ev::Eof);
         r
     });
+    let mut ended = false;
     while let Ok(e) = rx.recv() {
         if matches!(e, Ev::Eof) {
+            ended = true;
             break;
         }
         for out in srv.on_event(e) {
@@ -1224,7 +1226,10 @@ pub fn run<R: BufRead + Send + 'static, W: Write>(mut r: R, mut w: W) -> io::Res
         }
     }
     drop(rx);
-    if reader.is_finished() {
+    // (the input ended: the reader returns right after its Eof, with the input's error if there was one, so it is
+    // waited for (asking is_finished() raced with that return, and an error could be lost). After `exit` it may still
+    // be blocked reading, and is left)
+    if ended {
         reader.join().unwrap_or(Ok(()))?;
     }
     Ok(())
