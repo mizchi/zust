@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795956570502,
+  "lastUpdate": 1795956573927,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -108688,6 +108688,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 168.812,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7bb42136658724ead5199de5dcff43260dc42fc5",
+          "message": "The panic runtime for a #![no_std] crate that uses std (proc-macro2's panics in a std program) (#422)\n\n* The panic runtime for a #![no_std] crate that uses std (proc-macro2's panics in a std program)\n\nproc-macro2 is `#![no_std]` with `extern crate std;`. A program using it died by a silent SIGILL where rustc's build prints \"Ident is not allowed to be empty; use Option<Ident>\" (`Ident::new(\"\", span)`), and `panic!(\"{:?} is not a valid Ident\", string)` printed \"explicit panic\". The prelude left the trap runtime (the SIGILL handler and the trap tables that turn a trap into the panic's message) and the formatted panic out of every build whose text said `no_std`, and a workspace build's text has its dependencies' in it.\n\nNow those are left out only of a no_std crate that does not use std (no `std::` path; `extern crate std;` is gone from the text by then): a `#![no_std]` crate that uses std, and so every std program that has one, gets them, as a std crate does.\n\ntests/workspace.rs's no_std_lib_with_std_panics_with_messages: a no_std library's formatted panic and its `a + b` overflow print rustc's messages and end with 101. proc-macro2's tests/test.rs under `zago test`: its 11 should_panic tests of Ident::new panic with their messages.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI ratchet: crates edit -> 330.988, the panic runtime of no_std crates that use std\n\nadler2 (+2.1 M) and rustc-hash (+1.6 M), `#![no_std]` crates that use std (`std::` paths), now take the trap runtime that a std crate (fnv, hex) takes: without it a panic in them (an overflow, an index out of range, an unwrap) ended the program by a silent SIGILL. The ceiling is the head's count on the workflow's runners (the KPI comment's line).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* jev-lint: the docs check's judgments of this session's commits\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T21:41:32+09:00",
+          "tree_id": "c4453b792f6613f9f3aca2e5a6485010f20e0daa",
+          "url": "https://github.com/mizchi/zust/commit/7bb42136658724ead5199de5dcff43260dc42fc5"
+        },
+        "date": 1795956573347,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.156,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.944,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.101,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 27.5,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.205,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.547,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.842,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 234.292,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 166.23,
             "unit": "MiB"
           }
         ]
