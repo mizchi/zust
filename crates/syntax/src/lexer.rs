@@ -1587,6 +1587,48 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
     format!("{line}:{col}: prefix `{w}` is unknown")
 }
 
+/// `mod r#ref { .. }` / `crate::r#ref::Ref`: a module's raw name (a keyword's) as the plain name `__rmod_ref`, in each
+/// place the source writes it, so module paths prefix it like any other (zerocopy's `mod r#ref;`, #374). The lines
+/// stay as they are. None when no module has a raw name
+pub fn rename_raw_mods(src: &str) -> Option<String> {
+    let s = src.as_bytes();
+    let toks = tokenize(s);
+    // (a raw name at k: `r`, `#` and the name, adjacent; its end and the name)
+    let raw_at = |k: usize| -> Option<(usize, &[u8])> {
+        let (r, h, n) = (toks.get(k)?, toks.get(k + 1)?, toks.get(k + 2)?);
+        (r.0 == 0 && &s[r.1..r.2] == b"r" && h.0 == 1 && s[h.1] == b'#' && h.1 == r.2 && n.0 == 0 && n.1 == h.2).then(|| (n.2, &s[n.1..n.2]))
+    };
+    let mut names: Vec<&[u8]> = vec![];
+    for k in 0..toks.len() {
+        if toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"mod" {
+            if let Some((_, n)) = raw_at(k + 1) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut last = 0;
+    let mut k = 0;
+    while k < toks.len() {
+        if let Some((end, n)) = raw_at(k).filter(|(_, n)| names.contains(n)) {
+            out.push_str(&src[last..toks[k].1]);
+            out.push_str("__rmod_");
+            out.push_str(std::str::from_utf8(n).unwrap_or_default());
+            last = end;
+            k += 3;
+            continue;
+        }
+        k += 1;
+    }
+    out.push_str(&src[last..]);
+    Some(out)
+}
+
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
     let n = s.len();
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
@@ -2196,6 +2238,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 let mut end = None;
                 // (`const X: S = S { a: 0 };` / `static` / `type` / `use` end at the `;`, after any braces)
                 let semi_only = matches!(t, b"static" | b"type" | b"use") || (t == b"const" && !matches!(tok(ik + 1), b"fn" | b"unsafe" | b"extern" | b"async"));
+                // (an impl's / a trait's head may hold a block in its generic arguments, `impl Tr<{ N }> for S {`
+                // (zerocopy's `HasField<C, f, { ID }, { ident_id!(f) }>`, #374): its body is the `{` outside `<..>`)
+                let angled = matches!(t, b"impl" | b"trait");
+                let mut ang = 0i32;
                 while j < toks.len() {
                     if toks[j].0 == 1 {
                         match tok(j) {
@@ -2203,6 +2249,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                             b")" | b"]" => d -= 1,
                             b"{" if semi_only => d += 1,
                             b"}" if semi_only => d -= 1,
+                            b"<" if angled && d == 0 => ang += 1,
+                            b">" if angled && d == 0 && !(toks[j].1 > 0 && matches!(s[toks[j].1 - 1], b'-' | b'=')) => ang -= 1,
+                            b"{" if angled && d == 0 && ang > 0 => d += 1,
+                            b"}" if angled && d > 0 && ang > 0 => d -= 1,
                             b";" if d == 0 => {
                                 end = Some(j);
                                 break;
@@ -5881,4 +5931,14 @@ fn type_place_before(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
         p -= 1;
     }
     sym(p, b'&') && p >= 1 && after(p - 1)
+}
+
+#[cfg(test)]
+mod raw_mod_tests {
+    /// `mod r#ref` and the paths through it name the module `__rmod_ref` (#374)
+    #[test]
+    fn raw_module_names_become_plain() {
+        let src = "mod r#ref { pub struct R; }\nuse crate::r#ref::R;\nfn r#match() {}\n";
+        assert_eq!(super::rename_raw_mods(src).as_deref(), Some("mod __rmod_ref { pub struct R; }\nuse crate::__rmod_ref::R;\nfn r#match() {}\n"));
+    }
 }

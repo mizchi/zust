@@ -64,6 +64,9 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
     if let Some(p) = std::env::var_os("ZUSTC_DUMP_PRE") {
         let _ = std::fs::write(p, s2);
     }
+    // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
+    let unraw = if s2.contains("mod r#") { lexer::rename_raw_mods(s2) } else { None };
+    let s2: &str = unraw.as_deref().unwrap_or(s2);
     let flat = lexer::flatten_modules_fix(s2, crates, fix);
     let s3: &str = match &flat {
         Some(t) => t.as_str(),

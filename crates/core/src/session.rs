@@ -12361,7 +12361,24 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
             }
         } else if let Some(rest) = t.strip_prefix("unsafe").and_then(|r| r.trim_start().strip_prefix("impl")) {
             // (E0197: `unsafe impl S {}`, an inherent impl)
-            let head_end = it.end - rest.len() + rest.find('{').unwrap_or(rest.len());
+            // (the body's `{`, outside `<..>`: a const argument's block, `HasField<C, f, { ID }> for S` (zerocopy's
+            // derive, #374), is in the header)
+            let body = {
+                let (rb, mut depth, mut at) = (rest.as_bytes(), 0i32, rest.len());
+                for (i, &c) in rb.iter().enumerate() {
+                    match c {
+                        b'<' => depth += 1,
+                        b'>' if i == 0 || !matches!(rb[i - 1], b'-' | b'=') => depth -= 1,
+                        b'{' if depth <= 0 => {
+                            at = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                at
+            };
+            let head_end = it.end - rest.len() + body;
             if !it.idents.iter().take_while(|&&(a, _)| (a as usize) < head_end).any(|&(a, b)| src.get(a as usize..b as usize) == Some("for")) {
                 let line = it.line + text[..text.len() - t.len()].matches('\n').count();
                 return Some(format!("{line}:1: inherent impls cannot be unsafe (E0197)"));
