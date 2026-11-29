@@ -6767,3 +6767,68 @@ fn main() {
 }
 "#, &[], "ok");
 }
+
+#[test]
+fn part56_where_clauses_of_an_impl_for_references_against_the_environment() {
+    // (each checked with rustc 1.97. In a generic body, a goal of a reference to a type parameter (`&t` for `U: for<'a>
+    // Bar<&'a isize>`) through the impl for references asks its where clause of the parameter, with the goal's
+    // binder: what the parameter's bounds give for one lifetime only is not general enough)
+    errors_at("trait Bar<X> { fn bar(&self, _x: X) {} }\nimpl<'a, X, F: Bar<X>> Bar<X> for &'a F {}\nfn g<U: for<'a> Bar<&'a isize>>(_u: U) {}\nfn h<'b, T: Bar<&'b isize>>(t: T) {\n    g(&t)\n}\nfn main() {}\n", &[(5, "not general enough")], "via impl");
+    // (and a bound a parameter's bounds give for one lifetime only, of type arguments with references)
+    errors_at("trait Bar<X> { fn bar(&self, _x: X) {} }\nfn need<U: for<'a> Bar<&'a isize>>(_u: U) {}\nfn h<'b, T: Bar<&'b isize>>(t: T) {\n    need(t)\n}\nfn main() {}\n", &[(4, "is not satisfied")], "direct");
+    errors_at(r#"trait Bar<X> { fn bar(&self, _x: X) {} }
+impl<'a, X, F: Bar<X>> Bar<X> for &'a F {}
+fn g<U: for<'a> Bar<&'a isize>>(_u: U) {}
+fn f<T>(t: T) where T: for<'a> Bar<&'a isize> { g(&t) }
+fn k<'b, T: for<'a> Bar<&'a isize> + Bar<&'b u8>>(t: T) { g(&t) }
+struct S;
+impl<X> Bar<X> for S {}
+fn main() { f(S); k(S); }
+"#, &[], "ok");
+}
+
+#[test]
+fn part56_generic_fns_as_higher_ranked_trait_objects() {
+    // (each checked with rustc 1.97. A generic fn coerced to a `dyn Fn` whose parameter is a reference of every
+    // lifetime: its type parameter is one type, of one lifetime, so `Fn` is not general enough; in a static's
+    // initializer too)
+    errors_at("fn id<T>(t: T) -> T { t }\nfn main() {\n    let f: &dyn for<'a> Fn(&'a u8) -> &'a u8 = &id;\n    let _ = f(&1);\n}\n", &[(3, "not general enough")], "let");
+    errors_at("fn id<T>(t: T) -> T { t }\nstatic F: &(dyn for<'a> Fn(&'a u8) -> &'a u8 + Sync) = &id;\nfn main() { let _ = F(&1); }\n", &[(2, "not general enough")], "static");
+    // (a fn whose signature is higher-ranked itself is fine)
+    errors_at("fn id(t: &u8) -> &u8 { t }\nfn main() {\n    let f: &dyn for<'a> Fn(&'a u8) -> &'a u8 = &id;\n    let _ = f(&1);\n}\n", &[], "ok");
+}
+
+#[test]
+fn part56_struct_expressions_through_type_aliases() {
+    // (an alias that passes its own parameters to a struct names the struct in a struct expression, as rustc reads
+    // `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+    errors_at(r#"struct Foo<'a> { b: &'a [bool] }
+type Bar<'a> = Foo<'a>;
+static S: &Bar = &Bar { b: &[true] };
+struct P<T> { t: T }
+type Q<T> = P<T>;
+fn main() { let f = Bar { b: &[false] }; let _ = f.b; let _ = S.b; let q = Q { t: 1u8 }; let _: u8 = q.t; }
+"#, &[], "ok");
+    errors_at("struct P<T> { t: T }\ntype Q<T> = P<T>;\nfn main() { let q = Q { t: 1u8 }; let _: u16 = q.t; }\n", &[(3, "mismatched types")], "mismatch");
+    // (the alias is a type, not a value: a tuple struct's constructor is not found through it, as rustc's E0423)
+    errors_at("struct S(u8, u16);\ntype A = S;\nfn main() {\n    let _s = A(0, 1);\n}\n", &[(4, "cannot find value")], "tuple ctor");
+}
+
+#[test]
+fn part56_literals_passed_to_methods_of_generic_trait_objects() {
+    // (each checked with rustc 1.97. A method of a generic trait object takes the object's arguments for the trait's
+    // parameters: an integer literal passed to it is of that type, through a higher-ranked object too
+    // (hrtb-fn-like-trait-object.rs))
+    errors_at(r#"trait FnLike<A, R> { fn call(&self, arg: A) -> R; }
+struct Identity;
+impl<'a, T> FnLike<&'a T, &'a T> for Identity { fn call(&self, arg: &'a T) -> &'a T { arg } }
+fn call_repeatedly(f: &dyn for<'a> FnLike<&'a isize, &'a isize>) {
+    let x = 3;
+    let y = f.call(&x);
+    assert_eq!(3, *y);
+}
+fn g(f: &dyn FnLike<isize, isize>) -> isize { let x = 3; f.call(x) }
+fn main() { call_repeatedly(&Identity); }
+"#, &[], "ok");
+    errors_at("trait FnLike<A, R> { fn call(&self, arg: A) -> R; }\nfn g(f: &dyn FnLike<isize, isize>) {\n    let x = 3u8;\n    let _ = f.call(x);\n}\nfn main() {}\n", &[(4, "mismatched types")], "mismatch");
+}

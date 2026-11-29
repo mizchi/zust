@@ -186,10 +186,30 @@ fn lt_args_of(b: &str) -> Option<(&str, Vec<&str>)> {
         None => vec![],
         Some(r) => {
             let r = r.trim_end().strip_suffix('>')?;
-            if r.contains(['<', '>', '&']) {
-                return None;
+            if !r.contains(['<', '>', '&']) {
+                r.split(',').map(str::trim).filter(|a| !a.is_empty()).map(|a| (a.len() > 1 && a.starts_with('\'') && a[1..].chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(a)).collect::<Option<Vec<_>>>()?
+            } else {
+                // (type arguments with references in them, `Bar<&'a isize>`: the lifetimes they name, in the order
+                // written; one with no lifetime at all is not followed)
+                let mut v = vec![];
+                let b = r.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        let j = r[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(r.len(), |k| i + 1 + k);
+                        if j > i + 1 {
+                            v.push(&r[i..j]);
+                        }
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if v.is_empty() {
+                    return None;
+                }
+                v
             }
-            r.split(',').map(str::trim).filter(|a| !a.is_empty()).map(|a| (a.len() > 1 && a.starts_with('\'') && a[1..].chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(a)).collect::<Option<Vec<_>>>()?
         }
     };
     Some((name, args))
@@ -725,6 +745,74 @@ impl TraitDb {
             }
         }
         found.then(|| format!("for<{}> {}: {}", binder.join(", "), display_ty(p, t), display_name(&bound_text(tr))))
+    }
+
+    /// hr_env_lacks of a goal whose type is a reference to a type parameter's placeholder (`&mut T: for<'a> Foo<&'a
+    /// isize>`): the one impl of the program's whose head is for it (`impl<'a, X, F> Foo<X> for &'a mut F where F: Foo<X>
+    /// + Bar<X>`), its where clauses on the placeholder with the goal's arguments for the impl's (`T: for<'a> Bar<&'a
+    /// isize>`), each as hr_env_lacks asks it of the placeholder's bounds
+    pub fn hr_env_lacks_via_impl(&self, p: &Program, t: Ty, tr: &str, own: &[String]) -> Option<String> {
+        let Ty::Ref(_, inner) = t else { return None };
+        let Ty::Struct(sid) = *inner else { return None };
+        p.structs[sid as usize].placeholder.as_ref()?;
+        let tr = tr.trim();
+        let (head, rest) = tr.split_once('<')?;
+        let gname = head.trim().rsplit("::").next().unwrap_or(head).trim();
+        if !self.user.contains(gname) || tr.contains('(') || tr.contains('=') {
+            return None;
+        }
+        // (the goal's arguments as written, split at the top level)
+        let inside = rest.trim_end().strip_suffix('>')?;
+        let mut gargs: Vec<String> = vec![];
+        let (mut depth, mut start) = (0i32, 0usize);
+        for (i, c) in inside.char_indices() {
+            match c {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    gargs.push(inside[start..i].trim().to_string());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        gargs.push(inside[start..].trim().to_string());
+        let cs = self.clauses.get(gname)?;
+        let mut found: Option<(&Clause, Vec<Option<Ty>>)> = None;
+        for c in cs {
+            let Some(st) = c.self_ty else { return None };
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            if !mtch(p, st, t, &mut sol, false, 0) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((c, sol));
+        }
+        let (c, sol) = found?;
+        let ha = c.args.as_ref()?;
+        if ha.len() != gargs.len() {
+            return None;
+        }
+        // (the impl's parameters that are the trait's arguments: the goal's texts)
+        let text_of = |x: Ty| -> Option<&str> { ha.iter().position(|&h| h == x).map(|j| gargs[j].as_str()) };
+        for w in &c.body {
+            let Ty::Param(m) = w.ty else { continue };
+            if sol.get(m as usize).copied().flatten() != Some(*inner) || !self.user.contains(&w.tr) {
+                continue;
+            }
+            let Some(wa) = w.args.as_ref() else { continue };
+            let Some(texts) = wa.iter().map(|&a| text_of(a)).collect::<Option<Vec<&str>>>() else { continue };
+            if !texts.iter().any(|x| x.contains('\'')) {
+                continue;
+            }
+            let goal = format!("{}<{}>", w.tr, texts.join(", "));
+            if let Some(g) = self.hr_env_lacks(p, *inner, &goal, own) {
+                return Some(g);
+            }
+        }
+        None
     }
 
     /// The impl a ground goal `t: tr<args..>` selects, by types alone: its clause and what its parameters are. None
