@@ -99,6 +99,10 @@ fn main() {
     println!("{:?} {:?} {}", b.partial_cmp(&b"help"[..]), b.partial_cmp(&b"hello"[..]), b == *&b"hello"[..]);
     println!("{:?} {:?} {}", <u32 as PartialOrd>::partial_cmp(&1, &2), <[u8] as Ord>::cmp(b"ab", b"ab"), <str as PartialEq>::eq("a", "b"));
     println!("[{}] {} {}", Name("hi"), <char as PartialOrd>::lt(&'a', &'b'), <i32 as ToString>::to_string(&-4));
+    // (the block's bindings name nothing the arguments name: a later argument's own `__q` is the program's)
+    let __q = 2i32;
+    let __ufcs_q0 = 5i32;
+    println!("{} {}", <i32 as PartialEq>::eq(&1, &__q), <i32 as PartialOrd>::lt(&__ufcs_q0, &__q));
     // i128 / u128
     println!("{:?} {:?}", <i128>::from_str_radix("-ff", 16), u128::from_str_radix("ff", 16));
     println!("{:?} {}", i128::from_str_radix("-170141183460469231731687303715884105728", 10), u128::from_str_radix("100000000000000000000000000000000", 16).is_err());
