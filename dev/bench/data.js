@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795948781166,
+  "lastUpdate": 1795948784658,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -142931,6 +142931,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4123f5c4503cef5f1d53f53fbbcdfacc529027eb"
         },
         "date": 1795948294739,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "52fc30d21750e98595d6e4c3e8b9be0d87a0951d",
+          "message": "std::panic::catch_unwind (proc-macro2's fallback.rs) (#412)\n\nproc-macro2's `from_str_checked` failed with \"cannot find value `panic::catch_unwind` (unsupported path)\".\n\n`panic::catch_unwind(f)` is now the prelude's `__exr_panic_catch_unwind`: f's value, as `Ok`. zustc does not unwind, so a panic in f still ends the process with the panic's message and exit code 101, where std would give `Err` with the payload; proc-macro2 uses it to guard a call that does not panic. The prelude takes it only when the program writes `catch_unwind`, and a program's own `panic::catch_unwind` is its own.\n\n`catch_unwind(AssertUnwindSafe(|| ..))` is not covered: the prelude's AssertUnwindSafe is not callable as std's `impl FnOnce for AssertUnwindSafe<F>` is.\n\ntests/acg/catch_unwind.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:25:19+09:00",
+          "tree_id": "f3c89f9ef08af972d5a6e1d679831f1c4ecd2d83",
+          "url": "https://github.com/mizchi/zust/commit/52fc30d21750e98595d6e4c3e8b9be0d87a0951d"
+        },
+        "date": 1795948783764,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
