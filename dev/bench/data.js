@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795916392869,
+  "lastUpdate": 1795916396189,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -102532,6 +102532,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 164.824,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "259b40eecedbd0d4f87240b2cfbdf510f264e90e",
+          "message": "Layout: memoize what a generic struct holds by value (#391)\n\nsyn_holds_by_value capped the depth of its walk through generic structs'\nfields, not its breadth. A wrapper with n fields of the wrapper below was\nwalked again for each field, n^depth times. With 16 fields and 8 levels,\nzustc did not finish in a minute on declarations rustc takes at once.\n\nWhether a struct holds its k-th parameter by value, from a depth on, is now\nfound once per (struct, k, depth) and kept for all of the program's layouts\n(HeldMemo). It is still the same walk, with the same depth-8 fallback, so\nthe answers are unchanged.\n\nTest: tests/acg/held_by_value_wide_wrappers.rs, 16-wide wrappers 8 deep\nthat hold their parameter behind a pointer, and a struct that holds itself\nthrough them (0.035s; over 60s before).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T10:33:39+09:00",
+          "tree_id": "835a46f132f4e496977e0eb75c53257d003b4957",
+          "url": "https://github.com/mizchi/zust/commit/259b40eecedbd0d4f87240b2cfbdf510f264e90e"
+        },
+        "date": 1795916395574,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.236,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.901,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.987,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 13.484,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.264,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.293,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.292,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 396.219,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.09,
             "unit": "MiB"
           }
         ]
