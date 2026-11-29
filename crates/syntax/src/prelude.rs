@@ -2349,6 +2349,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
+    // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
+    let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
     loop {
         let mut changed = false;
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
@@ -2464,8 +2466,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // Vec's `as_ptr`), so that a program using Rc does not take them for nothing)
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(n @ ("get_mut" | "as_ptr" | "make_mut")) = name.as_deref() {
-                    if owner(h as usize) == Some("Rc") && !sc.has(n) {
-                        continue;
+                    if owner(h as usize) == Some("Rc") {
+                        let k = match n {
+                            "get_mut" => 0,
+                            "as_ptr" => 1,
+                            _ => 2,
+                        };
+                        if !*rc_fn_text[k].get_or_insert_with(|| sc.has(n)) {
+                            continue;
+                        }
+                        // (make_mut clones the value: codegen calls __exr_clone for it, which the rule before this loop
+                        // took only from a `clone` of the program's own)
+                        if k == 2 {
+                            need.insert("__exr_clone");
+                        }
                     }
                 }
             }
