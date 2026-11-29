@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795974059699,
+  "lastUpdate": 1795974062917,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -150606,6 +150606,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d4b09cf2a2fe6c3f2bb7f8cb395927b5bbdc988e"
         },
         "date": 1795969035002,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 65,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.776,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "acd80b245e0dad19c7858535c5fdc3e00d35fe08",
+          "message": "Dependency pruning: an item with a const generic parameter ends at its body (#438)\n\nstub::items took `pub trait CheckHasIterator<const B: bool>: Sized { .. }` (quote's runtime.rs) for a `const` item, as\na `const` was among its first tokens, and ran it to the next `;`: the trait, `impl CheckHasIterator<true> for ..`,\n`pub mod ext { .. }` and `pub struct RepInterp<T>(pub T);` were one item, named CheckHasIterator. A program using\n`quote!` reaches the impls of RepInterp (by `T`) and not that item, so the struct was blanked out and its impl\nwas \"cannot find type `RepInterp` in this scope\". A `const` right after `<` or `,` is a const parameter's.\n\nAlso `true` / `false` in an impl's header (`impl Check<true> for S`) are not names that reach it.\n\nstub::tests::const_generic_item_ends_at_its_body.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T02:33:59+09:00",
+          "tree_id": "9fc925ac24ef2ea1dd80139a67792e743354db0c",
+          "url": "https://github.com/mizchi/zust/commit/acd80b245e0dad19c7858535c5fdc3e00d35fe08"
+        },
+        "date": 1795974062435,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
