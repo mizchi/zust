@@ -1685,6 +1685,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    if sc.has("catch_unwind") {
+        need.insert("__exr_panic_catch_unwind");
+    }
     if sc.has("format_args") {
         need.insert("__exr_fmt_arguments");
     }

@@ -1468,16 +1468,16 @@ impl Insts {
         match self.get(id) {
             Some(i) => {
                 let b = &prog.sigs[i.base as usize];
-                TyEnv {
-                    self_sid: i.sig.impl_of,
-                    params: b
-                        .generics
-                        .iter()
-                        .map(|g| g.0.clone())
-                        .zip(i.args.iter().copied())
-                        .collect(),
-                    self_ty: i.sig.self_ty,
-                }
+                let params: Vec<(String, Ty)> = b.generics.iter().map(|g| g.0.clone()).zip(i.args.iter().copied()).collect();
+                // (a closure in a trait's default method: no impl of its own, the trait's `Self` one of its parameters, so
+                // `Self::from_str(src)` in it names the type the instance gives Self, as in the method's own body)
+                let self_arg = || prog.closures.contains_key(&i.base).then(|| params.iter().find(|(n, _)| n == "Self").map(|p| p.1)).flatten();
+                let (self_sid, self_ty) = match (i.sig.impl_of, self_arg()) {
+                    (None, Some(t @ Ty::Struct(s))) => (Some(s), i.sig.self_ty.or(Some(t))),
+                    (None, Some(t)) if !prog.has_param(t) => (None, i.sig.self_ty.or(Some(t))),
+                    _ => (i.sig.impl_of, i.sig.self_ty),
+                };
+                TyEnv { self_sid, params, self_ty }
             }
             None => {
                 let s = &prog.sigs[id as usize];
@@ -10009,6 +10009,7 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),
