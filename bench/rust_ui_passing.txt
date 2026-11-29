@@ -140,6 +140,7 @@ compile-fail	associated-consts/associated-const-private-impl.rs
 run-pass	associated-consts/associated-const-public-impl.rs
 run-pass	associated-consts/associated-const-resolution-order.rs
 run-pass	associated-consts/associated-const-self-type.rs
+run-pass	associated-consts/associated-const-type-parameters.rs
 run-pass	associated-consts/associated-const-ufcs-infer-trait.rs
 run-pass	associated-consts/associated-const-use-default.rs
 run-pass	associated-consts/associated-const-use-impl-of-same-trait.rs
@@ -3482,6 +3483,7 @@ compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-fn.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-contravariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-covariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-invariant.rs
+run-pass	higher-ranked/trait-bounds/hrtb-fn-like-trait-object.rs
 run-pass	higher-ranked/trait-bounds/hrtb-fn-like-trait.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-higher-ranker-supertraits-transitive.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-higher-ranker-supertraits.rs
@@ -3490,6 +3492,7 @@ compile-fail	higher-ranked/trait-bounds/hrtb-just-for-static.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-malformed-lifetime-generics.rs
 run-pass	higher-ranked/trait-bounds/hrtb-opt-in-copy.rs
 run-pass	higher-ranked/trait-bounds/hrtb-parse.rs
+compile-fail	higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs
 run-pass	higher-ranked/trait-bounds/hrtb-precedence-of-plus-where-clause.rs
 run-pass	higher-ranked/trait-bounds/hrtb-precedence-of-plus.rs
 run-pass	higher-ranked/trait-bounds/hrtb-resolve-lifetime.rs

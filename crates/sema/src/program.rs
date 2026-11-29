@@ -847,6 +847,10 @@ pub struct Program {
     /// The declared type (as written) of a constant whose type is not known yet during layout (`[u8; 1]`, `(u8,)`):
     /// what an element or field of it is before its type is resolved
     pub early_syn: FxMap<u32, crate::types::TySyn>,
+    /// The self type (over its parameters) and the type parameters of the impl of an associated constant whose
+    /// initializer names them or `Self`, for an impl with type parameters only: a use binds them to the instance it
+    /// names (`Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
+    pub const_generics: FxMap<u32, (Ty, Vec<String>)>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
     /// Consts and statics
@@ -1251,6 +1255,18 @@ impl Insts {
                 // (zustc check's last round: a type with a placeholder in it (`&G#`) may meet the bound by a where clause
                 // of the generic fn the request comes from (`&'max G: Get`), which is not known here)
                 if self.lenient && prog.holds_placeholder(t, 0) && !prog.is_placeholder_ty(t) {
+                    // (but a reference to a placeholder whose impl's where clauses ask of the placeholder a higher-ranked
+                    // bound its bounds give for some lifetime only: `&mut T: for<'a> Foo<&'a isize>` with `impl<'a, X, F>
+                    // Foo<X> for &'a mut F where F: Foo<X> + Bar<X>` and `T: Bar<&'b isize>`
+                    // (higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs). It holds whatever the caller's
+                    // parameters are, so it is reported from a placeholder instance)
+                    if tr.contains('\'') && !prog.tdb.user.is_empty() && matches!(t, Ty::Ref(_, Ty::Struct(s)) if prog.structs[*s as usize].placeholder.is_some()) {
+                        let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
+                        if let Some(goal) = prog.tdb.hr_env_lacks_via_impl(prog, t, tr, lts) {
+                            let tn = goal.split(": ").nth(1).unwrap_or("").split('<').next().unwrap_or("").trim().to_string();
+                            return Err(format!("implementation of `{tn}` is not general enough: the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
+                        }
+                    }
                     continue;
                 }
                 // (a trait of the program's: by the trait solver, so an impl's where clauses count (`impl<T: Bar> Foo
@@ -1289,6 +1305,9 @@ impl Insts {
                         return Err(format!("the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
                     }
                 }
+                // (or of a reference to one, through the impl for it whose where clauses ask that of the placeholder:
+                // `&mut T: for<'a> Foo<&'a isize>` with `impl<'a, X, F> Foo<X> for &'a mut F where F: Foo<X> + Bar<X>`
+                // and `T: Bar<&'b isize>`, higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs)
                 // (the solver's answer, asked once: the check below asks the same goal again)
                 let mut held: Option<crate::traits::Ans> = None;
                 if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
@@ -1602,6 +1621,27 @@ pub fn self_of(name: &str, generics: &[String]) -> TySyn {
 
 /// arithmetic operator traits of integers and floats (core implements them)
 const NUM_OPS: &[&str] = &["Add", "Sub", "Mul", "Div", "Rem", "Neg", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "Sum", "Product"];
+/// The type arguments written between a path's `<` and `>` (inner), split at the commas outside brackets, its
+/// lifetimes and associated type bindings left out: `&'a isize, u8, Item = u8` gives `&'a isize` and `u8`
+pub fn written_type_args(inner: &str) -> Vec<&str> {
+    let (mut parts, mut depth, mut st, mut prev) = (vec![], 0i32, 0usize, b' ');
+    for (k, &c) in inner.as_bytes().iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if prev != b'-' => depth -= 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&inner[st..k]);
+                st = k + 1;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    parts.push(&inner[st..]);
+    parts.into_iter().map(str::trim).filter(|a| !a.is_empty() && !a.starts_with('\'') && !a.contains('=')).collect()
+}
+
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
@@ -1697,6 +1737,7 @@ impl Program {
             assoc_regions: FxMap::default(),
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
+            const_generics: FxMap::default(),
             alias_fixed_lt: false,
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
@@ -2301,7 +2342,7 @@ impl Program {
         // The types of consts / statics
         let mut k = 0;
         for (it, sm) in items.iter().zip(sums) {
-            for (n, t, _) in &sm.consts {
+            for (n, t, e) in &sm.consts {
                 if anon_const(n) {
                     continue;
                 }
@@ -2311,6 +2352,17 @@ impl Program {
                     Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
+                // (one of a generic impl whose initializer names its parameters or `Self`: see const_generics)
+                if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
+                    let hs = &sums[h as usize];
+                    let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
+                    if !gn.is_empty() && only_tys && gn.iter().chain(&["Self"]).any(|w| names_word(e, w)) {
+                        if let Some(st) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok()) {
+                            p.const_generics.insert(k as u32, (st, gn.iter().map(|g| g.to_string()).collect()));
+                        }
+                    }
+                }
                 k += 1;
             }
             for (n, t, _, _) in &sm.statics {
@@ -6043,7 +6095,7 @@ impl Program {
                 self.prim_const_t(t, k)
             }
             // (`size_of::<T>()` / `align_of::<T>()` of a primitive, a pointer or an alias of one: an array length in
-            //  libc 0.2, `[u8; 128 - 2 * size_of::<c_int>()]`. Other types are not known here)
+            //  libc 0.2, `[u8; 128 - 2 * size_of::<c_int>()]`. Other types by their layout, below)
             Expr::Call(f, args)
                 if args.is_empty()
                     && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "size_of" | "align_of") && s.args.len() == 1)
@@ -9875,6 +9927,12 @@ fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mu
     }
 }
 
+/// Whether the text e has the word w (`Self` in `size_of::<Self>()`, not in `SelfRef`)
+pub fn names_word(e: &str, w: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    e.match_indices(w).any(|(i, _)| !e[..i].ends_with(word) && !e[i + w.len()..].starts_with(word))
+}
+
 pub use crate::types::TYS;
 
 pub fn ty_code(t: Ty) -> u8 {
@@ -10079,6 +10137,28 @@ impl Program {
             return self_sid;
         }
         self.struct_index.get(id).copied()
+    }
+
+    /// The struct an alias names when the alias passes its own type parameters to it, in order (`type Bar<'a> =
+    /// Foo<'a>`, `type P<T> = Pair<T>`): a struct expression written with the alias is one of the struct's (the alias
+    /// is a type, not a value: `A(0, 1)` of a tuple struct is not found through it)
+    pub fn alias_struct(&self, n: &str) -> Option<u32> {
+        let mut a = self.aliases.get(n)?;
+        for _ in 0..8 {
+            let (s, args): (&String, &[TySyn]) = match &a.1 {
+                TySyn::Named(s) => (s, &[]),
+                TySyn::App(s, x) => (s, x.as_slice()),
+                _ => return None,
+            };
+            if args.len() != a.0.len() || args.iter().zip(a.0.iter()).any(|(t, p)| !matches!(t, TySyn::Named(x) if x == p)) {
+                return None;
+            }
+            if let Some(&sid) = self.struct_index.get(s) {
+                return (self.structs[sid as usize].generics.len() == args.len()).then_some(sid);
+            }
+            a = self.aliases.get(s)?;
+        }
+        None
     }
 
     /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)

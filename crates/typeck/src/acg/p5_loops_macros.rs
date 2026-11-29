@@ -2556,6 +2556,13 @@ impl Cx<'_> {
         }
         let (target, sig) = if sig0.is_generic() {
             if let Some(i) = sol.iter().position(|s| s.is_none()) {
+                // (a generic fn as a higher-ranked `dyn Fn` (`&id` as `&dyn for<'a> Fn(&'a u8) -> &'a u8`): its type
+                // parameter is one type, of one region, which the trait object's parameter is not)
+                if let (Some(Ty::Dyn(d)), true) = (expected, self.user_code) {
+                    if let Some(k) = self.generic_fn_dyn_hr(id, d) {
+                        return err(SP, format!("implementation of `{k}` is not general enough (the fn's type parameter is one type for one lifetime; the trait object's parameter is of every lifetime)"));
+                    }
+                }
                 return err(SP, format!("cannot infer type parameter `{}`; use turbofish (`f::<T>`) or annotate the fn pointer type", sig0.generics[i].0));
             }
             let ats: Vec<Ty> = sig0.params.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
@@ -2680,7 +2687,16 @@ impl Cx<'_> {
                             if let Ok(ce) = crate::parse::parse_expr(&src) {
                                 let ce: &Expr = self.keep_expr(ce);
                                 DEPTH.set(DEPTH.get() + 1);
+                                // (and `Self` as a type is the qualified type too, `size_of::<Self>()`: not the Self of
+                                // the fn reading it)
+                                let saved = (self.self_sid, self.env.self_ty);
+                                if let Ty::Struct(sid) = t {
+                                    self.self_sid = Some(sid);
+                                }
+                                self.env.self_ty = Some(t);
                                 let r = self.expr(ce, Some(ty));
+                                self.self_sid = saved.0;
+                                self.env.self_ty = saved.1;
                                 DEPTH.set(DEPTH.get() - 1);
                                 return r;
                             }
@@ -2977,6 +2993,38 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+            // (the default of a trait the type implements another way, by a blanket impl or as a primitive:
+            // hashbrown's `T::IS_ZERO_SIZED` of `impl<T> SizedTypeProperties for T {}`. Not over a primitive's own
+            // constant or an enum's variant of the name, only when one trait has it, and not when an impl of no
+            // named type has one of the name: a blanket impl's own `impl<T> Tr for T { const N }`, whose value
+            // is not the default's)
+            if let Some(t) = ty.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none()) {
+                if let Ty::Struct(sid) = t {
+                    if self.prog.structs[sid as usize].variants.iter().any(|v| v.name == n) {
+                        return None;
+                    }
+                }
+                let mut found = None;
+                for &ci in self.prog.const_by_last.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    let name = &self.prog.consts[ci as usize].name;
+                    let Some(head) = name.strip_suffix(n.as_str()).and_then(|x| x.strip_suffix("::")) else { continue };
+                    if self.prog.trait_decls.contains(head) {
+                        if self.prog.implements(t, head) {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some(ci);
+                        }
+                        continue;
+                    }
+                    let base = head.split(" as ").next().unwrap_or(head);
+                    let named = |b: &str| self.prog.struct_index.contains_key(b) || Ty::prim(b).is_some() || self.prog.aliases.contains_key(b) || crate::simd_sig::vector_name(b).is_some();
+                    if !named(base) {
+                        return None;
+                    }
+                }
+                return found;
             }
             return None;
         }

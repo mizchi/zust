@@ -15786,14 +15786,16 @@ fn __exr_utf8_len(c: char) -> usize {
     }
 }
 
+// (the `_fn` helpers decode the chars in place: a `.chars()` in the prelude does not select `__exr_str_chars`)
 fn __exr_str_trim_start_matches_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> &str {
     let mut f = f;
     let mut a = 0;
-    for c in s.chars() {
+    while a < s.len() {
+        let (c, n) = __exr_decode_at::<()>(s.as_ptr(), a);
         if !f(c) {
             break;
         }
-        a += __exr_utf8_len(c);
+        a += n;
     }
     __exr_sub::<()>(unsafe { s.as_ptr().add(a) }, s.len() - a)
 }
@@ -15808,10 +15810,7 @@ fn __exr_str_trim_end_matches_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> &str 
         while k > 0 && (b[k] & 0xC0) == 0x80 {
             k -= 1;
         }
-        let c = match __exr_sub::<()>(unsafe { s.as_ptr().add(k) }, e - k).chars().next() {
-            Some(c) => c,
-            None => break,
-        };
+        let (c, _) = __exr_decode_at::<()>(s.as_ptr(), k);
         if !f(c) {
             break;
         }
@@ -15853,13 +15852,54 @@ fn __exr_str_ends_with_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> bool {
 fn __exr_str_find_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> Option<usize> {
     let mut f = f;
     let mut a = 0;
-    for c in s.chars() {
+    while a < s.len() {
+        let (c, n) = __exr_decode_at::<()>(s.as_ptr(), a);
         if f(c) {
             return Some(a);
         }
-        a += __exr_utf8_len(c);
+        a += n;
     }
     None
+}
+
+fn __exr_str_contains_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> bool {
+    __exr_str_find_fn(s, f).is_some()
+}
+
+fn __exr_str_rfind_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> Option<usize> {
+    let mut f = f;
+    let mut r = None;
+    let mut a = 0;
+    while a < s.len() {
+        let (c, n) = __exr_decode_at::<()>(s.as_ptr(), a);
+        if f(c) {
+            r = Some(a);
+        }
+        a += n;
+    }
+    r
+}
+
+fn __exr_str_split_once_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> Option<(&str, &str)> {
+    let i = __exr_str_find_fn(s, f)?;
+    let (_, n) = __exr_decode_at::<()>(s.as_ptr(), i);
+    Some((__exr_sub::<()>(s.as_ptr(), i), __exr_sub::<()>(unsafe { s.as_ptr().add(i + n) }, s.len() - i - n)))
+}
+
+fn __exr_str_replace_fn<F: FnMut(char) -> bool>(s: &str, f: F, to: &str) -> String {
+    let mut f = f;
+    let mut r = String::with_capacity(s.len());
+    let mut a = 0;
+    while a < s.len() {
+        let (c, n) = __exr_decode_at::<()>(s.as_ptr(), a);
+        if f(c) {
+            r.push_str(to);
+        } else {
+            r.push_str(__exr_sub::<()>(unsafe { s.as_ptr().add(a) }, n));
+        }
+        a += n;
+    }
+    r
 }
 
 fn __exr_str_split_at<G>(s: &str, mid: usize) -> (&str, &str) {

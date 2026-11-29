@@ -1488,61 +1488,144 @@ impl Solver<'_> {
         if sol.len() <= g {
             sol.resize(g + 1, vec![]);
         }
-        sol[g].push(b);
-        // (each binding's type where it is known, else its outer shape (`Vec<_>`: a Vec): two known types that differ,
-        // or two shapes that differ, are not one type)
-        let mut known: Option<Ty> = None;
-        let mut head: Option<(u8, u32)> = None;
-        for b in sol[g].clone() {
-            let (t, h) = match b {
-                FitBind::Var(x) => (self.resolve(x), self.fit_head(x)),
-                FitBind::Ty(t) => (Some(t), Some(self.ty_head(t))),
-            };
-            match (known, t) {
-                (Some(k), Some(t)) if k != t => return false,
-                (None, Some(t)) => known = Some(t),
-                _ => {}
-            }
-            match (head, h) {
-                (Some(k), Some(h)) if k != h => return false,
-                (None, Some(h)) => head = Some(h),
-                _ => {}
+        // (each earlier binding against the new one, part by part where both are known: `Vec<(u8, _)>` is no
+        // `Vec<(u16, _)>`, `Vec<_>` no `u8`)
+        for p in sol[g].clone() {
+            if !self.fit_compat(p, b, 0) {
+                return false;
             }
         }
+        sol[g].push(b);
         true
     }
 
-    /// The outer shape of a type: its kind, and a struct's definition or a scalar's type
-    fn ty_head(&self, t: Ty) -> (u8, u32) {
-        match t {
-            Ty::Struct(sid) => (1, self.prog.base_of(sid)),
-            Ty::Array(..) => (2, 0),
-            Ty::Slice(_) => (3, 0),
-            Ty::Ref(m, _) => (4, m as u32),
-            Ty::Ptr(m, _) => (5, m as u32),
-            Ty::Box(_) => (6, 0),
-            t => {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                t.hash(&mut h);
-                (7, h.finish() as u32)
+    /// Whether a binding is a numeric literal of no known type yet: Some(true) for a float, Some(false) an integer
+    fn fit_lit(&mut self, b: FitBind) -> Option<bool> {
+        let FitBind::Var(x) = b else { return None };
+        let r = self.find(x) as usize;
+        if self.shape[r].is_some() {
+            return None;
+        }
+        if self.float_lit[r] {
+            Some(true)
+        } else if self.int_lit[r] {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// A binding's type where it is known all through (a literal not known yet is not)
+    fn fit_known(&mut self, b: FitBind) -> Option<Ty> {
+        match b {
+            FitBind::Ty(t) => Some(t),
+            FitBind::Var(x) => {
+                let r = self.find(x);
+                self.shape[r as usize]?;
+                self.resolve(x)
             }
         }
     }
 
-    /// The outer shape of what type variable v is, where it has one
-    fn fit_head(&mut self, v: u32) -> Option<(u8, u32)> {
-        let r = self.find(v);
-        Some(match self.shape[r as usize]? {
-            Shape::Known(t) => self.ty_head(t),
-            Shape::Adt(b, ..) => (1, b),
-            Shape::Arr(..) => (2, 0),
-            Shape::Slc(_) => (3, 0),
-            Shape::Ref(m, _) => (4, m as u32),
-            Shape::Ptr(m, _) => (5, m as u32),
-            Shape::Bx(_) => (6, 0),
-            Shape::Clo(..) => return None,
-        })
+    /// Whether two bindings may be one type: what is not known yet may be anything
+    fn fit_compat(&mut self, a: FitBind, b: FitBind, depth: u32) -> bool {
+        if depth > 8 {
+            // (past the depth the parts are not followed: two bindings that are known all through still have to
+            // be one type)
+            return match (self.fit_known(a), self.fit_known(b)) {
+                (Some(t), Some(u)) => t == u,
+                _ => true,
+            };
+        }
+        // (a numeric literal not known yet is an integer or a float: `1.0` is no `u8`, `1` no `f64` nor a `Vec<_>`)
+        let (la, lb) = (self.fit_lit(a), self.fit_lit(b));
+        if la.is_some() || lb.is_some() {
+            return match (la, lb, a, b) {
+                (Some(x), Some(y), ..) => x == y,
+                (Some(f), None, _, o) | (None, Some(f), o, _) => match self.fit_known(o) {
+                    Some(t) => if f { t.is_float() } else { t.is_int() },
+                    None => match o {
+                        FitBind::Var(x) => {
+                            let r = self.find(x);
+                            self.shape[r as usize].is_none()
+                        }
+                        FitBind::Ty(_) => false,
+                    },
+                },
+                _ => true,
+            };
+        }
+        let prog = self.prog;
+        let sh = |s: &mut Self, x: u32| {
+            let r = s.find(x);
+            s.shape[r as usize]
+        };
+        match (a, b) {
+            (FitBind::Ty(t), FitBind::Ty(u)) => {
+                if t == u {
+                    return true;
+                }
+                match (t, u) {
+                    (Ty::Struct(x), Ty::Struct(y)) => {
+                        if prog.base_of(x) != prog.base_of(y) {
+                            return false;
+                        }
+                        let (xs, ys) = (prog.structs[x as usize].args.clone(), prog.structs[y as usize].args.clone());
+                        xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.fit_compat(FitBind::Ty(x), FitBind::Ty(y), depth + 1))
+                    }
+                    (Ty::Array(x, n), Ty::Array(y, m)) => {
+                        (n == m || n >= crate::types::CONST_LEN_BASE || m >= crate::types::CONST_LEN_BASE)
+                            && self.fit_compat(FitBind::Ty(*x), FitBind::Ty(*y), depth + 1)
+                    }
+                    (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) => self.fit_compat(FitBind::Ty(*x), FitBind::Ty(*y), depth + 1),
+                    (Ty::Ref(m, x), Ty::Ref(n, y)) | (Ty::Ptr(m, x), Ty::Ptr(n, y)) => m == n && self.fit_compat(FitBind::Ty(*x), FitBind::Ty(*y), depth + 1),
+                    _ => false,
+                }
+            }
+            (FitBind::Ty(t), FitBind::Var(x)) | (FitBind::Var(x), FitBind::Ty(t)) => match (sh(self, x), t) {
+                (None, _) | (Some(Shape::Clo(..)), _) => true,
+                (Some(Shape::Known(u)), t) => self.fit_compat(FitBind::Ty(u), FitBind::Ty(t), depth),
+                (Some(Shape::Adt(bs, st, l)), Ty::Struct(sid)) => {
+                    if prog.base_of(sid) != bs {
+                        return false;
+                    }
+                    let args = prog.structs[sid as usize].args.clone();
+                    let vars = self.adt_vars_of(st, l);
+                    args.len() == vars.len() && vars.into_iter().zip(args).all(|(x, a)| self.fit_compat(FitBind::Var(x), FitBind::Ty(a), depth + 1))
+                }
+                (Some(Shape::Arr(x, n)), Ty::Array(e, m)) => {
+                    (n == m || n >= crate::types::CONST_LEN_BASE || m >= crate::types::CONST_LEN_BASE) && self.fit_compat(FitBind::Var(x), FitBind::Ty(*e), depth + 1)
+                }
+                (Some(Shape::Slc(x)), Ty::Slice(e)) | (Some(Shape::Bx(x)), Ty::Box(e)) => self.fit_compat(FitBind::Var(x), FitBind::Ty(*e), depth + 1),
+                (Some(Shape::Ref(m, x)), Ty::Ref(n, e)) | (Some(Shape::Ptr(m, x)), Ty::Ptr(n, e)) => m == n && self.fit_compat(FitBind::Var(x), FitBind::Ty(*e), depth + 1),
+                _ => false,
+            },
+            (FitBind::Var(x), FitBind::Var(y)) => {
+                if self.find(x) == self.find(y) {
+                    return true;
+                }
+                match (sh(self, x), sh(self, y)) {
+                    (None, _) | (_, None) | (Some(Shape::Clo(..)), _) | (_, Some(Shape::Clo(..))) => true,
+                    (Some(Shape::Known(t)), _) => self.fit_compat(FitBind::Ty(t), FitBind::Var(y), depth),
+                    (_, Some(Shape::Known(t))) => self.fit_compat(FitBind::Var(x), FitBind::Ty(t), depth),
+                    (Some(Shape::Adt(b1, s1, l1)), Some(Shape::Adt(b2, s2, l2))) => {
+                        if b1 != b2 || l1 != l2 {
+                            return false;
+                        }
+                        let (xs, ys) = (self.adt_vars_of(s1, l1), self.adt_vars_of(s2, l2));
+                        xs.into_iter().zip(ys).all(|(x, y)| self.fit_compat(FitBind::Var(x), FitBind::Var(y), depth + 1))
+                    }
+                    (Some(Shape::Arr(x, n)), Some(Shape::Arr(y, m))) => {
+                        (n == m || n >= crate::types::CONST_LEN_BASE || m >= crate::types::CONST_LEN_BASE) && self.fit_compat(FitBind::Var(x), FitBind::Var(y), depth + 1)
+                    }
+                    (Some(Shape::Slc(x)), Some(Shape::Slc(y))) | (Some(Shape::Bx(x)), Some(Shape::Bx(y))) => self.fit_compat(FitBind::Var(x), FitBind::Var(y), depth + 1),
+                    (Some(Shape::Ref(m, x)), Some(Shape::Ref(n, y))) | (Some(Shape::Ptr(m, x)), Some(Shape::Ptr(n, y))) => {
+                        m == n && self.fit_compat(FitBind::Var(x), FitBind::Var(y), depth + 1)
+                    }
+                    _ => false,
+                }
+            }
+        }
     }
 
     fn fits_in(&mut self, v: u32, pat: Ty, depth: u32, sol: &mut Vec<Vec<FitBind>>) -> bool {
@@ -1555,6 +1638,9 @@ impl Solver<'_> {
             return self.fit_bind(g, FitBind::Var(r), sol);
         }
         match (self.shape[r as usize], pat) {
+            // (a numeric literal not known yet fits an integer type, or a float type, only)
+            (None, p) if self.float_lit[r as usize] => p.is_float(),
+            (None, p) if self.int_lit[r as usize] => p.is_int(),
             (None, _) => true,
             (Some(Shape::Known(t)), p) => self.fits_ty(t, p, depth, sol),
             (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) => {
