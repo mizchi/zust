@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795916396189,
+  "lastUpdate": 1795916399403,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -138074,6 +138074,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 94.09,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "259b40eecedbd0d4f87240b2cfbdf510f264e90e",
+          "message": "Layout: memoize what a generic struct holds by value (#391)\n\nsyn_holds_by_value capped the depth of its walk through generic structs'\nfields, not its breadth. A wrapper with n fields of the wrapper below was\nwalked again for each field, n^depth times. With 16 fields and 8 levels,\nzustc did not finish in a minute on declarations rustc takes at once.\n\nWhether a struct holds its k-th parameter by value, from a depth on, is now\nfound once per (struct, k, depth) and kept for all of the program's layouts\n(HeldMemo). It is still the same walk, with the same depth-8 fallback, so\nthe answers are unchanged.\n\nTest: tests/acg/held_by_value_wide_wrappers.rs, 16-wide wrappers 8 deep\nthat hold their parameter behind a pointer, and a struct that holds itself\nthrough them (0.035s; over 60s before).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T10:33:39+09:00",
+          "tree_id": "835a46f132f4e496977e0eb75c53257d003b4957",
+          "url": "https://github.com/mizchi/zust/commit/259b40eecedbd0d4f87240b2cfbdf510f264e90e"
+        },
+        "date": 1795916398821,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
             "unit": "%"
           }
         ]
