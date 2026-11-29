@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795959584303,
+  "lastUpdate": 1795959587278,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -109372,6 +109372,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 166.363,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb0ed77e394081a004423a812ff7ec219976dedc",
+          "message": "assert!(c, \"{} over {}\", a, b): the formatted message, at the assert's place (#428)\n\nA message to format (more arguments, or braces in the literal: `\"{n} over\"`, `\"{{}}\"`) printed\n\"assertion failed: c\". Such an assert! is lowered as `if !(c) { panic!(..) }`, the panic! at the\nassert's place, which formats it as std does (and calls a #[panic_handler] in a no_std program).\nA literal without braces keeps the trap with its message.\n\ntests/probe/assert_fmt.rs: positional, inline (`{name}`), `{:?}`, escaped braces, a trailing comma, a\npassing assert, a plain message; checked against rustc (edition 2021), also under -O.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:25:33+09:00",
+          "tree_id": "72602331f523c04113b5c180c4ccfa1214a219df",
+          "url": "https://github.com/mizchi/zust/commit/eb0ed77e394081a004423a812ff7ec219976dedc"
+        },
+        "date": 1795959586754,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.402,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.258,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.241,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 15.52,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.076,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.434,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.823,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 325.344,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 167.695,
             "unit": "MiB"
           }
         ]
