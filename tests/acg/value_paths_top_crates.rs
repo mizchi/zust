@@ -254,6 +254,9 @@ fn main() {
     consume(Noisy::clone(&noisy()), observe());
     println!("end");
     coerced();
+    // (`Layout::align(&l)` by its path: Layout's, not Formatter's)
+    let layout = std::alloc::Layout::new::<u64>();
+    println!("{}", std::alloc::Layout::align(&layout));
     let mut all = vec![];
     let n = io::Read::read_to_end(&mut Flaky { left: 3, hiccup: true }, &mut all);
     let bs: Vec<u8> = io::Read::bytes(Flaky { left: 2, hiccup: false }).map(|b| b.unwrap()).collect();

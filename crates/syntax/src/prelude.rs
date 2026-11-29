@@ -1134,6 +1134,9 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 /// The mark in need of a path `Vec::from` (no prelude item has the name)
 const VEC_FROM: &str = "#Vec::from";
 
+/// The mark in need of `align` written as a Formatter's (`.align()`, `fmt::Formatter::align(f)`): its member is wanted
+const FMT_ALIGN: &str = "#Formatter::align";
+
 /// The mark in need of a call of `bytes` (`r.bytes()`, `Read::bytes(r)`), not a field or a local of the name: Read's
 /// `bytes()` and the IoBytes it makes only with one
 const BYTES_CALL: &str = "#bytes()";
@@ -1692,12 +1695,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (the last segment of a path such as `mem::take(..)` counts)
                 let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
                 // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
-                // or as Formatter's path, `fmt::Formatter::align(f)`, not `Layout::align`)
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "align")
-                    && !method_call_at(bytes, a as usize, b as usize)
-                    && !(after_path && user_src[..a as usize - 2].ends_with("Formatter"))
-                {
+                // or as Formatter's path, `fmt::Formatter::align(f)`)
+                let fmt_member = method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member {
                     continue;
+                }
+                // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
+                // the name alone, for that type's)
+                if *n == "align" {
+                    if fmt_member && !names.contains(&FMT_ALIGN) {
+                        names.push(FMT_ALIGN);
+                    }
+                    if !fmt_member && !after_path {
+                        continue;
+                    }
                 }
                 if *n != "Iterator" && ITER_NAMES.contains(n) && !method_call_at(bytes, a as usize, b as usize) && !after_path {
                     continue;
@@ -1739,7 +1750,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
     // own name)
     let user_io_new = need.contains("ErrorKind") || need.contains("other") || user_kind;
-    let user_align = need.contains("align") || need.contains("Alignment");
+    let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
     let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
     // gives it. Asked of the program's names alone, before any rule adds the formatting names, Formatter among them)
