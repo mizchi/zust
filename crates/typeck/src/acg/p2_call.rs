@@ -3544,7 +3544,8 @@ impl Cx<'_> {
         // type)
         let const_slot = sig.generics.get(slot).filter(|(_, bs)| bs.iter().any(|b| b == crate::types::CONST_GENERIC));
         // (`identity::<true>(..)` with `fn identity<T>`: a boolean where a type goes)
-        if const_slot.is_none() && sig.generics.get(slot).is_some() && matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some()) {
+        // (or any other constant: `func::<10_u32>()`, `f::<{ N }>()`)
+        if const_slot.is_none() && sig.generics.get(slot).is_some() && (matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some()) || matches!(a, GArg::Const(_))) {
             return err(SP, "constant provided when a type was expected (E0747)");
         }
         if let Some((_, bs)) = const_slot {
@@ -3558,6 +3559,32 @@ impl Cx<'_> {
             if let Some((_, shown)) = found.filter(|(k, _)| *k != kind) {
                 return err(SP, format!("mismatched types: expected `{decl}`, found {shown} (const argument)"));
             }
+        }
+        Ok(())
+    }
+
+    /// The lifetime arguments a call's path writes for the fn's own lifetimes (`lt::<'a>()`), as rustc counts them.
+    /// When the fn has a late-bound lifetime, a path that writes another number than its early-bound ones is E0794;
+    /// one that writes as many, and a method call's (`S.late::<'static>(&0)`), is the late_bound_lifetime_arguments
+    /// lint (a warning unless denied). Without one, they are one for each of its own lifetimes (E0107)
+    pub(crate) fn lifetime_args(&self, sig: &FnSig, tf: &[GArg], method_call: bool) -> R<()> {
+        let n = tf.iter().filter(|a| matches!(a, GArg::Lifetime(_))).count();
+        if n == 0 || !self.user_code {
+            return Ok(());
+        }
+        let (early, late) = crate::program::lifetime_params(sig);
+        let m = "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present";
+        if late {
+            return match (method_call || n == early, self.prog.deny_late_bound_args) {
+                (false, _) => err(SP, format!("{m} (E0794)")),
+                (true, true) => err(SP, m),
+                (true, false) => Ok(()),
+            };
+        }
+        if n != early {
+            let what = if sig.has_self { "method" } else if sig.self_ty.is_some() || sig.trait_of.is_some() { "associated function" } else { "function" };
+            let args = |k: usize| if k == 1 { "lifetime argument" } else { "lifetime arguments" };
+            return err(SP, format!("{what} takes {early} {} but {n} {} {} supplied (E0107)", args(early), args(n), if n == 1 { "was" } else { "were" }));
         }
         Ok(())
     }
@@ -3605,7 +3632,8 @@ impl Cx<'_> {
             }
             let own0 = if member { named.len().saturating_sub(ntf).max(first.min(named.len())) } else { first };
             let slot_of = |i: usize| if member { named.get(own0 + i).copied().unwrap_or(usize::MAX) } else { first + i };
-            for (i, a) in tf.iter().enumerate() {
+            // (lifetime arguments are checked by lifetime_args, and given to the region check: not type slots)
+            for (i, a) in tf.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).enumerate() {
                 let first = slot_of(i).wrapping_sub(i);
                 self.turbofish_arg_kind(sig, first + i, a)?;
                 let ty = match a {
@@ -4425,6 +4453,9 @@ impl Cx<'_> {
             }
         }
         let sig0 = self.prog.sigs[id as usize].clone();
+        if let Some(tf) = turbofish.filter(|tf| tf.iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
+            self.lifetime_args(&sig0, tf, recv.is_some())?;
+        }
         // (a callee that requires 'static (`fn f<T: 'static>`, `&'static T`): checked from its arguments on
         // (`f(&g())`: the temporary))
         // (or whose bounds are of traits an impl of which has regions to relate: the trait obligations they make)

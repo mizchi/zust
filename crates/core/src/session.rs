@@ -1984,6 +1984,7 @@ impl Session {
         let mut deny_trivial_casts = (false, false);
         let mut deny_unused_lifetimes = (false, false);
         let mut deny_mismatched_lts = false;
+        let mut deny_late_bound_args = false;
         let mut deny_deprecated = false;
         // (improper_ctypes (an `extern` block's fns), improper_ctypes_definitions (an `extern "C" fn`))
         let mut deny_ctypes = (false, false);
@@ -2080,6 +2081,7 @@ impl Session {
             deny_trivial_casts = (lint("trivial_casts"), lint("trivial_numeric_casts"));
             deny_unused_lifetimes = (lint("unused_lifetimes"), lint("single_use_lifetimes"));
             deny_mismatched_lts = lint("mismatched_lifetime_syntaxes");
+            deny_late_bound_args = lint("late_bound_lifetime_arguments");
             deny_deprecated = lint("deprecated") || (levels.contains(&"warnings") && !c.contains("#![allow(deprecated"));
             // (warn by default: the crate attribute naming the lint last sets its level, and `deny(warnings)` makes
             // it an error while it is left at warn, unless a later attribute sets `warnings` back; `allow(x)` then
@@ -2439,6 +2441,7 @@ impl Session {
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
         });
         prog.deny_trivial_casts = deny_trivial_casts;
+        prog.deny_late_bound_args = deny_late_bound_args;
         // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
@@ -15422,6 +15425,7 @@ fn lint_bits(p: &Program) -> u16 {
         | (p.allow_overflowing_literals as u8) << 7) as u16
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
+        | (p.deny_late_bound_args as u16) << 10
 }
 
 /// The attributes behind a feature gate, and the feature
