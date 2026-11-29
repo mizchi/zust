@@ -1073,6 +1073,15 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (`it.collect()` into a type of the program's that implements FromIterator, `let s: TokenStream =
+        // trees.into_iter().collect()`: `<C>::from_iter(it)`, as std's collect is. The prelude's collect goes through its
+        // own __FromIter, which no program implements; of several impls (`FromIterator<TokenTree>` /
+        // `FromIterator<TokenStream>`), pick_overload takes the one of the iterator's Item)
+        if method == "collect" && margs.is_empty() {
+            if let Some((id, target)) = self.user_from_iter(e, gargs, expected) {
+                return self.call_fn(id, None, &[&*recv], None, Some(target), msp.at);
+            }
+        }
         // `x.borrow()` (std's Borrow impls): the target by the function's bound `K: Borrow<Q>` or the expected type
         if method == "borrow" && margs.is_empty() {
             if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false) {
@@ -2769,6 +2778,25 @@ impl Cx<'_> {
             _ => wanted,
         };
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
+    }
+
+    /// The `from_iter` of a FromIterator impl of the program's for the type a `collect()` call makes (its turbofish's,
+    /// else the type expected of it or inferred for it), and that type: what the call is then (method_call_inner)
+    fn user_from_iter(&self, e: &Expr, gargs: &[GArg], expected: Option<Ty>) -> Option<(u32, Ty)> {
+        let target = match gargs {
+            [GArg::Ty(t)] => self.parse_ty(t).ok(),
+            [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
+            _ => None,
+        }?;
+        let Ty::Struct(sid) = target else { return None };
+        if self.prog.has_param(target) {
+            return None;
+        }
+        let id = self.prog.method(sid, "from_iter")?;
+        let sig = &self.prog.sigs[id as usize];
+        let of_from_iter = sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some("FromIterator"));
+        let own = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+        (!sig.has_self && of_from_iter && own).then_some((id, target))
     }
 
     /// recv (of type t, base what its references reach) as a `&q` by one of std's Borrow impls (borrow_rewrite)
