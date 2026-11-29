@@ -3949,7 +3949,8 @@ fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
             let Some((parts, _)) = angle_parts(&t, b, nk + 1) else { continue };
             parts
                 .iter()
-                .filter(|p| !(b[t[p.0].1] == b'\'' || (t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'')) && !(t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=')))
+                // (a lifetime is an identifier after its `'`; a char literal, `Tag<'x'>`, is a const argument)
+                .filter(|p| !(t[p.0].0 == 0 && t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'') && !(t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=')))
                 .count()
         } else {
             0

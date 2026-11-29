@@ -4371,3 +4371,14 @@ fn bounds_imports_and_macro_error_places() {
     let src = "macro_rules! bad { () => { /* ; */ let x = ; } }\nfn main() { bad!{} }\n";
     assert_eq!(first(src).map(|d| (d.0, d.1)), Some((1, 44)), "{src}");
 }
+
+/// Check-mode case from CodeRabbit's review of #224 (against rustc 1.97): a char literal is a const argument of an impl's
+/// trait, not a lifetime (`impl Tag<'x'> for X`)
+#[test]
+fn impl_char_const_argument_is_no_lifetime() {
+    let first = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()))
+    };
+    assert_eq!(first("trait Tag<const C: char> {}\nstruct X;\nimpl Tag<'x'> for X {}\nfn main() {}\n"), None);
+}
