@@ -1102,6 +1102,14 @@ pub fn path_expr(n: &str) -> Expr {
     Expr::Path(None, path_of(n))
 }
 
+/// `Vec::from(x)` (the code generator's own, vec_from_call): an array of values that need drop, moved into a Vec,
+/// whose into_iter yields them by value (std's `array::IntoIter`, which the prelude does not have)
+pub fn vec_from(x: Expr) -> Expr {
+    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+    let p = Path { global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
+    Expr::Call(Box::new(Expr::Path(None, p)), vec![x])
+}
+
 /// メソッド呼び出しの式を作る
 pub fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(recv), name.to_string(), vec![], args, crate::parse::Span::default())

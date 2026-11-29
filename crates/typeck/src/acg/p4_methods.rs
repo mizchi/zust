@@ -525,6 +525,13 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(mcall(Expr::Paren(Box::new(mc_recv.clone())), "iter_mut", vec![]));
                 self.expr(e, None).map(Some)
             }
+            // (`[a, b].into_iter()` of values that need drop (`ts.extend([tt1, tt2])` of a generic `I: IntoIterator`):
+            // moved into a Vec, whose into_iter yields them by value, as std's array IntoIter)
+            "into_iter" if matches!(self.peek(mc_recv), Some(Ty::Array(e, _)) if self.needs_drop(*e)) =>
+            {
+                let e: &Expr = self.keep_expr(mcall(super::vec_from(Expr::Paren(Box::new(mc_recv.clone()))), "into_iter", vec![]));
+                self.expr(e, None).map(Some)
+            }
             "iter" | "iter_mut" | "into_iter" | "enumerate" | "rev" | "copied" | "cloned" => err(
                 SP,
                 format!("`.{name}()` is only supported directly in a `for` loop"),

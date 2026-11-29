@@ -2200,6 +2200,13 @@ impl Cx<'_> {
                 }
             }
         }
+        // (E0507: a method that takes `self` by value, found on what the receiver derefs to (`Rc::new(v).into_iter()`,
+        // `MyBox(v).into_iter()` with MyBox's Deref): it would move the value out from behind the deref, which only gives
+        // a reference)
+        if via_deref && self.user_code && self.prog.sigs[id as usize].has_self && !matches!(self.prog.sigs[id as usize].params[0], Ty::Ref(..) | Ty::Ptr(..)) && !self.strict_copy(p0t) {
+            let rt = self.peek(recv).map(|t| self.strip_refs(t)).unwrap_or(recv_ty);
+            return err(SP, format!("cannot move out of dereference of `{}` (E0507)", self.prog.tn(rt)));
+        }
         // (`self` by value out of a capture held by value (`move || foo.unwrap()`): the value moves to a temporary
         // and the capture's slot becomes empty)
         if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && self.needs_drop(st) && self.zeroable(st) {
