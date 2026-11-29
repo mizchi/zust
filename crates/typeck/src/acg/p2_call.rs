@@ -3284,7 +3284,19 @@ impl Cx<'_> {
                     return Ok(None);
                 }
             }
-            let Some(id) = self.prog.prim_self_method(t, &name) else {
+            // (an array's method of a trait implemented for slices, `impl<T> Tr for [T]`, when none is the array's: the
+            // array unsized to the slice, as rustc's probe reaches `[T]` after `[T; N]`. Not a name the slice has a
+            // method of its own, which the probe takes first)
+            let mut unsize = None;
+            let found = self.prog.prim_self_method(t, &name).or_else(|| match t {
+                Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
+                    let r = self.prog.prim_self_method(Ty::Slice(e), &name);
+                    unsize = r.map(|_| (Ty::Slice(e), n));
+                    r
+                }
+                _ => None,
+            });
+            let Some(id) = found else {
                 return Ok(None);
             };
             if !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))) {
@@ -3319,6 +3331,11 @@ impl Cx<'_> {
                     }
                 }
                 vt = Ty::Ref(mutable, intern(vt));
+            }
+            // (the slice's method: the fat pointer (the array's address, N))
+            if let (Some((st, n)), Ty::Ref(m, Ty::Array(..))) = (unsize, vt) {
+                v = self.make_fat(v, n as i64);
+                vt = Ty::Ref(m, intern(st));
             }
             let args: Vec<&Expr> = margs.iter().collect();
             // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for the other method calls)

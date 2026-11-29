@@ -1884,6 +1884,7 @@ check-pass	const-generics/type-dependent/issue-67144-1.rs
 check-pass	const-generics/type-dependent/issue-67144-2.rs
 run-pass	const-generics/type-dependent/issue-69816.rs
 check-pass	const-generics/type-dependent/issue-70217.rs
+run-pass	const-generics/type-dependent/issue-70507.rs
 check-pass	const-generics/type-dependent/issue-70586.rs
 compile-fail	const-generics/type-dependent/issue-71382.rs
 run-pass	const-generics/type-dependent/issue-71805.rs
@@ -3472,6 +3473,7 @@ check-pass	higher-ranked/region-leak-rc-and-mut-ptr.rs
 compile-fail	higher-ranked/subtype/placeholder-pattern-fail.rs
 check-pass	higher-ranked/subtype/placeholder-pattern.rs
 check-pass	higher-ranked/subtyping-fn-ptr-coercion.rs
+run-pass	higher-ranked/trait-bounds/assoc-type-projection-method.rs
 check-pass	higher-ranked/trait-bounds/complex.rs
 compile-fail	higher-ranked/trait-bounds/due-to-where-clause.rs
 compile-fail	higher-ranked/trait-bounds/hang-on-deeply-nested-dyn.rs
@@ -5515,6 +5517,8 @@ compile-fail	nll/user-annotations/closure-substs.rs
 compile-fail	nll/user-annotations/constant-in-expr-inherent-1.rs
 compile-fail	nll/user-annotations/constant-in-expr-normalize.rs
 compile-fail	nll/user-annotations/constant-in-expr-trait-item-1.rs
+compile-fail	nll/user-annotations/constant-in-expr-trait-item-2.rs
+compile-fail	nll/user-annotations/constant-in-expr-trait-item-3.rs
 check-pass	nll/user-annotations/downcast-infer.rs
 compile-fail	nll/user-annotations/fns.rs
 compile-fail	nll/user-annotations/inherent-associated-constants.rs

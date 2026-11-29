@@ -2703,6 +2703,15 @@ impl Cx<'_> {
                     let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                     return self.expr(ne, _expected);
                 }
+                // (a blanket impl's own, `impl<T> Tr for T { const C: u32 = 22; }`: `<() as Tr>::C`, before the trait's
+                // default it replaces)
+                if p.segs.len() >= 2 {
+                    match self.blanket_const(t, Some(&p.segs[p.segs.len() - 2].name), &last.name) {
+                        Some(Ok(ci)) => return self.const_value(e, ci),
+                        Some(Err(())) => return unsupported_path(Some(q), p),
+                        None => {}
+                    }
+                }
                 // the trait's default (`<i32 as Foo>::ID` with `const ID: i32 = 1;` in Foo, not in the impl)
                 if p.segs.len() >= 2 {
                     let tr = &p.segs[p.segs.len() - 2].name;
@@ -2957,6 +2966,26 @@ impl Cx<'_> {
         self.const_of_inner(e)
     }
 
+    /// A blanket impl's const n (`impl<T> Tr for T { const N: u32 = 22; }`) of trait tr (of any, None) that t
+    /// implements: Some(Ok) when its value names neither the impl's parameter nor Self (one that does would need an
+    /// instance of the const: Some(Err)), None when no blanket impl's is t's
+    pub(crate) fn blanket_const(&self, t: Ty, tr: Option<&str>, n: &str) -> Option<Result<u32, ()>> {
+        if self.prog.blanket_consts.is_empty() {
+            return None;
+        }
+        for &ci in self.prog.const_by_last.get(n)? {
+            let Some((btr, g)) = self.prog.blanket_consts.get(&ci) else { continue };
+            if tr.is_some_and(|tr| tr != btr) || !self.prog.implements(t, btr) {
+                continue;
+            }
+            let e = self.prog.consts[ci as usize].expr.as_bytes();
+            let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            let names = |w: &str| (0..e.len()).any(|i| e[i..].starts_with(w.as_bytes()) && (i == 0 || !word(e[i - 1])) && e.get(i + w.len()).is_none_or(|&c| !word(c)));
+            return Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) });
+        }
+        None
+    }
+
     pub(crate) fn const_of_inner(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         // (`<&S>::C` / `<W<u8>>::C` / `<S as Tr>::C` as a place (`&<&S>::C`), of an impl for a reference (der's `impl
@@ -3038,6 +3067,11 @@ impl Cx<'_> {
                         return None;
                     }
                 }
+                // (a blanket impl's own, `impl<T> Tr for T { const N: u32 = 22; }`, when t implements Tr: not when its
+                // value names the impl's parameter or Self, which would need the const's instance)
+                if let Some(b) = self.blanket_const(t, None, &n) {
+                    return b.ok();
+                }
                 let mut found = None;
                 for &ci in self.prog.const_by_last.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
                     let name = &self.prog.consts[ci as usize].name;
@@ -3058,6 +3092,13 @@ impl Cx<'_> {
                     }
                 }
                 return found;
+            }
+            // (a type named as written, `u8::C` / `S::C`, of a blanket impl's const: as for a type parameter's)
+            if ty.is_none() && !self.prog.blanket_consts.is_empty() {
+                let t = Ty::prim(&a).or_else(|| self.prog.struct_index.get(&a).map(|&sid| Ty::Struct(sid)));
+                if let Some(t) = t.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none()) {
+                    return self.blanket_const(t, None, &n).and_then(|b| b.ok());
+                }
             }
             return None;
         }

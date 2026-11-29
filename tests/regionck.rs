@@ -6911,3 +6911,18 @@ fn part59_generic_fns_for_higher_ranked_bounds_in_generic_bodies() {
     errors_at("fn id<X>(x: X) -> X { x }\nfn f<T, S, F: Fn(&T) -> S>(_data: &[T], _key: F) {}\nfn g<T>(data: &[T]) {\n    f(data, id)\n}\nfn main() {}\n", &[(4, "is not general enough")], "generic caller");
     errors_at("use std::convert::identity;\nfn main() {\n    let v: Vec<u8> = vec![1u8, 2].into_iter().map(identity).collect();\n    let _ = (v, identity(5));\n}\n", &[], "ok");
 }
+
+#[test]
+fn part60_constants_of_impls_through_their_traits_lifetimes() {
+    // (each checked with rustc 1.97. A constant of an impl whose type names a lifetime the impl's trait path writes
+    // (`impl<'a, T> Foo<'a> for T { const C: &'a u32 }`) is of the lifetime the path gives the trait there: the
+    // trait segment's (`<() as Foo<'a>>::C`), or a type parameter's bound's (`T::C` with `T: Foo<'a>`)
+    // (nll/user-annotations/constant-in-expr-trait-item-1.rs, -2.rs, -3.rs)
+    let foo = "trait Foo<'a> { const C: &'a u32; }\nimpl<'a, T> Foo<'a> for T { const C: &'a u32 = &22; }\n";
+    errors_at(&format!("{foo}fn foo<'a>(_: &'a u32) -> &'static u32 {{\n    <() as Foo<'a>>::C\n}}\nfn main() {{}}\n"), &[(4, "lifetime may not live long enough")], "qualified, concrete");
+    errors_at(&format!("{foo}fn foo<'a, T: Foo<'a>>() -> &'static u32 {{\n    <T as Foo<'a>>::C\n}}\nfn main() {{}}\n"), &[(4, "lifetime may not live long enough")], "qualified, parameter");
+    errors_at(&format!("{foo}fn foo<'a, T: Foo<'a>>() -> &'static u32 {{\n    T::C\n}}\nfn main() {{}}\n"), &[(4, "lifetime may not live long enough")], "bound");
+    errors_at(&format!("{foo}fn g<'a, 'b, T: Foo<'a>>(_: &'a u8, _: &'b u8) -> &'b u32 {{\n    <T as Foo<'a>>::C\n}}\nfn main() {{}}\n"), &[(4, "lifetime may not live long enough")], "unrelated");
+    errors_at("trait Bar<'a> { const D: &'a u32; }\nstruct S;\nimpl<'a> Bar<'a> for S { const D: &'a u32 = &7; }\nfn e<'a>(_: &'a u8) -> &'static u32 {\n    <S as Bar<'a>>::D\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "impl for a type");
+    errors_at(&format!("{foo}fn a<T: Foo<'static>>() -> &'static u32 {{ T::C }}\nfn b<'a, T: Foo<'a>>(_: &'a u8) -> &'a u32 {{ T::C }}\nfn c() -> &'static u32 {{ <() as Foo<'static>>::C }}\nfn d<'a>(_: &'a u8) -> &'a u32 {{ <() as Foo<'a>>::C }}\nfn g<'a: 'b, 'b, T: Foo<'a>>() -> &'b u32 {{ <T as Foo<'a>>::C }}\nfn main() {{}}\n"), &[], "ok");
+}
