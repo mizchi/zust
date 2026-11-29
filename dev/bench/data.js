@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795937194948,
+  "lastUpdate": 1795937197317,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -167823,6 +167823,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4d7df3d711795b3bff0d1770c9b25dfe32df353c"
         },
         "date": 1795936819750,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1988,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5552,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "983c9b5df3869f64abde11206669cd9947d8eb3d",
+          "message": "char::escape_debug (proc-macro2's Literal::character) (#395)\n\n`ch.escape_debug()` failed with \"no method `escape_debug` on type `char`\": the compiler knew it as a std method of char, but the prelude had no `__exr_char_escape_debug` behind it, as it has for escape_default and escape_unicode. proc-macro2's fallback `Literal::character` / `Literal::string` call it.\n\nThe helper returns a CharEscape (iterates, displays with `{}`) with std's escapes: `\\0`, `\\t`, `\\r`, `\\n`, `\\\\`, `\\'`, `\\\"`; `\\u{..}` for rustc's exact runs in the common ranges (C0/C1 controls and DEL, NBSP and the non-ASCII spaces, the soft hyphen, the combining marks U+0300..U+036F, the zero-width and bidi marks and separators U+2000..U+200F / U+2028..U+202F / U+205F..U+206F, U+3000, the variation selectors, the BOM, the specials); the character itself otherwise. The rest of std's table (443 runs in the BMP alone) stays out of the prelude.\n\ntests/acg/char_escape_debug.rs: its output matches rustc's, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:19:24+09:00",
+          "tree_id": "e7b99c64d185c61d4871400e7ced5386d01f4ec3",
+          "url": "https://github.com/mizchi/zust/commit/983c9b5df3869f64abde11206669cd9947d8eb3d"
+        },
+        "date": 1795937197000,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
