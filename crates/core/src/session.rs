@@ -14119,24 +14119,50 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
 }
 
 /// A part of the table of types (Session::type_at): one top-level fn's, its closures' with it. An entry (line, column
-/// from 0, type) is at line `line + off`; start and end are its first and last entries' lines so placed
+/// from 0, type) is at line `line + off`; start and end are its first and last entries' lines so placed. Parts can
+/// overlap (two fns on a line, a fn written in another's body): `reach` is the last line of this part and the ones
+/// before it in the table (seg_sort). The entries of the item's first line (line 1) have their columns from the item's
+/// start, as its errors' are: `col0` is that start's column (a fn after another on its line)
 #[derive(Clone, Debug)]
 pub struct TypeSeg {
     /// The top-level fn's name
     pub root: std::sync::Arc<str>,
     pub start: u32,
     pub end: u32,
+    pub reach: u32,
     pub off: i64,
+    pub col0: u32,
     pub ents: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>,
 }
 
-/// The type at (line, column from 0) of a table's parts, sorted by start (their lines do not overlap)
+/// A table's parts by start, with their `reach`
+pub fn seg_sort(segs: &mut [TypeSeg]) {
+    segs.sort_by_key(|s| s.start);
+    let mut reach = 0;
+    for s in segs {
+        reach = reach.max(s.end);
+        s.reach = reach;
+    }
+}
+
+/// The type at (line, column from 0) of a table's parts (seg_sort): in each part whose lines hold it
 pub fn seg_type_at(segs: &[TypeSeg], line: u32, col: u32) -> Option<&std::sync::Arc<str>> {
     let k = segs.partition_point(|s| s.start <= line);
-    let s = segs.get(k.checked_sub(1)?).filter(|s| line <= s.end)?;
-    let rel = u32::try_from(line as i64 - s.off).ok()?;
-    let i = s.ents.partition_point(|x| (x.0, x.1) < (rel, col));
-    s.ents.get(i).filter(|x| x.0 == rel && x.1 == col).map(|x| &x.2)
+    for s in segs[..k].iter().rev() {
+        if s.reach < line {
+            break;
+        }
+        if line > s.end {
+            continue;
+        }
+        let Ok(rel) = u32::try_from(line as i64 - s.off) else { continue };
+        let Some(col) = (if rel == 1 { col.checked_sub(s.col0) } else { Some(col) }) else { continue };
+        let i = s.ents.partition_point(|x| (x.0, x.1) < (rel, col));
+        if let Some(x) = s.ents.get(i).filter(|x| x.0 == rel && x.1 == col) {
+            return Some(&x.2);
+        }
+    }
+    None
 }
 
 /// The records of the types (record_types), kept between checks
@@ -14197,10 +14223,13 @@ impl RecState {
             let lb = a.items[ii as usize].line as i64 - 1;
             let at = |line: usize| if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
             let off = at((lb + 1) as usize) as i64 - 1;
+            // (the item's start's column, in characters)
+            let it = &a.items[ii as usize];
+            let col0 = a.src.get(..it.start).map_or(0, |b| b[b.rfind('\n').map_or(0, |p| p + 1)..].chars().count()) as u32;
             let (start, end) = ((first.0 as i64 + off) as u32, (last.0 as i64 + off) as u32);
-            out.push(TypeSeg { root: name, start, end, off, ents });
+            out.push(TypeSeg { root: name, start, end, reach: end, off, col0, ents });
         }
-        out.sort_by_key(|s| s.start);
+        seg_sort(&mut out);
         out
     }
 }

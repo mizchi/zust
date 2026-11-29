@@ -679,7 +679,7 @@ fn types_from_the_crate_check() {
     let bp = dir.join("src/b.rs").canonicalize().unwrap();
     let (li, l) = b.lines().enumerate().find(|(_, l)| l.contains("let n: u64 = v")).unwrap();
     let at = li as u32 + 1;
-    let fake: zust_analyzer::ws::Types = vec![zust_analyzer::ws::TypeSeg { root: "z".into(), start: at, end: at, off: 0, ents: std::sync::Arc::new(vec![(at, l.rfind('v').unwrap() as u32, "bool".into())]) }];
+    let fake: zust_analyzer::ws::Types = vec![zust_analyzer::ws::TypeSeg { root: "z".into(), start: at, end: at, reach: at, off: 0, col0: 0, ents: std::sync::Arc::new(vec![(at, l.rfind('v').unwrap() as u32, "bool".into())]) }];
     let old = zust_analyzer::Ev::Shown(vec![], vec![(bp.clone(), json!(1), 0)], [(bp.clone(), Some(fake))].into_iter().collect());
     srv.on_event(old);
     assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));

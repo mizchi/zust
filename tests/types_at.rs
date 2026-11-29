@@ -97,3 +97,14 @@ fn types_at_after_undo_and_removal() {
     assert_eq!(s.type_at(l, col), None, "{d}");
     assert_eq!(at(&s, &d, "let _ = k", "k").as_deref(), Some("u8"));
 }
+
+/// Fns whose lines overlap (two on one line; a fn written in another's body): each one's types found
+#[test]
+fn types_at_overlapping_fns() {
+    let src = "fn f(x: u8) -> u8 { x } fn g(y: u16) -> u16 { y }\nfn h() -> u32 {\n    fn inner(z: u64) -> u64 {\n        z\n    }\n    let w = inner(1) as u32;\n    w\n}\nfn main() {\n    println!(\"{} {} {}\", f(1), g(2), h());\n}\n";
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    assert!(s.check(src).is_empty());
+    let bad = table(&s, src, &[("-> u8 { x }", "x", "u8"), ("-> u16 { y }", "y", "u16"), ("        z", "z", "u64"), ("    w", "w", "u32")]);
+    assert!(bad.is_empty(), "{bad:#?}");
+}

@@ -1333,7 +1333,18 @@ impl Session {
                                 }
                                 (col as i64 - sh as i64).max(0) as u32
                             };
-                            let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(s.ents.iter().map(|(l, c, ty)| (*l, col_of((*l as i64 + off) as u32, c + 1).saturating_sub(1), ty.clone())).collect());
+                            // (the combined source's column of an entry of the item's first line counts from the
+                            // line's start; kept from the item's start, as TypeSeg's are)
+                            let c0 = s.col0;
+                            let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(
+                                s.ents
+                                    .iter()
+                                    .map(|(l, c, ty)| {
+                                        let sh = if *l == 1 { c0 } else { 0 };
+                                        (*l, col_of((*l as i64 + off) as u32, c + sh + 1).saturating_sub(1 + sh), ty.clone())
+                                    })
+                                    .collect(),
+                            );
                             fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
                             e
                         }

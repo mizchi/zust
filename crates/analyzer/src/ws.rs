@@ -218,10 +218,11 @@ impl Ws {
                 }
             }
         }
-        // (by place; a file two checked crates read, its parts once)
+        // (by place; a file two checked crates read, its parts once: the same fn at the same place)
         for v in out.values_mut() {
-            v.sort_by_key(|s| s.start);
-            v.dedup_by(|a, b| a.start == b.start);
+            v.sort_by(|a, b| (a.start, &a.root).cmp(&(b.start, &b.root)));
+            v.dedup_by(|a, b| a.start == b.start && a.root == b.root);
+            zust_core::session::seg_sort(v);
         }
         out
     }
