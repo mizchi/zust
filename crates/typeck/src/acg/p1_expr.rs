@@ -671,6 +671,22 @@ impl Cx<'_> {
                     _ => err(SP, "internal: bad map index"),
                 }
             }
+            // (`v[sid]` of a Vec / slice / array by an index type of the program's, its own `impl<T> Index<StateID> for
+            // Vec<T>` (aho-corasick, #259): `*v.index_mut(sid)` / `*v.index(sid)` through a shared reference, not the
+            // builtin indexing by usize)
+            Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
+                let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)));
+                let e = self.keep_expr(mcall(Expr::Paren(b.clone()), if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                self.bk.shared_recv = e as *const Expr as usize;
+                let raw = std::mem::take(&mut self.raw_ref);
+                let r = self.expr(e, None);
+                self.raw_ref = raw;
+                let (v, t) = r?;
+                match (v, t) {
+                    (Some(p), Ty::Ref(_, inner)) => Ok(Place::Mem(p, 0, *inner)),
+                    _ => err(SP, "`index` must return a reference"),
+                }
+            }
             // `d[i]` / `m[&k]` (impl Index / IndexMut、VecDeque / BTreeMap): `*x.index_mut(i)` / `*x.index(i)`
             Expr::Index(b, k, _)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),
@@ -740,6 +756,23 @@ impl Cx<'_> {
             }
             _ => err(SP, "expression is not assignable"),
         }
+    }
+
+    /// `b[k]` with b a Vec, a slice or an array (under references) and k of a struct of the program's that b's type has
+    /// an `index` for: the program's Index impl, not the builtin indexing
+    pub(crate) fn user_index_ty(&self, b: &Expr, k: &Expr) -> bool {
+        let Some(Ty::Struct(ks)) = self.peek(k) else { return false };
+        let ks0 = self.prog.base_of(ks);
+        if !self.prog.struct_item.get(ks0 as usize).is_some_and(|&i| i < self.prog.prelude_from) {
+            return false;
+        }
+        let base = self.peek(b).map(|t| self.strip_refs(t));
+        let seq = match base {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
+            _ => false,
+        };
+        seq && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks))))
     }
 
     /// The base of a field access: finds the struct's address with auto-deref

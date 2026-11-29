@@ -2114,6 +2114,17 @@ impl Inf<'_> {
             }
         }
         let i = self.expr(ix);
+        // (an index of a struct of the program's into a Vec / slice / array, its own `impl<T> Index<StateID> for
+        // Vec<T>` (aho-corasick, #259): the element, as the impl's `Output = T`; not a usize)
+        if let Some(Ty::Struct(ks)) = self.resolve(i) {
+            let ks0 = self.prog.base_of(ks);
+            let own = self.prog.struct_item.get(ks0 as usize).is_some_and(|&x| x < self.prog.prelude_from);
+            if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks)))) {
+                if let Some(e) = self.elem_of(b) {
+                    return e;
+                }
+            }
+        }
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
