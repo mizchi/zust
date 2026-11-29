@@ -1118,15 +1118,26 @@ impl Cx<'_> {
             && self.peek(recv).is_some_and(|t| self.is_refcell(t));
         if (refcell || matches!(method, "unwrap" | "expect" | "unwrap_err" | "expect_err")) && self.prog.panic_handler.is_none() {
             if let Some(&ci) = self.prog.const_index.get("__EXR_CALLER") {
-                let (l, c) = self.loc(msp.at);
-                let loc = ((l as i64) << 16) | c as i64;
-                let v = self.b.ins().iconst(types::I64, loc);
-                let a = self.static_sym(ci);
-                self.b.ins().store(mf(), v, a, 0);
+                // (in a `#[track_caller]` fn: where it was called)
+                let at = if self.caller_in.is_some() {
+                    self.restore_caller();
+                    super::CallAt::CallerIn
+                } else {
+                    let (l, c) = self.loc(msp.at);
+                    let loc = ((l as i64) << 16) | c as i64;
+                    let v = self.b.ins().iconst(types::I64, loc);
+                    let a = self.static_sym(ci);
+                    self.b.ins().store(mf(), v, a, 0);
+                    super::CallAt::Loc(loc)
+                };
                 // (and again right before the call (call_fn_inner): a call in the receiver or the arguments,
                 // `c.borrow().get(9).unwrap()`, stores its own location in between)
-                self.caller_locs.push((method.to_string(), loc));
+                self.caller_locs.push((method.to_string(), at, false));
             }
+        } else if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none() {
+            // (a method that may be a user `#[track_caller]` one: where it is called, stored right before the call)
+            let at = if self.caller_in.is_some() { super::CallAt::CallerIn } else { super::CallAt::Pos(msp.at) };
+            self.caller_locs.push((method.to_string(), at, true));
         }
         // 受け手が `a.as_slice()` (a: 配列) なら `(&a[..])` にして呼び直す (`a.as_slice().len()`)
         // (an array's `as_mut()` too: its one AsMut is `AsMut<[T]>`, `seed.as_mut().iter_mut()` in rand_core)
@@ -5137,14 +5148,44 @@ impl Cx<'_> {
         }
         // (the location of the method call that reaches target, written before the receiver and the arguments
         // were evaluated, may have been overwritten by a call among them)
-        if let Some((m, loc)) = self.caller_locs.last() {
-            if self.prog.names.get(id as usize).is_some_and(|n| n.rsplit("::").next() == Some(m.as_str())) {
-                if let Some(&ci) = self.prog.const_index.get("__EXR_CALLER") {
-                    let v = self.b.ins().iconst(types::I64, *loc);
+        // (a user `#[track_caller]` fn: where it is called from, or where the `#[track_caller]` fn making the call was;
+        // and the formatted panic of a `#[track_caller]` fn (assert_eq!), which reads it)
+        let tc = self.prog.track_caller.contains(&id) && self.prog.panic_handler.is_none();
+        let at = match self.caller_locs.last() {
+            Some((m, at, tc_only)) if (tc || !tc_only) && self.prog.names.get(id as usize).is_some_and(|n| n.rsplit("::").next().map(|s| s.split('#').next()) == Some(Some(m.as_str()))) => {
+                Some(*at)
+            }
+            _ => None,
+        };
+        let loc_of = |cx: &mut Self, at: Sp| {
+            let (l, c) = cx.loc(at);
+            ((l as i64) << 16) | c as i64
+        };
+        if tc {
+            let loc = match at {
+                Some(super::CallAt::Loc(l)) => l,
+                Some(super::CallAt::Pos(p)) => loc_of(self, p),
+                // (CallerIn: store_tc_caller stores caller_in)
+                Some(super::CallAt::CallerIn) | None => loc_of(self, span),
+            };
+            self.store_tc_caller(loc);
+        } else if let Some(at) = at {
+            let loc = match at {
+                super::CallAt::CallerIn => None,
+                super::CallAt::Loc(l) => Some(l),
+                super::CallAt::Pos(p) => Some(loc_of(self, p)),
+            };
+            match (loc, self.prog.const_index.get("__EXR_CALLER")) {
+                (None, _) => self.restore_caller(),
+                (Some(loc), Some(&ci)) => {
+                    let v = self.b.ins().iconst(types::I64, loc);
                     let a = self.static_sym(ci);
                     self.b.ins().store(mf(), v, a, 0);
                 }
+                _ => {}
             }
+        } else if self.caller_in.is_some() && self.prog.names.get(id as usize).is_some_and(|n| n == "__exr_panic_fmt") {
+            self.restore_caller();
         }
         let f = self.fref(target, &sig);
         let call = self.b.ins().call(f, &cv);
