@@ -1326,7 +1326,8 @@ impl Solver<'_> {
                         };
                         // (bounded: generic fns returning each other's results)
                         OPAQUE_DEPTH.with(|d| d.set(d.get() + 1));
-                        let (_, rt, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], None, Some((id, 0)));
+                        let decl = body.3.as_ref().and_then(|t| prog.opaque_decl(t, &env));
+                        let (_, rt, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], decl, Some((id, 0)));
                         OPAQUE_DEPTH.with(|d| d.set(d.get() - 1));
                         if let Some(t) = rt.filter(|&t| !prog.has_param(t)) {
                             self.late_bounds(id, pv);

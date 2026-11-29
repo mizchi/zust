@@ -3017,37 +3017,17 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         return Err(format!("{}:1: cannot resolve opaque type (`{me}` returns its own result for other arguments)", items[ii as usize].line));
                     }
                 }
-                prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some())));
+                let holed = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).map(opaque_holes);
+                prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));
                 prog.sigs[id as usize].ret = Ty::Param(crate::program::HOLE);
                 done[k] = true;
                 progress = true;
                 continue;
             }
             // (`-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills)
-            let decl = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).and_then(|t| {
-                fn holes(t: &crate::parse::Ty) -> crate::parse::Ty {
-                    use crate::parse::{GArg, Ty as P};
-                    match t {
-                        P::Impl(_) => P::Infer,
-                        P::Ref(l, m, i) => P::Ref(l.clone(), *m, Box::new(holes(i))),
-                        P::Tuple(v) => P::Tuple(v.iter().map(holes).collect()),
-                        P::Path(q, p) => {
-                            let mut p = p.clone();
-                            for s in &mut p.segs {
-                                for a in &mut s.args {
-                                    if let GArg::Ty(t) = a {
-                                        *t = holes(t);
-                                    }
-                                }
-                            }
-                            P::Path(q.clone(), p)
-                        }
-                        t => t.clone(),
-                    }
-                }
-                let ts = crate::ast_types::tysyn(&holes(t), None).ok()?;
-                prog.resolve_env(&ts, &env).ok()
-            });
+            // (`Self` in it, `Result<ScopeGuard<Self, impl FnMut(&mut Self)>, _>` (hashbrown's prepare_resize): the
+            // name, which the env gives the impl's self type)
+            let decl = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).and_then(|t| prog.opaque_decl(&opaque_holes(t), &env));
             // (`-> impl Iterator<Item = u32> { 0..3 }`: a range at the tail is a Range of the declared Item, so its
             // literals take that type)
             let decl = decl.or_else(|| {
@@ -15974,4 +15954,26 @@ fn enabled_features(src: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills
+fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
+    use crate::parse::{GArg, Ty as P};
+    match t {
+        P::Impl(_) => P::Infer,
+        P::Ref(l, m, i) => P::Ref(l.clone(), *m, Box::new(opaque_holes(i))),
+        P::Tuple(v) => P::Tuple(v.iter().map(opaque_holes).collect()),
+        P::Path(q, p) => {
+            let mut p = p.clone();
+            for s in &mut p.segs {
+                for a in &mut s.args {
+                    if let GArg::Ty(t) = a {
+                        *t = opaque_holes(t);
+                    }
+                }
+            }
+            P::Path(q.clone(), p)
+        }
+        t => t.clone(),
+    }
 }
