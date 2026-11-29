@@ -280,7 +280,10 @@ impl Cx<'_> {
     /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
     /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
     pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
-        self.prog.impl_fn_targs.get(&i).is_some_and(|ia| args.len() > ia.len() && ia.iter().zip(&args[1..]).any(|(a, b)| a != b))
+        // (only arguments the call knows: not one left to inference, `let [] = Gen::gen(x)`'s `[_; 0]`)
+        self.prog.impl_fn_targs.get(&i).is_some_and(|ia| {
+            args.len() > ia.len() && ia.iter().zip(&args[1..]).any(|(&a, &b)| a != b && !self.prog.has_param(b) && !has_hole(self.prog, b))
+        })
     }
 
     pub(crate) fn self_fits(&self, i: u32, t: Ty) -> bool {
@@ -3561,10 +3564,12 @@ impl Cx<'_> {
                 *s0 = Some(t);
             }
         }
-        // (a trait's method through a qualified path that writes the trait's arguments: its parameters after Self)
+        // (a trait's method through a qualified path that writes the trait's arguments: its type parameters after
+        // Self; a const one's argument is read as it was)
         if let (Some(wa), None, Some(_)) = (self.seg_targs.as_ref(), sig.self_ty, &sig.trait_of) {
             for (k, &a) in wa.iter().enumerate() {
-                if let Some(x @ None) = sol.get_mut(1 + k) {
+                let is_const = sig.generics.get(1 + k).is_some_and(|g| g.1.iter().any(|b| b == "__const"));
+                if let (Some(x @ None), false) = (sol.get_mut(1 + k), is_const) {
                     *x = Some(a);
                 }
             }
