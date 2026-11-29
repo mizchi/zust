@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795953497005,
+  "lastUpdate": 1795955203687,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -75206,6 +75206,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 62.488,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "461cf638c600af1cb390cd609a63048b0585a3bd",
+          "message": "RangeBounds<T>: the trait, the range types' impls, and the ends of a range given for one (proc-macro2's tests) (#424)\n\nproc-macro2's tests/test.rs failed with \"the trait bound `Range<i32>: RangeBounds<usize>` is not satisfied (for `R`)\" on `positive.subspan(1..2)` of `fn subspan<R: RangeBounds<usize>>(&self, range: R)`. The prelude had no RangeBounds, and the range's integer literals stayed i32.\n\n- `std::ops::RangeBounds<T>` with `start_bound` / `end_bound`, implemented as std's for Range, RangeInclusive (an exhausted one ends Excluded), RangeFrom, RangeTo, RangeToInclusive and RangeFull. A program that writes `RangeBounds` takes them, and the range types its callers may pass (`..7`, `..`) without naming them.\n- Inference: a range given for a parameter bounded by `RangeBounds<X>`, X a primitive, has ends of type X.\n\ntests/acg/range_bounds_param.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T21:18:29+09:00",
+          "tree_id": "4a4f70c35de529b8c09c7d3371f07d5e5a8d5c54",
+          "url": "https://github.com/mizchi/zust/commit/461cf638c600af1cb390cd609a63048b0585a3bd"
+        },
+        "date": 1795955203108,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 131.771,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.701,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.719,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.923,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.355,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.615,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.803,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 594.856,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.733,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 70.07,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 195.04,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.98,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 630.899,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3934.622,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.083,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.489,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.233,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.449,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.841,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 138.389,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.785,
             "unit": "ms"
           }
         ]
