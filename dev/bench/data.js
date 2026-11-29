@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795914290406,
+  "lastUpdate": 1795914293538,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -165968,6 +165968,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/79ed64500ee0a3344127590c4cd036a636c3f041"
         },
         "date": 1795910072467,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1988,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5552,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c12103651991576e1276488ee96c7f084589b12b",
+          "message": "Box<str>: Box::from a &str or a String, into_string, clone, its str methods (#390)\n\n* Box<str>: Box::from a &str or a String, into_string, clone, its str methods (#315)\n\n- String::into_boxed_str and Box<str>::into_string (the prelude's\n  __exr_boxstr_into_string): the same pointer and length moved over.\n- Box::from(s) of a &str is s.to_string().into_boxed_str(); of a String\n  where a Box<str> is wanted, s.into_boxed_str().\n- A Box<str> receiver: clone / to_owned box a copy again, into_string gives\n  the String, the other methods are str's through &*b. A receiver that is no\n  place (c.clone().len()) is bound to a name, which drops it. The inference\n  pass types clone / to_owned / into_string of a Box<str> likewise.\n- &Box<str> coerces to &str; Display / Debug print it as a str.\n- *a == *b of strs and slices (a: &str, Box<str>, &[T], Box<[T]>) compares\n  the unsized places by reference; it panicked before, also for &str.\n- The clone glue of a Box<str> / Box<[T]> field copies its elements\n  (the derived Clone gave an empty str: it copied size_of::<str>() bytes).\n\ntests/ui: 2 more compile-fail tests pass.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* bench/rust_ui_ratchet.txt: drop the stale check-pass line the merge kept\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Box<str>: #390's review: temporaries compared through *, clones of their own, zero-sized elements\n\n- `*make_box() == *\"abc\"`: the Box that is no place is now evaluated once\n  and owned until the statement's end. Its pair is the reference compared.\n  It leaked before, one allocation per comparison.\n- Cloning goes by clone_trivial, not by needs_drop. A type copies its bytes\n  when it needs no drop and is Copy, or has no clone of its own in it.\n  `Box<[E]>` with `impl Clone for E` (E with nothing to drop) cloned its\n  bytes and skipped E::clone, and so did clone_elem / clone_into's shortcut.\n- A Box<[T]> of zero-sized T copies no bytes. The copy length is n * size,\n  not n * max(size, 1), which read past its one-byte allocation.\n\ntests/acg/box_str.rs covers each, as rustc, clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Clone: an enum variant's fields and deep nesting by clone_trivial too (#390's review)\n\n- clone_into's enum arm skipped a variant whose fields need no drop, so\n  `#[derive(Clone)] enum Item { Value(E) }` copied an E that has a clone of\n  its own. It now skips only variants whose fields all clone trivially.\n- clone_trivial took a type past depth 8 to be trivial. It is not known to\n  be, so it is cloned, which is right whatever it holds.\n\ntests/acg/box_str.rs: a Box<[Item]>, and an E eleven structs deep, as rustc.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T09:58:10+09:00",
+          "tree_id": "adc8b4dd07fa883f04b83c1e53bf01bf6ef20dd0",
+          "url": "https://github.com/mizchi/zust/commit/c12103651991576e1276488ee96c7f084589b12b"
+        },
+        "date": 1795914292783,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
