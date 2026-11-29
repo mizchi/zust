@@ -51,6 +51,13 @@ fn types_at_after_undo_and_removal() {
         assert!(s.check(src).is_empty());
         assert_eq!(at(&s, src, "let y = x", "x").as_deref(), Some(want), "{src}");
     }
+    // (a declaration out of the fn changed and changed back: the fn's item is the same, its types are not)
+    let e = "struct P {\n    x: u32,\n}\nfn g(p: P) -> u64 {\n    let v = p.x;\n    v as u64\n}\nfn main() {\n    println!(\"{}\", g(P { x: 1 }));\n}\n";
+    let e2 = e.replace("x: u32", "x: u64");
+    for (src, want) in [(e, "u32"), (e2.as_str(), "u64"), (e, "u32")] {
+        assert!(s.check(src).is_empty());
+        assert_eq!(at(&s, src, "v as u64", "v").as_deref(), Some(want), "{src}");
+    }
     let c = "fn f() -> u8 {\n    let k = |b: bool| b;\n    let _ = k(true);\n    1\n}\nfn main() {\n    println!(\"{}\", f());\n}\n";
     assert!(s.check(c).is_empty());
     let (l, col) = (2, c.lines().nth(1).unwrap().rfind("b;").unwrap() as u32);

@@ -962,9 +962,9 @@ pub struct Session {
     /// (an editor: zust-analyzer) record the types of the user's expressions in a check (Session::type_at)
     pub record_types: bool,
     /// Their types by fn's body (Inline::record): the fn whose line base they are from, the hash of the item the body
-    /// was checked from, and the types. Kept for the fns a later check does not check again; one whose item has
-    /// changed since (or gone) is not of the source
-    types: FxMap<String, (String, Option<Key>, Vec<(u32, u32, String)>)>,
+    /// was checked from with the program's interface then (Analysis::iface_fp), and the types. Kept for the fns a
+    /// later check does not check again; one whose item or interface has changed since (or gone) is not of the source
+    types: FxMap<String, (String, Option<(Key, u64)>, Vec<(u32, u32, String)>)>,
     /// The last check's types at their places in its source: (line, column from 0, type), sorted
     type_table: Vec<(u32, u32, String)>,
     /// In a check_workspace: each crate's result (and no objects are written)
@@ -13445,7 +13445,7 @@ impl Session {
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
                     // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
-                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == body_hash(&body));
+                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == body_hash(&body).map(|h| (h, a.iface_fp)));
                     if rec_miss {
                         rec_missed.push(body.clone());
                     }
@@ -13593,10 +13593,12 @@ impl Session {
             self.chk = Some(memo);
         }
         if let Some(sink) = a.inl.record.take() {
-            let hash = |name: &str| -> Option<Key> {
+            // (the item's hash and the program's interface: what its types are of. A declaration out of the fn changed and
+            // changed back may give its check from the cache too, with the types of neither)
+            let hash = |name: &str| -> Option<(Key, u64)> {
                 let &id = a.prog.index.get(name)?;
                 let ii = a.prog.item_of[id as usize]?;
-                Some(a.items[ii as usize].hash)
+                Some((a.items[ii as usize].hash, a.iface_fp))
             };
             for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
                 let h = hash(&b);
