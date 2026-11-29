@@ -3997,7 +3997,9 @@ impl Cx<'_> {
         }
         let fid = self.fn_item(a)?;
         let fs = &prog.sigs[fid as usize];
-        if !user(fid) || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != bps.len() {
+        // (or std's `convert::identity`, whose signature the prelude writes as std does)
+        let exact = |i: u32| user(i) || prog.names[i as usize] == "__core_identity";
+        if !exact(fid) || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != bps.len() {
             return None;
         }
         let callee: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
