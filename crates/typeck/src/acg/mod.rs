@@ -1102,6 +1102,14 @@ pub fn path_expr(n: &str) -> Expr {
     Expr::Path(None, path_of(n))
 }
 
+/// `Vec::from(x)` (the code generator's own, vec_from_call): an array of values that need drop, moved into a Vec,
+/// whose into_iter yields them by value (std's `array::IntoIter`, which the prelude does not have)
+pub fn vec_from(x: Expr) -> Expr {
+    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+    let p = Path { global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
+    Expr::Call(Box::new(Expr::Path(None, p)), vec![x])
+}
+
 /// メソッド呼び出しの式を作る
 pub fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(recv), name.to_string(), vec![], args, crate::parse::Span::default())
@@ -2734,6 +2742,13 @@ impl Cx<'_> {
                     let name = pat_name(pat)?;
                     if let Some(t) = ann_ty {
                         self.body_lifetimes(t, *let_at)?;
+                    }
+                    // (`let f: fn(&u8) = take;` of `fn take<T>(_: T)`: T is one type, of one region, which the fn pointer
+                    // type's parameter is not)
+                    if let (Some(a @ crate::parse::Ty::Fn(..)), Some(i @ Expr::Path(None, _))) = (ann_ty, init) {
+                        if self.user_code && self.generic_fn_fnptr(a, i) {
+                            return Err(self.at(borrowck::pos(i), "mismatched types: one type is more general than the other (E0308) (the fn's type parameter is one type for one lifetime; the fn pointer type's parameter is of every lifetime)".to_string()));
+                        }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
                     if !self.prog.ref_dispatch.is_empty() {

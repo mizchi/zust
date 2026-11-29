@@ -66,6 +66,18 @@ fn iter_chain(src: &str) -> bool {
     for s in starts {
         let mut i = 0;
         while let Some(k) = src[i..].find(s) {
+            let mut j = i + k + s.len();
+            // (one kept in a binding, `let it = v.into_iter();`: what it is used for comes later, as an iterator. Not
+            // a statement of its own, `TAB[0].iter_mut();`, which the code generator checks as it is)
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b';' {
+                let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+                if src[st..i + k].trim_start().starts_with("let ") {
+                    return true;
+                }
+            }
             found.push(i + k + s.len());
             i += k + s.len();
         }

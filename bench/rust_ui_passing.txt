@@ -3502,6 +3502,7 @@ check-pass	higher-ranked/trait-bounds/issue-43623.rs
 compile-fail	higher-ranked/trait-bounds/issue-46989.rs
 check-pass	higher-ranked/trait-bounds/issue-57639.rs
 compile-fail	higher-ranked/trait-bounds/issue-58451.rs
+compile-fail	higher-ranked/trait-bounds/issue-59311.rs
 check-pass	higher-ranked/trait-bounds/issue-60283.rs
 check-pass	higher-ranked/trait-bounds/issue-88586-hr-self-outlives-in-trait-def.rs
 check-pass	higher-ranked/trait-bounds/issue-90177.rs
@@ -5285,6 +5286,7 @@ compile-fail	never_type/regress/never-deref.rs
 compile-fail	never_type/regress/never-in-range-pat.rs
 compile-fail	never_type/regress/never-type-method-call-15207.rs
 compile-fail	never_type/regress/suggestion-ice-132517.rs
+check-pass	new-range/disabled.rs
 check-pass	nll/assign-while-to-immutable.rs
 run-pass	nll/borrow-use-issue-46875.rs
 compile-fail	nll/borrowed-local-error.rs
@@ -7351,6 +7353,7 @@ compile-fail	rust-2018/uniform-paths/issue-54253.rs
 compile-fail	rust-2018/uniform-paths/prelude-fail.rs
 run-pass	rust-2018/uniform-paths/redundant.rs
 compile-fail	rust-2018/unresolved-asterisk-imports.rs
+check-pass	rust-2021/array-into-iter-ambiguous.rs
 check-pass	rust-2021/future-prelude-collision-generic-trait.rs
 check-pass	rust-2021/future-prelude-collision-generic.rs
 check-pass	rust-2021/future-prelude-collision-imported.rs
@@ -9182,6 +9185,7 @@ run-pass	where-clauses/where-clauses-unboxed-closures.rs
 run-pass	where-clauses/where-clauses.rs
 compile-fail	where-clauses/where-for-self-2.rs
 compile-fail	where-clauses/where-for-self.rs
+compile-fail	where-clauses/where-lifetime-resolution.rs
 run-pass	whitespace/ascii_whitespace_excludes_vertical_tab.rs
 run-pass	whitespace/vertical_tab_lexer.rs
 run-pass	windows-subsystem/console.rs

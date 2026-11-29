@@ -6704,3 +6704,44 @@ fn ok5() where for<'a> &'a (): 'a { let f = || 1u8; f(); }
 fn main() { ok1(vec![1]); ok2(|_| ()); ok3(&2); ok4(1u8); ok5(); }
 "#, &[], "ok outlives");
 }
+
+#[test]
+fn part53_methods_of_impls_for_references_in_generic_bodies() {
+    // (each checked with rustc 1.97. In a generic body, `x.m()` of `x: &T` where T has no bound of the trait takes the
+    // impl for references by the autoref (Self = &T), and a where clause on a reference to a parameter (`for<'a> &'a
+    // V: Trait`) gives its trait's `&self` methods)
+    errors_at(r#"trait Tr { fn m(&self) -> u8 { 1 } fn n(&self) -> u8; }
+impl<'a, T> Tr for &'a T { fn n(&self) -> u8 { 2 } }
+fn g<T>(x: &T) -> u8 { x.m() + x.n() + (&x).m() }
+fn h<T>(x: &T) -> u8 where for<'a> &'a T: Tr { x.m() }
+pub trait Trait { fn t<F: Fn() -> u8>(&self, f: F) -> u8 { f() } }
+pub fn k<V>(v: &V) -> u8 where for<'a> &'a V: Trait { v.t(f) }
+fn f() -> u8 { 3 }
+impl Trait for &u8 {}
+fn main() { let _ = g(&1u8) + h(&2u8) + k(&3u8); }
+"#, &[], "ok");
+    // (and so the closure in such a fn proves its where clause, which no region does: higher-ranked/trait-bounds/
+    // issue-59311.rs)
+    errors_at("pub trait Trait {\n    fn t<F: Fn()>(&self, _: F) {}\n}\npub fn crash<V>(v: &V)\nwhere\n    for<'a> &'a V: Trait + 'static,\n{\n    v.t(|| {});\n}\nfn main() {}\n", &[(8, "higher-ranked lifetime error")], "closure");
+}
+
+#[test]
+fn part54_binder_scopes_of_where_clauses_and_generic_fns_as_fn_pointers() {
+    // (each checked with rustc 1.97. A binder within a where clause's type declares its lifetimes for that type only:
+    // the bounds name them undeclared (E0261))
+    errors_at("trait Trait1<'a> {}\nfn f() where\n    for<'a> dyn Trait1<'a>: Trait1<'a>,\n    (dyn for<'a> Trait1<'a>): Trait1<'a>,\n{}\nfn main() {}\n", &[(4, "use of undeclared lifetime name `'a` (E0261)")], "dyn binder");
+    errors_at("trait Tr1<'a> {}\nfn g() where (for<'a> fn(&'a u8)): Tr1<'a> {}\nfn main() {}\n", &[(2, "use of undeclared lifetime name `'a` (E0261)")], "fn binder");
+    errors_at(r#"trait Tr1<'a> {}
+trait Tr2<'a, 'b> {}
+struct S<'x>(&'x u8);
+fn f() where for<'a> dyn for<'b> Tr2<'a, 'b>: Tr2<'a, 'a> {}
+fn g() where (dyn for<'a> Tr1<'a>): for<'a> Tr1<'a> {}
+impl<'x> S<'x> { fn h() where dyn for<'y> Tr2<'x, 'y>: Tr1<'x> {} }
+fn k<F>() where F: for<'a> Fn(&'a u8), for<'c> fn(&'c u8): Copy {}
+fn main() {}
+"#, &[], "ok binders");
+    // (a generic fn whose parameter is its type parameter, as a fn pointer type that binds that parameter's region:
+    // the type parameter is one type, of one region)
+    errors_at("fn take<T>(_: T) {}\nfn main() {\n    let _f: fn(&u8) = take;\n}\n", &[(3, "one type is more general than the other (E0308)")], "let");
+    errors_at("fn take<T>(_: T) {}\nfn take2<T>(_: &T) {}\nfn g<'a>(_: &'a u8) { let _f: fn(&'a u8) = take; }\nfn main() { let _a: fn(u8) = take; let _b: fn(&u8) = take2; }\n", &[], "ok lets");
+}
