@@ -3991,11 +3991,10 @@ impl Cx<'_> {
                 }
             }
             let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
-            let solved: Option<Vec<Ty>> = sol.iter().copied().collect();
+            // (a parameter not solved stands for itself: a binding that names it is not known, not a mismatch)
+            let args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
             sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
-                Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| {
-                    self.prog.implements(*a, b) && solved.as_ref().is_none_or(|xs| self.prog.bindings_fit(*a, b, &names, xs))
-                }),
+                Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| self.prog.implements(*a, b) && self.prog.bindings_fit(*a, b, &names, &args)),
                 _ => true,
             })
         };

@@ -2550,9 +2550,17 @@ impl Inf<'_> {
                 Some(t) => prog.has_param(t) || prog.match_ty(pt, t, &mut sol),
                 None => true,
             });
-            let Some(solved) = sol.iter().copied().collect::<Option<Vec<Ty>>>().filter(|_| fit) else { return fit };
+            if !fit {
+                return false;
+            }
+            // (a parameter not solved yet stands for itself: a binding that names it is not known, not a mismatch, and
+            // the bounds of the solved ones are checked all the same: `w.conv(v)` with w: W<T>, T not known here)
+            let args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
             let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
-            sig.generics.iter().zip(&solved).all(|((_, bs), &a)| prog.has_param(a) || bs.iter().all(|b| prog.bindings_fit(a, b, &names, &solved)))
+            sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
+                Some(a) if !prog.has_param(*a) => bs.iter().all(|b| prog.bindings_fit(*a, b, &names, &args)),
+                _ => true,
+            })
         };
         let mut fit = cands.iter().copied().filter(|&c| takes(c));
         match (fit.next(), fit.next()) {

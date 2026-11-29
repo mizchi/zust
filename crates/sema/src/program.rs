@@ -7509,10 +7509,23 @@ impl Program {
         if !bound.contains('=') || !matches!(tr, "IntoIterator" | "Iterator") {
             return true;
         }
+        // (t's Item of an Iterator / IntoIterator impl, else std's: not an Item of another trait of t's)
+        let item = || {
+            let fits = |a: &AssocDef| a.name == "Item" && a.ngat == 0 && matches!(a.trait_name.as_str(), "Iterator" | "IntoIterator") && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
+            self.assocs
+                .iter()
+                .find(|a| fits(a))
+                .and_then(|a| {
+                    let mut sol = vec![None; a.ngen];
+                    self.match_ty(a.self_ty, t, &mut sol);
+                    Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
+                })
+                .or_else(|| self.std_into_iter_assoc(t, "Item"))
+        };
         crate::ast_summary::assoc_bindings(bound).iter().filter(|(name, _)| name == "Item").all(|(_, syn)| {
             let Ok(want) = self.resolve_g(syn, names) else { return true };
             let want = self.subst(want, args);
-            self.has_param(want) || self.assoc_of(t, "Item").is_none_or(|got| got == want)
+            self.has_param(want) || item().is_none_or(|got| got == want)
         })
     }
 
