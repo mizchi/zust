@@ -439,6 +439,24 @@ pub enum Result<T, E> {
     Err(E),
 }
 
+impl<T, E> Result<&T, E> {
+    pub fn copied(self) -> Result<T, E> {
+        match self {
+            Ok(v) => Ok(*v),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: Clone, E> Result<&T, E> {
+    pub fn cloned(self) -> Result<T, E> {
+        match self {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
     pub fn iter(&self) -> OptIter<&T> {
@@ -2830,6 +2848,9 @@ pub trait Iterator {
     fn inspect<F: FnMut(&Self::Item)>(self, f: F) -> Inspect<Self, F> {
         Inspect { iter: self, f: f }
     }
+    fn map_while<B, P: FnMut(Self::Item) -> Option<B>>(self, p: P) -> MapWhile<Self, P, B> {
+        MapWhile { iter: self, p: p }
+    }
     fn count(self) -> usize {
         let mut it = self;
         let mut n = 0;
@@ -3756,6 +3777,21 @@ impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
         let x = self.iter.next()?;
         (self.f)(&x);
         Some(x)
+    }
+}
+
+// (std's `MapWhile<I, P>` is this with B, what P gives Some of, as Map's B (std_adapter_args). Not fused, as std's: a
+// next after a None asks the iterator again)
+pub struct MapWhile<I, P, B> {
+    iter: I,
+    p: P,
+}
+
+impl<I: Iterator, P: FnMut(I::Item) -> Option<B>, B> Iterator for MapWhile<I, P, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        let x = self.iter.next()?;
+        (self.p)(x)
     }
 }
 
@@ -6240,6 +6276,7 @@ pub trait Read {
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> { __exr_read_to_end(self, buf) }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
+    fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
 }
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
@@ -6544,38 +6581,161 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
     unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(p, __exr_strlen(p))) }
 }
 
-// (std の ErrorKind の名前: errno から)
-fn __exr_io_kind<G>(code: i32) -> &str {
-    if code <= -5 && code >= -8 {
-        "InvalidInput"
-    } else if code == -1 {
-        "InvalidData"
-    } else if code == -3 {
-        "UnexpectedEof"
-    } else if code == -4 {
-        "WriteZero"
-    } else if code == 2 {
-        "NotFound"
-    } else if code == 13 || code == 1 {
-        "PermissionDenied"
-    } else if code == 17 {
-        "AlreadyExists"
-    } else if code == 21 {
-        "IsADirectory"
-    } else if code == 20 {
-        "NotADirectory"
-    } else if code == 22 {
-        "InvalidInput"
-    } else if code == 32 {
-        "BrokenPipe"
-    } else if code == 4 {
-        "Interrupted"
-    } else {
-        "Uncategorized"
+// (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
+fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
+    if !os {
+        return if code <= -5 && code >= -8 {
+            "InvalidInput"
+        } else if code == -1 {
+            "InvalidData"
+        } else if code == -3 {
+            "UnexpectedEof"
+        } else if code == -4 {
+            "WriteZero"
+        } else {
+            "Other"
+        };
+    }
+    match code {
+        1 | 13 => "PermissionDenied",
+        2 => "NotFound",
+        4 => "Interrupted",
+        7 => "ArgumentListTooLong",
+        11 => "WouldBlock",
+        12 => "OutOfMemory",
+        16 => "ResourceBusy",
+        17 => "AlreadyExists",
+        18 => "CrossesDevices",
+        20 => "NotADirectory",
+        21 => "IsADirectory",
+        22 => "InvalidInput",
+        26 => "ExecutableFileBusy",
+        27 => "FileTooLarge",
+        28 => "StorageFull",
+        29 => "NotSeekable",
+        30 => "ReadOnlyFilesystem",
+        31 => "TooManyLinks",
+        32 => "BrokenPipe",
+        35 => "Deadlock",
+        36 => "InvalidFilename",
+        38 | 95 => "Unsupported",
+        39 => "DirectoryNotEmpty",
+        40 => "FilesystemLoop",
+        98 => "AddrInUse",
+        99 => "AddrNotAvailable",
+        100 => "NetworkDown",
+        101 => "NetworkUnreachable",
+        103 => "ConnectionAborted",
+        104 => "ConnectionReset",
+        107 => "NotConnected",
+        110 => "TimedOut",
+        111 => "ConnectionRefused",
+        113 => "HostUnreachable",
+        115 => "InProgress",
+        116 => "StaleNetworkFileHandle",
+        122 => "QuotaExceeded",
+        _ => "Uncategorized",
+    }
+}
+
+/// std::io::ErrorKind (`io::Error::kind`: of the name __exr_io_kind gives)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ErrorKind {
+    NotFound,
+    PermissionDenied,
+    ConnectionRefused,
+    ConnectionReset,
+    HostUnreachable,
+    NetworkUnreachable,
+    ConnectionAborted,
+    NotConnected,
+    AddrInUse,
+    AddrNotAvailable,
+    NetworkDown,
+    BrokenPipe,
+    AlreadyExists,
+    WouldBlock,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    ReadOnlyFilesystem,
+    FilesystemLoop,
+    StaleNetworkFileHandle,
+    InvalidInput,
+    InvalidData,
+    TimedOut,
+    WriteZero,
+    StorageFull,
+    NotSeekable,
+    QuotaExceeded,
+    FileTooLarge,
+    ResourceBusy,
+    ExecutableFileBusy,
+    Deadlock,
+    CrossesDevices,
+    TooManyLinks,
+    InvalidFilename,
+    ArgumentListTooLong,
+    Interrupted,
+    Unsupported,
+    UnexpectedEof,
+    OutOfMemory,
+    InProgress,
+    Other,
+    Uncategorized,
+}
+
+fn __exr_io_kind_of<G>(code: i32, os: bool) -> ErrorKind {
+    match __exr_io_kind::<()>(code, os) {
+        "NotFound" => ErrorKind::NotFound,
+        "PermissionDenied" => ErrorKind::PermissionDenied,
+        "ConnectionRefused" => ErrorKind::ConnectionRefused,
+        "ConnectionReset" => ErrorKind::ConnectionReset,
+        "HostUnreachable" => ErrorKind::HostUnreachable,
+        "NetworkUnreachable" => ErrorKind::NetworkUnreachable,
+        "ConnectionAborted" => ErrorKind::ConnectionAborted,
+        "NotConnected" => ErrorKind::NotConnected,
+        "AddrInUse" => ErrorKind::AddrInUse,
+        "AddrNotAvailable" => ErrorKind::AddrNotAvailable,
+        "NetworkDown" => ErrorKind::NetworkDown,
+        "BrokenPipe" => ErrorKind::BrokenPipe,
+        "AlreadyExists" => ErrorKind::AlreadyExists,
+        "WouldBlock" => ErrorKind::WouldBlock,
+        "NotADirectory" => ErrorKind::NotADirectory,
+        "IsADirectory" => ErrorKind::IsADirectory,
+        "DirectoryNotEmpty" => ErrorKind::DirectoryNotEmpty,
+        "ReadOnlyFilesystem" => ErrorKind::ReadOnlyFilesystem,
+        "FilesystemLoop" => ErrorKind::FilesystemLoop,
+        "StaleNetworkFileHandle" => ErrorKind::StaleNetworkFileHandle,
+        "InvalidInput" => ErrorKind::InvalidInput,
+        "InvalidData" => ErrorKind::InvalidData,
+        "TimedOut" => ErrorKind::TimedOut,
+        "WriteZero" => ErrorKind::WriteZero,
+        "StorageFull" => ErrorKind::StorageFull,
+        "NotSeekable" => ErrorKind::NotSeekable,
+        "QuotaExceeded" => ErrorKind::QuotaExceeded,
+        "FileTooLarge" => ErrorKind::FileTooLarge,
+        "ResourceBusy" => ErrorKind::ResourceBusy,
+        "ExecutableFileBusy" => ErrorKind::ExecutableFileBusy,
+        "Deadlock" => ErrorKind::Deadlock,
+        "CrossesDevices" => ErrorKind::CrossesDevices,
+        "TooManyLinks" => ErrorKind::TooManyLinks,
+        "InvalidFilename" => ErrorKind::InvalidFilename,
+        "ArgumentListTooLong" => ErrorKind::ArgumentListTooLong,
+        "Interrupted" => ErrorKind::Interrupted,
+        "Unsupported" => ErrorKind::Unsupported,
+        "UnexpectedEof" => ErrorKind::UnexpectedEof,
+        "OutOfMemory" => ErrorKind::OutOfMemory,
+        "InProgress" => ErrorKind::InProgress,
+        "Other" => ErrorKind::Other,
+        _ => ErrorKind::Uncategorized,
     }
 }
 
 impl IoError {
+    pub fn kind(&self) -> ErrorKind {
+        __exr_io_kind_of::<()>(self.code, self.os)
+    }
     pub fn last_os_error() -> IoError {
         IoError { code: unsafe { *__exr_errno_location() }, os: true }
     }
@@ -6626,8 +6786,7 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, "Os { code: ");
             __exr_fmt_int::<()>(f, (self.code as i64).unsigned_abs(), self.code < 0);
             __exr_fmt_str::<()>(f, ", kind: ");
-            // (an errno's kind; the kinds' own codes are below 0, which no errno names)
-            __exr_fmt_str::<()>(f, __exr_io_kind::<()>(if self.code > 0 { self.code } else { 0 }));
+            __exr_fmt_str::<()>(f, __exr_io_kind::<()>(self.code, true));
             __exr_fmt_str::<()>(f, ", message: ");
             __exr_fmt_str_debug::<()>(f, self.__message());
             __exr_fmt_str::<()>(f, " }");
@@ -6635,7 +6794,7 @@ impl Debug for IoError {
             // (OpenOptions' errors, -5 .. -7, are std's io::Error::new ones: `Custom { kind, error }`)
             let c = self.code <= -5 && self.code >= -7;
             __exr_fmt_str::<()>(f, if c { "Custom { kind: " } else { "Error { kind: " });
-            __exr_fmt_str::<()>(f, __exr_io_kind::<()>(self.code));
+            __exr_fmt_str::<()>(f, __exr_io_kind::<()>(self.code, false));
             __exr_fmt_str::<()>(f, if c { ", error: " } else { ", message: " });
             __exr_fmt_str_debug::<()>(f, self.__message());
             __exr_fmt_str::<()>(f, " }");
@@ -13203,7 +13362,7 @@ pub struct Wrapping<T>(pub T);
 pub struct Saturating<T>(pub T);
 
 /// `std::num::NonZeroU8` .. `NonZeroIsize`: an integer that is never 0 (`new` gives None for 0). Formatted as the
-/// number, as std's are
+/// number, as std's are. `leading_zeros` / `trailing_zeros` as the integer's (hashbrown's bitmask)
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NonZeroU8(u8);
@@ -13219,6 +13378,12 @@ impl NonZeroU8 {
     }
     pub const fn get(self) -> u8 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroU8 {
@@ -13247,6 +13412,12 @@ impl NonZeroU16 {
     pub const fn get(self) -> u16 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroU16 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13273,6 +13444,12 @@ impl NonZeroU32 {
     }
     pub const fn get(self) -> u32 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroU32 {
@@ -13301,6 +13478,12 @@ impl NonZeroU64 {
     pub const fn get(self) -> u64 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroU64 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13327,6 +13510,12 @@ impl NonZeroU128 {
     }
     pub const fn get(self) -> u128 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroU128 {
@@ -13355,6 +13544,12 @@ impl NonZeroUsize {
     pub const fn get(self) -> usize {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroUsize {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13381,6 +13576,12 @@ impl NonZeroI8 {
     }
     pub const fn get(self) -> i8 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroI8 {
@@ -13409,6 +13610,12 @@ impl NonZeroI16 {
     pub const fn get(self) -> i16 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroI16 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13435,6 +13642,12 @@ impl NonZeroI32 {
     }
     pub const fn get(self) -> i32 {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroI32 {
@@ -13463,6 +13676,12 @@ impl NonZeroI64 {
     pub const fn get(self) -> i64 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroI64 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13490,6 +13709,12 @@ impl NonZeroI128 {
     pub const fn get(self) -> i128 {
         self.0
     }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
 }
 impl Display for NonZeroI128 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -13516,6 +13741,12 @@ impl NonZeroIsize {
     }
     pub const fn get(self) -> isize {
         self.0
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
     }
 }
 impl Display for NonZeroIsize {
@@ -17972,6 +18203,29 @@ fn __exr_read_to_end<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> Result<u
             return Ok(buf.len() - start);
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+// std::io::Bytes (Read's `bytes()`; `io::Bytes<R>` names it): a byte at a time, Interrupted read again, as std's
+pub struct IoBytes<R> {
+    inner: R,
+}
+
+impl<R: Read> Iterator for IoBytes<R> {
+    type Item = Result<u8, IoError>;
+    fn next(&mut self) -> Option<Result<u8, IoError>> {
+        let mut b = [0u8; 1];
+        loop {
+            match self.inner.read(&mut b) {
+                Ok(0) => return None,
+                Ok(_) => return Some(Ok(b[0])),
+                Err(e) => {
+                    if !(e.os && e.code == 4) {
+                        return Some(Err(e));
+                    }
+                }
+            }
+        }
     }
 }
 

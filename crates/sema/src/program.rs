@@ -615,6 +615,9 @@ pub struct Program {
     pub opaque: Vec<u32>,
     /// The items from here on are the prelude's (no overflow checks)
     pub prelude_from: u32,
+    /// prelude_from as the build knows it (the session sets prelude_from after the build): the prelude's structs that
+    /// std names with other arguments (std_adapter_args)
+    pub std_items_from: u32,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -696,6 +699,9 @@ pub struct Program {
     pub allow_implicit_autorefs: bool,
     /// `#![deny(trivial_casts)]` / `#![deny(trivial_numeric_casts)]`: a cast a coercion or nothing would do
     pub deny_trivial_casts: (bool, bool),
+    /// `#![deny(late_bound_lifetime_arguments)]`: a method call's lifetime arguments of a method with late-bound
+    /// lifetimes (`S.late::<'static>(&0)`) are an error, not only a warning
+    pub deny_late_bound_args: bool,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -1723,6 +1729,7 @@ impl Program {
             variant_shadowed: vec![],
             opaque: vec![],
             prelude_from: u32::MAX,
+            std_items_from: user as u32,
             fn_preds: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
@@ -1767,6 +1774,7 @@ impl Program {
             fn_traits: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
+            deny_late_bound_args: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             opt: false,
@@ -5675,7 +5683,23 @@ impl Program {
                         args = filled.as_slice();
                     }
                 }
-                let args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
+                let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
+                let mut id = id;
+                // (by the name first: this is on the way of every type application)
+                if matches!(n.as_str(), "Map" | "FilterMap" | "Scan" | "MapWhile" | "Peekable" | "Copied" | "Cloned" | "Flatten" | "FlatMap" | "Split" | "MatchIndices" | "Bytes")
+                    && args.len() != self.structs[id as usize].generics.len()
+                    && self.struct_item.get(id as usize).is_some_and(|&i| i >= self.std_items_from)
+                {
+                    match self.std_adapter_args(id, &args) {
+                        // (str's `Split<'a, char>`: the prelude's Split, no instance of it)
+                        Some((sid, full)) if full.is_empty() => return Ok(Ty::Struct(sid)),
+                        Some((sid, full)) => {
+                            id = sid;
+                            args = full;
+                        }
+                        None => {}
+                    }
+                }
                 Ty::Struct(self.instantiate(id, args)?)
             }
             TySyn::Tuple(es) => {
@@ -5683,6 +5707,65 @@ impl Program {
                 let base = self.tuple_base(args.len());
                 Ty::Struct(self.instantiate(base, args)?)
             }
+        })
+    }
+
+    /// std's iterator adapters named with std's arguments (#266), as the prelude's struct of the name and its
+    /// arguments. The prelude declares some with the item type besides, which their impls cannot solve from a bound
+    /// as std's `impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F>` does: `Map<I, F>` is the
+    /// prelude's `Map<I, F, B>`, B what F returns, and std's `FlatMap<I, U, F>` its `FlatMap<I, F, U, B>`. A
+    /// `Flatten<I>` over references to sequences is the FlattenRef `flatten()` makes of one. str's `Split<'a, P>` /
+    /// `MatchIndices<'a, P>` are the prelude's iterator for that pattern (a char, a &str, a function), io's `Bytes<R>`
+    /// its IoBytes (its `Bytes` is str's). None when the arguments do not give it (an F that is a type parameter: what
+    /// it returns is in a bound)
+    fn std_adapter_args(&self, id: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
+        let proj = |base: Ty, name: &str| Ty::Assoc(intern_assoc(AssocTy { base, name: name.to_string() }));
+        // (an iterator's Item: its impl's, else the projection, which an instance normalizes: the impls of generic
+        // types are not registered yet when the generic definitions' fields are read)
+        // (Iterator's Item when another trait's impl gives the type an `Item` too: `impl Other for Counter { type Item
+        // = u16; }` beside its Iterator impl. assoc_of_trait answers None when only one trait gives one)
+        let item = |i: Ty| match i {
+            Ty::Param(_) | Ty::Assoc(_) => proj(i, "Item"),
+            _ => self.assoc_of_trait(i, "Item", "Iterator").or_else(|| self.assoc_of(i, "Item")).unwrap_or_else(|| proj(i, "Item")),
+        };
+        // (the `&T` Copied / Cloned iterate over: T)
+        let deref = |t: Ty| match t {
+            Ty::Ref(_, x) => Some(*x),
+            Ty::Assoc(_) => Some(proj(t, "Target")),
+            _ => None,
+        };
+        let ret = |f: Ty| match f {
+            Ty::Fn(f) => Some(f.ret),
+            _ => None,
+        };
+        let opt = |t: Ty| match t {
+            Ty::Struct(s) if self.structs[self.base_of(s) as usize].name == "Option" => self.structs[s as usize].args.first().copied(),
+            _ => None,
+        };
+        let named = |n: &str| self.struct_index.get(n).copied().filter(|&s| self.struct_item.get(s as usize).is_some_and(|&i| i >= self.std_items_from));
+        Some(match (self.structs[id as usize].name.as_str(), args) {
+            ("Map", &[i, f]) => (id, vec![i, f, ret(f)?]),
+            ("FilterMap", &[i, f]) => (id, vec![i, f, opt(ret(f)?)?]),
+            ("Scan", &[i, st, f]) => (id, vec![i, st, f, opt(ret(f)?)?]),
+            ("MapWhile", &[i, p]) => (id, vec![i, p, opt(ret(p)?)?]),
+            ("Peekable", &[i]) => (id, vec![i, item(i)]),
+            ("Copied" | "Cloned", &[i]) => (id, vec![i, deref(item(i))?]),
+            ("Flatten", &[i]) => match item(i) {
+                Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => (named("FlattenRef")?, vec![i, **e]),
+                Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
+                u => (id, vec![i, u, item(u)]),
+            },
+            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, item(u)]),
+            ("Split", &[Ty::Char]) => (id, vec![]),
+            ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
+            // (a function pattern by its type, `fn(char) -> bool` or a `P: FnMut(char) -> bool`: `split` takes the
+            // `_fn` version for it)
+            ("Split", &[f @ (Ty::Fn(_) | Ty::Param(_))]) => (named("SplitFn")?, vec![f]),
+            // (not `MatchIndices<'a, char>`: `match_indices('c')` passes the char as a &str of the caller's frame, which
+            // an iterator returned from there would outlive)
+            ("MatchIndices", &[Ty::Ref(_, Ty::Str)]) => (id, vec![]),
+            ("Bytes", &[r]) => (named("IoBytes")?, vec![r]),
+            _ => return None,
         })
     }
 
@@ -9748,6 +9831,35 @@ fn syn_has_assoc(t: &TySyn) -> bool {
         TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_has_assoc),
         _ => false,
     }
+}
+
+/// Of a fn's own lifetimes, how many are early-bound, and whether it has a late-bound one, as rustc tells them apart:
+/// a lifetime is early-bound when a bound or where clause names it, or the result names it and no parameter does;
+/// the others are late-bound (an unused one too), and so is every elided lifetime of the parameters (`&self`,
+/// `_: &u8`). Lifetime arguments may be written (`f::<'a>()`) only when none is late-bound
+pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
+    let Some(r) = sig.regions.as_deref() else { return (0, false) };
+    let np = r.slots.len().saturating_sub(1);
+    let (ins, out) = r.slots.split_at(np.min(r.slots.len()));
+    if ins.iter().flatten().any(|&c| c == crate::types::R_ELIDED || c == crate::types::R_ELIDED_ADT) {
+        let own = r.lts.len().saturating_sub(r.outer as usize);
+        return (own, true);
+    }
+    let mut names = vec![];
+    let (early, _) = early_bound(Some(r), &sig.generics, &mut names);
+    let mut n_early = 0;
+    let mut late = false;
+    for (k, &e) in early.iter().enumerate() {
+        let c = (r.outer as usize + k) as u8;
+        let in_ins = ins.iter().flatten().any(|&x| x == c);
+        let in_out = out.iter().flatten().any(|&x| x == c);
+        if e || (in_out && !in_ins) {
+            n_early += 1;
+        } else {
+            late = true;
+        }
+    }
+    (n_early, late)
 }
 
 /// A method's own early-bound lifetimes: those its bounds name (`'a: 'b`, `T: Tr<'a>`), in their order. Returns

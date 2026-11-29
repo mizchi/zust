@@ -350,6 +350,7 @@ run-pass	associated-types/issue-47139-1.rs
 run-pass	associated-types/issue-47139-2.rs
 check-pass	associated-types/issue-48010.rs
 check-pass	associated-types/issue-48551.rs
+check-pass	associated-types/issue-50301.rs
 run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
 compile-fail	associated-types/issue-64855.rs
@@ -1549,6 +1550,7 @@ run-pass	closures/old-closure-iter-2.rs
 check-pass	closures/or-patterns-issue-137467.rs
 run-pass	closures/pass-lifetime-fn-to-generic-fnonce.rs
 compile-fail	closures/print/closure-print-generic-2.rs
+run-pass	closures/region-obligations-closure-and-projection.rs
 compile-fail	closures/return-in-closure-with-fn-bound.rs
 compile-fail	closures/return-value-lifetime-error.rs
 run-pass	closures/semistatement-in-lambda.rs
@@ -1843,6 +1845,7 @@ check-pass	const-generics/issues/issue-71986.rs
 check-pass	const-generics/issues/issue-74906.rs
 compile-fail	const-generics/issues/issue-76701-ty-param-in-const.rs
 compile-fail	const-generics/issues/issue-80375.rs
+compile-fail	const-generics/issues/issue-83466.rs
 compile-fail	const-generics/issues/issue-87493.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
@@ -3696,6 +3699,7 @@ compile-fail	impl-trait/precise-capturing/forgot-to-capture-lifetime.rs
 check-pass	impl-trait/precise-capturing/higher-ranked.rs
 compile-fail	impl-trait/precise-capturing/migration-note.rs
 check-pass	impl-trait/precise-capturing/nested-default-type-param-assoc-ty-155405.rs
+check-pass	impl-trait/precise-capturing/outlives.rs
 check-pass	impl-trait/precise-capturing/overcaptures-2024-but-fine.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives-2.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives.rs
@@ -4195,6 +4199,7 @@ check-pass	lifetimes/issue-54378.rs
 compile-fail	lifetimes/issue-64173-unused-lifetimes.rs
 check-pass	lifetimes/issue-67498.rs
 compile-fail	lifetimes/issue-69314.rs
+check-pass	lifetimes/issue-70917-lifetimes-in-fn-def.rs
 check-pass	lifetimes/issue-76168-hr-outlives-2.rs
 check-pass	lifetimes/issue-77175.rs
 compile-fail	lifetimes/issue-79187-2.rs
@@ -4687,6 +4692,9 @@ compile-fail	loops/loop-properly-diverging-2.rs
 run-pass	loops/loop-with-label-9047.rs
 run-pass	loops/unreachable-while-loop-5741.rs
 compile-fail	lowering/issue-121108.rs
+check-pass	lub-glb/empty-binder-future-compat.rs
+compile-fail	lub-glb/empty-binders-err.rs
+check-pass	lub-glb/empty-binders.rs
 compile-fail	lub-glb/old-lub-glb-object.rs
 run-pass	macros/assert-eq-macro-success.rs
 run-pass	macros/assert-eq-macro-unsized.rs
@@ -6800,6 +6808,7 @@ compile-fail	regions/account-for-lifetimes-in-closure-suggestion.rs
 compile-fail	regions/better-blame-constraint-for-outlives-static.rs
 check-pass	regions/closure-prop-issue-104477-case1.rs
 check-pass	regions/closure-prop-issue-104477-case2.rs
+check-pass	regions/closure-prop-issue-148289.rs
 compile-fail	regions/do-not-suggest-adding-bound-to-opaque-type.rs
 compile-fail	regions/explicit-static-bound-on-trait.rs
 check-pass	regions/forall-wf-reflexive.rs
