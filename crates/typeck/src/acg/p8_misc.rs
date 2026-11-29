@@ -553,7 +553,9 @@ impl Cx<'_> {
                 self.copy(dst, src, t);
                 let done = self.b.create_block();
                 for (d, fs) in variants {
-                    if !fs.iter().any(|f| self.needs_drop(f.1)) {
+                    // (a variant whose fields all clone by their bytes is the copy above; one with a clone of its own
+                    // in it is cloned, as derive(Clone) calls it)
+                    if fs.iter().all(|f| self.clone_trivial(f.1, 0)) {
                         continue;
                     }
                     let yes = self.b.create_block();
@@ -650,8 +652,12 @@ impl Cx<'_> {
         if self.needs_drop(t) {
             return false;
         }
-        if depth > 8 || self.prog.implements(t, "Copy") {
+        if self.prog.implements(t, "Copy") {
             return true;
+        }
+        // (past the depth: not known to be trivial, so cloned, which is right whatever is inside)
+        if depth > 8 {
+            return false;
         }
         match t {
             Ty::Struct(sid) => {

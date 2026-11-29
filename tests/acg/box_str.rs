@@ -53,6 +53,36 @@ struct V {
     zs: Box<[()]>,
 }
 
+// (that clone in an enum's variant, and deeper than its fields' fields: called there too)
+#[derive(Clone, Debug)]
+enum Item {
+    Value(E),
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+struct D0(E);
+#[derive(Clone, Debug)]
+struct D1(D0);
+#[derive(Clone, Debug)]
+struct D2(D1);
+#[derive(Clone, Debug)]
+struct D3(D2);
+#[derive(Clone, Debug)]
+struct D4(D3);
+#[derive(Clone, Debug)]
+struct D5(D4);
+#[derive(Clone, Debug)]
+struct D6(D5);
+#[derive(Clone, Debug)]
+struct D7(D6);
+#[derive(Clone, Debug)]
+struct D8(D7);
+#[derive(Clone, Debug)]
+struct D9(D8);
+#[derive(Clone, Debug)]
+struct D10(D9);
+
 fn make_box() -> Box<str> {
     Box::from("abc")
 }
@@ -78,6 +108,11 @@ fn main() {
     println!("{:?} {:?}", w, w2);
     let v = V { es: vec![E(1), E(5)].into_boxed_slice(), zs: vec![(), ()].into_boxed_slice() };
     println!("{:?}", v.clone());
+    let items: Box<[Item]> = vec![Item::Value(E(7)), Item::Empty].into_boxed_slice();
+    println!("{:?}", items.clone());
+    let deep: Box<[D10]> = vec![D10(D9(D8(D7(D6(D5(D4(D3(D2(D1(D0(E(10))))))))))))].into_boxed_slice();
+    let D10(D9(D8(D7(D6(D5(D4(D3(D2(D1(D0(e))))))))))) = &deep.clone()[0];
+    println!("{:?}", e);
     // (a temporary Box compared through `*`: dropped at the statement's end)
     for _ in 0..3 {
         print!("{} ", *make_box() == *"abc");
