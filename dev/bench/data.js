@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795947499932,
+  "lastUpdate": 1795948288716,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -73775,6 +73775,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.857,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4123f5c4503cef5f1d53f53fbbcdfacc529027eb",
+          "message": "Closures in a trait's default methods (proc-macro2's fallback.rs) (#411)\n\nproc-macro2's `FromStr2::from_str_checked` failed with \"internal: unregistered closure\": a trait's default method or associated function with a closure in its body did not compile at all (`trait T { fn f(&self) -> i32 { let g = || 1; g() } }`). The summary of a trait's member fn never lifted its closures, as an impl's method's summary does, so no closure fn or struct was made for them.\n\n- A trait member's body has its closures lifted too, each with the trait's `Self` among its parameters.\n- In the closure's instance, `Self` is the type the instance gives that parameter, so `Self::from_str(src)` / `Self::make(src)` in it resolve as in the method's own body.\n\ntests/acg/trait_default_closures.rs matches rustc's output, with and without -O, and is clean under valgrind. Two tests/ui run-pass tests pass now (traits/default-method-lifetime-params-13204.rs, unboxed-closures/self-param-space-conflict-in-unboxed-closure-18685.rs): the baseline has them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:25:06+09:00",
+          "tree_id": "83ec4d099ae9712df297bf1be07323e726d94147",
+          "url": "https://github.com/mizchi/zust/commit/4123f5c4503cef5f1d53f53fbbcdfacc529027eb"
+        },
+        "date": 1795948288078,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 132.251,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.821,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.773,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.592,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.816,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.64,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.575,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 600.135,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.774,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 73.105,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 199.724,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.543,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 629.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3930.856,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.466,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.781,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.519,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 53.234,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.732,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 161.437,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.081,
             "unit": "ms"
           }
         ]
