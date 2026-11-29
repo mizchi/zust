@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795948298666,
+  "lastUpdate": 1795948777332,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -73934,6 +73934,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.081,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "52fc30d21750e98595d6e4c3e8b9be0d87a0951d",
+          "message": "std::panic::catch_unwind (proc-macro2's fallback.rs) (#412)\n\nproc-macro2's `from_str_checked` failed with \"cannot find value `panic::catch_unwind` (unsupported path)\".\n\n`panic::catch_unwind(f)` is now the prelude's `__exr_panic_catch_unwind`: f's value, as `Ok`. zustc does not unwind, so a panic in f still ends the process with the panic's message and exit code 101, where std would give `Err` with the payload; proc-macro2 uses it to guard a call that does not panic. The prelude takes it only when the program writes `catch_unwind`, and a program's own `panic::catch_unwind` is its own.\n\n`catch_unwind(AssertUnwindSafe(|| ..))` is not covered: the prelude's AssertUnwindSafe is not callable as std's `impl FnOnce for AssertUnwindSafe<F>` is.\n\ntests/acg/catch_unwind.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:25:19+09:00",
+          "tree_id": "f3c89f9ef08af972d5a6e1d679831f1c4ecd2d83",
+          "url": "https://github.com/mizchi/zust/commit/52fc30d21750e98595d6e4c3e8b9be0d87a0951d"
+        },
+        "date": 1795948776032,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 167.03,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.018,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 26.017,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 69.808,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.285,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.736,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 798.153,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 736.288,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.032,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 88.835,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 316.46,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.715,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.549,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 629.907,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3933.891,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.711,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 110.938,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.652,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.359,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 92.76,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 231.758,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 77.818,
             "unit": "ms"
           }
         ]
