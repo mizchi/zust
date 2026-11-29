@@ -1846,6 +1846,7 @@ check-pass	const-generics/issues/issue-71986.rs
 check-pass	const-generics/issues/issue-74906.rs
 compile-fail	const-generics/issues/issue-76701-ty-param-in-const.rs
 compile-fail	const-generics/issues/issue-80375.rs
+compile-fail	const-generics/issues/issue-83466.rs
 compile-fail	const-generics/issues/issue-87493.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
@@ -3699,6 +3700,7 @@ compile-fail	impl-trait/precise-capturing/forgot-to-capture-lifetime.rs
 check-pass	impl-trait/precise-capturing/higher-ranked.rs
 compile-fail	impl-trait/precise-capturing/migration-note.rs
 check-pass	impl-trait/precise-capturing/nested-default-type-param-assoc-ty-155405.rs
+check-pass	impl-trait/precise-capturing/outlives.rs
 check-pass	impl-trait/precise-capturing/overcaptures-2024-but-fine.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives-2.rs
 check-pass	impl-trait/precise-capturing/rpitit-outlives.rs
@@ -4081,6 +4083,7 @@ run-pass	late-bound-lifetimes/issue-36381.rs
 check-pass	late-bound-lifetimes/issue-47511.rs
 compile-fail	late-bound-lifetimes/issue-80618.rs
 check-pass	late-bound-lifetimes/late_bound_through_alias.rs
+compile-fail	late-bound-lifetimes/mismatched_arg_count.rs
 check-pass	late-bound-lifetimes/predicate-is-global.rs
 run-pass	layout/aggregate-lang/struct-align.rs
 run-pass	layout/aggregate-lang/struct-offsets.rs
@@ -4198,6 +4201,7 @@ check-pass	lifetimes/issue-54378.rs
 compile-fail	lifetimes/issue-64173-unused-lifetimes.rs
 check-pass	lifetimes/issue-67498.rs
 compile-fail	lifetimes/issue-69314.rs
+check-pass	lifetimes/issue-70917-lifetimes-in-fn-def.rs
 check-pass	lifetimes/issue-76168-hr-outlives-2.rs
 check-pass	lifetimes/issue-77175.rs
 compile-fail	lifetimes/issue-79187-2.rs
@@ -4251,6 +4255,7 @@ compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-using-fn-items.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-using-impl-items.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-using-trait-objects.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions.rs
+compile-fail	lifetimes/lifetime-errors/issue_74400.rs
 compile-fail	lifetimes/lifetime-errors/iterator-next-extra-named-lifetime.rs
 compile-fail	lifetimes/lifetime-errors/liveness-assign-imm-local-notes.rs
 compile-fail	lifetimes/lifetime-errors/mut-slice-struct-lifetime-transmute.rs
@@ -4690,6 +4695,9 @@ compile-fail	loops/loop-properly-diverging-2.rs
 run-pass	loops/loop-with-label-9047.rs
 run-pass	loops/unreachable-while-loop-5741.rs
 compile-fail	lowering/issue-121108.rs
+check-pass	lub-glb/empty-binder-future-compat.rs
+compile-fail	lub-glb/empty-binders-err.rs
+check-pass	lub-glb/empty-binders.rs
 compile-fail	lub-glb/old-lub-glb-object.rs
 run-pass	macros/assert-eq-macro-success.rs
 run-pass	macros/assert-eq-macro-unsized.rs
@@ -6803,6 +6811,7 @@ compile-fail	regions/account-for-lifetimes-in-closure-suggestion.rs
 compile-fail	regions/better-blame-constraint-for-outlives-static.rs
 check-pass	regions/closure-prop-issue-104477-case1.rs
 check-pass	regions/closure-prop-issue-104477-case2.rs
+check-pass	regions/closure-prop-issue-148289.rs
 compile-fail	regions/do-not-suggest-adding-bound-to-opaque-type.rs
 compile-fail	regions/explicit-static-bound-on-trait.rs
 check-pass	regions/forall-wf-reflexive.rs

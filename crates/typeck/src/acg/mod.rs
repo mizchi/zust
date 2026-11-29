@@ -122,6 +122,14 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
     if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
         || e.ends_with("use of unstable library feature `fn_traits` (E0658)")
+        // (a call's generic arguments of the wrong kind or number: a constant for a type (E0747), lifetime arguments
+        // with late-bound lifetimes (E0794, the late_bound_lifetime_arguments lint), another number of them (E0107))
+        || e.ends_with("constant provided when a type was expected (E0747)")
+        || e.contains("cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")
+        || (e.ends_with("(E0107)") && e.contains(" lifetime argument"))
+        // (a generic fn passed where a bound gives its parameter a type of every lifetime (`f(data, identity)` with
+        // `impl Fn(&T) -> S`): its own type parameter is one type, whatever the caller's are)
+        || e.contains("is not general enough (the fn's type parameter is one type for one lifetime")
     {
         return true;
     }
@@ -579,13 +587,20 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         ret_call: None,
         dst_hint: None,
         adt_targs: None,
+        peek_ret: None,
         frefs: HashMap::default(),
         lets,
         addr_taken: taken,
         caps,
         fake_reads: prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default(),
         root,
-        generic_args: generic_args_of(prog, &f.sig.params, root),
+        generic_args: {
+            let mut g = generic_args_of(prog, &f.sig.params, root);
+            if root != body_id {
+                g.extend(capture_generic_args(prog, root, body_id));
+            }
+            g
+        },
         gen_params,
         gen_lets: vec![],
         gen_pending: None,
@@ -1361,6 +1376,9 @@ pub struct Cx<'p> {
     pub dst_hint: Option<Value>,
     /// `Ok::<_, ()>(x)`: the turbofish's type arguments (None for `_`), for the next adt_value
     pub adt_targs: Option<Vec<Option<Ty>>>,
+    /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
+    /// hint for the parameters only its result names, when the call has no expected type
+    pub peek_ret: Option<(u32, Ty)>,
     pub frefs: HashMap<u32, FuncRef>,
     pub lets: crate::ast_infer::LetTypes,
     pub addr_taken: HashSet<String>,
@@ -4031,6 +4049,26 @@ pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crat
             };
             let crate::parse::Ty::Path(None, tp) = t else { return None };
             (tp.segs.len() == 1 && tp.segs[0].args.is_empty() && rs.generics.iter().any(|g| g.0 == tp.segs[0].name)).then(|| (n.clone(), tp.segs[0].name.clone()))
+        })
+        .collect()
+}
+
+/// A closure's captures that are root's parameters declared as one of its type parameters (`q: &Q` captured by `|k|
+/// q.equivalent(k)`): (name, type parameter), as generic_args_of gives root's own (bound_method_call, borrow_rewrite)
+pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> Vec<(String, String)> {
+    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
+    let Some(cd) = prog.closures.get(&body_id) else { return vec![] };
+    cd.captures
+        .iter()
+        .zip(&cd.param_caps)
+        .filter_map(|(n, &pc)| {
+            let t = *pc.checked_sub(1).and_then(|i| rs.params.get(i as usize))?;
+            let t = match t {
+                Ty::Ref(_, i) => *i,
+                t => t,
+            };
+            let Ty::Param(g) = t else { return None };
+            Some((n.clone(), rs.generics.get(g as usize)?.0.clone()))
         })
         .collect()
 }

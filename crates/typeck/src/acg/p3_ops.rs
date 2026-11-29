@@ -2223,6 +2223,9 @@ impl Cx<'_> {
             }
             return err(expr_start(x), format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.prog.tn(culprit)));
         }
+        if n >= 2 && self.user_code && !constant {
+            self.rg_repeat_copy(x);
+        }
         let t = Ty::Array(intern(elem), n);
         let base = self.temp(t);
         let (size, _) = self.prog.size_align(elem);

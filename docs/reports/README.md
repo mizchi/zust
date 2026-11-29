@@ -155,3 +155,5 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-29 | [Region (lifetime) checking, part 55: closure parameters written with another type than the bound gives them (higher-ranked bounds, 13)](2026-11-29-07-region-check-55.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 56: impls for references against a generic body's bounds, generic fns as higher-ranked trait objects (higher-ranked bounds, 14)](2026-11-29-08-region-check-56.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 57: generic supertraits through trait objects, impls told apart by the trait's arguments (higher-ranked bounds, 15)](2026-11-29-09-region-check-57.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 58: lifetime arguments of calls, late-bound and early-bound lifetimes (higher-ranked bounds, 16)](2026-11-29-10-region-check-58.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 59: type aliases' lifetime arguments, generic fns for higher-ranked bounds in generic bodies (higher-ranked bounds, 17)](2026-11-29-11-region-check-59.md) |

@@ -6850,3 +6850,64 @@ trait D<'a, 'b: 'a>: Foo<&'a &'b u8> {}
 fn main() {}
 "#, &[], "ok");
 }
+
+#[test]
+fn part58_lifetime_arguments_of_calls() {
+    // (each checked with rustc 1.97. A path that writes lifetime arguments for a fn with a late-bound lifetime (one
+    // its parameters name and no bound does, an elided one of its parameters, an unused one) is E0794 unless it
+    // writes as many as the early-bound ones; without a late-bound one, one for each own lifetime (E0107))
+    errors_at("fn late<'a>(x: &'a u8) -> &'a u8 { x }\nfn main() {\n    let _ = late::<'static>(&1);\n}\n", &[(3, "E0794")], "late");
+    errors_at("fn early<'a>() -> &'a u8 { &1 }\nfn main() {\n    let _ = early::<'static>();\n    let _ = early::<'static, 'static>();\n}\n", &[(4, "function takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)")], "count");
+    errors_at("fn f() {}\nfn main() {\n    f::<'static>();\n}\n", &[(3, "function takes 0 lifetime arguments but 1 lifetime argument was supplied (E0107)")], "none");
+    errors_at("struct S;\nimpl S { fn early<'a, 'b>(self) -> (&'a u8, &'b u8) { loop {} } }\nfn main() {\n    S.early::<'static>();\n}\n", &[(4, "method takes 2 lifetime arguments but 1 lifetime argument was supplied (E0107)")], "method count");
+    // (a method call's, and a path's that writes as many as the early-bound ones: the late_bound_lifetime_arguments
+    // lint, an error only where it is denied)
+    errors_at("struct S;\nimpl S { fn late<'a>(self, _x: &'a u8) {} fn late_early<'a, 'b>(self, _: &'a u8) -> &'b u8 { loop {} } }\nfn main() {\n    S.late::<'static>(&0);\n    let _ = S::late_early::<'static>(S, &0);\n}\n", &[], "lint warn");
+    errors_at("#![deny(late_bound_lifetime_arguments)]\nstruct S;\nimpl S { fn late<'a>(self, _x: &'a u8) {} }\nfn main() {\n    S.late::<'static>(&0);\n}\n", &[(5, "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")], "lint deny");
+    // (the lifetimes written are the callee's: `lt::<'a>()` is a `&'a ()`, which is no `&'upper ()` of `'upper: 'a`)
+    errors_at(r#"fn lt<'a: 'a>() -> &'a () { &() }
+fn covariance<'a, 'upper>() where 'upper: 'a {
+    let _: &'upper () = lt::<'a>();
+}
+fn ok<'a, 'lower>() where 'a: 'lower {
+    let _: &'lower () = lt::<'a>();
+    let _: &'static () = lt::<'static>();
+    fn g<'a, T>(_x: T) -> &'a u8 { &1 }
+    let _: &'static u8 = g::<'static, u8>(1);
+}
+fn main() {}
+"#, &[(3, "lifetime may not live long enough")], "region");
+    // (copies of a value whose type is Copy for 'static lifetimes only: `[mk_foo::<'a>(); 100]` needs 'a to be 'static)
+    errors_at(r#"#[derive(Clone)]
+struct Foo<'a>(fn(&'a ()) -> &'a ());
+impl Copy for Foo<'static> {}
+fn mk_foo<'a>() -> Foo<'a> { Foo(|x| x) }
+fn foo<'a>() -> [Foo<'a>; 100] {
+    [mk_foo::<'a>(); 100]
+}
+fn foo2() -> [Foo<'static>; 100] { [mk_foo::<'static>(); 100] }
+fn foo3<'a>() -> [Foo<'a>; 1] { [mk_foo::<'a>(); 1] }
+fn main() { foo(); foo2(); foo3(); }
+"#, &[(6, "lifetime may not live long enough")], "repeat");
+    // (a constant where a type goes, after the lifetime arguments, in a generic body too (E0747))
+    errors_at("struct S;\nimpl S { fn func<'a, U>(self) -> U { todo!() } }\nfn dont_crash<'a, U>() {\n    S.func::<'a, 10_u32>()\n}\nfn main() {}\n", &[(4, "constant provided when a type was expected (E0747)")], "E0747");
+}
+
+#[test]
+fn part59_lifetime_arguments_of_type_aliases() {
+    // (each checked with rustc 1.97. A use of an alias of the program's in a signature that writes another number of
+    // lifetime arguments than the alias has is E0107; one that writes none elides them)
+    errors_at("trait Trait<'a> { type Assoc; }\ntype Alias<'a, T> = <T as Trait<'a>>::Assoc;\nfn bar<'a, T: Trait<'a>>(_: Alias<'a, 'a, T>) {}\nfn main() {}\n", &[(3, "type alias takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)")], "too many");
+    errors_at("type A<'a, 'b> = (&'a u8, &'b u8);\nfn f<'a>(_: A<'a>) {}\nfn main() {}\n", &[(2, "type alias takes 2 lifetime arguments but 1 lifetime argument was supplied (E0107)")], "too few");
+    errors_at("type A<'a, 'b> = (&'a u8, &'b u8);\nfn g(_: A) {}\nfn h<'a, 'b>(_: A<'a, 'b>) {}\nfn main() {}\n", &[], "ok");
+}
+
+#[test]
+fn part59_generic_fns_for_higher_ranked_bounds_in_generic_bodies() {
+    // (each checked with rustc 1.97. A generic fn passed where a bound gives its parameter a reference of every
+    // lifetime is not general enough, in a generic caller too, and std's `convert::identity` is one: `f(data,
+    // identity)` with `impl Fn(&T) -> S` (lifetimes/lifetime-errors/issue_74400.rs))
+    errors_at("use std::convert::identity;\nfn f<T, S>(_data: &[T], _key: impl Fn(&T) -> S) {}\nfn g<T>(data: &[T]) {\n    f(data, identity)\n}\nfn main() {}\n", &[(4, "is not general enough")], "identity");
+    errors_at("fn id<X>(x: X) -> X { x }\nfn f<T, S, F: Fn(&T) -> S>(_data: &[T], _key: F) {}\nfn g<T>(data: &[T]) {\n    f(data, id)\n}\nfn main() {}\n", &[(4, "is not general enough")], "generic caller");
+    errors_at("use std::convert::identity;\nfn main() {\n    let v: Vec<u8> = vec![1u8, 2].into_iter().map(identity).collect();\n    let _ = (v, identity(5));\n}\n", &[], "ok");
+}

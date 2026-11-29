@@ -2564,6 +2564,9 @@ impl Cx<'_> {
         let sig0 = self.prog.sigs[id as usize].clone();
         let last = p.segs.last().unwrap();
         let tf: Option<&[GArg]> = if last.args.is_empty() { None } else { Some(&last.args[..]) };
+        if let Some(tf) = tf {
+            self.lifetime_args(&sig0, tf, false)?;
+        }
         let mut sol = self.turbofish_sol(&sig0, tf)?;
         // (a trait's default fn through a type: `S::f`)
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {

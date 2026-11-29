@@ -699,6 +699,9 @@ pub struct Program {
     pub allow_implicit_autorefs: bool,
     /// `#![deny(trivial_casts)]` / `#![deny(trivial_numeric_casts)]`: a cast a coercion or nothing would do
     pub deny_trivial_casts: (bool, bool),
+    /// `#![deny(late_bound_lifetime_arguments)]`: a method call's lifetime arguments of a method with late-bound
+    /// lifetimes (`S.late::<'static>(&0)`) are an error, not only a warning
+    pub deny_late_bound_args: bool,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -777,6 +780,10 @@ pub struct Program {
     /// generic impls for references: (self type with the impl's parameters, trait, number of parameters, each
     /// parameter's bounds)
     pub ref_impl_pats: Vec<(Ty, String, usize, Vec<Vec<String>>)>,
+    /// The program's impls of its traits for slices and arrays themselves, `impl TagSliceExt for [MaybeUninit<Tag>]`:
+    /// (self type with the impl's parameters, trait, number of parameters), whose default methods a slice's method
+    /// call finds (hashbrown's `self.ctrl_slice().fill_empty()`)
+    pub slice_impl_pats: Vec<(Ty, String, usize)>,
     /// The program's generic impls for trait objects, `impl<R> WasmClosure for dyn Fn() -> R + '_`: (trait, the
     /// object's trait's name, `Fn`), which a `dyn Fn(..)` then implements
     pub dyn_impls: FxSet<(String, String)>,
@@ -805,6 +812,8 @@ pub struct Program {
     /// The program (not the prelude) has a static not declared `mut`: an assignment is checked against it
     pub any_immutable_static: bool,
     /// An alias of the program's names a lifetime that is not its own (`type S = &'static u8;`): see
+    /// The program's type aliases with lifetime parameters, how many (Summary::alias_lts)
+    pub alias_lts: FxMap<String, u8>,
     /// Summary::alias_fixed_lts
     pub alias_fixed_lt: bool,
     /// Summary::alias_rcodes: an alias without parameters → the region codes of its body (those of the aliases in it
@@ -902,7 +911,9 @@ pub struct Program {
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
     /// generic fns returning `impl Trait`: (parameters, body, has self), to type each instance's body
-    pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool)>>,
+    /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
+    /// `impl` itself: what the body's type is merged into)
+    pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool, Option<crate::parse::Ty>)>>,
     /// Comparison impls' eq for a right-hand type (`Vec::<PartialEq<[T;N]>>::eq`): tried when `a == b`'s types differ
     pub peq: Vec<u32>,
     /// Type aliases: name → (type parameters, body)
@@ -1421,7 +1432,8 @@ impl Insts {
                 params: b.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
                 self_ty: sig.self_ty,
             };
-            let (_, r, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], None, Some((base, 0)));
+            let decl = body.3.as_ref().and_then(|t| prog.opaque_decl(t, &env));
+            let (_, r, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], decl, Some((base, 0)));
             match r.filter(|&t| !prog.has_param(t)) {
                 Some(t) => sig.ret = t,
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
@@ -1747,6 +1759,7 @@ impl Program {
             early_syn: FxMap::default(),
             const_generics: FxMap::default(),
             alias_fixed_lt: false,
+            alias_lts: FxMap::default(),
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
             impl_targs: FxMap::default(),
@@ -1754,6 +1767,7 @@ impl Program {
             impl_targs_lts: HashSet::default(),
             ref_impls: Default::default(),
             ref_impl_pats: vec![],
+            slice_impl_pats: vec![],
             dyn_impls: FxSet::default(),
             dyn_impls_exact: FxSet::default(),
             dyn_impls_lt: FxSet::default(),
@@ -1771,6 +1785,7 @@ impl Program {
             fn_traits: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
+            deny_late_bound_args: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             opt: false,
@@ -1885,6 +1900,9 @@ impl Program {
                 }
             }
             p.alias_fixed_lt |= !sm.alias_fixed_lts.is_empty();
+            for (n, k) in &sm.alias_lts {
+                p.alias_lts.insert(n.clone(), *k);
+            }
             for (n, c) in &sm.alias_rcodes {
                 p.alias_rcodes.insert(n.clone(), c.clone());
             }
@@ -2860,6 +2878,13 @@ impl Program {
                     let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                     if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
                         p.ref_impl_pats.push((t, tr.clone(), gn.len(), sm.impl_generics.iter().map(|g| g.1.clone()).collect()));
+                    }
+                }
+                // (and one for the slice or array itself: its trait's default methods, as prim_impls' are)
+                if (sn == "__array" || sn == "__slice") && !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) && !tr.contains('<') && p.traits.contains_key(tr) {
+                    let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
+                        p.slice_impl_pats.push((t, tr.clone(), gn.len()));
                     }
                 }
                 // (`impl Ext<u8> for dyn Obj {}` of a generic trait of the program's: its arguments, for a default
@@ -5365,6 +5390,18 @@ impl Program {
                 }
             }
             return Some(id);
+        }
+        // (a default method of a trait the program implements for the slice or array type: `fill_empty` of
+        // `impl TagSliceExt for [MaybeUninit<Tag>]`)
+        if matches!(t, Ty::Slice(_) | Ty::Array(..)) {
+            for (pt, tr, n) in &self.slice_impl_pats {
+                if !self.match_ty(*pt, t, &mut vec![None; *n]) {
+                    continue;
+                }
+                if let Some(&d) = self.traits.get(tr).into_iter().flatten().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name)) {
+                    return Some(d);
+                }
+            }
         }
         let mut found = None;
         for (pt, tr) in &self.prim_impls {
@@ -8760,6 +8797,14 @@ impl Program {
         self.resolve_with(t, &|_| None)
     }
 
+    /// The declared type of a generic fn's `impl` return with its holes (Program::opaque_generic), as this instance's
+    /// env resolves it: `Self` the impl's self type
+    pub fn opaque_decl(&self, t: &crate::parse::Ty, env: &TyEnv) -> Option<Ty> {
+        let me = TySyn::Named("Self".into());
+        let ts = crate::ast_types::tysyn(t, Some(&me)).ok()?;
+        self.resolve_env(&ts, env).ok()
+    }
+
     pub fn resolve_env(&self, t: &TySyn, env: &TyEnv) -> R<Ty> {
         self.resolve_with(t, &|n| {
             if n == "Self" {
@@ -9844,6 +9889,35 @@ fn syn_has_assoc(t: &TySyn) -> bool {
         TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_has_assoc),
         _ => false,
     }
+}
+
+/// Of a fn's own lifetimes, how many are early-bound, and whether it has a late-bound one, as rustc tells them apart:
+/// a lifetime is early-bound when a bound or where clause names it, or the result names it and no parameter does;
+/// the others are late-bound (an unused one too), and so is every elided lifetime of the parameters (`&self`,
+/// `_: &u8`). Lifetime arguments may be written (`f::<'a>()`) only when none is late-bound
+pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
+    let Some(r) = sig.regions.as_deref() else { return (0, false) };
+    let np = r.slots.len().saturating_sub(1);
+    let (ins, out) = r.slots.split_at(np.min(r.slots.len()));
+    if ins.iter().flatten().any(|&c| c == crate::types::R_ELIDED || c == crate::types::R_ELIDED_ADT) {
+        let own = r.lts.len().saturating_sub(r.outer as usize);
+        return (own, true);
+    }
+    let mut names = vec![];
+    let (early, _) = early_bound(Some(r), &sig.generics, &mut names);
+    let mut n_early = 0;
+    let mut late = false;
+    for (k, &e) in early.iter().enumerate() {
+        let c = (r.outer as usize + k) as u8;
+        let in_ins = ins.iter().flatten().any(|&x| x == c);
+        let in_out = out.iter().flatten().any(|&x| x == c);
+        if e || (in_out && !in_ins) {
+            n_early += 1;
+        } else {
+            late = true;
+        }
+    }
+    (n_early, late)
 }
 
 /// A method's own early-bound lifetimes: those its bounds name (`'a: 'b`, `T: Tr<'a>`), in their order. Returns

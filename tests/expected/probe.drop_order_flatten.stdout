@@ -1,0 +1,5 @@
+1 / 4 2 3 | flatten
+1 / 2 3 | flat_map
+1 2 3 / 3 | flatten all
+1 / 2 | flatten Option
+1 11 2 / 12 | flat_map over a range
