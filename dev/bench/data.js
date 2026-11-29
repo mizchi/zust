@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795936820518,
+  "lastUpdate": 1795937189920,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -72026,6 +72026,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 49.86,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "983c9b5df3869f64abde11206669cd9947d8eb3d",
+          "message": "char::escape_debug (proc-macro2's Literal::character) (#395)\n\n`ch.escape_debug()` failed with \"no method `escape_debug` on type `char`\": the compiler knew it as a std method of char, but the prelude had no `__exr_char_escape_debug` behind it, as it has for escape_default and escape_unicode. proc-macro2's fallback `Literal::character` / `Literal::string` call it.\n\nThe helper returns a CharEscape (iterates, displays with `{}`) with std's escapes: `\\0`, `\\t`, `\\r`, `\\n`, `\\\\`, `\\'`, `\\\"`; `\\u{..}` for rustc's exact runs in the common ranges (C0/C1 controls and DEL, NBSP and the non-ASCII spaces, the soft hyphen, the combining marks U+0300..U+036F, the zero-width and bidi marks and separators U+2000..U+200F / U+2028..U+202F / U+205F..U+206F, U+3000, the variation selectors, the BOM, the specials); the character itself otherwise. The rest of std's table (443 runs in the BMP alone) stays out of the prelude.\n\ntests/acg/char_escape_debug.rs: its output matches rustc's, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T16:19:24+09:00",
+          "tree_id": "e7b99c64d185c61d4871400e7ced5386d01f4ec3",
+          "url": "https://github.com/mizchi/zust/commit/983c9b5df3869f64abde11206669cd9947d8eb3d"
+        },
+        "date": 1795937189515,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 129.992,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.673,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.359,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.541,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.164,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 125.593,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.393,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 592.82,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.669,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 66.555,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 189.12,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.555,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 597.651,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.177,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.384,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 89.757,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.407,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.87,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.709,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 144.741,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.927,
             "unit": "ms"
           }
         ]
