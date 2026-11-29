@@ -1380,6 +1380,8 @@ pub struct SelectCache {
     /// prelude's, moved to where the text has them (None when the selection is empty). What front::with_prelude_in
     /// appends, without splitting the text again
     pub items: Option<Vec<SrcItem>>,
+    /// The last selection's source writes `vec::Drain` (std_vec_drain)
+    pub vec_drain: bool,
 }
 
 /// Checks each item instead of the whole user source (`contains` and so on), keeping results by item hash.
@@ -1615,6 +1617,7 @@ fn float_lit_in(src: &str) -> bool {
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
     let all = items();
     cache.items = None;
+    cache.vec_drain = false;
     // Collect only the user's identifiers that match a name the prelude defines (or a related name).
     // Building a set of every identifier costs ms per build on a large program, so look up in a small set
     // Compare directly with the few candidates per first character: no hashing, so large programs stay fast
@@ -1996,7 +1999,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("drain") {
         need.extend(["__drain", "IntoIter", "Iterator"]);
     }
-    if sc.has("vec::Drain") || sc.has(STD_VEC_DRAIN) {
+    cache.vec_drain = sc.has("vec::Drain");
+    if cache.vec_drain {
         need.extend(["IntoIter", "Iterator"]);
     }
     // contains on arrays / slices (a prelude function that compares by PartialEq unless the elements are integers)

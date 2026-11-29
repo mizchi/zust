@@ -152,19 +152,13 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
     let renamed = crate::prep::std_renames(src);
     let src: &str = renamed.as_deref().unwrap_or(src);
+    // (the source before prep flattens its modules: their names)
+    let orig = src;
     let pre = crate::prep::prep(src, crates, fix, cfg, &mut cache.prep)?;
     tm.lap("prep", String::new());
     let mut items = split_inc(&pre, &mut cache.split)?;
     // (the program's types named as the prelude's: renamed, and split again)
-    let pre = match crate::prelude::rename_user_collisions(&pre, &items, src, crates) {
-        Some(r) => {
-            items = split_inc(&r, &mut cache.split)?;
-            r
-        }
-        None => pre,
-    };
-    // (`vec::Drain` through std's `vec`: std_vec_drain)
-    let pre = match crate::prelude::std_vec_drain(&pre, src, crates) {
+    let pre = match crate::prelude::rename_user_collisions(&pre, &items, orig, crates) {
         Some(r) => {
             items = split_inc(&r, &mut cache.split)?;
             r
@@ -174,7 +168,7 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     // (the prelude's types the program defines for itself, renamed in the prelude below; the program's std paths to
     // one name the prelude's: rewritten, and split again (rare: a type of the program's named as one, and a std path))
     let defined = crate::prelude::shadowed_defs(&pre, &items);
-    let to_shadowed = crate::prelude::std_paths_to_shadowed(&pre, &defined, src, crates);
+    let to_shadowed = crate::prelude::std_paths_to_shadowed(&pre, &defined, orig, crates);
     if let Some(r) = &to_shadowed {
         items = split_inc(r, &mut cache.split)?;
     }
@@ -183,6 +177,13 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     tm.lap("split", String::new());
     cache.sel.shadow_paths = to_shadowed.is_some();
     let extra = crate::prelude::select_with(src, &items, &mut cache.sel);
+    // (`vec::Drain` through std's `vec`, which the selection looks for: std_vec_drain, a text of the same length, so
+    // the positions above hold; split again)
+    let drained = if cache.sel.vec_drain { crate::prelude::std_vec_drain(src, orig, crates) } else { None };
+    if let Some(r) = &drained {
+        items = split_inc(r, &mut cache.split)?;
+    }
+    let src: &str = drained.as_deref().unwrap_or(src);
     // (the selection's items, unless the text is renamed below: what splitting it would give)
     let picked = cache.sel.items.take().filter(|_| defined.is_empty());
     let extra = crate::prelude::rename_shadowed(&defined, extra);

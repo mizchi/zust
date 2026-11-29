@@ -4680,12 +4680,20 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         // (and so is a tuple struct's or variant's field, `struct SysInfo(libc::sysinfo);`, and a struct literal's
         //  name, `libc::stat { .. }`, not in an `if` / `while` / `match` / `for` head, whose `{` opens the block: nix's
         //  `libc::sysinfo` is the struct that globs bring from deeper down than libc's `fn sysinfo` (#254))
+        //  (a field's place first by its neighbours, `(` / `,` / `pub` / `)` / `]` before it and `,` / `)` / `<` after:
+        //  the scan back to its parenthesis is for those)
         let start = if leading { k - 2 } else { k };
+        let field_like = || {
+            start >= 1
+                && (is_sym(start - 1, b'(') || is_sym(start - 1, b',') || is_id(start - 1, b"pub") || is_sym(start - 1, b')') || is_sym(start - 1, b']'))
+                && j + 1 < toks.len()
+                && (is_sym(j + 1, b',') || is_sym(j + 1, b')') || is_sym(j + 1, b'<'))
+        };
         let want = if call {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
             || (j + 1 < toks.len() && is_sym(j + 1, b'{') && !in_cond_head(&toks, s, start))
-            || tuple_field_place(&toks, s, start, &variant_tok)
+            || (field_like() && tuple_field_place(&toks, s, start, &variant_tok))
         {
             NS_TYPE
         } else {
