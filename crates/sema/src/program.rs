@@ -5693,9 +5693,11 @@ impl Program {
         let proj = |base: Ty, name: &str| Ty::Assoc(intern_assoc(AssocTy { base, name: name.to_string() }));
         // (an iterator's Item: its impl's, else the projection, which an instance normalizes: the impls of generic
         // types are not registered yet when the generic definitions' fields are read)
+        // (Iterator's Item when another trait's impl gives the type an `Item` too: `impl Other for Counter { type Item
+        // = u16; }` beside its Iterator impl. assoc_of_trait answers None when only one trait gives one)
         let item = |i: Ty| match i {
             Ty::Param(_) | Ty::Assoc(_) => proj(i, "Item"),
-            _ => self.assoc_of(i, "Item").unwrap_or_else(|| proj(i, "Item")),
+            _ => self.assoc_of_trait(i, "Item", "Iterator").or_else(|| self.assoc_of(i, "Item")).unwrap_or_else(|| proj(i, "Item")),
         };
         // (the `&T` Copied / Cloned iterate over: T)
         let deref = |t: Ty| match t {
