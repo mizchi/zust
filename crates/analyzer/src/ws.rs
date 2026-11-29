@@ -113,9 +113,10 @@ impl Ws {
 
     /// Checks the crates that read `changed`, with `overlay` (path, text) read in place of those files. Returns each
     /// file to show (with its errors, none to clear it): the open ones among those crates' files, those shown
-    /// before, and those with errors now; and the types of those crates' files (each one's, none too). None when no
-    /// checked crate reads any of `changed`
-    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<(Vec<(PathBuf, Vec<Diag>)>, HashMap<PathBuf, Types>)> {
+    /// before, and those with errors now; and the types of those crates' files (each one's, none too; None for a file
+    /// they read before and no longer do, whose table is not theirs now). None when no checked crate reads any of
+    /// `changed`
+    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<(Vec<(PathBuf, Vec<Diag>)>, HashMap<PathBuf, Option<Types>>)> {
         let mut only: Vec<String> = vec![];
         for p in changed {
             for c in self.owners.get(&norm(p)).map(Vec::as_slice).unwrap_or(&[]) {
@@ -147,8 +148,15 @@ impl Ws {
         // (the module tree may have changed with the edit: which files these crates read now. A file they read before
         // and was shown with errors is cleared, also when it left their module trees)
         let before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).filter(|f| self.shown.contains(f)).collect();
+        let read_before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).collect();
         self.refresh(Some(&only), overlay);
-        let types = self.types_of(&only);
+        let mut types: HashMap<PathBuf, Option<Types>> = self.types_of(&only).into_iter().map(|(f, t)| (f, Some(t))).collect();
+        // (a file these crates no longer read (its `mod` taken out), unless another crate reads it)
+        for f in read_before {
+            if !self.owners.contains_key(&f) {
+                types.entry(f).or_insert(None);
+            }
+        }
         let mut found: HashMap<PathBuf, Vec<Diag>> = HashMap::default();
         for c in &checks {
             for e in &c.errors {

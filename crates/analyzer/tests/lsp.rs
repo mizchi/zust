@@ -503,7 +503,7 @@ fn crate_level_diagnostics() {
     assert!(r.contains(&(uri("src/c.rs"), vec![])), "{r:?}");
     // (a check's result for a version older than the document's is dropped: the newer one's check follows)
     let b = dir.join("src/b.rs").canonicalize().unwrap();
-    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1))], Default::default());
+    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1), 0)], Default::default());
     assert!(srv.on_event(stale).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -632,7 +632,7 @@ fn types_from_the_crate_check() {
     };
     put("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { path = \"util\" }\n");
     put("src/main.rs", "mod a;\nmod b;\nfn main() {\n    let k = util::g(3);\n    println!(\"{} {} {}\", a::f(), a::h(&k), b::w(&k));\n}\n");
-    let b = "pub fn w<T: Clone>(t: &T) -> T {\n    let u = t.clone();\n    u\n}\n";
+    let b = "pub fn w<T: Clone>(t: &T) -> T {\n    let u = t.clone();\n    u\n}\npub fn z() -> u64 {\n    let v = \"7\".parse().unwrap();\n    let n: u64 = v;\n    n\n}\n";
     put("src/b.rs", b);
     let a = "pub fn f() -> u64 {\n    let s = \"7\";\n    let v = s.parse().unwrap();\n    let n: u64 = v;\n    n\n}\npub fn h<T: Clone>(t: &T) -> T {\n    t.clone()\n}\n";
     put("src/a.rs", a);
@@ -670,5 +670,18 @@ fn types_from_the_crate_check() {
     srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/b.rs"), "languageId": "rust", "version": 1, "text": b}}}).to_string());
     assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "t.clone()", "clone"), "T");
     assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "    u", "u").contains("u: T"));
+    assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    // (a check's table from an earlier opening of the uri, at the same version: not this text's)
+    let bp = dir.join("src/b.rs").canonicalize().unwrap();
+    let (li, l) = b.lines().enumerate().find(|(_, l)| l.contains("let n: u64 = v")).unwrap();
+    let fake: zust_analyzer::ws::Types = vec![(li as u32 + 1, l.rfind('v').unwrap() as u32, "bool".into())];
+    let old = zust_analyzer::Ev::Shown(vec![], vec![(bp.clone(), json!(1), 0)], [(bp.clone(), Some(fake))].into_iter().collect());
+    srv.on_event(old);
+    assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    // (`mod b;` taken out of the crate: b.rs's table is not its crate's any more)
+    let main2 = main.replace("mod b;\n", "").replace(", b::w(&k)", "").replace("{} {} {}", "{} {}");
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/main.rs"), "languageId": "rust", "version": 1, "text": main}}}).to_string());
+    srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri("src/main.rs"), "version": 2}, "contentChanges": [{"text": main2}]}}).to_string());
+    assert!(!ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
     let _ = std::fs::remove_dir_all(&dir);
 }
