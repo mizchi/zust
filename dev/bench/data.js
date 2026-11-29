@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795945553878,
+  "lastUpdate": 1795945557158,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -141396,6 +141396,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/25471fb18e99f021ef10bb849882da9d61cc52f2"
         },
         "date": 1795945179342,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c228cbb58ac4cecd37704c595202bf8c314b44c7",
+          "message": "KPI: traits edit counts the incremental edit build, not one forked worker of a whole build (#406)\n\nThe `traits edit` KPI moved by up to ~0.35% between runs of the same binary, and pull requests that changed nothing it measures failed its ceiling (#399's first run, #403). Two things made it so:\n\n- traits_kpis did not build once under valgrind before the edit, as the gen5000 and patterns sections do. The cache of the native build is another compiler's under valgrind (the stat of /proc/self/exe is valgrind's), so the measured \"edit\" build was a whole build, done by about 31 forked workers.\n- ci_bench.instructions read the first \"I refs\" line of valgrind's output. Valgrind traces forked children, and each worker's count is printed when it exits, so the KPI was the count of whichever worker of the first round finished first (58.53 to 58.72 M on one binary), not the build's.\n\nNow traits_kpis primes the cache under valgrind (ZUSTC_NO_STAMP=1, as patterns_kpis), and the edit build is one process (360.5 M on the workflow's runners). instructions() reads the line of the command's own process (valgrind's pid), so a build that forks is never counted by one of its workers. The other sections' measured commands are one process each, and their counts do not change.\n\nThe `traits edit` ceiling (58.212, a worker's count) is removed from bench/kpi_ratchet.txt: the next push to main measures it anew. The KPI log's header says from when the column is the incremental build.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T18:34:49+09:00",
+          "tree_id": "a352286cccbaa80a112acb9f9990c23c07d7b51c",
+          "url": "https://github.com/mizchi/zust/commit/c228cbb58ac4cecd37704c595202bf8c314b44c7"
+        },
+        "date": 1795945556574,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
