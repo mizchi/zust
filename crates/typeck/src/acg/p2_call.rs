@@ -6136,7 +6136,11 @@ impl Cx<'_> {
         let mut q_place = if by_ref { reach(first, q) } else { None };
         // (a later argument that names the first's local, `<S as Clone>::clone_from(&mut x, { x = 2; &y })`: the first
         // is bound, so its loan is held over the others, as rustc's call holds it (E0506))
-        if q_place.is_some() && crate::acg::borrowck::root_local(first).is_some_and(|n| rest.iter().any(|a| crate::acg::borrowck::mentions(a, n))) {
+        let borrowed = match strip_paren(first) {
+            Expr::Ref(_, x) => &**x,
+            x => x,
+        };
+        if q_place.is_some() && crate::acg::borrowck::root_local(borrowed).is_some_and(|n| rest.iter().any(|a| crate::acg::borrowck::mentions(a, n))) {
             q_place = None;
         }
         let cmp = matches!((tr.name.as_str(), m.name.as_str()), ("PartialEq", "eq" | "ne") | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge") | ("Ord", "cmp"));
