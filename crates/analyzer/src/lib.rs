@@ -41,8 +41,10 @@ struct Doc {
     syms: Option<Vec<Symbol>>,
     /// The index for definitions / references / workspace/symbol (built when asked for)
     idx: Option<FileIndex>,
-    /// The session's table of types is the text's: it was checked alone (a crate check does not make one)
+    /// The table of types is the text's: the session's (the text checked alone), or `ws_table`
     table: bool,
+    /// The types its crate's check gave it (in a workspace): the table in place of the session's
+    ws_table: Option<ws::Types>,
 }
 
 /// The index of a workspace file (one that is not open), and (modification time, size) when it was built
@@ -86,7 +88,7 @@ pub enum Ev {
     Planned(Result<(), String>),
     /// Files to show, with their errors, and the version of each open document the check read (a result for an
     /// older version than the document's is dropped: the check of the newer one follows)
-    Shown(Vec<(PathBuf, Vec<ws::Diag>)>, Vec<(PathBuf, Value)>),
+    Shown(Vec<(PathBuf, Vec<ws::Diag>)>, Vec<(PathBuf, Value)>, HashMap<PathBuf, ws::Types>),
     /// Files no crate of the workspace reads (checked alone)
     NotOwned(Vec<PathBuf>),
     /// A request is done
@@ -156,8 +158,8 @@ fn ws_worker(manifest: PathBuf, rx: std::sync::mpsc::Receiver<WsReq>, ev: std::s
         if !not.is_empty() {
             let _ = ev.send(Ev::NotOwned(not));
         }
-        if let Some(v) = w.check(&own, &r.overlay) {
-            let _ = ev.send(Ev::Shown(v, r.versions));
+        if let Some((v, types)) = w.check(&own, &r.overlay) {
+            let _ = ev.send(Ev::Shown(v, r.versions, types));
         }
         for _ in 0..n {
             let _ = ev.send(Ev::Done);
@@ -262,8 +264,25 @@ impl Server {
                 let uris: Vec<String> = ps.iter().map(|p| path_uri(p)).filter(|u| self.docs.contains_key(u)).collect();
                 uris.into_iter().filter_map(|u| self.check_alone(&u)).collect()
             }
-            Ev::Shown(v, versions) => v
-                .into_iter()
+            Ev::Shown(v, versions, types) => {
+                // (the types of the open documents the check read as they are now)
+                for (f, t) in types {
+                    let Some(checked) = versions.iter().find(|x| x.0 == f).map(|x| &x.1) else { continue };
+                    if let Some(doc) = self.docs.iter_mut().find(|(u, _)| uri_path(u).is_some_and(|q| ws::norm(&q) == f)).map(|x| x.1) {
+                        if &doc.version == checked {
+                            doc.ws_table = Some(t);
+                            doc.table = true;
+                        }
+                    }
+                }
+                self.shown(v, versions)
+            }
+        }
+    }
+
+    /// Ev::Shown's diagnostics: publishDiagnostics of each file
+    fn shown(&mut self, v: Vec<(PathBuf, Vec<ws::Diag>)>, versions: Vec<(PathBuf, Value)>) -> Vec<String> {
+        v.into_iter()
                 .filter_map(|(f, ds)| {
                     let uri = self.docs.keys().find(|u| uri_path(u).is_some_and(|q| ws::norm(&q) == f)).cloned().unwrap_or_else(|| path_uri(&f));
                     // (the version the check read; an open document that has a newer one since waits for its own check)
@@ -278,8 +297,7 @@ impl Server {
                     }
                     Some(publish(&uri, checked, diags))
                 })
-                .collect(),
-        }
+                .collect()
     }
 
     /// The size limit of the workspace files that keep their text (bytes; the default is `ZUST_ANALYZER_MEM_MB`, else 4 MB)
@@ -443,7 +461,7 @@ impl Server {
                 s.keep_for_edits();
                 // (the types its check gives the expressions: hover's and zustc/typeAt's, before the index's guess)
                 s.record_types = true;
-                Doc { s, text: String::new(), version: Value::Null, pending: false, diags: vec![], syms: None, idx: None, table: false }
+                Doc { s, text: String::new(), version: Value::Null, pending: false, diags: vec![], syms: None, idx: None, table: false, ws_table: None }
             });
         doc.version = version.clone();
         // If the text is the same (just saved, etc.), return the previous diagnostics as they are. The comparison is a memcmp, so cheaper than a hash
@@ -455,6 +473,7 @@ impl Server {
         doc.syms = None;
         doc.idx = None;
         doc.table = false;
+        doc.ws_table = None;
         self.layout = None;
         match self.ws_path(&uri) {
             Some(p) => {
@@ -474,6 +493,7 @@ impl Server {
         doc.diags = diags.clone();
         doc.pending = false;
         doc.table = true;
+        doc.ws_table = None;
         Some(publish(uri, doc.version.clone(), diags))
     }
 
@@ -1160,7 +1180,13 @@ fn srv_typed(srv: &Server, uri: &str, fi: &FileIndex, off: usize) -> Option<Stri
     let ls = before.rfind('\n').map_or(0, |p| p + 1);
     let line = before.bytes().filter(|&c| c == b'\n').count() as u32 + 1;
     let col = before[ls..].chars().count() as u32;
-    doc.s.type_at(line, col).map(str::to_string)
+    match &doc.ws_table {
+        Some(t) => {
+            let i = t.partition_point(|x| (x.0, x.1) < (line, col));
+            t.get(i).filter(|x| x.0 == line && x.1 == col).map(|x| x.2.to_string())
+        }
+        None => doc.s.type_at(line, col).map(str::to_string),
+    }
 }
 
 fn diag_json(line: u32, col: u32, msg: &str) -> Value {

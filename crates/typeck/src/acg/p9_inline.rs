@@ -26,7 +26,7 @@ pub struct Inline {
     /// checked (not a generic one's concrete instance: its placeholder one, which names its parameters) puts here,
     /// under its name, (line from its line base, column, type) at each path, method name and field name it lowers
     /// (also the name of the fn whose line base the lines are from: a closure's are its enclosing fn's)
-    pub record: Option<Mutex<crate::fxhash::FxMap<String, (String, Vec<(u32, u32, String)>)>>>,
+    pub record: Option<Mutex<crate::fxhash::FxMap<String, (String, Vec<(u32, u32, std::sync::Arc<str>)>)>>>,
 }
 
 

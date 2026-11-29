@@ -227,10 +227,12 @@ changed file, and their unchanged functions are not checked again.
 
 ### Types in hover
 
-In a document checked alone, hover on a use of a local and `zustc/typeAt` show the type zustc's check gave the
-expression: `v: u64` for `let v = s.parse().unwrap(); let n: u64 = v;`, where reading the tokens cannot tell. A
-generic function's are in its parameters' names (`t: &T`). Elsewhere (a binding's own place, a document checked with
-its crate, a function the check could not go through) hover guesses the type from the tokens, as before.
+Hover on a use of a local and `zustc/typeAt` show the type zustc's check gave the expression: `v: u64` for
+`let v = s.parse().unwrap(); let n: u64 = v;`, where reading the tokens cannot tell. This works in a document checked
+with its crate and in one checked alone. A generic function's types are in its parameters' names (`t: &T`), for the
+functions of the open documents (in a workspace, the other files' generic functions are not checked for them). Until the
+check of a change answers, and wherever the check has no type (a binding's own place, a function the check could not
+go through), hover guesses the type from the tokens, as before.
 
 ### Configuration (environment variables)
 

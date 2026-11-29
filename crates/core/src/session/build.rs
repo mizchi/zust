@@ -1291,10 +1291,32 @@ impl Session {
             self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
         }
         let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps);
+        // (record_types: this crate's records, not another's of the same fns' names)
+        let name = &crates[i].name;
+        if self.record_types {
+            self.types = self.ws_types.remove(name).unwrap_or_default();
+        }
         let diags = self.check(&src);
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
         // in the file's path)
         let out = diags.iter().map(|d| self.ctx.map.relocate_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")))).collect();
+        // (its types at their files' places, as its errors are put)
+        if self.record_types {
+            let map = &self.ctx.map;
+            // (by file: the table is in the combined source's order, a file's lines together)
+            let mut t: Vec<(String, Vec<(u32, u32, std::sync::Arc<str>)>)> = vec![];
+            for (l, c, ty) in std::mem::take(&mut self.type_table) {
+                let (f, fl) = map.locate(l);
+                let col = map.fix_col(l, c + 1).saturating_sub(1);
+                match t.last_mut() {
+                    Some((g, v)) if g == f => v.push((fl, col, ty)),
+                    _ => t.push((f.to_string(), vec![(fl, col, ty)])),
+                }
+            }
+            self.ws_table.push((name.clone(), t));
+            let ty = std::mem::take(&mut self.types);
+            self.ws_types.insert(name.clone(), ty);
+        }
         self.ctx = CrateCtx::default();
         out
     }
@@ -1461,11 +1483,18 @@ impl Session {
         self.ws_diags = Some(failed.into_iter().map(|(name, e)| CrateCheck { name, errors: vec![e], blocked_by: None }).collect());
         self.ws_only = only.map(|v| v.to_vec());
         self.ws_overlay = overlay.to_vec();
+        self.ws_table.clear();
         let r = self.build_workspace(crates, out_dir);
         self.ws_only = None;
         self.ws_overlay = vec![];
         let d = self.ws_diags.take().unwrap_or_default();
         r.map(|_| d)
+    }
+
+    /// (record_types) The types the last check_workspace_with gave the checked crates' expressions: by crate, by file
+    /// as its errors name it, (line, column from 0, type)
+    pub fn take_ws_types(&mut self) -> Vec<(String, Vec<(String, Vec<(u32, u32, std::sync::Arc<str>)>)>)> {
+        std::mem::take(&mut self.ws_table)
     }
 
     fn build_workspace_in(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>) -> R<WsReport> {

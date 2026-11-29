@@ -961,12 +961,15 @@ pub struct Session {
     const_fn: String,
     /// (an editor: zust-analyzer) record the types of the user's expressions in a check (Session::type_at)
     pub record_types: bool,
+    /// (record_types) The files, as a check's errors name them, whose generic fns are shown with their parameters'
+    /// names (instances made only for the table): the open documents. None: every file's
+    pub record_files: Option<Vec<String>>,
     /// Their types by fn's body (Inline::record): the fn whose line base they are from, what they are of (rec_token),
     /// and the types. Kept for the fns a later check does not check again; one whose item, its layout or the
     /// program's interface has changed since (or that is gone) is not of the source
-    types: FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, String)>)>,
+    types: FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, std::sync::Arc<str>)>)>,
     /// The last check's types at their places in its source: (line, column from 0, type), sorted
-    type_table: Vec<(u32, u32, String)>,
+    type_table: Vec<(u32, u32, std::sync::Arc<str>)>,
     /// In a check_workspace: each crate's result (and no objects are written)
     #[cfg(feature = "build")]
     ws_diags: Option<Vec<CrateCheck>>,
@@ -976,6 +979,14 @@ pub struct Session {
     ws_only: Option<Vec<String>>,
     #[cfg(feature = "build")]
     ws_overlay: Vec<(std::path::PathBuf, String)>,
+    /// (record_types) In a check_workspace: each crate's records (Session::types) between its checks: the crates'
+    /// fns are named alike (`main`)
+    #[cfg(feature = "build")]
+    ws_types: FxMap<String, FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, std::sync::Arc<str>)>)>>,
+    /// (record_types) The last check_workspace's types, by crate, by file as its errors name it: (line, column from 0,
+    /// type)
+    #[cfg(feature = "build")]
+    ws_table: Vec<(String, Vec<(String, Vec<(u32, u32, std::sync::Arc<str>)>)>)>,
     /// (keep_for_edits) The last analysis's item summaries by their cache key (as the cache's bytes decode: a summary
     /// encodes every field): the next analysis takes those of its items from here instead of decoding each (and
     /// dropping them after)
@@ -999,7 +1010,7 @@ struct ProgKeep {
 
 impl Session {
     pub fn new(opts: Options) -> Session {
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), record_types: false, types: FxMap::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), record_types: false, record_files: None, types: FxMap::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -13326,13 +13337,14 @@ impl Session {
     /// source, when `record_types` is on: a path's start, a method's or a field's name
     pub fn type_at(&self, line: u32, col: u32) -> Option<&str> {
         let i = self.type_table.partition_point(|x| (x.0, x.1) < (line, col));
-        self.type_table.get(i).filter(|x| x.0 == line && x.1 == col).map(|x| x.2.as_str())
+        self.type_table.get(i).filter(|x| x.0 == line && x.1 == col).map(|x| &*x.2)
     }
 
     /// The recorded types at their places in the analyzed source: each fn's lines from its line base (its item's
     /// start), put back where the source wrote them as its errors are (unhoist_err)
-    fn types_at(&self, a: &Analysis) -> Vec<(u32, u32, String)> {
+    fn types_at(&self, a: &Analysis) -> Vec<(u32, u32, std::sync::Arc<str>)> {
         let mut out = vec![];
+        let marks = crate::prep::hoist_marks(&a.src);
         for (root, _, v) in self.types.values() {
             let Some(ii) = a.prog.index.get(root).and_then(|&id| a.prog.item_of.get(id as usize).copied().flatten()) else { continue };
             if ii >= a.prog.prelude_from {
@@ -13340,14 +13352,13 @@ impl Session {
             }
             let lb = a.items[ii as usize].line as u32 - 1;
             for (l, c, t) in v {
-                let e = unhoist_err(a, format!("{}:{}: t", lb + l, c + 1));
-                let mut it = e.split(':');
-                if let (Some(Ok(l)), Some(Ok(c))) = (it.next().map(str::parse::<u32>), it.next().map(str::parse::<u32>)) {
-                    out.push((l, c.saturating_sub(1), t.clone()));
-                }
+                // (as unhoist_err puts an error's line: the hoisting marks looked up, not the source read for each)
+                let line = (lb + l) as usize;
+                let line = if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
+                out.push((line as u32, *c, t.clone()));
             }
         }
-        out.sort();
+        out.sort_by_key(|x| (x.0, x.1));
         out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         out
     }
@@ -13586,7 +13597,17 @@ impl Session {
             }
             placeholders = true;
             ph_round = true;
-            wave = placeholder_wave(&a, &insts, self.record_types);
+            // (recording: the generic fns of the files asked for (Session::record_files), the open documents)
+            let marks = if self.record_types && self.record_files.is_some() { crate::prep::hoist_marks(&a.src) } else { vec![] };
+            let (files, map) = (&self.record_files, &self.ctx.map);
+            let want = |line: usize| {
+                files.as_ref().is_none_or(|fs| {
+                    let l = crate::prep::hoisted_at(&marks, line).unwrap_or(line);
+                    let f = map.locate(l as u32).0;
+                    fs.iter().any(|x| x == f)
+                })
+            };
+            wave = placeholder_wave(&a, &insts, self.record_types.then_some(&want as &dyn Fn(usize) -> bool));
             wave.retain(|id| !done.contains(id));
             if wave.is_empty() {
                 break;
@@ -13965,7 +13986,7 @@ fn bound_names_lt(b: &str) -> bool {
 ///
 /// With `record` (the editor's table of types): also the user's generic fns those leave out, made only for the table
 /// (Insts::record_only), so that a generic fn's types are shown with its parameters' names
-fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: bool) -> Vec<u32> {
+fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(usize) -> bool>) -> Vec<u32> {
     let p = &a.prog;
     let mut g = insts.lock().unwrap();
     g.lenient = true;
@@ -13990,8 +14011,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: bool) -> Vec<u32
     static_adts.dedup();
     for id in 0..p.names.len() {
         let sig = &p.sigs[id];
-        // (one that zustc check leaves out, made only for the table)
+        // (one that zustc check leaves out, made only for the table: one of a file the table is wanted of, by its line)
         let mut skipped = false;
+        let wanted = || record.is_some_and(|w| w(p.item_of[id].and_then(|ii| a.items.get(ii as usize)).map_or(0, |it| it.line)));
         // (a trait's default method no impl uses: its `Self` is a placeholder too, bounded by the trait)
         if !sig.is_generic() || !sig.has_body || p.closures.contains_key(&(id as u32)) {
             continue;
@@ -14009,7 +14031,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: bool) -> Vec<u32
                     && sig.generics.iter().any(|(_, bs)| !bs.iter().any(|b| b == "'static"))
                     && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| static_adts.iter().any(|n| names_word(body, n)));
                 if !moves && !statics {
-                    if !record {
+                    if !wanted() {
                         continue;
                     }
                     skipped = true;
@@ -14062,7 +14084,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: bool) -> Vec<u32
             })
         });
         if calls_bound {
-            if !record {
+            if !skipped && !wanted() {
                 continue;
             }
             skipped = true;
@@ -14120,7 +14142,7 @@ fn rec_token(a: &Analysis, name: &str) -> Option<RecToken> {
     use std::hash::{Hash, Hasher};
     let &id = a.prog.index.get(name)?;
     let it = &a.items[a.prog.item_of[id as usize]? as usize];
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = crate::fxhash::FxHasher::default();
     a.src.get(it.start..it.end)?.hash(&mut h);
     Some((it.hash, a.iface_fp, h.finish()))
 }
