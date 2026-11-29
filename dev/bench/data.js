@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795969038718,
+  "lastUpdate": 1795974056614,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -77909,6 +77909,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 79.284,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "acd80b245e0dad19c7858535c5fdc3e00d35fe08",
+          "message": "Dependency pruning: an item with a const generic parameter ends at its body (#438)\n\nstub::items took `pub trait CheckHasIterator<const B: bool>: Sized { .. }` (quote's runtime.rs) for a `const` item, as\na `const` was among its first tokens, and ran it to the next `;`: the trait, `impl CheckHasIterator<true> for ..`,\n`pub mod ext { .. }` and `pub struct RepInterp<T>(pub T);` were one item, named CheckHasIterator. A program using\n`quote!` reaches the impls of RepInterp (by `T`) and not that item, so the struct was blanked out and its impl\nwas \"cannot find type `RepInterp` in this scope\". A `const` right after `<` or `,` is a const parameter's.\n\nAlso `true` / `false` in an impl's header (`impl Check<true> for S`) are not names that reach it.\n\nstub::tests::const_generic_item_ends_at_its_body.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T02:33:59+09:00",
+          "tree_id": "9fc925ac24ef2ea1dd80139a67792e743354db0c",
+          "url": "https://github.com/mizchi/zust/commit/acd80b245e0dad19c7858535c5fdc3e00d35fe08"
+        },
+        "date": 1795974055965,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 171.921,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.958,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 25.081,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 69.401,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.324,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.554,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.883,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.609,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 725.597,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.979,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 88.205,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 316.488,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.805,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.554,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.434,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3936.93,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.534,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 111.66,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.866,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.356,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.292,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 235.473,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.115,
             "unit": "ms"
           }
         ]
