@@ -1038,6 +1038,109 @@ pub fn has_fn_ptr(t: &PTy, depth: u32) -> bool {
     }
 }
 
+/// t (a bound's parameter as written: `Fn(&u8)`) has a region the bound binds: an elided one or a lifetime not
+/// among `fixed` (the callee's) nor 'static, outside fn pointer, `dyn` and `impl` types (which bind their own)
+pub fn binds_region(t: &PTy, fixed: &[String], depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let bound = |l: Option<&str>| match l {
+        None | Some("'_") => true,
+        Some("'static") => false,
+        Some(l) => !fixed.iter().any(|x| x == l),
+    };
+    match t {
+        PTy::Ref(l, _, i) => bound(l.as_deref()) || binds_region(i, fixed, depth + 1),
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => binds_region(i, fixed, depth + 1),
+        PTy::Tuple(ts) => ts.iter().any(|x| binds_region(x, fixed, depth + 1)),
+        PTy::Path(None, p) => p.segs.iter().any(|s| {
+            s.args.iter().any(|a| match a {
+                GArg::Lifetime(l) => bound(Some(l)),
+                GArg::Ty(x) => binds_region(x, fixed, depth + 1),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// What the region at one place of a closure's parameter, or of the type a bound gives it, is inside a fn pointer
+/// type: one that type binds, one the bound binds (the closure's), one of the function's or 'static, or no matter
+#[derive(Clone, Copy, PartialEq)]
+enum BindKind {
+    Fn,
+    Closure,
+    Free,
+    Skip,
+}
+
+/// A closure's parameter written `ann` against the type `exp` the bound it is passed to gives it (both as written,
+/// walked together), inside fn pointer types: false where one binds a region the other does not (`|x: fn(&u32)|`
+/// for `for<'a> FnOnce(fn(&'a u32))`, `|x: fn(&'x u32)|` for `FnOnce(fn(&u32))`: rustc demands the two be equal,
+/// E0308). Into `named`, the lifetimes `ann` names (the function's, 'static) where `exp` has a region the bound
+/// binds (`|x: fn(&'x u32)|` for `for<'a> FnOnce(fn(&'a u32))`). `outer`: the function's lifetimes; `callee`: the
+/// callee's; `nested`: those a fn pointer type of the bound binds by name (`for<'b> fn(&'b u32)`). Types that do
+/// not match as written are not looked into
+#[allow(clippy::too_many_arguments)]
+pub fn closure_fn_binders(ann: &PTy, exp: &PTy, outer: &[String], callee: &[String], nested: &[&str], in_fn: u32, named: &mut Vec<String>, depth: u32) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    let region = |la: Option<&str>, le: Option<&str>, named: &mut Vec<String>| -> bool {
+        if in_fn == 0 {
+            return true;
+        }
+        let a = match la {
+            None | Some("'_") => BindKind::Fn,
+            Some("'static") => BindKind::Free,
+            Some(l) if outer.iter().any(|x| x == l) => BindKind::Free,
+            Some(_) => BindKind::Fn,
+        };
+        let e = match le {
+            None | Some("'_") => BindKind::Fn,
+            Some("'static") => BindKind::Skip,
+            Some(l) if callee.iter().any(|x| x == l) => BindKind::Skip,
+            Some(l) if nested.contains(&l) => BindKind::Fn,
+            Some(_) => BindKind::Closure,
+        };
+        match (a, e) {
+            (BindKind::Fn, BindKind::Closure) | (BindKind::Free, BindKind::Fn) => false,
+            (BindKind::Free, BindKind::Closure) => {
+                if let Some(l) = la {
+                    named.push(l.to_string());
+                }
+                true
+            }
+            _ => true,
+        }
+    };
+    let go = |a: &PTy, e: &PTy, f: u32, named: &mut Vec<String>| closure_fn_binders(a, e, outer, callee, nested, f, named, depth + 1);
+    match (ann, exp) {
+        (PTy::Ref(la, ma, ia), PTy::Ref(le, me, ie)) if ma == me => region(la.as_deref(), le.as_deref(), named) && go(ia, ie, in_fn, named),
+        (PTy::Ptr(_, ia), PTy::Ptr(_, ie)) | (PTy::Slice(ia), PTy::Slice(ie)) | (PTy::Array(ia, _), PTy::Array(ie, _)) => go(ia, ie, in_fn, named),
+        (PTy::Tuple(xs), PTy::Tuple(ys)) if xs.len() == ys.len() => xs.iter().zip(ys).all(|(a, e)| go(a, e, in_fn, named)),
+        (PTy::Fn(pa, ra), PTy::Fn(pe, re)) if pa.len() == pe.len() => pa.iter().zip(pe).all(|(a, e)| go(a, e, in_fn + 1, named)) && go(ra, re, in_fn + 1, named),
+        (PTy::Path(None, pa), PTy::Path(None, pe)) => {
+            let (Some(sa), Some(se)) = (pa.segs.last(), pe.segs.last()) else { return true };
+            if sa.name != se.name || sa.args.len() != se.args.len() || sa.fn_args.is_some() || se.fn_args.is_some() {
+                return true;
+            }
+            for (x, y) in sa.args.iter().zip(&se.args) {
+                let ok = match (x, y) {
+                    (GArg::Lifetime(la), GArg::Lifetime(le)) => region(Some(la), Some(le), named),
+                    (GArg::Ty(a), GArg::Ty(e)) => go(a, e, in_fn, named),
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 /// t has one of the type parameters tps inside a fn pointer type; `inside`: within one
 fn fn_ptr_param(t: &PTy, inside: bool, tps: &[&str], depth: u32) -> bool {
     if depth > 24 || tps.is_empty() {

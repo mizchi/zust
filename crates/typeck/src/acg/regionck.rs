@@ -4120,6 +4120,36 @@ impl Cx<'_> {
         }
     }
 
+    /// A path to an item of a trait on a type it writes (`<fn(&u8) as Foo>::ASSOC`, `<&'a u8 as Foo>::f()`): the
+    /// type must implement the trait, an obligation as a call's bound makes (rg_obligation), of the regions the
+    /// type writes (a fn pointer type's binder, a lifetime of the function's). Only a trait an impl of which has
+    /// regions to relate (TraitDb::lt_traits), with no arguments, and a type that writes such regions
+    pub(crate) fn rg_qpath_obligation(&mut self, e: &Expr) {
+        let prog = self.prog;
+        let Expr::Path(Some(q), p) = e else { return };
+        if p.segs.len() < 2 || !self.rg.inst_args.is_empty() || self.inline_depth > 0 {
+            return;
+        }
+        let tseg = &p.segs[p.segs.len() - 2];
+        if !tseg.args.is_empty() || !prog.tdb.lt_traits.contains(&tseg.name) || !(crate::regions::fn_ptr_ref(q, false, 0) || crate::regions::names_lt(q)) {
+            return;
+        }
+        let Ok(t) = self.parse_ty(q) else { return };
+        if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+            return;
+        }
+        if !self.rg.on && self.rg.eligible {
+            self.rg_late_on();
+        }
+        if !self.rg_on() {
+            return;
+        }
+        let Some(tree) = self.rg_ann_tree(q, t) else { return };
+        let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+        let sp = super::borrowck::pos(e);
+        self.rg_obligation(t, &tree, &tseg.name, None, Some(&[]), &[], &[], &scope, sp, 0);
+    }
+
     /// The region codes of a `let`'s annotation against the function's lifetimes, with those of an alias of a fn
     /// pointer type it writes without lifetimes (`let _: &mut F2 = a;`, `let y: B = x;`) spliced in
     pub(crate) fn rg_ann_codes(&self, ann: &PTy) -> Vec<u8> {
@@ -5097,6 +5127,11 @@ impl Cx<'_> {
                 // region (`|x: &'x u32|` for `F: FnOnce(&u32)`): the closure must take every region there, so 'x
                 // would be all of them ("lifetime may not live long enough" both ways)
                 self.rg_closure_ann_bound(c, &codes, &[], params);
+                // (and within fn pointer types, where the bound's binder and the annotation's must be one: rustc
+                // demands the two types be equal)
+                if b.contains("fn") && inputs.iter().any(|x| x.1.as_ref().is_some_and(|t| crate::regions::has_fn_ptr(t, 0))) {
+                    self.rg_closure_fn_binders(c, &bps, &lts, &b);
+                }
                 // (the result's elided regions: the one region of the inputs, as fn elision)
                 let mut ins: Vec<u8> = codes.iter().flatten().copied().filter(|&c| c != R_ELIDED && c != R_STATIC).collect();
                 ins.sort();
@@ -5221,6 +5256,45 @@ impl Cx<'_> {
 
     fn rg_closure_ann_bound(&mut self, c: &Expr, codes: &[Vec<u8>], tgts: &[Vec<Option<u32>>], params: &[Ty]) {
         closure_ann_bound(self.prog, &mut self.rg, c, codes, tgts, params);
+    }
+
+    /// rg_closure_sig: the annotated parameters of a closure whose bound (text b, its parameters bps, the callee's
+    /// lifetimes) writes fn pointer types, compared within them (regions::closure_fn_binders). A fn pointer type
+    /// that binds a region where the other does not is "one type is more general than the other" (E0308:
+    /// `|x: fn(&u32)|` for `for<'a> FnOnce(fn(&'a u32))`); a lifetime of the function's, or 'static, where the bound
+    /// binds the region is that placeholder (`|x: fn(&'x u32)|` for it: "lifetime may not live long enough")
+    fn rg_closure_fn_binders(&mut self, c: &Expr, bps: &[PTy], callee: &[String], b: &str) {
+        let Expr::Closure(_, inputs, _, _, pos) = c else { return };
+        if inputs.len() != bps.len() {
+            return;
+        }
+        let outer = self.rg.lt_names.clone();
+        let nested = nested_binder_lts(b);
+        for ((_, ann), exp) in inputs.iter().zip(bps) {
+            let Some(ann) = ann else { continue };
+            if !crate::regions::has_fn_ptr(ann, 0) {
+                continue;
+            }
+            let mut named = vec![];
+            if !crate::regions::closure_fn_binders(ann, exp, &outer, callee, &nested, 0, &mut named, 0) {
+                self.rg.hr_errs.push((*pos, "mismatched types: one type is more general than the other (E0308)".to_string()));
+                continue;
+            }
+            for l in named {
+                let lt = match l.as_str() {
+                    "'static" => STATIC,
+                    l => match outer.iter().position(|n| n == l) {
+                        Some(k) => self.rg.lts[k],
+                        None => continue,
+                    },
+                };
+                // (the bound's own region, a placeholder)
+                let u = self.rg.var();
+                self.rg.univ.push((u, "'_".to_string()));
+                self.rg.edge(u, lt, *pos);
+                self.rg.edge(lt, u, *pos);
+            }
+        }
     }
 
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
