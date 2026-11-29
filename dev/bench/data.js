@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795963597206,
+  "lastUpdate": 1795963600394,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -110968,6 +110968,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 113.547,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a5a1ce13d2a11606b40e30b5ccae81995138593a",
+          "message": "quote, part 2: `.flatten()` of an iterator of the program's IntoIterator values (#437)\n\n`it.flatten()` whose Item is a type of the program's that is IntoIterator and not an iterator (proc-macro2's\n`streams.into_iter().flatten()` of its fallback TokenStreams, which quote calls) was \"the trait bound\n`TokenStream: __Flat<Item = B>` is not satisfied\": the prelude's Flatten keeps its Item and steps it, which a Vec /\nan Option / an iterator can be, not such a type. Inference and the code generator now take it as\n`it.map(S::into_iter).flatten()` (ast_infer::flatten_into_iter, one expression for both), whose Item is the type's\niterator; the prelude selects map / Map for a program with flatten and an IntoIterator impl. The receiver is\ninferred once where nothing is rewritten (pre_recv).\n\nWith it the quote crate compiles; the next error is the expansion of `quote!` in the program.\n\ntests/acg/flatten_into_iter.rs, against rustc (also a generic `I: IntoIterator<Item = Bag>` and `iter::once`).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:35:26+09:00",
+          "tree_id": "db80bb211fb52652402c834a3beecdda9ce47f10",
+          "url": "https://github.com/mizchi/zust/commit/a5a1ce13d2a11606b40e30b5ccae81995138593a"
+        },
+        "date": 1795963599810,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.936,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.781,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.501,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 8.419,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 0.939,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 0.969,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.409,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 190.155,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 109.617,
             "unit": "MiB"
           }
         ]
