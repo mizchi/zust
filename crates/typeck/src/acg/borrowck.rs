@@ -2476,10 +2476,23 @@ pub(crate) fn pat_binds_ref(p: &Pat) -> bool {
 /// p binds by `ref` somewhere not under a `&` pattern: a loan of the scrutinee itself, not of what a reference in it
 /// points to (`(&Some(ref c), _)` borrows `*s.0`)
 fn pat_binds_ref_outside_ref(p: &Pat) -> bool {
+    pat_any_outside_ref(p, &|q| matches!(q, Pat::Ident(true, ..)))
+}
+
+/// p binds by `ref mut` somewhere not under a `&` / `&mut` pattern (`let &mut (ref mut k, _) = f();` borrows `(*t).0`
+/// of the temporary t, a reference: not t)
+fn pat_binds_ref_mut_outside_ref(p: &Pat) -> bool {
+    pat_any_outside_ref(p, &|q| matches!(q, Pat::Ident(true, true, ..)))
+}
+
+fn pat_any_outside_ref(p: &Pat, f: &dyn Fn(&Pat) -> bool) -> bool {
+    if f(p) {
+        return true;
+    }
     match p {
-        Pat::Ident(r, _, _, sub) => *r || sub.as_deref().is_some_and(pat_binds_ref_outside_ref),
-        Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Or(ps, _) | Pat::Slice(ps) => ps.iter().any(pat_binds_ref_outside_ref),
-        Pat::Struct(_, fs, _) => fs.iter().any(|(_, q)| pat_binds_ref_outside_ref(q)),
+        Pat::Ident(_, _, _, Some(s)) => pat_any_outside_ref(s, f),
+        Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Or(ps, _) | Pat::Slice(ps) => ps.iter().any(|q| pat_any_outside_ref(q, f)),
+        Pat::Struct(_, fs, _) => fs.iter().any(|(_, q)| pat_any_outside_ref(q, f)),
         _ => false,
     }
 }
@@ -2712,7 +2725,12 @@ impl Cx<'_> {
             Ok(Some(p)) => Some(p.ty()),
             _ => None,
         };
-        if self.bk.level >= 2 && !in_let && !super::is_place_expr(e) && pats.iter().any(|p| pat_binds_ref(p)) && (pats.iter().any(|p| pat_binds_ref_mut(p)) || made_temp(self.prog, e)) {
+        // (a `ref` binding under a `&` / `&mut` pattern borrows what the scrutinee points to, not the temporary that
+        // holds the reference: unless that is `&e` of a temporary itself, which the `let` extends)
+        let of_temp = matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
+        let binds_ref = |p: &Pat| if of_temp { pat_binds_ref(p) } else { pat_binds_ref_outside_ref(p) };
+        let binds_ref_mut = |p: &Pat| if of_temp { pat_binds_ref_mut(p) } else { pat_binds_ref_mut_outside_ref(p) };
+        if self.bk.level >= 2 && !in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {
                 Some(t) => (t, self.bk_ty(t).1),
@@ -2725,7 +2743,7 @@ impl Cx<'_> {
             self.bk_ev(Ev::Bind(id, true));
             let sp = err_pos(e);
             let ln = self.bk.loans.len() as u32;
-            let m = pats.iter().any(|p| pat_binds_ref_mut(p));
+            let m = pats.iter().any(|p| binds_ref_mut(p));
             self.bk.loans.push(Loan { place: BPlace { local: id, proj: vec![] }, mutable: m, sp, at: sp, quiet: true, capture: false });
             self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Borrow(ln), sp));
             self.bk.src(Src::Loan(ln));
@@ -2734,8 +2752,8 @@ impl Cx<'_> {
         }
         // (`let ref mut x = 5;` / `let ref x = f();`: a temporary the `let` extends, which goes away with the block's
         // locals (returning x is E0515). Not a constant one, as `let x = &5;` (`let ref x = 5;`))
-        if self.bk.level >= 2 && in_let && !super::is_place_expr(e) && pats.iter().any(|p| pat_binds_ref(p)) {
-            let m = pats.iter().any(|p| pat_binds_ref_mut(p));
+        if self.bk.level >= 2 && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
+            let m = pats.iter().any(|p| binds_ref_mut(p));
             if m || made_temp(self.prog, e) {
                 let id = self.bk.locals.len() as u32;
                 self.bk.locals.push(Local { name: TEMP.to_string(), ty: Ty::Unit, copy: true, refs: false, mutable: Some(true), decl: super::SP, via_ref: false });
