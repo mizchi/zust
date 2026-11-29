@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795948777332,
+  "lastUpdate": 1795948781166,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -106180,6 +106180,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 167.441,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "52fc30d21750e98595d6e4c3e8b9be0d87a0951d",
+          "message": "std::panic::catch_unwind (proc-macro2's fallback.rs) (#412)\n\nproc-macro2's `from_str_checked` failed with \"cannot find value `panic::catch_unwind` (unsupported path)\".\n\n`panic::catch_unwind(f)` is now the prelude's `__exr_panic_catch_unwind`: f's value, as `Ok`. zustc does not unwind, so a panic in f still ends the process with the panic's message and exit code 101, where std would give `Err` with the payload; proc-macro2 uses it to guard a call that does not panic. The prelude takes it only when the program writes `catch_unwind`, and a program's own `panic::catch_unwind` is its own.\n\n`catch_unwind(AssertUnwindSafe(|| ..))` is not covered: the prelude's AssertUnwindSafe is not callable as std's `impl FnOnce for AssertUnwindSafe<F>` is.\n\ntests/acg/catch_unwind.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:25:19+09:00",
+          "tree_id": "f3c89f9ef08af972d5a6e1d679831f1c4ecd2d83",
+          "url": "https://github.com/mizchi/zust/commit/52fc30d21750e98595d6e4c3e8b9be0d87a0951d"
+        },
+        "date": 1795948780321,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.441,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.089,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.328,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 14.062,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.483,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.377,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.937,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 273.814,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 167.48,
             "unit": "MiB"
           }
         ]
