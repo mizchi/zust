@@ -2540,14 +2540,19 @@ impl Inf<'_> {
                 (if lit { None } else { self.resolve(a) }, lit)
             })
             .collect();
+        // (and the bindings of the parameters' bounds hold for what they matched: of `impl Conv<u8> for S` and `impl
+        // Conv<char> for S`, `S::conv(v)` is the one whose `I: IntoIterator<Item = ..>` v's Item is, as pick_overload's)
         let takes = |c: u32| {
             let sig = &prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
-            sig.params.iter().skip(skip).zip(&ats).all(|(&pt, &(a, lit))| match a {
+            let fit = sig.params.iter().skip(skip).zip(&ats).all(|(&pt, &(a, lit))| match a {
                 _ if lit => pt.is_int() || prog.has_param(pt),
                 Some(t) => prog.has_param(t) || prog.match_ty(pt, t, &mut sol),
                 None => true,
-            })
+            });
+            let Some(solved) = sol.iter().copied().collect::<Option<Vec<Ty>>>().filter(|_| fit) else { return fit };
+            let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
+            sig.generics.iter().zip(&solved).all(|((_, bs), &a)| prog.has_param(a) || bs.iter().all(|b| prog.bindings_fit(a, b, &names, &solved)))
         };
         let mut fit = cands.iter().copied().filter(|&c| takes(c));
         match (fit.next(), fit.next()) {

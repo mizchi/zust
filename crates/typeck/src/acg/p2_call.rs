@@ -3928,20 +3928,35 @@ impl Cx<'_> {
                 return c;
             }
         }
+        // (the arguments past the first parameter's, which `at` is)
+        let rest: &[&Expr] = if recv.is_some() { args } else { args.get(1..).unwrap_or(&[]) };
         // (of the impls that fit, one whose parameters' bounds hold for what they matched: `impl<T: Into<J>, E> Tr for
-        // Result<T, E>` is not `Result<(), E>`'s when `(): Into<J>` does not hold, `impl<E> Tr for Result<(), E>` is)
+        // Result<T, E>` is not `Result<(), E>`'s when `(): Into<J>` does not hold, `impl<E> Tr for Result<(), E>` is.
+        // The parameters are solved from the other arguments too, and a bound's bindings hold as well: of `impl
+        // FromIterator<A> for S` and `impl FromIterator<B> for S`, `S::from_iter(v)` / `s.extend(v)` is the one whose
+        // `I: IntoIterator<Item = ..>` v's Item is, which the bound's name alone does not tell)
         let bounds_hold = |c: u32, at: Ty| {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
-            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
-                && sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
-                    Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| self.prog.implements(*a, b)),
-                    _ => true,
-                })
+            if !sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) {
+                return false;
+            }
+            for (&pt, a) in sig.params.iter().skip(1).zip(rest) {
+                if let Some(t) = self.peek(a).filter(|&t| !self.prog.has_param(t)) {
+                    self.prog.match_ty(pt, t, &mut sol);
+                }
+            }
+            let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
+            let solved: Option<Vec<Ty>> = sol.iter().copied().collect();
+            sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
+                Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| {
+                    self.prog.implements(*a, b) && solved.as_ref().is_none_or(|xs| self.prog.bindings_fit(*a, b, &names, xs))
+                }),
+                _ => true,
+            })
         };
         // (and whose other parameters take the other arguments' types: `impl Add<A> for S` / `impl Add<B> for S`, the
         // right-hand side's)
-        let rest: &[&Expr] = if recv.is_some() { args } else { args.get(1..).unwrap_or(&[]) };
         let args_fit = |c: u32| {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
