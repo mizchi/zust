@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795941386386,
+  "lastUpdate": 1795941389584,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -104128,6 +104128,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 164.227,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5dce26c59a7adbebf3104d9aac90805d0495d7d2",
+          "message": "Rc::get_mut, Rc::make_mut, Rc::as_ptr (proc-macro2's rcvec.rs) (#399)\n\nproc-macro2's RcVec failed with \"cannot find value `Rc::get_mut` (unsupported path)\": the prelude's Rc had no get_mut, make_mut or as_ptr.\n\n- `Rc::get_mut`: `Some(&mut T)` while this is the one Rc (zustc has no Weak: the strong count tells).\n- `Rc::make_mut` (T: Clone): the value in place while this is the one Rc, else a clone of it in a new Rc this one becomes. Taking it also takes the clone helper codegen calls for it, for a program that writes no `clone` itself.\n- `Rc::as_ptr`: the value's address.\n\nThe prelude takes the three only when the program's source writes their names (asked once per name): other prelude items name `as_ptr` / `get_mut`, so every program using Rc would take them for nothing (examples/shared.rs's cache went past its size budget).\n\ntests/acg/rc_get_mut.rs (rcvec.rs's shape) and tests/acg/rc_make_mut_no_clone.rs match rustc's output, with and without -O, and are clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T17:30:09+09:00",
+          "tree_id": "286fed9a6f54f3dbb0ae22abbd6a92e37fdfb775",
+          "url": "https://github.com/mizchi/zust/commit/5dce26c59a7adbebf3104d9aac90805d0495d7d2"
+        },
+        "date": 1795941389006,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.161,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.937,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.023,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 12.901,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.134,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.222,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.147,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 380.757,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.473,
             "unit": "MiB"
           }
         ]
