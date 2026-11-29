@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795949579419,
+  "lastUpdate": 1795949582674,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -143238,6 +143238,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/52fc30d21750e98595d6e4c3e8b9be0d87a0951d"
         },
         "date": 1795948783764,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "837822b7c1a3dfe4231e2b60a5bc81c2dd3f5acc",
+          "message": "format_args! makes an fmt::Arguments (proc-macro2's Literal Debug) (#413)\n\nproc-macro2's `impl Debug for Literal` writes `debug.field(\"lit\", &format_args!(\"{}\", self.repr))`, which rustc prints as `Literal { lit: \"a\\\"b\\n\" }`: an Arguments' Debug is its text, as its Display. zustc made `format_args!(..)` a String, whose Debug quotes and escapes the text again (`Literal { lit: \"\\\"a\\\\\\\"b\\\\n\\\"\" }`).\n\n`format_args!(..)` is now the prelude's Arguments of the formatted text (`__exr_fmt_arguments`, taken when the program writes `format_args`), in the code generator and in inference. Its Display serves `{}`, `fmt::Write::write_fmt` and `.to_string()` as the String did, and a fn taking `fmt::Arguments` takes it.\n\ntests/acg/format_args_arguments.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:36:05+09:00",
+          "tree_id": "c2fcf2092fcbfbc314ab62f81dbcf279200c1264",
+          "url": "https://github.com/mizchi/zust/commit/837822b7c1a3dfe4231e2b60a5bc81c2dd3f5acc"
+        },
+        "date": 1795949582062,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
