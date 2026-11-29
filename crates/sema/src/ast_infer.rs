@@ -3149,8 +3149,9 @@ impl Inf<'_> {
             // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`. A generic
             // trait's by its name, its arguments written after it: `dyn FnLike<isize, isize>`)
             let obj = crate::types::dyn_autos(tr).0;
-            let (trn, written) = match obj.split_once('<') {
-                Some((t, rest)) if !t.trim().contains(' ') && !t.trim().is_empty() => (t.trim(), Some(rest.trim_end().strip_suffix('>').unwrap_or(rest))),
+            // (an object that writes no type argument (`dyn Iterator<Item = u32>`) as before: by the whole text)
+            let (trn, written) = match obj.split_once('<').map(|(t, rest)| (t, rest.trim_end().strip_suffix('>').unwrap_or(rest))) {
+                Some((t, w)) if !t.trim().contains(' ') && !t.trim().is_empty() && !crate::program::written_type_args(w).is_empty() => (t.trim(), Some(w)),
                 _ => (obj, None),
             };
             let own = self.prog.traits.get(trn).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
@@ -3176,22 +3177,7 @@ impl Inf<'_> {
                 // (the trait's parameters from the object's arguments, its lifetimes and bindings left out: `dyn
                 // FnLike<isize, isize>` gives A and R isize)
                 if let (Some(w), Some(_)) = (written.filter(|_| own == Some(d)), sig.trait_of.as_deref()) {
-                    let (mut args, mut d, mut st, mut prev) = (vec![], 0i32, 0usize, ' ');
-                    for (k, c) in w.char_indices() {
-                        match c {
-                            '<' | '(' | '[' => d += 1,
-                            '>' if prev != '-' => d -= 1,
-                            ')' | ']' => d -= 1,
-                            ',' if d == 0 => {
-                                args.push(w[st..k].trim());
-                                st = k + 1;
-                            }
-                            _ => {}
-                        }
-                        prev = c;
-                    }
-                    args.push(w[st..].trim());
-                    let tys: Vec<&str> = args.into_iter().filter(|a| !a.is_empty() && !a.starts_with('\'') && !a.contains('=')).collect();
+                    let tys = crate::program::written_type_args(w);
                     for (i, a) in tys.into_iter().enumerate() {
                         if let (Some(x @ None), Ok(Expr::Cast(_, pt))) = (sol.get_mut(1 + i), crate::parse::parse_expr(&format!("0 as {a}"))) {
                             *x = self.parse_ty(&pt).filter(|&t| !self.prog.has_param(t));

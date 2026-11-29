@@ -1612,6 +1612,27 @@ pub fn self_of(name: &str, generics: &[String]) -> TySyn {
 
 /// arithmetic operator traits of integers and floats (core implements them)
 const NUM_OPS: &[&str] = &["Add", "Sub", "Mul", "Div", "Rem", "Neg", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "Sum", "Product"];
+/// The type arguments written between a path's `<` and `>` (inner), split at the commas outside brackets, its
+/// lifetimes and associated type bindings left out: `&'a isize, u8, Item = u8` gives `&'a isize` and `u8`
+pub fn written_type_args(inner: &str) -> Vec<&str> {
+    let (mut parts, mut depth, mut st, mut prev) = (vec![], 0i32, 0usize, b' ');
+    for (k, &c) in inner.as_bytes().iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if prev != b'-' => depth -= 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&inner[st..k]);
+                st = k + 1;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    parts.push(&inner[st..]);
+    parts.into_iter().map(str::trim).filter(|a| !a.is_empty() && !a.starts_with('\'') && !a.contains('=')).collect()
+}
+
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
