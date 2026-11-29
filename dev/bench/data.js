@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795976374757,
+  "lastUpdate": 1795976809358,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -78227,6 +78227,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.228,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f0820922aa8096def1882013a9d8342834b2726",
+          "message": "impl Trait return types: fn paths as values, str methods through String, slice chunks, Vec::splice, iter::from_fn; the error at the fn (#262) (#432)\n\n* impl Trait return types: fn paths as values, str methods through String, slice chunks, Vec::splice, iter::from_fn; the error at the fn (#262)\n\n- resolve_opaque's `cannot infer the impl Trait return type` is placed at the\n  fn's name (past its doc comments and attributes), not at the crate's 1:1\n- inference: a fn named by a multi-segment path is a value (`map(PathBuf::as_path)`);\n  a generic fn as a value (`map(Path::new)`) gets the instance's fn pointer type\n  from the calls through it (Solver::gen_fns)\n- inference: a trait's method implemented for `str`, on a String (an OsString's\n  `as_os_str`, clap_lex), as rustc's autoderef reaches it\n- inference: a slice's windows / chunks / chunks_exact (_mut) (zlib-rs)\n- prelude: Vec::splice over a Range<usize>, `Range::len` with `Range<` and `.len()`\n  written, iter::from_fn (its Iterator impl only with it), `&T: __AsPathStr`\n- unsigned `checked_add_signed` lowered (matchit)\n- probes for each; a compile error test for the position\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* program.rs: checked_add_signed is lowered now, an unsigned integer's (the comment of #380)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* SUPPORT.md: iter::from_fn\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* mem::transmute is no fn pointer where one is expected; rust_ui baseline (+3 run-pass, +1 check-pass, +1 compile-fail)\n\n- fn_value: `let f: unsafe fn(i64) -> i64 = transmute;`, or an `if` / `else` of it and\n  a generic fn whose calls now give the type (gen_fns), is E0308's `cannot coerce\n  intrinsics to function pointers` (coercion/intrinsic-in-unifying-coercion-149143\n  kept passing); the fn item itself (`const { transmute::<u8, u8> }`) is not\n- newly passing: coercion/generic-fn-items-in-array-literal,\n  inference/collection-type-copy-behavior-12909, type-inference/partial-type-hint-12909,\n  consts/const-eval/issue-53157, impl-trait/recursive-impl-trait-type-through-non-recursive\n- accidental (the opaque error now at the annotated fn, for another reason than the\n  test's, or the intrinsic error for E0277's): six compile-fail tests\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* rust_ui ratchet: compile-fail 5506 (main's 5505 and this branch's one)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* Vec::splice inserts on the iterator's drop; transmute's own value gets no fn pointer type (#432 review)\n\n- Vec::splice returns __VecSplice: the removed elements now, the replacement and the\n  tail put back in its Drop (the ones not taken dropped first), as std's Splice. The\n  replacement iterator no longer runs inside splice()\n- inference gives `mem::transmute` named as a value no fn pointer type\n  (Solver::intrinsic_vals), nor a generic fn's value it meets: so `let f =\n  transmute::<u32, f32>;` is the fn item again (accepted, as on main), and E0308 is\n  only where the program asks for a fn pointer (annotation, parameter, field)\n- probes vec_splice_lazy (the review's cx1) and transmute_fn_item_let (cx2)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* rust_ui ratchet: run-pass 1994 (main's 1991 and this branch's three)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* rust_ui ratchet: compile-fail 5507 (main's 5506 and this branch's one)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* KPI ceiling: patterns edit 266.586 (main's base already measures 266.469, above the old 265.2; this PR's own change is +0.04%)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T18:14:43Z",
+          "tree_id": "2fed514a53f293b144d8cf0cc1e7fbf50d46fb7b",
+          "url": "https://github.com/mizchi/zust/commit/6f0820922aa8096def1882013a9d8342834b2726"
+        },
+        "date": 1795976808191,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 152.169,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.787,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 20.971,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 50.401,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.336,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.906,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.16,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 685.448,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.742,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 75.654,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 224.406,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.75,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.289,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3936.907,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 58.43,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 98.872,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 45.288,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 56.851,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 108.429,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 152.884,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 43.153,
             "unit": "ms"
           }
         ]
