@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795947048317,
+  "lastUpdate": 1795947051860,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -142010,6 +142010,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5033af06e1fd58843e59db1e59ceabca10cd7e54"
         },
         "date": 1795945976090,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.322,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ec1597bbd27d8ed35ccc56121a694a681936d4ab",
+          "message": "&Rc<T> / &Arc<T> deref-coerce to &T (proc-macro2's rcvec.rs) (#403)\n\nproc-macro2's `RcVec::make_owned` failed with \"mismatched types: expected `&Vec<T0>`, found `&Rc<Vec<TokenTree>>`\" on `Vec::clone(&self.inner)`: zustc took deref coercions only through a program's own Deref impls, and none for a parameter whose type parameters are not solved yet.\n\n- A `&Rc<U>` / `&Arc<U>` where a `&U` is expected now goes through the prelude Rc's `deref` (`f(&rc)` with `fn f(v: &Vec<i32>)`, `let n: &str = &s` with `s: Rc<String>`). The prelude's other Deref types stay out, as before (`ToolA::from(&path_buf)` is rustc's E0277).\n- For a `&P` parameter whose type parameters are still open (`Vec::clone(&rc)`, `first::<T>(v: &Vec<T>)`), the Rc derefs when U fits P and the Rc itself does not. A `&T` parameter still takes the Rc itself (`show(&rc)` prints the Rc).\n- Shared references only: Rc has no DerefMut, so `f(&mut rc)` for `&mut Vec<i32>` stays an error.\n\ntests/acg/rc_deref_coercion.rs (including rcvec.rs's shape, and Arc) matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:03:57+09:00",
+          "tree_id": "19b71e5644d92ec8a8a51c06ce2c0709f2c12eb2",
+          "url": "https://github.com/mizchi/zust/commit/ec1597bbd27d8ed35ccc56121a694a681936d4ab"
+        },
+        "date": 1795947051185,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
