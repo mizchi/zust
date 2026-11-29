@@ -1282,7 +1282,7 @@ impl Cx<'_> {
         }
         // `v.get(a..b)` (Vec): スライスにしてから (`(&v[..]).get(a..b)`)
         if (method == "get" || method == "get_mut")
-            && matches!(margs.first(), Some(Expr::Range(..)))
+            && (matches!(margs.first(), Some(Expr::Range(..))) || margs.first().is_some_and(|a| self.range_of_value(a).is_some()))
             && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_some())
         {
             let r: Expr = if matches!(self.peek(recv), Some(Ty::Ref(..))) {

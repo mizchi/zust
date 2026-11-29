@@ -53,14 +53,16 @@ fn loc() -> &'static Location<'static> {
 }
 
 fn record(loc: &'static Location) -> String {
-    format!("{}:{} col {}", loc.file(), loc.line(), loc.column())
+    // (the file is the root's path as the compiler was given it: not printed)
+    format!("{}:{} col {}", loc.file().ends_with(".rs"), loc.line(), loc.column())
 }
 
 fn main() {
     let a = loc();
     let b = Location::caller();
-    println!("{}", a);
-    println!("{:?}", b);
+    println!("{} {}", format!("{}", a) == format!("{}:{}:{}", a.file(), a.line(), a.column()), a.file() == b.file());
+    println!("{}", format!("{:?}", b) == format!("Location {{ file: {:?}, line: {}, column: {} }}", b.file(), b.line(), b.column()));
+    println!("{} {} {} {}", a.line(), a.column(), b.line(), b.column());
     println!("{}", record(loc()));
     // (one Location per place: the same reference each time round a loop)
     let mut seen = vec![];

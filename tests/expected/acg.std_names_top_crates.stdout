@@ -1,6 +1,7 @@
-src/main.rs:60:13
-Location { file: "src/main.rs", line: 61, column: 13 }
-src/main.rs:64 col 27
+true true
+true
+61 13 62 13
+true:66 col 27
 true true false
 Ok(true) Err(ParseBoolError) Ok(false)
 provided string was not `true` or `false`

@@ -1602,12 +1602,21 @@ impl Inf<'_> {
                 } else {
                     "Range"
                 };
+                // (`..b` / `..=b` / `..`: RangeTo / RangeToInclusive / RangeFull, as the lowering makes them, when the
+                // prelude has them)
+                let name = match (a, b, *incl) {
+                    (None, Some(_), false) if self.prog.struct_index.contains_key("RangeTo") => "RangeTo",
+                    (None, Some(_), true) if self.prog.struct_index.contains_key("RangeToInclusive") => "RangeToInclusive",
+                    (None, None, _) if self.prog.struct_index.contains_key("RangeFull") => "RangeFull",
+                    _ => name,
+                };
                 let el = self.var();
                 for x in a.iter().chain(b.iter()) {
                     let xv = self.expr(x);
                     self.unify(el, xv);
                 }
                 match self.prog.struct_index.get(name) {
+                    Some(&b) if name == "RangeFull" => self.known(Ty::Struct(b)),
                     Some(&b) => self.adt(b, vec![el]),
                     None => self.var(),
                 }
@@ -3198,10 +3207,17 @@ impl Inf<'_> {
             }
         }
         // `v.get(a..b)`: Option<&[T]>
-        if (n == "get" || n == "get_mut") && matches!(args.first(), Some(Expr::Range(..))) && {
-            let r = self.expr(recv);
-            self.elem_of(r).is_some()
-        } {
+        if (n == "get" || n == "get_mut")
+            && (matches!(args.first(), Some(Expr::Range(..)))
+                || matches!(args, [a] if matches!(a, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..)) && {
+                    let v = self.expr(a);
+                    self.is_range_value(v)
+                }))
+            && {
+                let r = self.expr(recv);
+                self.elem_of(r).is_some()
+            }
+        {
             let r = self.expr(recv);
             let el = self.elem_of(r).unwrap();
             if let Some(Expr::Range(lo, hi, _)) = args.first() {
@@ -3674,6 +3690,10 @@ impl Inf<'_> {
                         n.to_string()
                     };
                     if let Some(&id) = self.prog.index.get(&format!("__exr_str_{h}")) {
+                        // (`s.get(r)`: the range's bounds are usize, as str's SliceIndex impls are)
+                        if h == "get" {
+                            avs.first().map(|&a| self.is_range_value(a));
+                        }
                         return self.apply_helper(id, tf, avs);
                     }
                     // (else a trait's method implemented for `str` (`impl Tr for str`, the prelude's `as_os_str` of
@@ -3712,6 +3732,30 @@ impl Inf<'_> {
             self.collects.push((rv, r));
         }
         r
+    }
+
+    /// a Range / RangeFrom / RangeTo value (`b.get(r)` with `r: Range<usize>`, #304), read as a written range
+    fn is_range_value(&mut self, v: u32) -> bool {
+        let root = self.find(v);
+        let sid = match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(sid))) => sid,
+            Some(Shape::Adt(b, _, _)) => b,
+            _ => return false,
+        };
+        let b = self.prog.base_of(sid) as usize;
+        if !(self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.prog.structs[b].name.as_str(), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive"))
+        {
+            return false;
+        }
+        // (its bounds index the sequence: `let r = 0..2; v.get(r)` is a Range<usize>)
+        if let Some(Shape::Adt(_, st, l)) = self.shape[root as usize] {
+            for x in self.adt_vars_of(st, l) {
+                let k = self.known(Ty::Usize);
+                self.unify(x, k);
+            }
+        }
+        true
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
@@ -3758,7 +3802,7 @@ impl Inf<'_> {
                 let e = self.known(Ty::Struct(eb));
                 self.adt(rb, vec![t, e])
             }
-            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) => {
+            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) || avs.first().is_some_and(|&a| self.is_range_value(a)) => {
                 let sl = self.with(Shape::Slc(el));
                 let rr = self.with(Shape::Ref(n == "get_mut", sl));
                 self.option_of(rr)
@@ -3865,6 +3909,9 @@ impl Inf<'_> {
             if let Some(&id) = self.prog.index.get(&format!("{pre}{h}")) {
                 let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_ptr");
                 if !builtin {
+                    if h == "get" {
+                        avs.first().map(|&a| self.is_range_value(a));
+                    }
                     return self.apply_helper(id, tf, avs);
                 }
             }

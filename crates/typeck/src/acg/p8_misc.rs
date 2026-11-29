@@ -330,6 +330,31 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// A Range / RangeFrom / RangeTo / RangeInclusive / RangeToInclusive value written as a path or a field (`b.get(r)` with `r: Range<usize>`, #304): the
+    /// range expression of its fields, `r.start..r.end`, which `get` / `get_mut` read as a written range
+    pub(crate) fn range_of_value(&self, e: &Expr) -> Option<Expr> {
+        // (`r.clone()` of a place reads as the place: its fields are Copy indices)
+        let e = match strip_paren(e) {
+            Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() && matches!(strip_paren(x), Expr::Path(..) | Expr::Field(..)) => x,
+            x @ (Expr::Path(..) | Expr::Field(..)) => x,
+            _ => return None,
+        };
+        let Some(Ty::Struct(sid)) = self.peek(e) else { return None };
+        let b = self.prog.base_of(sid) as usize;
+        if !self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        let f = |x: &str| Some(Box::new(Expr::Field(Box::new(Expr::Paren(Box::new(e.clone()))), x.to_string(), Default::default())));
+        match self.prog.structs[b].name.as_str() {
+            "Range" => Some(Expr::Range(f("start"), f("end"), false)),
+            "RangeFrom" => Some(Expr::Range(f("start"), None, false)),
+            "RangeTo" => Some(Expr::Range(None, f("end"), false)),
+            "RangeInclusive" => Some(Expr::Range(f("start"), f("end"), true)),
+            "RangeToInclusive" => Some(Expr::Range(None, f("end"), true)),
+            _ => None,
+        }
+    }
+
     /// The (lo, hi) of a range `a..b` / `a..=b` / `..b` / `a..`
     pub(crate) fn range_bounds(&mut self, rg: &Expr, len: Value) -> R<(Value, Value)> {
         let Expr::Range(start, end, inclusive) = rg else {
