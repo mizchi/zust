@@ -2636,6 +2636,11 @@ impl Parser {
                         }
                         path.segs.push(seg);
                     }
+                    // (`<_ as Tr>::f`: the trait's path, `Tr::f`, its Self found from the arguments as for any
+                    // call by a trait's path: quote's `<_ as CheckHasIterator<true>>::check(has_iter)`)
+                    if matches!(q, Ty::Infer) && had_as.is_some() && path.segs.len() >= 2 {
+                        return Ok(Expr::Path(None, path));
+                    }
                     // (`<u16>::from_be_bytes` / `<S>::f`, no trait: the path `u16::from_be_bytes`)
                     if let (Ty::Path(None, qp), true) = (&q, had_as.is_none()) {
                         if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty() {

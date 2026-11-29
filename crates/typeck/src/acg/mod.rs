@@ -606,6 +606,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         clo_ret_param: vec![],
         clo_ret_from: vec![],
         seg_self: None,
+        seg_targs: None,
         loop_bounds: vec![],
         pending_bound: None,
         pending_pair: None,
@@ -1424,6 +1425,8 @@ pub struct Cx<'p> {
     /// result holds what those arguments borrow
     pub clo_ret_from: Vec<(u32, Vec<usize>)>,
     pub seg_self: Option<Ty>,
+    /// The trait's type arguments a qualified path writes (`<S as Get<u8>>::get`: `u8`), for a trait's method
+    pub seg_targs: Option<Vec<Ty>>,
     pub loop_bounds: Vec<(Loc, u64)>,
     pub pending_bound: Option<u64>,
     pub pending_pair: Option<(Value, Option<Value>, Ty)>,

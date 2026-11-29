@@ -3533,11 +3533,12 @@ impl Cx<'_> {
                         continue;
                     }
                 };
+                let targs = self.dyn_decl_targs(d, tr, tr0, &targs);
+                let ds = &self.prog.sigs[d as usize];
                 if ds.generics.len() > 1 + targs.len() {
                     fns.push(u32::MAX);
                     continue;
                 }
-                let targs = targs.clone();
                 // (`&0 as &dyn Display`: a type formatted by the compiler itself goes through a prelude shim that
                 // formats it with `{}` / `{:?}`)
                 if matches!(tr, "Display" | "Debug") {
@@ -3693,6 +3694,25 @@ impl Cx<'_> {
     }
 
     /// The trait of `dyn Tr<A, B, Assoc = C>` and the types of its own arguments (the bindings are left out)
+    /// The trait arguments a method d takes through an object of trait trn written with targs (obj, its text): a
+    /// supertrait's method takes those the supertrait is written with (`trait Bar: Foo<u8>`: Foo's `u8`; `trait Bar:
+    /// for<'a> Foo<&'a ()>`: `&()`; `trait Bar<X, Y>: Foo<Y>` through `dyn Bar<u8, u64>`: `u64`), when they are all
+    /// read and name no parameter; else the object's own, as before
+    pub(crate) fn dyn_decl_targs(&mut self, d: u32, trn: &str, obj: &str, targs: &[Ty]) -> Vec<Ty> {
+        let Some(dt) = self.prog.sigs[d as usize].trait_of.clone() else { return targs.to_vec() };
+        let dn = dt.rsplit("::").next().unwrap_or(&dt).to_string();
+        if trn.rsplit("::").next() == Some(dn.as_str()) || self.prog.trait_super_args.is_empty() {
+            return targs.to_vec();
+        }
+        let obj = crate::types::dyn_autos(obj).0;
+        let inner = obj.split_once('<').map(|x| x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).unwrap_or("");
+        let oargs = crate::program::written_type_args(inner);
+        let Some(sup) = self.prog.super_written(trn, &oargs, &dn) else { return targs.to_vec() };
+        let (_, sargs) = self.dyn_trait_args(&sup);
+        let n = sup.split_once('<').map(|x| crate::program::written_type_args(x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).len()).unwrap_or(0);
+        if n == sargs.len() && !sargs.iter().any(|&a| self.prog.has_param(a)) { sargs } else { targs.to_vec() }
+    }
+
     pub(crate) fn dyn_trait_args(&mut self, tr: &str) -> (String, Vec<Ty>) {
         // (the object's trait, not the auto traits it keeps: `Tr<u8> + Send`)
         let tr = crate::types::dyn_autos(tr).0;
@@ -3895,6 +3915,8 @@ impl Cx<'_> {
                 return err(SP, e);
             }
         }
+        // (a supertrait's method: the arguments the supertrait is written with)
+        let targs = self.dyn_decl_targs(decls[idx], tr, tr_full, &targs);
         let ds = &self.prog.sigs[decls[idx] as usize];
         // (a method the vtable has no entry for: `self` by value / no `self` / generics of its own)
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
@@ -5125,6 +5147,22 @@ impl Cx<'_> {
             if let (true, Some(q)) = (trait_seg, qs) {
                 // (Self is the qualified type, when it is known: `<&'static u32 as Bazoom<_>>::method`)
                 self.seg_self = self.parse_ty(q).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+                // (and the trait's arguments, when they are written and known: `<S as Get<u8>>::get`. Of `impl Get<u64>
+                // for S`, which overrides `get`, and `impl Get<u8> for S {}`, the path found the other impl's method:
+                // the trait's is called instead (its default for `u8`))
+                let tys: Vec<&crate::parse::Ty> = p.segs[0].args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+                if !tys.is_empty() {
+                    let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
+                    if wa.len() == tys.len() {
+                        if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
+                            let m = p.segs[1].name.as_str();
+                            if let Some(d) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))) {
+                                id = d;
+                            }
+                        }
+                        self.seg_targs = Some(wa);
+                    }
+                }
             } else if n >= 2 && !p.segs[n - 2].args.is_empty() {
                 let seg = p.segs[n - 2].clone();
                 let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
@@ -5236,6 +5274,7 @@ impl Cx<'_> {
         }
         self.rg_took_call(c);
         self.seg_self = None;
+        self.seg_targs = None;
         r
     }
 }

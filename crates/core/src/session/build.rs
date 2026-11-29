@@ -1753,7 +1753,14 @@ impl Session {
                 let mut pms: Vec<crate::pm::Lib> = vec![];
                 let mut pm_err = None;
                 for j in all_deps(i) {
-                    dd.push_str(&defs[j]);
+                    // (a dependency's `$crate` is that crate, by its own name: `$crate::Local::new()` expanded here
+                    // names `::outer::Local`, which the flattening of modules finds, not this crate's root, as `crate`
+                    // would)
+                    if defs[j].contains("$crate") {
+                        dd.push_str(&defs[j].replace("$crate", &format!("::{}", crates[j].name)));
+                    } else {
+                        dd.push_str(&defs[j]);
+                    }
                     if let Some(p) = &crates[j].proc_macro {
                         match crate::pm::load(&crates[j].name, p) {
                             Ok(l) => pms.push(l),

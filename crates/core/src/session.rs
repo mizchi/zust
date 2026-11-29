@@ -2974,6 +2974,19 @@ fn merge_declared(prog: &Program, decl: Ty, inf: Ty) -> Ty {
     }
 }
 
+/// `line:col: ` of a fn item's name, past its doc comments and attributes (the item's first line without one)
+fn fn_name_at(src: &str, it: &SrcItem) -> String {
+    let word = |&(a, b): &(u32, u32)| src.get(a as usize..b as usize).unwrap_or("");
+    let name = it.idents.iter().position(|w| word(w) == "fn").and_then(|k| it.idents.get(k + 1)).map(|&(a, _)| a as usize);
+    match name.and_then(|a| Some((src.get(it.start..a)?, src.get(..a)?))) {
+        Some((pre, before)) => {
+            let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+            format!("{}:{col}: ", it.line + pre.matches('\n').count())
+        }
+        None => format!("{}:1: ", it.line),
+    }
+}
+
 fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
     if prog.opaque.is_empty() {
         return Ok(());
@@ -3101,7 +3114,8 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         }
     }
     if let Some(k) = done.iter().position(|d| !*d) {
-        return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
+        let at = prog.item_of[ids[k] as usize].map(|ii| fn_name_at(src, &items[ii as usize])).unwrap_or_default();
+        return Err(format!("{at}cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
     }
     Ok(())
 }

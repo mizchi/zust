@@ -154,3 +154,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-29 | [Region (lifetime) checking, part 54: the scope of a binder in a where clause's type, and generic fns as higher-ranked fn pointers (higher-ranked bounds, 12)](2026-11-29-06-region-check-54.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 55: closure parameters written with another type than the bound gives them (higher-ranked bounds, 13)](2026-11-29-07-region-check-55.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 56: impls for references against a generic body's bounds, generic fns as higher-ranked trait objects (higher-ranked bounds, 14)](2026-11-29-08-region-check-56.md) |
+| 2026-11-29 | [Region (lifetime) checking, part 57: generic supertraits through trait objects, impls told apart by the trait's arguments (higher-ranked bounds, 15)](2026-11-29-09-region-check-57.md) |
