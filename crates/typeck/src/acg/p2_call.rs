@@ -913,6 +913,50 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (`b.m()` with b: Box<str>: the str's method, through `&*b` (#315); `into_string` the bytes back as a String,
+        //  `clone` / `to_owned` a copy boxed again)
+        if let Some(bt @ Ty::Box(Ty::Str)) = local_ty.or_else(|| self.peek(recv)) {
+            let sp = crate::parse::Span { start: msp.at, at: msp.at };
+            let borrows = !matches!(method.as_str(), "into_string" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp");
+            // (a receiver that is no place, `c.clone().len()`: the Box bound to a name, which owns and drops it, and which
+            // the method's `&*` borrows)
+            let mut tmp = None;
+            if borrows && !is_place_expr(recv) {
+                let (v, _) = self.expr(recv, Some(bt))?;
+                let Some(v) = v else { return Ok((None, Ty::Never)) };
+                self.scopes.push(vec![]);
+                self.bind("__exr_bsrecv".to_string(), bt, Some(v));
+                tmp = Some(Box::new(path_expr("__exr_bsrecv")));
+            }
+            let recv = tmp.as_ref().unwrap_or(recv);
+            let deref = || paren(Expr::Ref(false, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default()))));
+            let ne: Option<Expr> = match method.as_str() {
+                "into_string" if margs.is_empty() => Some(Expr::Call(Box::new(path_expr("__exr_boxstr_into_string")), vec![(**recv).clone()])),
+                "clone" | "to_owned" if margs.is_empty() => {
+                    let s = Expr::MethodCall(Box::new(deref()), "to_string".into(), vec![], vec![], sp);
+                    Some(Expr::MethodCall(Box::new(s), "into_boxed_str".into(), vec![], vec![], sp))
+                }
+                "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" => None,
+                _ => Some(Expr::MethodCall(Box::new(deref()), method.to_string(), gargs.clone(), margs.clone(), msp)),
+            };
+            if let Some(ne) = ne {
+                let ne: &Expr = self.keep_expr(ne);
+                // (the `(&*b)` receiver's type, for what looks the method up by it: past the calls made on it)
+                let mut r = ne;
+                while let Expr::MethodCall(x, ..) = r {
+                    r = x;
+                }
+                if let Expr::Paren(i) = r {
+                    self.lets.insert(r as *const Expr as usize, Ty::Ref(false, intern(Ty::Str)));
+                    self.lets.insert(&**i as *const Expr as usize, Ty::Ref(false, intern(Ty::Str)));
+                }
+                let r = self.expr(ne, expected);
+                if tmp.is_some() {
+                    self.scopes.pop();
+                }
+                return r;
+            }
+        }
         // (`b.len()` / `b.iter()` with b: Box<[T; N]>: the array's method, through the deref)
         if matches!(local_ty.or_else(|| self.peek(recv)), Some(Ty::Box(Ty::Array(..))))
             && !matches!(method.as_str(), "clone" | "into" | "into_iter" | "to_owned" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp")
