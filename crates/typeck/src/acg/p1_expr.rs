@@ -1055,9 +1055,13 @@ impl Cx<'_> {
         // coercion: `is_str(&value)` of an `Either<String, &str>`, whose Deref gives the str through String's). Last,
         // after the coercions above, and never to a `dyn`, which `&W` itself coerces to
         if let (Some(want @ Ty::Ref(m2, wi)), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
-            // (a program's type's Deref only: the prelude's (`PathBuf` → `Path`, `Rc<T>` → `T`) are not taken here, as
+            // (a program's type's Deref, and the prelude's Rc / Arc (`f(&rc)` with `fn f(v: &Vec<i32>)`,
+            // `Vec::clone(&self.inner)` of proc-macro2's RcVec): not the prelude's others (`PathBuf` → `Path`), as
             // `ToolA::from(&path_buf)` with impls of `From<&Path>` and `From<&str>` is rustc's E0277, no coercion)
-            let user = self.prog.struct_item.get(self.prog.base_of(*sid0) as usize).is_some_and(|&i| i < self.prog.prelude_from);
+            // (an Rc's to a `&` only: it has no DerefMut, so a `&mut Rc<T>` is no `&mut T`)
+            let base = self.prog.base_of(*sid0);
+            let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                || (!m2 && self.prog.is_prelude_rc(base));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && self.prog.method(*sid0, "deref").is_some() {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
@@ -1081,7 +1085,7 @@ impl Cx<'_> {
 
     /// The address of what `&W`'s derefs reach where a `&want` is wanted: W's `deref` (`deref_mut` for a `&mut`), then the
     /// target's, up to 8, and a String's / Vec's str / slice last. None where they do not reach it
-    fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
+    pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
         for _ in 0..8 {
             let name = if m && self.prog.method(s, "deref_mut").is_some() { "deref_mut" } else { "deref" };

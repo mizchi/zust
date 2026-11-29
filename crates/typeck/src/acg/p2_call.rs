@@ -4852,6 +4852,22 @@ impl Cx<'_> {
                     t = want;
                 }
             }
+            // (`Vec::clone(&self.inner)` with `inner: Rc<Vec<T>>`, proc-macro2's RcVec: a `&Rc<U>` / `&Arc<U>` for a
+            // `&P` parameter of type parameters not known yet, which U fits and the Rc does not: the deref coercion
+            // reaches U, and P is solved from it. A parameter known already is expr's coercion, to the type expected.
+            // A `&` one only: an Rc has no DerefMut)
+            if let (Ty::Ref(false, pi), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (pt, t, v) {
+                if self.prog.is_prelude_rc(self.prog.base_of(*sid)) && self.prog.has_param(want) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
+                    if let Some(&u) = self.prog.structs[*sid as usize].args.first() {
+                        if self.prog.match_ty(*pi, u, &mut sol.clone()) {
+                            if let Some(r) = self.deref_coerce_user(val, *sid, u, false)? {
+                                v = Some(r);
+                                t = Ty::Ref(false, intern(u));
+                            }
+                        }
+                    }
+                }
+            }
             self.prog.match_ty(pt, t, &mut sol);
             // (`()` の引数は値を持たない: 渡すときに飛ばす)
             let v = match v {
