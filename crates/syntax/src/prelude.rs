@@ -309,8 +309,8 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
-                    // (`s.parse::<bool>()`: only for a program that names bool, not with every `parse`)
-                    ["impl", "FromStr", "for", "bool", ..] => Some("bool"),
+                    // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
+                    ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
                     // (`{:?}` of a range: only for a program that formats with Debug)
                     ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
@@ -1135,6 +1135,11 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 
 /// The mark in need of a path `Vec::from` (no prelude item has the name)
 const VEC_FROM: &str = "#Vec::from";
+/// `fmt::format(args)` written, a path's last segment (the fn, not the macro `format!`): a mark, as VEC_FROM
+const FMT_FORMAT: &str = "#fmt::format";
+/// A bool parsed by name: `parse::<bool>()`, `bool::from_str(..)`, or ParseBoolError named. A mark: `impl FromStr for
+/// bool` comes with it, not with every program that names bool and parses something
+const BOOL_PARSE: &str = "#bool::parse";
 
 /// The mark in need of `align` written as a Formatter's (`.align()`, `fmt::Formatter::align(f)`): its member is wanted
 const FMT_ALIGN: &str = "#Formatter::align";
@@ -1716,11 +1721,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     continue;
                 }
                 // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
-                // (but `fmt::format(args)`, a path's last segment, is the fn)
                 if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
                     && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
-                    && !(*n == "format" && after_path)
                 {
+                    // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
+                    if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
+                        names.extend([FMT_FORMAT, *n]);
+                    }
                     continue;
                 }
                 if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
@@ -1729,6 +1736,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (the program's own function `clamp(v, lo, hi)` does not add it)
                 if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
                     continue;
+                }
+                // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
+                if (*n == "bool" && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<") || bytes[b as usize..].starts_with(b"::from_str")) || *n == "ParseBoolError")
+                    && !names.contains(&BOOL_PARSE)
+                {
+                    names.push(BOOL_PARSE);
                 }
                 // (`Vec::from(..)`: a mark, VEC_FROM)
                 if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
@@ -2711,6 +2724,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                 }
+            }
+            // (`fmt::format(args)`, `__core_format` (looked up as format): only with it written (FMT_FORMAT), not with
+            // every `format!`)
+            if name.as_deref() == Some("format") && !need.contains(FMT_FORMAT) {
+                continue;
             }
             // (Formatter's `align`, and with it fmt::Alignment: only with `.align()` or `Alignment` written, not with a
             // Layout's `align` another prelude item names)
