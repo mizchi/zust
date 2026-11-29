@@ -1104,6 +1104,14 @@ impl Cx<'_> {
         }
         // `s.as_mut()` (AsMut<str> of std's String / str): `s.as_mut_str()` / `&mut *s`, of a receiver that is one of
         // them or `&mut` to one (a Vec's / array's / slice's below: as_mut_of_vec)
+        // (`it.flatten()` of the program's IntoIterator values: `it.map(S::into_iter).flatten()`, as inferred)
+        if method == "flatten" && margs.is_empty() {
+            let item = self.peek(recv).and_then(|t| self.prog.assoc_of(t, "Item"));
+            if let Some(name) = item.and_then(|t| crate::ast_infer::flatten_item_name(self.prog, t)) {
+                let ne = self.keep_expr(crate::ast_infer::flatten_into_iter(recv, &name));
+                return self.expr(ne, expected);
+            }
+        }
         if method == "as_mut" && margs.is_empty() {
             if let Some(ne) = self.as_mut_of_text(recv) {
                 let ne = self.keep_expr(ne);

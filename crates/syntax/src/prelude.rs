@@ -1868,6 +1868,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (flatten over a sequence of references becomes `flat_map(|x| x.iter())`)
     if need.contains("flatten") {
         need.extend(["__exr_flatten_ref", "FlattenRef", "__exr_slice_iter", "Iter"]);
+        // (and over the program's IntoIterator values, `it.map(S::into_iter).flatten()`)
+        if sc.has("IntoIterator for") {
+            need.extend(["map", "Map"]);
+        }
     }
     // `T::default()` / `Default::default()` / `..Default::default()` / unwrap_or_default / mem::take
     if ["default", "Default", "unwrap_or_default", "take"].iter().any(|n| need.contains(n)) {
