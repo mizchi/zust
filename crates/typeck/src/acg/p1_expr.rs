@@ -2270,6 +2270,19 @@ impl Cx<'_> {
         }
     }
 
+    /// e is a named constant, or a field or an element of one (`C.tags`, `GRID[1]`)
+    fn const_rooted(&self, e: &Expr) -> bool {
+        let mut e = strip_paren(e);
+        for _ in 0..16 {
+            match e {
+                Expr::Field(x, ..) | Expr::Index(x, ..) => e = strip_paren(x),
+                Expr::Path(..) => return self.const_of(e).is_some(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// a constant expression's value as static data: a reference to it
     fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
@@ -2378,8 +2391,11 @@ impl Cx<'_> {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
             let re = match strip_paren(rexpr) {
                 Expr::Field(b, f, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => Some(Expr::Field(promoted(b), f.clone(), *sp)),
-                // (`&C.tags[2..]` too: the slice of the promoted constant's elements)
-                Expr::Index(b, i, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => {
+                // (`&C.tags[2..]` too, of a named constant: the slice of the promoted constant's elements. Not of a
+                // literal, `&[][..]`, whose element type the slice expected gives below)
+                Expr::Index(b, i, sp)
+                    if !matches!(strip_paren(b), Expr::Unary(..)) && (!matches!(&**i, Expr::Range(..)) || self.const_rooted(b)) && self.const_pure(b, 0) && plain(self, b) =>
+                {
                     Some(Expr::Index(promoted(b), i.clone(), *sp))
                 }
                 _ => None,
