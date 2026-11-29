@@ -63,6 +63,19 @@ fn ident(p: &Path) -> Option<&str> {
     }
 }
 
+/// `Type::NAME`: the associated const of that name of the named type (by the name the program keeps it under, not
+/// `Self::NAME`, a type parameter's or one of a type with arguments, whose value depends on where it is read), unless
+/// more impls have one of the name (Program::const_group). Its index and name
+fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a str)> {
+    let [ty, name] = &p.segs[..] else { return None };
+    if p.global || ty.name == "Self" || !ty.args.is_empty() || !name.args.is_empty() || ty.fn_args.is_some() || name.fn_args.is_some() {
+        return None;
+    }
+    let (key, &ci) = prog.const_index.get_key_value(format!("{}::{}", ty.name, name.name).as_str())?;
+    let c = &prog.consts[ci as usize];
+    (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !prog.const_generics.contains_key(&ci)).then_some((ci, key.as_str()))
+}
+
 /// A literal's text as bytes, each CR LF a LF: rustc reads a source file with its line ends normalized, so a string that
 /// spans a line of a CRLF file holds a `\n` (`include_str!` reads the file as it is)
 fn crlf_to_lf(body: &str) -> Vec<u8> {
@@ -170,18 +183,16 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
         }
     }
-    // Other consts / statics are followed by name
+    // Other consts / statics are followed by name (an associated const of a named type too, hashbrown's `Tag::EMPTY`)
     if let Expr::Path(None, p) = e {
-        if let Some(id) = ident(p) {
-            if let Some(&ci) = prog.const_index.get(id) {
-                // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
-                if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
-                    put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
-                    return Ok(());
-                }
-                let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
-                return write(prog, &ce, ty, v, off, depth + 1);
+        if let Some((ci, id)) = ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id))).or_else(|| assoc_const(prog, p)) {
+            // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
+            if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
+                put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
+                return Ok(());
             }
+            let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
+            return write(prog, &ce, ty, v, off, depth + 1);
         }
     }
     match ty {

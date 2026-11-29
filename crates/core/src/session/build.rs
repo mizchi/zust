@@ -401,8 +401,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     }
                     Target::Data(k) => {
                         key.push(2);
-                        key.extend_from_slice(&b.datas[k as usize]);
-                        key.push(0xFF);
+                        data_key(b, k, &mut key);
                     }
                     Target::Static(c) => {
                         key.push(3);
@@ -477,6 +476,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         (None, "__EXR_TRAP_TABLE") | (_, "__EXR_EXE_TABLE") => "_xT__exe".to_string(),
         _ => format!("_xS{}", prog.consts[ci as usize].name),
     };
+    // (anonymous data that points to more of it, by its bytes and the names of what it points to)
+    let mut anon_ptr: HashMap<(Vec<u8>, Vec<(u32, String)>), String> = HashMap::default();
     let mut todo: Vec<u32> = vec![];
     for u in &placed {
         for r in &blobs[u].relocs {
@@ -566,7 +567,21 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut text_end = 0u64;
     for &uid in &placed {
         let blob = &blobs[&uid];
-        let data_names: Vec<String> = blob.datas.iter().map(|d| anon_data(d, &mut datas)).collect();
+        let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
+        for (k, d) in blob.datas.iter().enumerate() {
+            // (data pointing to data: what it points to is before it, so it has its name)
+            let rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            if rs.is_empty() {
+                data_names.push(anon_data(d, &mut datas));
+                continue;
+            }
+            let n = anon_ptr.entry((d.clone(), rs)).or_insert_with_key(|(_, rs)| {
+                let n = format!(".Lxp{}", datas.len());
+                datas.push((n.clone(), d.clone(), rs.iter().map(|(o, t)| (*o, t.clone(), 0)).collect(), false));
+                n
+            });
+            data_names.push(n.clone());
+        }
         let mut vt_names = vec![];
         for vt in &blob.vtables {
             if let Some(n) = vts.get(vt) {
@@ -731,6 +746,17 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         Some(w) => w(&funcs, &datas),
         None => Ok(crate::minclif::write_object_full(&funcs, &datas)),
     }
+}
+
+/// ICF's key of the anonymous data k of b: its bytes, and those of the data it points to
+fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
+    key.extend_from_slice(&b.datas[k as usize]);
+    for &(_, o, t) in b.data_relocs.iter().filter(|r| r.0 == k) {
+        key.push(0xFD);
+        key.extend_from_slice(&o.to_le_bytes());
+        data_key(b, t, key);
+    }
+    key.push(0xFF);
 }
 
 /// A wasm32 crate's object: the functions and data of the module it is a part of, as `w(&funcs, &datas)` takes them

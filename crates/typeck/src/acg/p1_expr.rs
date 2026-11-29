@@ -2233,7 +2233,8 @@ impl Cx<'_> {
                     || sd.fields.iter().any(|f| self.interior_mut(f.1, depth + 1))
                     || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.interior_mut(f.1, depth + 1)))
             }
-            Ty::Array(e, _) => self.interior_mut(*e, depth + 1),
+            // (and what a reference in it points to, which is promoted with it: `&&CELL`)
+            Ty::Array(e, _) | Ty::Slice(e) | Ty::Ref(_, e) if depth < 16 => self.interior_mut(*e, depth + 1),
             _ => false,
         }
     }
@@ -2250,6 +2251,13 @@ impl Cx<'_> {
             Expr::Unary(op, x, _) => op == "-" && self.const_pure(x, depth),
             Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| self.const_pure(&f.1, depth)),
             Expr::Tuple(t) | Expr::Array(t) => t.iter().all(|x| self.const_pure(x, depth)),
+            // (`[0xff; 8]`: the evaluator takes the length from the type)
+            Expr::Repeat(x, _) => self.const_pure(x, depth),
+            Expr::Ref(false, x) => self.const_pure(x, depth),
+            // (a field or an element of such a constant, `&O.s.tags`: borrowed out of the promoted constant, as
+            // reference rewrites it, one projection at a time)
+            Expr::Field(b, ..) => self.const_pure(b, depth),
+            Expr::Index(b, i, _) => !matches!(&**i, Expr::Range(..)) && self.const_pure(b, depth),
             Expr::Call(_, args) => is_promotable(self, e) && args.iter().all(|x| self.const_pure(x, depth)),
             Expr::Path(..) => match self.const_of(e) {
                 Some(ci) => {
@@ -2274,12 +2282,20 @@ impl Cx<'_> {
             _ => None,
         };
         let t = own.or_else(|| inner_exp.filter(|t| !matches!(t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))).or_else(|| self.peek(rexpr));
+        // (an array literal where a slice is expected and inference saw no type for it: a const's value, `const NUMS:
+        // &[u32] = &[10, 20]`, lowered at each use. The array of the slice's elements)
+        let t = t.or_else(|| match (inner_exp, strip_paren(rexpr)) {
+            (Some(Ty::Slice(et)), Expr::Array(xs)) => Some(Ty::Array(et, xs.len() as u32)),
+            (Some(Ty::Slice(et)), Expr::Repeat(_, n)) => Some(Ty::Array(et, u32::try_from(self.prog.eval_const(n, 0).ok()?).ok()?)),
+            _ => None,
+        });
         let t = t.filter(|&t| !self.needs_drop(t) && !self.prog.has_param(t) && !self.interior_mut(t, 0))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
-        if !dv.relocs.is_empty() || dv.bytes.is_empty() {
+        if dv.bytes.is_empty() {
             return None;
         }
-        let a = self.data_addr(dv.bytes);
+        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too)
+        let a = self.data_addr_val(dv)?;
         Some((Some(a), Ty::Ref(false, intern(t))))
     }
 
@@ -2362,7 +2378,8 @@ impl Cx<'_> {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
             let re = match strip_paren(rexpr) {
                 Expr::Field(b, f, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => Some(Expr::Field(promoted(b), f.clone(), *sp)),
-                Expr::Index(b, i, sp) if !matches!(&**i, Expr::Range(..)) && !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => {
+                // (`&C.tags[2..]` too: the slice of the promoted constant's elements)
+                Expr::Index(b, i, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => {
                     Some(Expr::Index(promoted(b), i.clone(), *sp))
                 }
                 _ => None,
