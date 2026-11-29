@@ -831,6 +831,17 @@ impl Solver<'_> {
     /// its own (hashbrown's `map.get(&49)` of a `HashMap<u64, _>`, `fn get<Q: ?Sized + Hash + Equivalent<K>>(&self, k:
     /// &Q)` with `K: Borrow<Q>` through Equivalent's blanket impl), as rustc selects it, not the i32 default
     fn int_lit_by_borrow(&mut self, generics: &[(String, Vec<String>)], pv: &[Option<u32>]) {
+        // (only where a parameter is an integer literal's variable still: most calls have none, and the bounds'
+        // texts are not read for them)
+        let lit = |this: &mut Self, v: Option<u32>| {
+            v.is_some_and(|v| {
+                let r = this.find(v);
+                this.shape[r as usize].is_none() && this.int_lit.get(r as usize).copied().unwrap_or(false)
+            })
+        };
+        if !pv.iter().any(|&v| lit(self, v)) {
+            return;
+        }
         for (g, (_, bounds)) in generics.iter().enumerate() {
             let Some(q) = bounds.iter().find_map(|b| {
                 let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
