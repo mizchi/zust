@@ -4413,12 +4413,15 @@ impl Cx<'_> {
             self.trait_args_from_impl(&sig0, &mut sol);
         }
         // `Iterator` を受ける引数に Vec / &Vec / スライス / 配列を渡したら (IntoIterator 相当) イテレータにする
+        // (a prelude fn's only, whose `I: Iterator` stands for std's `I: IntoIterator` (`zip`, `extend`, `entries`): a
+        // program's own `fn f<I: Iterator>` given a Vec is rustc's E0277, "`Vec<u8>` is not an iterator")
+        let prelude_callee = self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from);
         let conv: Vec<Option<Expr>> = args
             .iter()
             .zip(&sig0.params[skip..])
             .map(|(a, &pt)| {
                 let Ty::Param(g) = pt else { return None };
-                let iter_bound = sig0.generics.get(g as usize).is_some_and(|gg| gg.1.iter().any(|b| b.starts_with("Iterator")));
+                let iter_bound = prelude_callee && sig0.generics.get(g as usize).is_some_and(|gg| gg.1.iter().any(|b| b.starts_with("Iterator")));
                 if !iter_bound {
                     return None;
                 }
@@ -4436,6 +4439,19 @@ impl Cx<'_> {
                         break;
                     }
                     base = *i;
+                }
+                // (a value of a type with an IntoIterator impl of the program's (proc-macro2's `debug_list().entries(
+                // self.clone())` of a TokenStream): its `into_iter(self)`, as std's `I: IntoIterator` takes it)
+                if let Ty::Struct(sid) = t {
+                    let own = self.prog.self_method(sid, "into_iter").is_some_and(|f| {
+                        let s = &self.prog.sigs[f as usize];
+                        s.has_self
+                            && !matches!(s.params.first(), Some(Ty::Ref(..)))
+                            && self.prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
+                    });
+                    if own {
+                        return Some(mcall(paren((*a).clone()), "into_iter", vec![]));
+                    }
                 }
                 let is_vec = matches!(base, Ty::Struct(sid) if self.vec_fields(sid).is_some());
                 // (Option も 0 個か 1 個のイテレータ: `it.chain(Some(x))`)

@@ -1,0 +1,1 @@
+7:20: the trait bound `Vec<u8>: Iterator<Item = u8>` is not satisfied (for `I`)
