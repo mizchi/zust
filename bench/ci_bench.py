@@ -29,16 +29,22 @@ def run_measured(cmd, cwd=ROOT):
 
 
 def instructions(cmd, cwd=ROOT, env=None):
-    """The instruction count (millions) counted with valgrind (cachegrind, no cache simulation). Child processes (the linker) are not counted"""
-    r = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", *cmd],
-                       capture_output=True, text=True, cwd=cwd, env=None if env is None else {**os.environ, **env})
+    """The instruction count (millions) counted with valgrind (cachegrind, no cache simulation) of the command's own
+    process. Child processes are not counted: the linker (exec'd, so not traced), and the workers a parallel build
+    forks, which valgrind does trace and reports each before the command's own count"""
+    p = subprocess.Popen(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", *cmd],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
+                         env=None if env is None else {**os.environ, **env})
+    _, err = p.communicate()
     # (valgrind exits with the program's status: a count of a failed build or check is not a measurement)
-    if r.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} exited with {r.returncode} under valgrind: {r.stderr[-500:]}")
-    for line in r.stderr.splitlines():
-        if "I" in line and "refs:" in line:
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} exited with {p.returncode} under valgrind: {err[-500:]}")
+    # (the line of valgrind's own pid, the command's: a forked worker's comes first, whichever finishes first, so the
+    # first line would be a count of one worker's share of the work)
+    for line in err.splitlines():
+        if line.startswith(f"=={p.pid}==") and "I" in line and "refs:" in line:
             return int(line.split(":")[1].strip().replace(",", "")) / 1e6
-    raise RuntimeError(f"cachegrind の出力がない: {r.stderr[-500:]}")
+    raise RuntimeError(f"cachegrind の出力がない: {err[-500:]}")
 
 
 def gen(n, variant, path):
