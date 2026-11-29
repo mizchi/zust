@@ -104,7 +104,7 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An executable whose name moves between bin crates (`exe=`, as zurgo writes it) is linked again when the crate it
+/// An executable whose name moves between bin crates (`exe=`, as zago writes it) is linked again when the crate it
 /// comes from changes, though that crate's object is fresh and the file exists
 #[test]
 fn exe_moved_between_crates_relinks() {
@@ -707,5 +707,93 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
         // (on the line of the macro's call, where zustc puts its expansion; rustc points into the macro's body)
         assert!(e.contains(&format!("{name}.rs:14:")) && e.contains("impl has stricter requirements than trait (E0276)"), "{name}: {e}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// check_workspace_with, as an editor uses it: an unsaved document (the overlay) is read in place of its file, a
+/// module's too; only the crates named are checked and reported (a dependency with an error in a fn body is read for
+/// its interface, and its error is not reported); and the same Session checks again after another edit
+#[test]
+fn check_workspace_with_overlay_and_only() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_overlay_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put("dep/lib.rs", "pub fn three() -> u32 {\n    let s: u32 = \"not a number\";\n    3\n}\n");
+    put("app/main.rs", "mod a;\nfn main() {\n    println!(\"{}\", a::f() + dep::three());\n}\n");
+    put("app/a.rs", "pub fn f() -> u32 {\n    1\n}\n");
+    let spec = |name: &str, root: &str, lib: bool, deps: &[&str]| zustc::session::CrateSpec {
+        name: name.to_string(),
+        root: dir.join(root),
+        display: root.to_string(),
+        lib,
+        deps: deps.iter().map(|d| d.to_string()).collect(),
+        aliases: vec![],
+        features: vec![],
+        exe: (!lib).then(|| name.to_string()),
+        cfgs: vec![],
+        env: vec![],
+        proc_macro: None,
+        test: false,
+    };
+    let crates = [spec("dep", "dep/lib.rs", true, &[]), spec("app", "app/main.rs", false, &["dep"])];
+    let out = dir.join("t");
+    let only = ["app".to_string()];
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    // (on disk: no errors in app; dep's is not reported)
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &[]).unwrap();
+    assert_eq!(r.iter().map(|c| (c.name.as_str(), c.errors.len())).collect::<Vec<_>>(), [("app", 0)], "{:?}", r.iter().map(|c| &c.errors).collect::<Vec<_>>());
+    // (an unsaved a.rs with an error: at its own line in a.rs)
+    let ov = [(dir.join("app/a.rs"), "pub fn f() -> u32 {\n    let x: u32 = 'c';\n    x\n}\n".to_string())];
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &ov).unwrap();
+    assert_eq!(r.len(), 1);
+    assert!(r[0].errors.len() == 1 && r[0].errors[0].starts_with("app/a.rs:2:18: mismatched types"), "{:?}", r[0].errors);
+    // (the overlay fixed again: no errors; the file on disk was never written)
+    let ov = [(dir.join("app/a.rs"), "pub fn f() -> u32 {\n    2\n}\n".to_string())];
+    let r = s.check_workspace_with(&crates, &out, vec![], Some(&only), &ov).unwrap();
+    assert!(r[0].errors.is_empty(), "{:?}", r[0].errors);
+    assert_eq!(std::fs::read_to_string(dir.join("app/a.rs")).unwrap(), "pub fn f() -> u32 {\n    1\n}\n");
+    // (without `only`: dep's error is reported too)
+    let r = s.check_workspace(&crates, &out, vec![]).unwrap();
+    assert!(r.iter().any(|c| c.name == "dep" && c.errors.iter().any(|e| e.contains("dep/lib.rs:2:18: mismatched types"))), "{:?}", r.iter().map(|c| (&c.name, &c.errors)).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two crates' impls of `From<..>` for one type of the first (zago's proc_macro has `From<TokenTree> for TokenStream`,
+/// proc-macro2 `From<fallback::TokenStream> for proc_macro::TokenStream`): each has a symbol of its own in every build.
+/// An overload's number (`from#1`) depends on the build's crates and items, so two objects defined one symbol and the
+/// link failed ("Duplicate symbols detected: _xa__T.from")
+#[test]
+fn from_impls_of_one_type_in_two_crates_link() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_from_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put(
+        "a/lib.rs",
+        "#[derive(Debug)]\npub struct T(pub String);\nimpl From<u8> for T {\n    fn from(x: u8) -> T {\n        T(format!(\"u8 {x}\"))\n    }\n}\nimpl From<bool> for T {\n    fn from(x: bool) -> T {\n        T(format!(\"bool {x}\"))\n    }\n}\npub fn of_u8(x: u8) -> T {\n    T::from(x)\n}\n",
+    );
+    put(
+        "b/lib.rs",
+        "pub struct X(pub i32);\npub struct Y(pub char);\nimpl From<X> for a::T {\n    fn from(x: X) -> a::T {\n        a::T(format!(\"X {}\", x.0))\n    }\n}\nimpl From<Y> for a::T {\n    fn from(y: Y) -> a::T {\n        a::T(format!(\"char {}\", y.0))\n    }\n}\npub fn both(c: char) -> (a::T, a::T) {\n    (a::T::from(Y(c)), a::T::from(true))\n}\n",
+    );
+    put(
+        "app/main.rs",
+        "fn main() {\n    let t: a::T = b::X(3).into();\n    println!(\"{:?} {:?} {:?}\", t, a::T::from(7u8), a::of_u8(1));\n    println!(\"{:?} {:?}\", b::both('z'), a::T::from(false));\n}\n",
+    );
+    put("ws.txt", "lib a a/lib.rs\nlib b b/lib.rs a\nbin app app/main.rs a b\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let target = dir.join("target");
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    s.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    let want = "T(\"X 3\") T(\"u8 7\") T(\"u8 1\")\n(T(\"char z\"), T(\"bool true\")) T(\"bool false\")\n";
+    assert_eq!((out.as_str(), code), (want, Some(0)), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

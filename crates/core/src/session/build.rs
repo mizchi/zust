@@ -888,14 +888,14 @@ pub struct CrateSpec {
     /// The enabled features (`features=a,b`)
     pub features: Vec<String>,
     /// (a bin: the name of the executable, when it is not `name`. A Cargo package's lib and bin share the package's
-    /// name, so zurgo gives the bin another crate name and keeps the executable's here)
+    /// name, so zago gives the bin another crate name and keeps the executable's here)
     pub exe: Option<String>,
     /// more cfgs (a build script's `rustc-cfg`): `name`, or `name = "value"` (`cfg=name`, `cfg=name=value`)
     pub cfgs: Vec<(String, Option<String>)>,
     /// the compile-time environment for `env!` / `option_env!` (`env=KEY=VALUE`): cargo's `CARGO_PKG_*`, `OUT_DIR`,
     /// a build script's `rustc-env`
     pub env: Vec<(String, String)>,
-    /// (a proc-macro crate, which zurgo builds as a stub library of its name: the dylib rustc built from it. The
+    /// (a proc-macro crate, which zago builds as a stub library of its name: the dylib rustc built from it. The
     /// crates that reach it use its macros (crate::pm, the toolchain's proc-macro server runs them). `pm=PATH`)
     pub proc_macro: Option<std::path::PathBuf>,
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
@@ -1441,14 +1441,26 @@ impl Session {
         r
     }
 
-    /// Checks a workspace (`zurgo check`): every crate, in dependency order, as build_workspace prepares it, and
+    /// Checks a workspace (`zago check`): every crate, in dependency order, as build_workspace prepares it, and
     /// each one's errors instead of its object (Session::check). A crate's errors do not stop the others: a crate
     /// uses its dependencies' sources, not their objects. A crate whose source cannot be read or expanded has that
     /// error, and the crates that use it are not checked (they have no interface of it to use). `failed`: the crates
-    /// the caller already found so, with their errors (zurgo's plan). Writes no objects nor fingerprints
+    /// the caller already found so, with their errors (zago's plan). Writes no objects nor fingerprints
     pub fn check_workspace(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, failed: Vec<(String, String)>) -> R<Vec<CrateCheck>> {
+        self.check_workspace_with(crates, out_dir, failed, None, &[])
+    }
+
+    /// [`Session::check_workspace`] for an editor (zust-analyzer): only the crates named in `only` are checked and
+    /// reported (when given); the others are read for the interfaces those use. `overlay` (path, text) is read in place
+    /// of those files: documents not saved yet. In one Session kept between calls, an unchanged crate's functions are
+    /// not checked again (the in-memory cache)
+    pub fn check_workspace_with(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, failed: Vec<(String, String)>, only: Option<&[String]>, overlay: &[(std::path::PathBuf, String)]) -> R<Vec<CrateCheck>> {
         self.ws_diags = Some(failed.into_iter().map(|(name, e)| CrateCheck { name, errors: vec![e], blocked_by: None }).collect());
+        self.ws_only = only.map(|v| v.to_vec());
+        self.ws_overlay = overlay.to_vec();
         let r = self.build_workspace(crates, out_dir);
+        self.ws_only = None;
+        self.ws_overlay = vec![];
         let d = self.ws_diags.take().unwrap_or_default();
         r.map(|_| d)
     }
@@ -1488,10 +1500,10 @@ impl Session {
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
         for &i in &order {
             let c = &crates[i];
-            // (a workspace's crates have no edition of their own here (zurgo gives each package's to rustc only): the
+            // (a workspace's crates have no edition of their own here (zago gives each package's to rustc only): the
             // edition-dependent token checks stay off, as an edition 2018 package may write `m!(foo#bar)`)
             let cfg = crate::cfg::CfgSet { edition: 0, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
-            let (text, map) = match crate::srcmap::load_crate(c.root.as_path(), &c.display, &cfg) {
+            let (text, map) = match crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay) {
                 Ok(v) => v,
                 Err(e) if checking => {
                     prep_err[i].get_or_insert(e);
@@ -1596,6 +1608,11 @@ impl Session {
             }
             stale.push((i, fp));
         }
+        // (check_workspace_with's `only`: just those are checked; their dependencies are still prepared for their
+        // interfaces below)
+        let wanted_v: Vec<bool> = crates.iter().map(|c| self.ws_only.as_ref().is_none_or(|o| o.contains(&c.name))).collect();
+        let wanted = |i: usize| wanted_v[i];
+        stale.retain(|&(i, _)| wanted(i));
         // The sources a stale crate uses: for itself, its expansion with only the dependency crates' macros attached; for the dependency crates,
         // their expansion with the bodies of non-generic fns removed (stub::interface_text). Both are made only once per crate
         // (re-expanding and re-analyzing the whole source of the dependency crates on the user's side would, with many dependencies, scale with the size of the transitive dependencies)
@@ -1816,6 +1833,9 @@ impl Session {
             }
             let failed: Vec<bool> = prep_err.iter().map(Option::is_some).collect();
             for &i in &order {
+                if !wanted(i) {
+                    continue;
+                }
                 let name = crates[i].name.clone();
                 let r = if let Some(e) = prep_err[i].take() {
                     CrateCheck { name, errors: vec![e], blocked_by: None }

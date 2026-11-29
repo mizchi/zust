@@ -321,6 +321,11 @@ pub struct SigSyn {
     /// W<T>: Bar`): the type, the trait of a qualified path (`Tr`; empty otherwise), the bounds. The trait solver
     /// proves them as goals once the parameters are known (issue #2)
     pub preds: Vec<(TySyn, String, Vec<String>)>,
+    /// The fn's where clauses whose type names a lifetime their binder declares and that outlive a lifetime
+    /// (`for<'b> &'b (): 'a`): no region but an empty one satisfies them, so rustc proves them nowhere ("higher-ranked
+    /// lifetime error" at a call, and at a closure of the fn's, whose own predicates they are). Each as the note
+    /// writes it, `for<'b> &'b (): '_`
+    pub hr_outlives: Vec<String>,
     /// The fn's own type parameters (not its impl's or trait's) declared `?Sized`; its other own ones must be sized at
     /// a call (E0277, Program::fn_sized_gens)
     pub own_unsized: Vec<String>,
@@ -354,6 +359,14 @@ pub const R_FN: u8 = 0xF6;
 /// After a trait object's lifetime: the lifetimes in scope its trait's arguments name follow (their number, then
 /// their codes). The object has no slots for them; they make a definition holding it invariant in them
 pub const R_DYN_ARGS: u8 = 0xF7;
+/// A lifetime a fn pointer's type binds by name (`for<'a> fn(&'a u8, &'a u8)`): R_BOUND_N + k for the k-th such name
+/// in the outermost fn pointer type around it (k < 8; R_BOUND past them), so that its uses are one region
+pub const R_BOUND_N: u8 = 0xF8;
+
+/// A code for a region a fn pointer's type binds (R_BOUND, or R_BOUND_N + k)
+pub fn is_bound_code(c: u8) -> bool {
+    c == R_BOUND || c >= R_BOUND_N
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct RSigSyn {
@@ -627,6 +640,8 @@ pub struct Owner {
     pub self_ty: TySyn,
     /// The trait of `impl Trait for S`
     pub impl_trait: Option<String>,
+    /// The trait's type arguments (`impl From<u8> for S`: `u8`), for the symbols of the impl's methods
+    pub trait_args: Vec<TySyn>,
     /// The impl's type parameters (`Self` for a trait)
     pub generics: Vec<(String, Vec<String>)>,
     pub is_trait: bool,

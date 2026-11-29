@@ -114,7 +114,7 @@ C の可変長引数の関数の定義（1.99）も試したが、試したプ�
 - **サプライチェーン**。
   - 2026 年 9 月に Rust のブログが、rust-lang のメンバーと人気のクレートの所有者を狙った攻撃を警告し、`arrayref` が一時乗っ取られた。
   - 1.100 で Cargo に公開からの最短経過期間（依存のクールダウン）の設定が入り、"crates.io hardening against supply chain attacks" が 2026 年の目標になっている。
-  - zurgo は crates.io のソースを読むので、Cargo のクールダウンの設定に従うべき。
+  - zago は crates.io のソースを読むので、Cargo のクールダウンの設定に従うべき。
 - **コンパイラの外**: Ubuntu の Rust 版 coreutils（uutils）への移行。ライセンス（MIT と GPL）、互換性のバグ、変更の速さ。
 
 ## 6. することと順番

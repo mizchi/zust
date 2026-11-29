@@ -599,6 +599,9 @@ pub struct Program {
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
     pub fn_preds: FxMap<u32, Vec<(crate::types::TySyn, String, Vec<String>)>>,
+    /// SigSyn::hr_outlives, by the fn's item: where clauses no call proves (but those marked `?`), nor a closure of
+    /// the fn's
+    pub hr_outlives: FxMap<u32, Vec<String>>,
     pub structs: AdtTable,
     pub struct_index: FxMap<String, u32>,
     /// Variant name → (enum, index): finds variants from `use E::*;` by short name (not when several share it)
@@ -1468,16 +1471,16 @@ impl Insts {
         match self.get(id) {
             Some(i) => {
                 let b = &prog.sigs[i.base as usize];
-                TyEnv {
-                    self_sid: i.sig.impl_of,
-                    params: b
-                        .generics
-                        .iter()
-                        .map(|g| g.0.clone())
-                        .zip(i.args.iter().copied())
-                        .collect(),
-                    self_ty: i.sig.self_ty,
-                }
+                let params: Vec<(String, Ty)> = b.generics.iter().map(|g| g.0.clone()).zip(i.args.iter().copied()).collect();
+                // (a closure in a trait's default method: no impl of its own, the trait's `Self` one of its parameters, so
+                // `Self::from_str(src)` in it names the type the instance gives Self, as in the method's own body)
+                let self_arg = || prog.closures.contains_key(&i.base).then(|| params.iter().find(|(n, _)| n == "Self").map(|p| p.1)).flatten();
+                let (self_sid, self_ty) = match (i.sig.impl_of, self_arg()) {
+                    (None, Some(t @ Ty::Struct(s))) => (Some(s), i.sig.self_ty.or(Some(t))),
+                    (None, Some(t)) if !prog.has_param(t) => (None, i.sig.self_ty.or(Some(t))),
+                    _ => (i.sig.impl_of, i.sig.self_ty),
+                };
+                TyEnv { self_sid, params, self_ty }
             }
             None => {
                 let s = &prog.sigs[id as usize];
@@ -1668,6 +1671,7 @@ impl Program {
             opaque: vec![],
             prelude_from: u32::MAX,
             fn_preds: FxMap::default(),
+            hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
             normalized: Default::default(),
             overflow_checks: false,
@@ -2151,9 +2155,11 @@ impl Program {
         }
         // Generic definitions first (this only resolves their field types with Param; layout is per instance)
         let mut state = vec![0u8; sdefs.len()]; // 0 not done, 1 in progress, 2 done
+        // (what each generic struct holds by value, for all the layouts)
+        let mut held = HeldMemo::default();
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
-                p.layout(id, &sdefs, items, &mut state)?;
+                p.layout(id, &sdefs, items, &mut state, &mut held)?;
             }
         }
         // (then the associated types whose definitions name a generic struct (`impl<R: D> A<R> for AT { type AS =
@@ -2186,7 +2192,7 @@ impl Program {
             }
         }
         for id in 0..sdefs.len() {
-            p.layout(id, &sdefs, items, &mut state)?;
+            p.layout(id, &sdefs, items, &mut state, &mut held)?;
         }
         // Instances made midway through layout (`RefCell<Node>` in `Node`) were computed with types whose size was
         // not settled yet, so they are redone once everything is settled
@@ -2444,10 +2450,20 @@ impl Program {
                                 p.fn_targs.insert(p.names.len() as u32, a);
                             }
                         }
+                        // (the symbol takes the overload's number only where it is another overload's: a trait
+                        // impl's method has its trait's arguments in its symbol already (ast_summary's), which tells it
+                        // apart in every build, where the number depends on the build's crates and items)
+                        let clash = group.iter().any(|&c| {
+                            let s = &p.sigs[c as usize].symbol;
+                            s.strip_prefix(ss.symbol.as_str()).is_some_and(|r| r.is_empty() || r.strip_prefix('#').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
+                        });
                         let k = p.overloads.entry(name.clone()).or_insert_with(|| vec![prev]);
                         k.push(p.names.len() as u32);
-                        sym_suffix = format!("#{}", k.len() - 1);
-                        format!("{name}{sym_suffix}")
+                        let n = format!("{name}#{}", k.len() - 1);
+                        if clash {
+                            sym_suffix = format!("#{}", k.len() - 1);
+                        }
+                        n
                     }
                 } else {
                     name.clone()
@@ -2552,6 +2568,9 @@ impl Program {
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
                 if !ss.preds.is_empty() {
                     p.fn_preds.insert(p.sigs.len() as u32, ss.preds.clone());
+                }
+                if !ss.hr_outlives.is_empty() && !ss.is_extern {
+                    p.hr_outlives.insert(ii as u32, ss.hr_outlives.clone());
                 }
                 // (closure `call`s take their parent's parameters: not their own)
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
@@ -4436,6 +4455,75 @@ impl Program {
         })
     }
 
+
+    /// ref_impl_walk of a receiver that is a type parameter P (an index of gens) under k ≥ 1 references, none of whose
+    /// bounds names the trait: P has no impl of it, so an impl for references applies where Self is a reference to P
+    /// or more, as rustc's probe finds it (`x.m()` of `x: &T` with `impl<'a, T> Tr for &'a T`: Self = &T by the
+    /// autoref), where P's bounds give the impl's on its T. rt: the receiver's type in this instance
+    #[allow(clippy::too_many_arguments)]
+    pub fn ref_impl_walk_unbounded(&self, all: &[RefImplFn], rt: Ty, method: &str, param: usize, k: usize, gens: &[(String, Vec<String>)], named: Option<&str>) -> Option<(u32, usize, Option<bool>)> {
+        if k == 0 {
+            return None;
+        }
+        let pb: &[String] = gens.get(param).map(|g| g.1.as_slice()).unwrap_or(&[]);
+        // (a bound of P's that is tr or has it as a supertrait)
+        let has = |tr: &str| {
+            pb.iter().any(|b| {
+                let b = b.trim();
+                let b = b.split('<').next().unwrap_or(b).trim();
+                let mut seen: Vec<&str> = vec![b.rsplit("::").next().unwrap_or(b)];
+                let mut i = 0;
+                while i < seen.len() && seen.len() < 32 {
+                    if seen[i] == tr {
+                        return true;
+                    }
+                    for s in self.trait_supers.get(seen[i]).map(|v| v.as_slice()).unwrap_or(&[]) {
+                        let s = s.split('<').next().unwrap_or(s).trim();
+                        let s = s.rsplit("::").next().unwrap_or(s);
+                        if !seen.contains(&s) {
+                            seen.push(s);
+                        }
+                    }
+                    i += 1;
+                }
+                false
+            })
+        };
+        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.is_none_or(|t| t == c.tr)).collect();
+        let first = cs.first()?;
+        if cs.iter().any(|c| c.tr != first.tr || has(&c.tr)) {
+            return None;
+        }
+        let meets = |c: &RefImplFn| {
+            c.bounds.iter().all(|b| {
+                let b = b.trim();
+                b.starts_with('?') || b == "Sized" || has(b.split('<').next().unwrap_or(b).trim())
+            })
+        };
+        let cs: Vec<&RefImplFn> = cs.into_iter().filter(|c| meets(c)).collect();
+        let kind = cs.first()?.recv;
+        // (the steps &^k P, .., &P: a `self` method takes Self = the step; a `&self` / `&mut self` one the step's
+        // referent where that is a reference to P or more (by value), else the step (by the autoref))
+        let (mut cur, mut s) = (rt, 0usize);
+        while s < k {
+            let Ty::Ref(mc, inner) = cur else { return None };
+            if kind == 0 {
+                return self.ref_impl_fn(&cs, method, cur).map(|f| (f, s, None));
+            }
+            let want_mut = kind == 2;
+            if mc == want_mut && s + 1 < k {
+                if let Some(f) = self.ref_impl_fn(&cs, method, *inner) {
+                    return Some((f, s, None));
+                }
+            }
+            if let Some(f) = self.ref_impl_fn(&cs, method, cur) {
+                return Some((f, s, Some(want_mut)));
+            }
+            cur = *inner;
+            s += 1;
+        }
+        None
+    }
 
     /// #144: the walk of rustc's probe steps for `recv.method()` of a receiver of type rt, among the methods all of
     /// impls for references (ref_dispatch): of a type parameter (an index of gens, the generic fn's; one past them an
@@ -7504,6 +7592,39 @@ impl Program {
         }
     }
 
+    /// Whether t's associated types fit a bound's bindings, as far as they are known: binding_mismatch's, and the `Item`
+    /// of std's `Iterator` / `IntoIterator`, which normalize does not give (assoc_of does: `Vec<A>`'s A). For telling
+    /// apart impls of one trait with other arguments, `impl FromIterator<A> for S` / `impl FromIterator<B> for S`,
+    /// whose `I: IntoIterator<Item = A>` / `<Item = B>` the argument's Item fits one of
+    pub fn bindings_fit(&self, t: Ty, bound: &str, names: &[&str], args: &[Ty]) -> bool {
+        if self.binding_mismatch(t, bound, names, args).is_some() {
+            return false;
+        }
+        let tr = bound.split('<').next().unwrap_or(bound).trim();
+        if !bound.contains('=') || !matches!(tr, "IntoIterator" | "Iterator") {
+            return true;
+        }
+        // (t's Item of an Iterator / IntoIterator impl, else std's: not an Item of another trait of t's. The impl for
+        // t itself, no coercion: `&mut Bag`'s, not that of `&Bag`, which a `&mut Bag` argument would coerce to)
+        let item = || {
+            let fits = |a: &AssocDef| a.name == "Item" && a.ngat == 0 && matches!(a.trait_name.as_str(), "Iterator" | "IntoIterator") && self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]);
+            self.assocs
+                .iter()
+                .find(|a| fits(a))
+                .and_then(|a| {
+                    let mut sol = vec![None; a.ngen];
+                    self.match_ty_exact(a.self_ty, t, &mut sol);
+                    Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
+                })
+                .or_else(|| self.std_into_iter_assoc(t, "Item"))
+        };
+        crate::ast_summary::assoc_bindings(bound).iter().filter(|(name, _)| name == "Item").all(|(_, syn)| {
+            let Ok(want) = self.resolve_g(syn, names) else { return true };
+            let want = self.subst(want, args);
+            self.has_param(want) || item().is_none_or(|got| got == want)
+        })
+    }
+
     /// A bound's bindings as normalizes-to goals (`T: Trait<AssociatedType = u32>`): with t for its type, each
     /// `<t as Trait>::AssociatedType` against its binding, written with the parameters `names` that `args` give.
     /// The first that normalizes to another type, with that type; a binding that does not normalize, or names a
@@ -8233,6 +8354,7 @@ impl Program {
         sdefs: &[(usize, String, AdtShape, Vec<String>)],
         items: &[SrcItem],
         state: &mut [u8],
+        held: &mut HeldMemo,
     ) -> R<()> {
         match state[id] {
             2 => return Ok(()),
@@ -8266,7 +8388,7 @@ impl Program {
                 TySyn::Named(n) if !gs.contains(&n) => {
                     if let Some(&sid) = self.struct_index.get(&n) {
                         if sdefs[sid as usize].3.is_empty() {
-                            self.layout(sid as usize, sdefs, items, state)?;
+                            self.layout(sid as usize, sdefs, items, state, held)?;
                         }
                     }
                 }
@@ -8296,8 +8418,15 @@ impl Program {
                         let bg = sdefs[sid as usize].3.clone();
                         let fs = fields_of(&sdefs[sid as usize].2);
                         if bg.len() == args.len() {
-                            for (k, g) in bg.iter().enumerate() {
-                                by_value[k] = fs.iter().any(|f| syn_holds_by_value(f, g));
+                            // (a struct of the build and its number of parameters by its name; its parameters and field
+                            // types by its index: for what its fields hold by value)
+                            let index = &self.struct_index;
+                            let defs = HeldDefs {
+                                sid_of: &|m: &str| index.get(m).map(|&d| (d, sdefs[d as usize].3.len())),
+                                def_of: &|d: u32| (sdefs[d as usize].3.clone(), fields_of(&sdefs[d as usize].2)),
+                            };
+                            for (k, v) in by_value.iter_mut().enumerate() {
+                                *v = struct_holds_param(sid, k, &defs, 0, held);
                             }
                         }
                         if visited_bases.insert(sid) {
@@ -8733,6 +8862,11 @@ impl Program {
             }
             _ => true,
         }
+    }
+
+    /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
+    pub fn is_prelude_rc(&self, base: u32) -> bool {
+        matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
@@ -9633,14 +9767,43 @@ fn syn_has_app(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> bool
     }
 }
 
-/// Whether t holds type parameter g by value (not behind a reference, pointer or Box; assumed in other types' args)
-fn syn_holds_by_value(t: &TySyn, g: &str) -> bool {
+/// The structs of the build, for what they hold by value: a struct's index and number of parameters by its name, and its
+/// parameters and field types by its index
+struct HeldDefs<'a> {
+    sid_of: &'a dyn Fn(&str) -> Option<(u32, usize)>,
+    def_of: &'a dyn Fn(u32) -> (Vec<String>, Vec<TySyn>),
+}
+
+/// Whether a struct holds its k-th parameter by value, from a depth on: (struct, k, depth) → the answer. Without it, n
+/// fields of one wrapper each walk the wrapper below again, n^depth times (#388's review)
+type HeldMemo = HashMap<(u32, usize, u32), bool>;
+
+/// Whether struct sid holds its k-th parameter by value: one of its fields does, from depth on (memoized in held)
+fn struct_holds_param(sid: u32, k: usize, defs: &HeldDefs, depth: u32, held: &mut HeldMemo) -> bool {
+    if let Some(&b) = held.get(&(sid, k, depth)) {
+        return b;
+    }
+    let (ps, fs) = (defs.def_of)(sid);
+    let b = ps.get(k).is_some_and(|p| fs.iter().any(|f| syn_holds_by_value(f, p, defs, depth, held)));
+    held.insert((sid, k, depth), b);
+    b
+}
+
+/// Whether t holds the type parameter g by value, in its layout rather than behind a pointer: g itself, in a tuple or an
+/// array, or an argument of a generic struct that holds that parameter by value, read from the struct's own fields.
+/// `Option<T>` holds its T; `Vec<T>` and `Rc<Vec<T>>` do not, whose T is behind a pointer (proc-macro2's
+/// `TokenStream { inner: RcVec<TokenTree> }`, `RcVec<T> { inner: Rc<Vec<T>> }`). A name that is no struct of the build
+/// (an alias, a projection), or one past the depth, is taken to hold its arguments
+fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mut HeldMemo) -> bool {
     match t {
         TySyn::Named(n) => n == g,
         TySyn::App(n, _) if n == "Box" => false,
-        TySyn::App(_, args) => args.iter().any(|a| syn_holds_by_value(a, g)),
-        TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g)),
-        TySyn::Array(e, _) => syn_holds_by_value(e, g),
+        TySyn::App(n, args) => match (defs.sid_of)(n).filter(|&(_, np)| np == args.len() && depth < 8) {
+            Some((sid, _)) => args.iter().enumerate().any(|(k, a)| syn_holds_by_value(a, g, defs, depth + 1, held) && struct_holds_param(sid, k, defs, depth + 1, held)),
+            None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1, held)),
+        },
+        TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g, defs, depth, held)),
+        TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth, held),
         _ => false,
     }
 }
@@ -9953,6 +10116,7 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),

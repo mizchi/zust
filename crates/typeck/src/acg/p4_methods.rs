@@ -525,6 +525,13 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(mcall(Expr::Paren(Box::new(mc_recv.clone())), "iter_mut", vec![]));
                 self.expr(e, None).map(Some)
             }
+            // (`[a, b].into_iter()` of values that need drop (`ts.extend([tt1, tt2])` of a generic `I: IntoIterator`):
+            // moved into a Vec, whose into_iter yields them by value, as std's array IntoIter)
+            "into_iter" if matches!(self.peek(mc_recv), Some(Ty::Array(e, _)) if self.needs_drop(*e)) =>
+            {
+                let e: &Expr = self.keep_expr(mcall(super::vec_from(Expr::Paren(Box::new(mc_recv.clone()))), "into_iter", vec![]));
+                self.expr(e, None).map(Some)
+            }
             "iter" | "iter_mut" | "into_iter" | "enumerate" | "rev" | "copied" | "cloned" => err(
                 SP,
                 format!("`.{name}()` is only supported directly in a `for` loop"),
@@ -583,7 +590,7 @@ impl Cx<'_> {
             // split / lines / trim / starts_with / ends_with / contains / find: prelude fns
             "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains" | "find"
                 if !(mc_name.to_string() == "split" && mc_args.first().is_some_and(|a| self.peek(a) != Some(Ty::Char)))
-                    && !matches!(mc_args.first(), Some(Expr::Closure(..)))
+                    && !self.fn_pattern(mc_args.first())
                     && self.prog.index.contains_key(match mc_name.to_string().as_str() {
                     "split" => "__exr_str_split",
                     "split_whitespace" => "__exr_str_split_ws",
@@ -668,9 +675,10 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
-                let h = if m == "split" && !matches!(mc_args.first(), Some(Expr::Closure(..))) {
+                let fn_pat = self.fn_pattern(mc_args.first());
+                let h = if m == "split" && !fn_pat {
                     "split_str"
-                } else if matches!(mc_args.first(), Some(Expr::Closure(..)))
+                } else if fn_pat
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
                     fname.as_str()
@@ -685,13 +693,28 @@ impl Cx<'_> {
         }))
     }
 
+    /// Whether a str method's pattern is a function of a char, for the prelude's `__exr_str_<m>_fn`: a closure, or a
+    /// value of a closure's or a fn pointer's type (`s.starts_with(digit)` with a closure in a variable, a generic
+    /// fn's `P: FnMut(char) -> bool` (proc-macro2's `Cursor::starts_with_fn`), `s.contains(is_x)` of a fn)
+    pub(crate) fn fn_pattern(&self, a: Option<&Expr>) -> bool {
+        let Some(a) = a else { return false };
+        if matches!(strip_paren(a), Expr::Closure(..)) {
+            return true;
+        }
+        let Some(mut t) = self.peek(a) else { return false };
+        while let Ty::Ref(_, i) = t {
+            t = *i;
+        }
+        self.closure_sig(t).is_some_and(|(ps, _)| ps.len() == 1)
+    }
+
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
-        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "drop_in_place") {
+        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
                 self.check_unsafe_op(mc_name, msp.at)?;
             }
@@ -762,6 +785,55 @@ impl Cx<'_> {
                 };
                 let Ty::Ptr(m, _) = pt else { unreachable!() };
                 (Some(p), Ty::Ptr(m, intern(to)))
+            }
+            // (`p.cast_mut()` / `p.cast_const()`: the same pointer, of the other mutability)
+            "cast_mut" | "cast_const" => (Some(p), Ty::Ptr(name == "cast_mut", intern(elem))),
+            // (`p.write_bytes(val, count)`: `count * size_of::<T>()` bytes set to val, as `ptr::write_bytes`)
+            "write_bytes" if args.len() == 2 => {
+                let (v, _) = self.expr(args[0], Some(Ty::U8))?;
+                let (n, _) = self.expr(args[1], Some(Ty::Usize))?;
+                let (size, _) = self.prog.size_align(elem);
+                let c = self.b.ins().uextend(types::I32, v.unwrap());
+                let sz = self.b.ins().iconst(PTR, size as i64);
+                let bytes = self.b.ins().imul(n.unwrap(), sz);
+                self.libc_call("memset", &[p, c, bytes]);
+                (None, Ty::Unit)
+            }
+            // (`p.align_offset(a)`, a a power of two: the elements to step until the address is a multiple of a, or
+            //  usize::MAX when no whole number of them gets there. hashbrown's `debug_assert_eq!(ptr.align_offset(
+            //  align_of::<Self>()), 0)`)
+            "align_offset" if args.len() == 1 => {
+                let (size, _) = self.prog.size_align(elem);
+                if size > 1 && !size.is_power_of_two() {
+                    return err(SP, format!("unsupported `align_offset` of a pointer to `{}` (its size is no power of two)", self.prog.tn(elem)));
+                }
+                let (a, _) = self.expr(args[0], Some(Ty::Usize))?;
+                let a = a.unwrap();
+                let mask = self.b.ins().iadd_imm(a, -1);
+                // (std's `assert!(align.is_power_of_two(), ..)`: 0 or any other non-power of two panics)
+                let pos = if let Expr::MethodCall(.., msp) = mc { msp.at } else { SP };
+                let low = self.b.ins().band(a, mask);
+                let pow = self.b.ins().icmp_imm(IntCC::Equal, low, 0);
+                let nz = self.b.ins().icmp_imm(IntCC::NotEqual, a, 0);
+                let ok = self.b.ins().band(pow, nz);
+                self.panic_unless_at(ok, 12, pos, Some("align_offset: align is not a power-of-two".into()));
+                let neg = self.b.ins().ineg(p);
+                let off = self.b.ins().band(neg, mask);
+                let v = if size == 1 {
+                    off
+                } else {
+                    let max = self.b.ins().iconst(PTR, -1);
+                    let (rest, q) = if size == 0 {
+                        (off, self.b.ins().iconst(PTR, 0))
+                    } else {
+                        let sm = self.b.ins().iconst(PTR, size as i64 - 1);
+                        let sh = self.b.ins().iconst(PTR, size.trailing_zeros() as i64);
+                        (self.b.ins().band(off, sm), self.b.ins().ushr(off, sh))
+                    };
+                    let whole = self.b.ins().icmp_imm(IntCC::Equal, rest, 0);
+                    self.b.ins().select(whole, q, max)
+                };
+                (Some(v), Ty::Usize)
             }
             // (`p.drop_in_place()`, as `ptr::drop_in_place(p)`: the drop glue of what p points to; a sized pointee)
             "drop_in_place" if !matches!(elem, Ty::Slice(_) | Ty::Str) && !elem.is_fat() => {

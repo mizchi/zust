@@ -3866,7 +3866,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         // (a `pub use`: a glob of this module brings what it imports)
         if pub_before(&toks, s, k) {
-            import_pub.extend(items.iter().filter(|it| it.1.as_slice() != b"*").map(|it| (sc, it.1.clone())));
+            import_pub.extend(items.iter().filter(|it| !matches!(it.1.as_slice(), b"*" | b"_")).map(|it| (sc, it.1.clone())));
         }
         let own_brace = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
         let in_block = close_at.get(&block_of[k]).filter(|_| block_of[k] != own_brace).map(|&c| (block_of[k], c));
@@ -3883,6 +3883,12 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             let want = if selfs.contains(&ix) { NS_TYPE } else { NS_ANY };
             if local.as_slice() == b"*" {
                 // (resolved before this loop, to a fixed point)
+                continue;
+            }
+            // (`use crate::fallback::{self, FromStr2 as _};` binds no name: it brings the trait's methods into scope,
+            // which the traits-in-scope pass reads. As an import of `_` it would rename every wildcard `_` of the
+            // scope, `LexError::Compiler(_) | LexError::CompilerPanic` binding a variable in one alternative (E0408))
+            if local.as_slice() == b"_" {
                 continue;
             }
             if path.len() < 2 {
