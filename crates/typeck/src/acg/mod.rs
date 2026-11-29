@@ -587,6 +587,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         ret_call: None,
         dst_hint: None,
         adt_targs: None,
+        peek_ret: None,
         frefs: HashMap::default(),
         lets,
         addr_taken: taken,
@@ -1369,6 +1370,9 @@ pub struct Cx<'p> {
     pub dst_hint: Option<Value>,
     /// `Ok::<_, ()>(x)`: the turbofish's type arguments (None for `_`), for the next adt_value
     pub adt_targs: Option<Vec<Option<Ty>>>,
+    /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's
+    /// hint for the parameters only its result names, when the call has no expected type
+    pub peek_ret: Option<(u32, Ty)>,
     pub frefs: HashMap<u32, FuncRef>,
     pub lets: crate::ast_infer::LetTypes,
     pub addr_taken: HashSet<String>,

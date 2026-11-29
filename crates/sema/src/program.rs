@@ -780,6 +780,10 @@ pub struct Program {
     /// generic impls for references: (self type with the impl's parameters, trait, number of parameters, each
     /// parameter's bounds)
     pub ref_impl_pats: Vec<(Ty, String, usize, Vec<Vec<String>>)>,
+    /// The program's impls of its traits for slices and arrays themselves, `impl TagSliceExt for [MaybeUninit<Tag>]`:
+    /// (self type with the impl's parameters, trait, number of parameters), whose default methods a slice's method
+    /// call finds (hashbrown's `self.ctrl_slice().fill_empty()`)
+    pub slice_impl_pats: Vec<(Ty, String, usize)>,
     /// The program's generic impls for trait objects, `impl<R> WasmClosure for dyn Fn() -> R + '_`: (trait, the
     /// object's trait's name, `Fn`), which a `dyn Fn(..)` then implements
     pub dyn_impls: FxSet<(String, String)>,
@@ -1760,6 +1764,7 @@ impl Program {
             impl_targs_lts: HashSet::default(),
             ref_impls: Default::default(),
             ref_impl_pats: vec![],
+            slice_impl_pats: vec![],
             dyn_impls: FxSet::default(),
             dyn_impls_exact: FxSet::default(),
             dyn_impls_lt: FxSet::default(),
@@ -2870,6 +2875,13 @@ impl Program {
                     let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                     if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
                         p.ref_impl_pats.push((t, tr.clone(), gn.len(), sm.impl_generics.iter().map(|g| g.1.clone()).collect()));
+                    }
+                }
+                // (and one for the slice or array itself: its trait's default methods, as prim_impls' are)
+                if (sn == "__array" || sn == "__slice") && !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) && !tr.contains('<') && p.traits.contains_key(tr) {
+                    let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
+                        p.slice_impl_pats.push((t, tr.clone(), gn.len()));
                     }
                 }
                 // (`impl Ext<u8> for dyn Obj {}` of a generic trait of the program's: its arguments, for a default
@@ -5375,6 +5387,18 @@ impl Program {
                 }
             }
             return Some(id);
+        }
+        // (a default method of a trait the program implements for the slice or array type: `fill_empty` of
+        // `impl TagSliceExt for [MaybeUninit<Tag>]`)
+        if matches!(t, Ty::Slice(_) | Ty::Array(..)) {
+            for (pt, tr, n) in &self.slice_impl_pats {
+                if !self.match_ty(*pt, t, &mut vec![None; *n]) {
+                    continue;
+                }
+                if let Some(&d) = self.traits.get(tr).into_iter().flatten().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name)) {
+                    return Some(d);
+                }
+            }
         }
         let mut found = None;
         for (pt, tr) in &self.prim_impls {
