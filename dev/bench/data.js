@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795974066133,
+  "lastUpdate": 1795976364136,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -78068,6 +78068,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 78.115,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a4262b19230dfcd8f25a74287b99a37928a3738",
+          "message": "quote, part 3: `quote!` in a program, as cargo builds it (#445)\n\n* quote, part 3: `quote!` in a program, as cargo builds it\n\nA program using quote's `quote!` (struct and impl templates, `#(#x: i32),*` repetitions, `#n + 1`, `ToTokens`) now\nbuilds and prints what the cargo build prints, in debug and release:\n\n- A dependency's macro: its `$crate` is that crate, by its own name (`::quote::__private::..`), not the calling crate.\n- A crate's trait impl for another crate's type has the trait in its method's symbol (`_xinner__Ident.outer__Frag.span`):\n  quote's `IdentFragment::span` for proc-macro2's `Ident` no longer takes `Ident::span`'s symbol. The overload number\n  went to whichever came later in each build, and a crate's own items come before its dependencies'.\n- A braced call in statement position with more of the block after it (`quote_each_token! {..} _s`): its `({ .. })`\n  takes the `;` that ends it as a statement.\n- `<_ as Tr>::f(x)` is the trait's path, `Tr::f(x)`.\n- `=> ::krate::path` / `-> ::krate::path`: a path from the extern crate, not a `>` that closes generics.\n- A statement call whose expansion carries lint attributes (`#[allow(unused_mut)] let ..`) is spliced into the block,\n  as with `#[cfg]`: its `let`s shadow the caller's names.\n- A `tt` takes one of rustc's glued operators whole (`->`, `=>`, `::`, `..=`): quote's `quote_token!` matches `->`\n  for `push_rarrow`.\n\nTests: tests/acg/quote_macro_shapes.rs, workspace `dependency_macro_crate_paths_and_foreign_trait_impls`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* quote, part 3: not the prelude's own `__FromIter` traits\n\nThe trait in a cross-crate trait impl's symbol only for a crate's trait: the prelude's `__FromIter` (first\npart empty) keeps `_xHashMap.__from_iter`, and the hashmap example's cache its size (bench/budget.txt).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T03:11:08+09:00",
+          "tree_id": "8a2a38df8549b9d2d6e461e141a22925f7242e0b",
+          "url": "https://github.com/mizchi/zust/commit/0a4262b19230dfcd8f25a74287b99a37928a3738"
+        },
+        "date": 1795976363512,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 133.808,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.715,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.29,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.192,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.48,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.909,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.611,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 606.444,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.716,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 69.529,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 196.098,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.688,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.397,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3936.961,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.427,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 84.991,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.051,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.921,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.513,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 148.293,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.228,
             "unit": "ms"
           }
         ]
