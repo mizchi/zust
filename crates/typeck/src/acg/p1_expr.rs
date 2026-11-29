@@ -2227,9 +2227,7 @@ impl Cx<'_> {
         match t {
             Ty::Struct(sid) if depth < 16 => {
                 let sd = &self.prog.structs[sid as usize];
-                let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
-                matches!(base.as_str(), "UnsafeCell" | "Cell" | "RefCell" | "Mutex" | "OnceLock" | "OnceCell")
-                    || base.starts_with("Atomic")
+                own_interior_mut(&self.prog.structs[self.prog.base_of(sid) as usize].name)
                     || sd.fields.iter().any(|f| self.interior_mut(f.1, depth + 1))
                     || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.interior_mut(f.1, depth + 1)))
             }
@@ -2243,6 +2241,78 @@ impl Cx<'_> {
     /// `&&D(7)`, `&(1u8, &D(9))`), needs dropping or has a type parameter, or it can change behind a shared reference
     fn promote_blocked(&self, t: Ty) -> bool {
         self.interior_mut(t, 0) || self.drop_or_param_within(t, &mut vec![])
+    }
+
+    /// rexpr's value, of type t, is not promoted to static data. As rustc qualifies a value: by what it builds, not by
+    /// its type (`&None` of an `Option<&D>` is promoted, `&&D(7)` and `&(1u8, &D(9))` are not). A part blocks it when
+    /// its own struct or enum has a Drop impl or changes behind a shared reference (a Cell ..), or its type has a type
+    /// parameter; and a `[x; N]` the lowering rejects (a length that does not evaluate (E0435, E0080) or is not the
+    /// type's, an x copied that is not Copy (E0277)). A part it does not read is judged by its type (promote_blocked)
+    fn promote_blocked_val(&self, e: &Expr, t: Ty, depth: u32) -> bool {
+        if depth > 32 || self.prog.has_param(t) {
+            return true;
+        }
+        let e = strip_paren(e);
+        // (the struct or enum itself, not what its fields may hold)
+        let own = |sid: u32| {
+            let base = self.prog.base_of(sid);
+            (self.prog.has_drop && self.prog.drop_impls.contains(&base)) || own_interior_mut(&self.prog.structs[base as usize].name)
+        };
+        // (the fields a constructor fills: of the variant its path names, for an enum)
+        let fields_of = |sid: u32, p: &Path| -> Option<&[(String, Ty, u32)]> {
+            let sd = &self.prog.structs[sid as usize];
+            if !sd.is_enum {
+                return Some(&sd.fields);
+            }
+            let n = &p.segs.last()?.name;
+            sd.variants.iter().find(|v| &v.name == n).map(|v| v.fields.as_slice())
+        };
+        match (e, t) {
+            (Expr::Lit(..), _) => self.promote_blocked(t),
+            (Expr::Unary(op, x, _), _) if op == "-" => self.promote_blocked_val(x, t, depth + 1),
+            (Expr::Array(xs), Ty::Array(et, _) | Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Repeat(x, n), Ty::Array(et, len)) => {
+                // (a named constant is evaluated for each element, `[C; 4]`: no Copy needed, nor for fewer than two)
+                let constant = matches!(strip_paren(x), c @ Expr::Path(..) if self.const_of(c).is_some());
+                let copy = super::borrowck::is_copy(self.prog, *et, 0) && !super::p3_ops::copy_mut_ref(self.prog, *et, 0);
+                self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
+            }
+            (Expr::Repeat(..), _) => true,
+            (Expr::Ref(false, x), Ty::Ref(_, i)) => self.promote_blocked_val(x, *i, depth + 1),
+            (Expr::Tuple(xs), Ty::Struct(sid)) => {
+                let fs = &self.prog.structs[sid as usize].fields;
+                own(sid) || fs.len() != xs.len() || xs.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1))
+            }
+            (Expr::Struct(p, xs, None), Ty::Struct(sid)) => {
+                own(sid)
+                    || match fields_of(sid, p) {
+                        Some(fs) => xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_val(x, f.1, depth + 1))),
+                        None => self.promote_blocked(t),
+                    }
+            }
+            (Expr::Call(f, args), Ty::Struct(sid)) if is_promotable(self, e) => {
+                let Expr::Path(_, p) = strip_paren(f) else { return self.promote_blocked(t) };
+                own(sid)
+                    || match fields_of(sid, p) {
+                        Some(fs) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1)),
+                        None => self.promote_blocked(t),
+                    }
+            }
+            (Expr::Path(..), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
+                // (a named constant: what its value builds)
+                Some(c) if c.stat.is_none() => match crate::parse::parse_expr(&c.expr) {
+                    Ok(ce) => self.promote_blocked_val(&ce, t, depth + 1),
+                    Err(_) => self.promote_blocked(t),
+                },
+                Some(_) => self.promote_blocked(t),
+                // (a unit variant (`None`) or a unit struct: it holds nothing)
+                None => match t {
+                    Ty::Struct(sid) if self.prog.structs[sid as usize].is_enum || self.prog.structs[sid as usize].fields.is_empty() => own(sid),
+                    _ => self.promote_blocked(t),
+                },
+            },
+            _ => self.promote_blocked(t),
+        }
     }
 
     /// t, or a type a field, an element or a reference of it reaches, needs dropping or has a type parameter (each type
@@ -2332,7 +2402,7 @@ impl Cx<'_> {
             (Some(Ty::Slice(et)), Expr::Repeat(_, n)) => Some(Ty::Array(et, u32::try_from(self.prog.eval_const(n, 0).ok()?).ok()?)),
             _ => None,
         });
-        let t = t.filter(|&t| !self.promote_blocked(t))?;
+        let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
         if dv.bytes.is_empty() {
             return None;
@@ -2416,7 +2486,7 @@ impl Cx<'_> {
                 return Ok(r);
             }
         }
-        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked(t));
+        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked_val(b, t, 0));
         if !m {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
             let re = match strip_paren(rexpr) {
@@ -5580,4 +5650,9 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
         "Sync" => (None, send, true),
         c => (Some(c), send, sync),
     }
+}
+
+/// A type of std whose value changes behind a shared reference (a Cell, an atomic ..), by its struct's name
+fn own_interior_mut(base: &str) -> bool {
+    matches!(base, "UnsafeCell" | "Cell" | "RefCell" | "Mutex" | "OnceLock" | "OnceCell") || base.starts_with("Atomic")
 }
