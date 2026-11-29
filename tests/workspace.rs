@@ -46,8 +46,9 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let mut s = zustc::session::Session::new(zustc::session::Options::default());
     let r = s.build_workspace(&crates, &out).unwrap();
     assert_eq!(r.linked, 1);
-    // (by the number of arguments: 0 = division by 0 inside a dependency crate, 1 = normal, 2 = an index in a file of a bin's module, 3 = unwrap)
-    for n in [0, 1, 2, 3, 5] {
+    // (by the number of arguments: 0 = division by 0 inside a dependency crate, 1 = normal, 2 = an index in a file of a bin's module, 3 = unwrap,
+    // 4 / 6 = a panic in a dependency's `#[track_caller]` fn / method, at the bin's call)
+    for n in [0, 1, 2, 3, 4, 5, 6] {
         let a = run(&out.join("app"), &dir, n);
         let b = run(&rs.join("app"), &dir, n);
         assert_eq!(a, b, "args {n}");

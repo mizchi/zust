@@ -4633,7 +4633,18 @@ impl Cx<'_> {
             _ => None,
         };
         let prev = std::mem::replace(&mut self.explicit_trait, forced);
+        // (a call that may reach a `#[track_caller]` fn: where it is, for the callee's panics (call_fn_inner))
+        let n = self.caller_locs.len();
+        if let (Expr::Call(func, _), false) = (c, self.prog.track_caller.is_empty()) {
+            if let Expr::Path(_, p) = &**func {
+                if let Some(s) = p.segs.last() {
+                    let at = if self.caller_in.is_some() { super::CallAt::CallerIn } else { super::CallAt::Pos(p.pos) };
+                    self.caller_locs.push((s.name.clone(), at, true));
+                }
+            }
+        }
         let r = self.call_inner(c, expected);
+        self.caller_locs.truncate(n);
         self.explicit_trait = prev;
         r
     }
