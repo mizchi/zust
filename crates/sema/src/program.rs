@@ -5609,8 +5609,9 @@ impl Program {
     /// as std's `impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F>` does: `Map<I, F>` is the
     /// prelude's `Map<I, F, B>`, B what F returns, and std's `FlatMap<I, U, F>` its `FlatMap<I, F, U, B>`. A
     /// `Flatten<I>` over references to sequences is the FlattenRef `flatten()` makes of one. str's `Split<'a, P>` /
-    /// `MatchIndices<'a, P>` are the prelude's iterator for that pattern, io's `Bytes<R>` its IoBytes (its `Bytes` is
-    /// str's). None when the arguments do not give it (an F that is a type parameter: what it returns is in a bound)
+    /// `MatchIndices<'a, P>` are the prelude's iterator for that pattern (a char, a &str, a function), io's `Bytes<R>`
+    /// its IoBytes (its `Bytes` is str's). None when the arguments do not give it (an F that is a type parameter: what
+    /// it returns is in a bound)
     fn std_adapter_args(&self, id: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
         let proj = |base: Ty, name: &str| Ty::Assoc(intern_assoc(AssocTy { base, name: name.to_string() }));
         // (an iterator's Item: its impl's, else the projection, which an instance normalizes: the impls of generic
@@ -5649,6 +5650,9 @@ impl Program {
             ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, item(u)]),
             ("Split", &[Ty::Char]) => (id, vec![]),
             ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
+            // (a function pattern by its type, `fn(char) -> bool` or a `P: FnMut(char) -> bool`: `split` takes the
+            // `_fn` version for it)
+            ("Split", &[f @ (Ty::Fn(_) | Ty::Param(_))]) => (named("SplitFn")?, vec![f]),
             // (not `MatchIndices<'a, char>`: `match_indices('c')` passes the char as a &str of the caller's frame, which
             // an iterator returned from there would outlive)
             ("MatchIndices", &[Ty::Ref(_, Ty::Str)]) => (id, vec![]),
