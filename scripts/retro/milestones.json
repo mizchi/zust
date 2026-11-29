@@ -12,5 +12,10 @@
  {"time": "2026-11-20T16:07:43Z", "commit": "fbd8c19c", "label": "Ratchet", "detail": "bench/rust_ui_ratchet.txt: the number of passing tests/ui tests may not go down"},
  {"time": "2026-11-21T05:11:56Z", "commit": "41397329", "label": "CVE regression tests", "detail": "past Rust CVEs and soundness bugs"},
  {"time": "2026-11-21T05:24:41Z", "commit": "b85f3eeb", "label": "wasm32", "detail": "wasm32-unknown-unknown output"},
- {"time": "2026-11-21T16:10:06Z", "commit": "fc481a2f", "label": "zago", "detail": "a Cargo-compatible driver (M0)"}
+ {"time": "2026-11-21T16:10:06Z", "commit": "fc481a2f", "label": "zago", "detail": "a Cargo-compatible driver (M0)"},
+ {"time": "2026-11-26T16:13:53Z", "commit": "70739b91", "label": "Crate survey", "detail": "the top crates.io crates built with zago; CRATES_SUPPORT.md"},
+ {"time": "2026-11-27T11:07:43Z", "commit": "fe0226cc", "label": "OS threads", "detail": "std::thread on pthreads, atomic instructions and futex locks"},
+ {"time": "2026-11-28T07:40:17Z", "commit": "ec7f25b4", "label": "KPI ceilings", "detail": "a ceiling per KPI that a pull request may not pass"},
+ {"time": "2026-11-29T09:22:52Z", "commit": "c77bcd38", "label": "Crate-level diagnostics", "detail": "zust-analyzer checks a document with its crate, as zago check does"},
+ {"time": "2026-11-29T13:02:35Z", "commit": "eb64f044", "label": "Checked types in hover", "detail": "zust-analyzer shows the types zustc's check infers"}
 ]

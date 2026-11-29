@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use zust_core::fxhash::{FxMap as HashMap, FxSet as HashSet};
 use zust_core::session::{CrateSpec, Options, Session};
 
+/// The types the check gave a file's expressions: a part for each top-level fn, at the file's lines, by place
+/// (Session::type_at's; seg_type_at looks one up)
+pub type Types = Vec<TypeSeg>;
+pub use zust_core::session::TypeSeg;
+
 /// An error at a file's line and column (1-based, as zustc reports them)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Diag {
@@ -58,7 +63,9 @@ impl Ws {
         let dir = norm(&g.ws_dir);
         let checked: Vec<usize> = labels.iter().map(|l| l.0).filter(|&i| norm(&crates[i].root).starts_with(&dir)).collect();
         let out = zago::compile::target_dir(&g).join("zust").join("analyzer");
-        let s = Session::new(Options { jobs: 1, ..Default::default() });
+        let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+        // (the types of the checked crates' expressions: hover's and zustc/typeAt's)
+        s.record_types = true;
         let mut w = Ws { dir, crates, failed, files_of: HashMap::default(), checked, owners: HashMap::default(), out, s, shown: HashSet::default() };
         w.refresh(None, &[]);
         Ok(w)
@@ -108,8 +115,10 @@ impl Ws {
 
     /// Checks the crates that read `changed`, with `overlay` (path, text) read in place of those files. Returns each
     /// file to show (with its errors, none to clear it): the open ones among those crates' files, those shown
-    /// before, and those with errors now. None when no checked crate reads any of `changed`
-    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<Vec<(PathBuf, Vec<Diag>)>> {
+    /// before, and those with errors now; and the types of those crates' files (each one's, none too; None for a file
+    /// they read before and no longer do, whose table is not theirs now). None when no checked crate reads any of
+    /// `changed`
+    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<(Vec<(PathBuf, Vec<Diag>)>, HashMap<PathBuf, Option<Types>>)> {
         let mut only: Vec<String> = vec![];
         for p in changed {
             for c in self.owners.get(&norm(p)).map(Vec::as_slice).unwrap_or(&[]) {
@@ -122,6 +131,17 @@ impl Ws {
             return None;
         }
         std::fs::create_dir_all(&self.out).ok();
+        // (the open documents' generic fns shown with their parameters' names: the others' are not checked for the
+        // table, a cost the crates' other files would add to every check)
+        self.s.record_files = Some(
+            overlay
+                .iter()
+                .map(|(p, _)| {
+                    let p = norm(p);
+                    p.strip_prefix(&self.dir).map_or_else(|_| p.display().to_string(), |r| r.display().to_string())
+                })
+                .collect(),
+        );
         let checks = match self.s.check_workspace_with(&self.crates, &self.out, self.failed.clone(), Some(&only), overlay) {
             Ok(v) => v,
             // (an error of the whole check, such as a cycle: nothing to show at a file)
@@ -130,7 +150,15 @@ impl Ws {
         // (the module tree may have changed with the edit: which files these crates read now. A file they read before
         // and was shown with errors is cleared, also when it left their module trees)
         let before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).filter(|f| self.shown.contains(f)).collect();
+        let read_before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).collect();
         self.refresh(Some(&only), overlay);
+        let mut types: HashMap<PathBuf, Option<Types>> = self.types_of(&only).into_iter().map(|(f, t)| (f, Some(t))).collect();
+        // (a file these crates no longer read (its `mod` taken out), unless another crate reads it)
+        for f in read_before {
+            if !self.owners.contains_key(&f) {
+                types.entry(f).or_insert(None);
+            }
+        }
         let mut found: HashMap<PathBuf, Vec<Diag>> = HashMap::default();
         for c in &checks {
             for e in &c.errors {
@@ -171,7 +199,32 @@ impl Ws {
                 self.shown.insert(f.clone());
             }
         }
-        Some(out)
+        Some((out, types))
+    }
+
+    /// The last check's types, by file of the crates named: each of their files has a table (an empty one too)
+    fn types_of(&mut self, only: &[String]) -> HashMap<PathBuf, Types> {
+        let mut out: HashMap<PathBuf, Types> = HashMap::default();
+        for c in only {
+            for f in self.files_of.get(c).map(Vec::as_slice).unwrap_or(&[]) {
+                out.entry(f.clone()).or_default();
+            }
+        }
+        for (_, t) in self.s.take_ws_types() {
+            for (file, v) in t {
+                // (only the checked crates' own files: a dependency's lines it read are not of its check)
+                if let Some(o) = out.get_mut(&norm(&self.dir.join(&file))) {
+                    o.extend(v);
+                }
+            }
+        }
+        // (by place; a file two checked crates read, its parts once: the same fn at the same place)
+        for v in out.values_mut() {
+            v.sort_by(|a, b| (a.start, &a.root).cmp(&(b.start, &b.root)));
+            v.dedup_by(|a, b| a.start == b.start && a.root == b.root);
+            zust_core::session::seg_sort(v);
+        }
+        out
     }
 }
 
