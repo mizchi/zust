@@ -7497,6 +7497,39 @@ impl Program {
         }
     }
 
+    /// Whether t's associated types fit a bound's bindings, as far as they are known: binding_mismatch's, and the `Item`
+    /// of std's `Iterator` / `IntoIterator`, which normalize does not give (assoc_of does: `Vec<A>`'s A). For telling
+    /// apart impls of one trait with other arguments, `impl FromIterator<A> for S` / `impl FromIterator<B> for S`,
+    /// whose `I: IntoIterator<Item = A>` / `<Item = B>` the argument's Item fits one of
+    pub fn bindings_fit(&self, t: Ty, bound: &str, names: &[&str], args: &[Ty]) -> bool {
+        if self.binding_mismatch(t, bound, names, args).is_some() {
+            return false;
+        }
+        let tr = bound.split('<').next().unwrap_or(bound).trim();
+        if !bound.contains('=') || !matches!(tr, "IntoIterator" | "Iterator") {
+            return true;
+        }
+        // (t's Item of an Iterator / IntoIterator impl, else std's: not an Item of another trait of t's. The impl for
+        // t itself, no coercion: `&mut Bag`'s, not that of `&Bag`, which a `&mut Bag` argument would coerce to)
+        let item = || {
+            let fits = |a: &AssocDef| a.name == "Item" && a.ngat == 0 && matches!(a.trait_name.as_str(), "Iterator" | "IntoIterator") && self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]);
+            self.assocs
+                .iter()
+                .find(|a| fits(a))
+                .and_then(|a| {
+                    let mut sol = vec![None; a.ngen];
+                    self.match_ty_exact(a.self_ty, t, &mut sol);
+                    Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
+                })
+                .or_else(|| self.std_into_iter_assoc(t, "Item"))
+        };
+        crate::ast_summary::assoc_bindings(bound).iter().filter(|(name, _)| name == "Item").all(|(_, syn)| {
+            let Ok(want) = self.resolve_g(syn, names) else { return true };
+            let want = self.subst(want, args);
+            self.has_param(want) || item().is_none_or(|got| got == want)
+        })
+    }
+
     /// A bound's bindings as normalizes-to goals (`T: Trait<AssociatedType = u32>`): with t for its type, each
     /// `<t as Trait>::AssociatedType` against its binding, written with the parameters `names` that `args` give.
     /// The first that normalizes to another type, with that type; a binding that does not normalize, or names a

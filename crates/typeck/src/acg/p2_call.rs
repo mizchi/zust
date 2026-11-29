@@ -3928,6 +3928,40 @@ impl Cx<'_> {
                 }
             }
         }
+        // (the arguments past the first parameter's, which `at` is)
+        let rest: &[&Expr] = if recv.is_some() { args } else { args.get(1..).unwrap_or(&[]) };
+        // (of the impls that fit, one whose parameters' bounds hold for what they matched: `impl<T: Into<J>, E> Tr for
+        // Result<T, E>` is not `Result<(), E>`'s when `(): Into<J>` does not hold, `impl<E> Tr for Result<(), E>` is.
+        // The parameters are solved from the other arguments too, and a bound's bindings hold as well: of `impl
+        // FromIterator<A> for S` and `impl FromIterator<B> for S`, `S::from_iter(v)` / `s.extend(v)` is the one whose
+        // `I: IntoIterator<Item = ..>` v's Item is, which the bound's name alone does not tell)
+        let bounds_hold = |c: u32, at: Ty| {
+            let sig = &self.prog.sigs[c as usize];
+            let mut sol = vec![None; sig.generics.len()];
+            if !sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) {
+                return false;
+            }
+            for (&pt, a) in sig.params.iter().skip(1).zip(rest) {
+                if let Some(t) = self.peek(a).filter(|&t| !self.prog.has_param(t)) {
+                    self.prog.match_ty(pt, t, &mut sol);
+                }
+            }
+            let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
+            // (a parameter not solved stands for itself: a binding that names it is not known, not a mismatch)
+            let args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
+            sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
+                Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| self.prog.implements(*a, b) && self.prog.bindings_fit(*a, b, &names, &args)),
+                _ => true,
+            })
+        };
+        // (and whose other parameters take the other arguments' types: `impl Add<A> for S` / `impl Add<B> for S`, the
+        // right-hand side's)
+        let args_fit = |c: u32| {
+            let sig = &self.prog.sigs[c as usize];
+            let mut sol = vec![None; sig.generics.len()];
+            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
+                && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol)))
+        };
         // (`a::M::m(&x)`: the impl of the trait the call named, also through the deref coercion; never an inherent
         // method of the same name)
         if let Some((m, tr)) = &self.explicit_trait {
@@ -3948,7 +3982,17 @@ impl Cx<'_> {
                     let sig = &self.prog.sigs[c as usize];
                     sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
                 };
-                if let Some(&c) = cands.iter().find(|&&c| of_tr(c) && exact(c)).or_else(|| cands.iter().find(|&&c| of_tr(c) && fits(c, at))) {
+                // (and of the trait's impls with other arguments, `impl Tag<u8> for W` / `impl Tag<char> for W`, the one
+                // whose parameters take the arguments and whose bounds hold for them: `Tag::tag(&w, v)` with v's
+                // `IntoIterator<Item = ..>`, as for a method call below; the receiver's own type first all the same)
+                let takes = |c: u32| args_fit(c) && bounds_hold(c, at);
+                let found = cands
+                    .iter()
+                    .find(|&&c| of_tr(c) && exact(c) && takes(c))
+                    .or_else(|| cands.iter().find(|&&c| of_tr(c) && fits(c, at) && takes(c)))
+                    .or_else(|| cands.iter().find(|&&c| of_tr(c) && exact(c)))
+                    .or_else(|| cands.iter().find(|&&c| of_tr(c) && fits(c, at)));
+                if let Some(&c) = found {
                     return c;
                 }
                 if let Some(c) = deref.and_then(|d| cands.iter().copied().find(|&c| of_tr(c) && fits(c, d))) {
@@ -3972,26 +4016,6 @@ impl Cx<'_> {
                 return c;
             }
         }
-        // (of the impls that fit, one whose parameters' bounds hold for what they matched: `impl<T: Into<J>, E> Tr for
-        // Result<T, E>` is not `Result<(), E>`'s when `(): Into<J>` does not hold, `impl<E> Tr for Result<(), E>` is)
-        let bounds_hold = |c: u32, at: Ty| {
-            let sig = &self.prog.sigs[c as usize];
-            let mut sol = vec![None; sig.generics.len()];
-            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
-                && sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
-                    Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| self.prog.implements(*a, b)),
-                    _ => true,
-                })
-        };
-        // (and whose other parameters take the other arguments' types: `impl Add<A> for S` / `impl Add<B> for S`, the
-        // right-hand side's)
-        let rest: &[&Expr] = if recv.is_some() { args } else { args.get(1..).unwrap_or(&[]) };
-        let args_fit = |c: u32| {
-            let sig = &self.prog.sigs[c as usize];
-            let mut sol = vec![None; sig.generics.len()];
-            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
-                && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol)))
-        };
         let first_fit = |pick: &dyn Fn(u32) -> bool| {
             let mut fit = cands.iter().copied().filter(|&c| pick(c) && fits(c, at));
             let first = fit.next()?;
