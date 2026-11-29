@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795952653497,
+  "lastUpdate": 1795952657467,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -144773,6 +144773,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ec4358341d1cd8a76293e3a2b9986c9588fb3653"
         },
         "date": 1795951919320,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.296,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 67.647,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.333,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "68b791eb5ef2a5be822073b3e372be66f0916f6d",
+          "message": "An array of values that need drop by value: into_iter / extend outside `for` (proc-macro2 users' `ts.extend([..])`) (#417)\n\n`ts.extend([TokenTree::from(a), TokenTree::from(b)])`, a generic `I: IntoIterator` given such an array, and `let it = a.into_iter();` failed: \"`.into_iter()` is only supported directly in a `for` loop\" / \"`extend` with an array of values that need drop is not supported\". An array's into_iter outside `for` was `a.iter().copied()`, for Copy elements only.\n\n- An array of values that need drop moves into a Vec (`Vec::from`, the code generator's), whose into_iter yields them by value, as edition 2021's array IntoIter; in inference too, its Item is the element (of a place receiver only: of any, a long chain of calls was inferred again at each).\n- An iterator kept in a binding (`let it = v.into_iter();`) now has the prelude's iterator parts: `it.collect()` after it failed with \"no method named `into_iter` found for `Vec<String>`\".\n- That exposed E0507 not reported: a method that takes `self` by value found on what the receiver derefs to (`Rc::new(v).into_iter()`, `MyBox(v).into_iter()`) moved the value out from behind the deref. It is an error now, as rustc's.\n\ntests/acg/array_into_iter_owned.rs matches rustc's output, with and without -O, and is clean under valgrind; tests/compile_errors/move_out_of_deref_by_value.rs is the E0507. Two tests/ui check-pass tests pass now (new-range/disabled.rs, rust-2021/array-into-iter-ambiguous.rs).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T20:37:12+09:00",
+          "tree_id": "90438a2bfcb8c1c26901697ede7544d95929d893",
+          "url": "https://github.com/mizchi/zust/commit/68b791eb5ef2a5be822073b3e372be66f0916f6d"
+        },
+        "date": 1795952656722,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
