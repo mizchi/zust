@@ -2214,6 +2214,16 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+        // (`(u64::pow)(x, n)`: the call of the path, as the acg reads it)
+        if let Expr::Paren(_) = f {
+            let mut inner: &Expr = f;
+            while let Expr::Paren(x) = inner {
+                inner = x;
+            }
+            if matches!(inner, Expr::Path(..)) {
+                return self.call(inner, args);
+            }
+        }
         // (`u32::max_value()`: the integer type's `MAX`, #265)
         if let Some((t, _)) = crate::parse::int_bound_call(f, args) {
             return self.known(t);

@@ -4740,6 +4740,21 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`(u64::pow)(x, n)`, a macro's `($method)(..)`: the call of the path, as rustc reads it (#259, num-traits'
+        // pow_impl!: u64's inherent pow, not the program's `impl Pow<u8> for u64`'s))
+        if let Expr::Paren(_) = &**func {
+            let mut inner: &Expr = func;
+            while let Expr::Paren(x) = inner {
+                inner = x;
+            }
+            if matches!(inner, Expr::Path(..)) {
+                let ne: &Expr = self.keep_expr(Expr::Call(Box::new(inner.clone()), cargs.clone()));
+                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                return self.call(ne, expected);
+            }
+        }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
         if let Expr::Path(None, p) = &**func {
             if let Some(np) = self.prog.prim_alias_path(p, &self.env) {
