@@ -1,10 +1,14 @@
 //! A minimal LSP server (stdio). Supported: initialize / didOpen / didChange (incremental sync) / didClose /
 //! shutdown / exit / textDocument/documentSymbol / workspace/symbol / textDocument/definition / textDocument/references /
 //! textDocument/hover / textDocument/completion.
-//! Runs [`Session::check`] on every open / change and returns publishDiagnostics.
-//!
-//! Holds one Session per document and keeps the cache in memory only.
+//! Diagnostics on every open / change (publishDiagnostics). A document of a Cargo workspace (the root has a Cargo.toml)
+//! is checked with its crate, as `zago check` checks it (mod ws): its modules, its dependencies' interfaces, the open
+//! documents in place of their files. That runs on a worker thread: the workspace's plan (build scripts, proc macros)
+//! first, then the checks, the edits queued while one runs taken as one. Any other document, and one of a workspace
+//! whose plan fails or that no crate reads, is checked alone ([`Session::check`], one Session per document).
 //! Unchanged fns are skipped by their "checked" mark, so the response time is proportional to the amount of change.
+//! In process ([`Server::new`]) the checks run in [`Server::handle`], so its reply holds the diagnostics; [`run`] (the
+//! server over stdio) sends them when they are ready.
 //! Symbols are read from the token stream by zust_ide::symbols (as far as can be read even when the syntax is broken). workspace/symbol, definitions and references are
 //! looked up in the index of the open documents and of the .rs files under the workspace root (remembered by modification time and size)
 //! (zust_ide::navigate::FileIndex). The text and token streams of the workspace are kept only up to `ZUST_ANALYZER_MEM_MB` (default 4) MB,
@@ -20,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
+mod ws;
 use zust_ide::navigate::{self, FileIndex, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
 
@@ -28,6 +33,8 @@ struct Doc {
     s: Session,
     /// The text, and the diagnostics / symbols for it (the symbols are built when asked for)
     text: String,
+    /// The version the client gave the text (sent back with its diagnostics)
+    version: Value,
     diags: Vec<Value>,
     syms: Option<Vec<Symbol>>,
     /// The index for definitions / references / workspace/symbol (built when asked for)
@@ -61,6 +68,89 @@ pub struct Server {
     crates: Vec<(String, String)>,
     pub exit: bool,
     shutdown: bool,
+    /// Crate-level diagnostics (mod ws)
+    ws: WsLink,
+}
+
+/// What a worker or the reader of the input tells the server
+pub enum Ev {
+    /// A message from the client
+    Msg(String),
+    /// The input ended
+    Eof,
+    /// The workspace's plan is ready, or could not be made (the documents are then checked alone)
+    Planned(Result<(), String>),
+    /// Files to show, with their errors
+    Shown(Vec<(PathBuf, Vec<ws::Diag>)>),
+    /// Files no crate of the workspace reads (checked alone)
+    NotOwned(Vec<PathBuf>),
+    /// A request is done
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsState {
+    /// No workspace (no Cargo.toml at the root), or ZUST_ANALYZER_NO_CRATES
+    Off,
+    /// The worker is not started yet
+    Idle,
+    /// Started: planning or checking
+    On,
+    /// The plan failed
+    Failed,
+}
+
+/// The worker that checks crates: its requests' channel, and where it reports (in process, the server waits for its
+/// answer there; over stdio, [`run`] reads it with the client's messages)
+struct WsLink {
+    state: WsState,
+    manifest: Option<PathBuf>,
+    tx: Option<std::sync::mpsc::Sender<WsReq>>,
+    ev: std::sync::mpsc::Sender<Ev>,
+    rx: Option<std::sync::mpsc::Receiver<Ev>>,
+    sync: bool,
+}
+
+/// Check the crates of these files, with these texts in place of their files
+struct WsReq {
+    changed: Vec<PathBuf>,
+    overlay: Vec<(PathBuf, String)>,
+}
+
+/// The worker: plans the workspace, then answers each batch of requests (those queued while it was busy, as one)
+fn ws_worker(manifest: PathBuf, rx: std::sync::mpsc::Receiver<WsReq>, ev: std::sync::mpsc::Sender<Ev>) {
+    let mut w = match ws::Ws::plan(&manifest) {
+        Ok(w) => {
+            let _ = ev.send(Ev::Planned(Ok(())));
+            w
+        }
+        Err(e) => {
+            let _ = ev.send(Ev::Planned(Err(e)));
+            return;
+        }
+    };
+    while let Ok(mut r) = rx.recv() {
+        let mut n = 1;
+        while let Ok(m) = rx.try_recv() {
+            for p in m.changed {
+                if !r.changed.contains(&p) {
+                    r.changed.push(p);
+                }
+            }
+            r.overlay = m.overlay;
+            n += 1;
+        }
+        let (own, not): (Vec<PathBuf>, Vec<PathBuf>) = r.changed.into_iter().partition(|p| w.owns(p));
+        if !not.is_empty() {
+            let _ = ev.send(Ev::NotOwned(not));
+        }
+        if let Some(v) = w.check(&own, &r.overlay) {
+            let _ = ev.send(Ev::Shown(v));
+        }
+        for _ in 0..n {
+            let _ = ev.send(Ev::Done);
+        }
+    }
 }
 
 impl Default for Server {
@@ -84,6 +174,91 @@ impl Server {
             crates: vec![],
             exit: false,
             shutdown: false,
+            ws: {
+                let (ev, rx) = std::sync::mpsc::channel();
+                WsLink { state: WsState::Off, manifest: None, tx: None, ev, rx: Some(rx), sync: true }
+            },
+        }
+    }
+
+    /// Over stdio: the crate checks answer later, as events on the returned channel (with the client's messages,
+    /// which go to the returned sender), instead of in handle's reply
+    pub fn run_async(&mut self) -> (std::sync::mpsc::Sender<Ev>, std::sync::mpsc::Receiver<Ev>) {
+        self.ws.sync = false;
+        (self.ws.ev.clone(), self.ws.rx.take().expect("run_async once"))
+    }
+
+    /// The path of a document of the workspace that crate checks cover (None: it is checked alone)
+    fn ws_path(&self, uri: &str) -> Option<PathBuf> {
+        if !matches!(self.ws.state, WsState::Idle | WsState::On) {
+            return None;
+        }
+        let p = uri_path(uri)?;
+        let root = self.root.as_ref()?;
+        (ws::norm(&p).starts_with(ws::norm(root)) && p.extension().is_some_and(|e| e == "rs")).then_some(p)
+    }
+
+    /// Asks the worker to check the crates of `p` (starting it first), with the open documents of the workspace
+    fn ws_request(&mut self, p: PathBuf) -> Vec<String> {
+        if self.ws.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (m, ev) = (self.ws.manifest.clone().unwrap_or_default(), self.ws.ev.clone());
+            std::thread::spawn(move || ws_worker(m, rx, ev));
+            self.ws.tx = Some(tx);
+            self.ws.state = WsState::On;
+        }
+        let root = self.root.clone().map(|r| ws::norm(&r));
+        let overlay: Vec<(PathBuf, String)> = self
+            .docs
+            .iter()
+            .filter_map(|(u, d)| uri_path(u).filter(|q| root.as_ref().is_some_and(|r| ws::norm(q).starts_with(r))).map(|q| (q, d.text.clone())))
+            .collect();
+        let sent = self.ws.tx.as_ref().is_some_and(|t| t.send(WsReq { changed: vec![p], overlay }).is_ok());
+        if !self.ws.sync || !sent {
+            return vec![];
+        }
+        // (in process: wait for the answer)
+        let mut out = vec![];
+        while let Some(e) = self.ws.rx.as_ref().and_then(|r| r.recv().ok()) {
+            let last = matches!(e, Ev::Done | Ev::Planned(Err(_)));
+            out.extend(self.on_event(e));
+            if last {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Handles what a worker tells: the messages to send the client
+    pub fn on_event(&mut self, e: Ev) -> Vec<String> {
+        match e {
+            Ev::Msg(m) => self.handle(&m),
+            Ev::Eof | Ev::Done => vec![],
+            Ev::Planned(Ok(())) => vec![],
+            Ev::Planned(Err(e)) => {
+                eprintln!("zust-analyzer: the workspace's crates are not checked together (each document is checked alone): {e}");
+                self.ws.state = WsState::Failed;
+                self.ws.tx = None;
+                let root = self.root.clone().map(|r| ws::norm(&r));
+                let uris: Vec<String> = self.docs.keys().filter(|u| uri_path(u).is_some_and(|q| root.as_ref().is_some_and(|r| ws::norm(&q).starts_with(r)))).cloned().collect();
+                uris.into_iter().filter_map(|u| self.check_alone(&u)).collect()
+            }
+            Ev::NotOwned(ps) => {
+                let uris: Vec<String> = ps.iter().map(|p| path_uri(p)).filter(|u| self.docs.contains_key(u)).collect();
+                uris.into_iter().filter_map(|u| self.check_alone(&u)).collect()
+            }
+            Ev::Shown(v) => v
+                .into_iter()
+                .map(|(f, ds)| {
+                    let uri = self.docs.keys().find(|u| uri_path(u).is_some_and(|q| ws::norm(&q) == f)).cloned().unwrap_or_else(|| path_uri(&f));
+                    let version = self.docs.get(&uri).map(|d| d.version.clone()).unwrap_or(Value::Null);
+                    let diags: Vec<Value> = ds.iter().map(|d| diag_json(d.line as u32, d.col as u32, &d.msg)).collect();
+                    if let Some(doc) = self.docs.get_mut(&uri) {
+                        doc.diags = diags.clone();
+                    }
+                    publish(&uri, version, diags)
+                })
+                .collect(),
         }
     }
 
@@ -110,6 +285,12 @@ impl Server {
                     .or_else(|| p["rootPath"].as_str().map(PathBuf::from))
                     .or_else(|| p["workspaceFolders"][0]["uri"].as_str().and_then(uri_path));
                 self.root = root;
+                if self.ws.state == WsState::Off && std::env::var_os("ZUST_ANALYZER_NO_CRATES").is_none() {
+                    if let Some(m) = self.root.as_ref().map(|r| r.join("Cargo.toml")).filter(|m| m.is_file()) {
+                        self.ws.manifest = Some(m);
+                        self.ws.state = WsState::Idle;
+                    }
+                }
                 if self.lib_job.is_none() && std::env::var_os("ZUST_ANALYZER_NO_STD").is_none() {
                     let r = self.root.clone();
                     self.lib_job = Some(std::thread::spawn(move || {
@@ -183,7 +364,7 @@ impl Server {
             "textDocument/didOpen" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let text = p["textDocument"]["text"].as_str().unwrap_or("");
-                vec![self.diagnose(uri, text, p["textDocument"]["version"].clone())]
+                self.diagnose(uri, text, p["textDocument"]["version"].clone())
             }
             "textDocument/didChange" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
@@ -210,7 +391,7 @@ impl Server {
                     cur.replace_range(a..b.max(a), t);
                 }
                 let Some(text) = text else { return vec![] };
-                vec![self.diagnose(uri, &text, p["textDocument"]["version"].clone())]
+                self.diagnose(uri, &text, p["textDocument"]["version"].clone())
             }
             "textDocument/didClose" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
@@ -228,7 +409,8 @@ impl Server {
         }
     }
 
-    fn diagnose(&mut self, uri: String, text: &str, version: Value) -> String {
+    /// A document's new text: its diagnostics (with its crate, or alone)
+    fn diagnose(&mut self, uri: String, text: &str, version: Value) -> Vec<String> {
         let doc = self
             .docs
             .entry(uri.clone())
@@ -236,33 +418,30 @@ impl Server {
                 let mut s = Session::new(Options { jobs: 1, ..Default::default() });
                 // (its first edit preprocesses only what it changed)
                 s.keep_for_edits();
-                Doc { s, text: String::new(), diags: vec![], syms: None, idx: None }
+                Doc { s, text: String::new(), version: Value::Null, diags: vec![], syms: None, idx: None }
             });
+        doc.version = version.clone();
         // If the text is the same (just saved, etc.), return the previous diagnostics as they are. The comparison is a memcmp, so cheaper than a hash
         if !doc.text.is_empty() && doc.text == text {
-            return publish(&uri, version, doc.diags.clone());
+            return vec![publish(&uri, version, doc.diags.clone())];
         }
-        let diags: Vec<Value> = doc
-            .s
-            .check(text)
-            .into_iter()
-            .map(|d| {
-                let (l, c) = (d.line.saturating_sub(1), d.col.saturating_sub(1));
-                json!({
-                    "range": { "start": {"line": l, "character": c}, "end": {"line": l, "character": c + 1} },
-                    "severity": 1,
-                    "source": "zustc",
-                    "message": d.msg,
-                })
-            })
-            .collect();
         doc.text.clear();
         doc.text.push_str(text);
-        doc.diags = diags.clone();
         doc.syms = None;
         doc.idx = None;
         self.layout = None;
-        publish(&uri, version, diags)
+        match self.ws_path(&uri) {
+            Some(p) => self.ws_request(p),
+            None => self.check_alone(&uri).into_iter().collect(),
+        }
+    }
+
+    /// The document checked alone ([`Session::check`] on its text): its publishDiagnostics
+    fn check_alone(&mut self, uri: &str) -> Option<String> {
+        let doc = self.docs.get_mut(uri)?;
+        let diags: Vec<Value> = doc.s.check(&doc.text).into_iter().map(|d| diag_json(d.line as u32, d.col as u32, &d.msg)).collect();
+        doc.diags = diags.clone();
+        Some(publish(uri, doc.version.clone(), diags))
     }
 
     /// textDocument/documentSymbol: the symbol tree (DocumentSymbol). Reads the file if it is not open
@@ -938,6 +1117,17 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     }
 }
 
+/// A diagnostic at zustc's line and column (1-based)
+fn diag_json(line: u32, col: u32, msg: &str) -> Value {
+    let (l, c) = (line.saturating_sub(1), col.saturating_sub(1));
+    json!({
+        "range": { "start": {"line": l, "character": c}, "end": {"line": l, "character": c + 1} },
+        "severity": 1,
+        "source": "zustc",
+        "message": msg,
+    })
+}
+
 fn publish(uri: &str, version: Value, diags: Vec<Value>) -> String {
     let mut params = json!({ "uri": uri, "diagnostics": diags });
     if !version.is_null() {
@@ -981,15 +1171,33 @@ pub fn write_msg<W: Write>(w: &mut W, body: &str) -> io::Result<()> {
     w.flush()
 }
 
-pub fn run<R: BufRead, W: Write>(mut r: R, mut w: W) -> io::Result<()> {
+pub fn run<R: BufRead + Send + 'static, W: Write>(mut r: R, mut w: W) -> io::Result<()> {
     let mut srv = Server::new();
-    while let Some(msg) = read_msg(&mut r)? {
-        for out in srv.handle(&msg) {
+    // (the client's messages and the crate checks' answers, in the order they come)
+    let (tx, rx) = srv.run_async();
+    let reader = std::thread::spawn(move || -> io::Result<()> {
+        while let Some(msg) = read_msg(&mut r)? {
+            if tx.send(Ev::Msg(msg)).is_err() {
+                break;
+            }
+        }
+        let _ = tx.send(Ev::Eof);
+        Ok(())
+    });
+    while let Ok(e) = rx.recv() {
+        if matches!(e, Ev::Eof) {
+            break;
+        }
+        for out in srv.on_event(e) {
             write_msg(&mut w, &out)?;
         }
         if srv.exit {
             break;
         }
+    }
+    drop(rx);
+    if reader.is_finished() {
+        reader.join().unwrap_or(Ok(()))?;
     }
     Ok(())
 }

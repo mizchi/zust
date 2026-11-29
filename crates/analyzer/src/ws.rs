@@ -1,0 +1,201 @@
+//! Crate-level diagnostics: the open document's crate checked with its modules and dependencies, as `zago check`
+//! checks it.
+//!
+//! [`Ws::plan`] reads the Cargo workspace with zago (features, build scripts and proc macros as a build has them,
+//! dev-dependencies too) and remembers which files each of the workspace's crates reads. A library and a binary are
+//! checked as their test crates, with `cfg(test)` on, so that a `#[cfg(test)] mod tests` gets diagnostics too.
+//! [`Ws::check`] checks only the crates of the changed files (`Session::check_workspace_with`'s `only`), with the
+//! open documents in place of their files; the dependencies are read for their interfaces. One Session is kept, so
+//! an edit checks again only the functions it changed.
+//!
+//! What is shown: the errors in the workspace's files. A dependency's own errors are not (they are zustc's limits,
+//! not the user's code), and neither is a crate that cannot be checked because a dependency cannot be read.
+
+use std::path::{Path, PathBuf};
+
+use zust_core::fxhash::{FxMap as HashMap, FxSet as HashSet};
+use zust_core::session::{CrateSpec, Options, Session};
+
+/// An error at a file's line and column (1-based, as zustc reports them)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Diag {
+    pub line: u32,
+    pub col: u32,
+    pub msg: String,
+}
+
+pub struct Ws {
+    /// The workspace's directory: a crate's file names are relative to it
+    pub dir: PathBuf,
+    crates: Vec<CrateSpec>,
+    /// The crates the plan already found an error in (their check has it)
+    failed: Vec<(String, String)>,
+    /// The workspace's crates that are checked (test crates), by name → the files each reads
+    files_of: HashMap<String, Vec<PathBuf>>,
+    /// A file → the checked crates that read it
+    owners: HashMap<PathBuf, Vec<String>>,
+    out: PathBuf,
+    s: Session,
+    /// The files last shown with errors (an empty list clears them)
+    shown: HashSet<PathBuf>,
+}
+
+/// The file a path names, for comparisons (symbolic links resolved; as it is when it does not exist)
+pub fn norm(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+impl Ws {
+    /// The workspace whose root manifest is `manifest`. Runs the build scripts and builds the proc-macro crates, as
+    /// `zago check` does: this may take seconds, so the server runs it off its main thread
+    pub fn plan(manifest: &Path) -> Result<Ws, String> {
+        let manifest = zago::resolve::find_manifest(Some(manifest))?;
+        let g = zago::resolve::load(&manifest)?;
+        let o = zago::compile::BuildOpts { test: true, ..Default::default() };
+        let (crates, labels, failed) = zago::compile::plan_for_check(&g, &o)?;
+        let dir = norm(&g.ws_dir);
+        let opts = Options::default();
+        let mut files_of: HashMap<String, Vec<PathBuf>> = HashMap::default();
+        let mut owners: HashMap<PathBuf, Vec<String>> = HashMap::default();
+        for (i, ..) in &labels {
+            let c = &crates[*i];
+            if !norm(&c.root).starts_with(&dir) {
+                continue;
+            }
+            let mut cfgs = c.cfgs.clone();
+            if !cfgs.iter().any(|x| x.0 == "test" && x.1.is_none()) {
+                cfgs.push(("test".to_string(), None));
+            }
+            let cfg = opts.cfg_of(&c.features, &cfgs, &c.env);
+            let mut fs = match zust_core::srcmap::load_crate(&c.root, &c.display, &cfg) {
+                Ok((_, map)) => map.inputs.iter().map(|p| norm(p)).collect::<Vec<_>>(),
+                Err(_) => vec![],
+            };
+            let root = norm(&c.root);
+            if !fs.contains(&root) {
+                fs.push(root);
+            }
+            for f in &fs {
+                owners.entry(f.clone()).or_default().push(c.name.clone());
+            }
+            files_of.insert(c.name.clone(), fs);
+        }
+        let out = zago::compile::target_dir(&g).join("zust").join("analyzer");
+        let s = Session::new(Options { jobs: 1, ..Default::default() });
+        Ok(Ws { dir, crates, failed, files_of, owners, out, s, shown: HashSet::default() })
+    }
+
+    /// Whether one of the checked crates reads the file
+    pub fn owns(&self, p: &Path) -> bool {
+        self.owners.contains_key(&norm(p))
+    }
+
+    /// Checks the crates that read `changed`, with `overlay` (path, text) read in place of those files. Returns each
+    /// file to show (with its errors, none to clear it): the open ones among those crates' files, those shown
+    /// before, and those with errors now. None when no checked crate reads any of `changed`
+    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<Vec<(PathBuf, Vec<Diag>)>> {
+        let mut only: Vec<String> = vec![];
+        for p in changed {
+            for c in self.owners.get(&norm(p)).map(Vec::as_slice).unwrap_or(&[]) {
+                if !only.contains(c) {
+                    only.push(c.clone());
+                }
+            }
+        }
+        if only.is_empty() {
+            return None;
+        }
+        std::fs::create_dir_all(&self.out).ok();
+        let checks = match self.s.check_workspace_with(&self.crates, &self.out, self.failed.clone(), Some(&only), overlay) {
+            Ok(v) => v,
+            // (an error of the whole check, such as a cycle: nothing to show at a file)
+            Err(_) => vec![],
+        };
+        let mut found: HashMap<PathBuf, Vec<Diag>> = HashMap::default();
+        for c in &checks {
+            for e in &c.errors {
+                if let Some((p, d)) = parse_error(e) {
+                    let abs = norm(&self.dir.join(p));
+                    // (only the workspace's own files: not a dependency's)
+                    if abs.starts_with(&self.dir) {
+                        let v = found.entry(abs).or_default();
+                        if !v.contains(&d) {
+                            v.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        let open: HashSet<PathBuf> = overlay.iter().map(|(p, _)| norm(p)).collect();
+        let mut show: Vec<PathBuf> = vec![];
+        for c in &only {
+            for f in self.files_of.get(c).map(Vec::as_slice).unwrap_or(&[]) {
+                if (open.contains(f) || self.shown.contains(f) || found.contains_key(f)) && !show.contains(f) {
+                    show.push(f.clone());
+                }
+            }
+        }
+        for f in found.keys() {
+            if !show.contains(f) {
+                show.push(f.clone());
+            }
+        }
+        let out: Vec<(PathBuf, Vec<Diag>)> = show.into_iter().map(|f| {
+            let d = found.remove(&f).unwrap_or_default();
+            (f, d)
+        }).collect();
+        for (f, d) in &out {
+            if d.is_empty() {
+                self.shown.remove(f);
+            } else {
+                self.shown.insert(f.clone());
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `file:line:col: message` (a check's error) → (file, its place and message). An error with no place is at 1:1
+fn parse_error(e: &str) -> Option<(&str, Diag)> {
+    // (the first `:N:N: ` after a file name: a path may hold a colon, a message too)
+    let b = e.as_bytes();
+    let mut i = 0;
+    while let Some(k) = e[i..].find(':') {
+        let a = i + k;
+        let num = |from: usize| -> Option<(u32, usize)> {
+            let mut j = from;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == from { None } else { Some((e[from..j].parse().ok()?, j)) }
+        };
+        if let Some((line, j)) = num(a + 1) {
+            if b.get(j) == Some(&b':') {
+                if let Some((col, k2)) = num(j + 1) {
+                    if b.get(k2) == Some(&b':') {
+                        return Some((&e[..a], Diag { line, col, msg: e[k2 + 1..].trim().to_string() }));
+                    }
+                }
+            }
+        }
+        i = a + 1;
+    }
+    let (f, m) = e.split_once(": ")?;
+    f.ends_with(".rs").then(|| (f, Diag { line: 1, col: 1, msg: m.to_string() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_parse() {
+        let (f, d) = parse_error("src/a.rs:2:18: mismatched types: expected `u32`, found `char`").unwrap();
+        assert_eq!((f, d.line, d.col, d.msg.as_str()), ("src/a.rs", 2, 18, "mismatched types: expected `u32`, found `char`"));
+        let (f, d) = parse_error("/x/y:z/b.rs:10:1: e").unwrap();
+        assert_eq!((f, d.line, d.col), ("/x/y:z/b.rs", 10, 1));
+        let (f, d) = parse_error("src/lib.rs: circular modules: a -> b").unwrap();
+        assert_eq!((f, d.line, d.msg.as_str()), ("src/lib.rs", 1, "circular modules: a -> b"));
+        assert!(parse_error("the proc-macro crate `x`: no dylib").is_none());
+    }
+}

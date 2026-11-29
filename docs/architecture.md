@@ -3,7 +3,7 @@
 ## Crate layout (Cargo workspace)
 
 The layers go in this order: base → syntax → sema → typeck → codegen → core (driver). syntax, sema and typeck are the parts that the compiler, the LSP and analysis
-share. The LSP uses core without the feature `build`, and does not depend on the backends (codegen / minclif / Cranelift).
+share. The LSP uses core with the feature `build` (the workspace check) and zago without its backends, so it does not depend on Cranelift.
 
 | crate | Contents | Depends on |
 |---|---|---|
@@ -15,7 +15,7 @@ share. The LSP uses core without the feature `build`, and does not depend on the
 | `crates/codegen` (`zust-codegen`) | lower (rebuilds the record into minclif and turns it into machine code; for Cranelift it passes it to zust-clif) / link | typeck, minclif |
 | `crates/core` (`zust-core`) | session (`Session`: analysis, check, cache), and, with the feature `build` (default), session/build.rs (machine code, fork parallelization, objects, linking, workspaces). Re-exports the lower layers | typeck, (with build) codegen |
 | `crates/ide` (`zust-ide`) | Analysis for editors: symbols (symbols for documentSymbol / workspace/symbol) / navigate (definition, references, hover, completion; light type estimation from the token sequence and the definition table). Not used by the compiler itself | syntax |
-| `crates/analyzer` (`zust-analyzer`) | LSP server (binary `zust-analyzer`). Diagnostics come from the session's check; everything else from ide. Workspace file contents are kept up to a memory limit | core (without build), ide, serde_json |
+| `crates/analyzer` (`zust-analyzer`) | LSP server (binary `zust-analyzer`). Diagnostics come from the check of the document's crate in a Cargo workspace (zago's plan, `Session::check_workspace_with`, on a worker thread), else from the session's check of the document alone; everything else from ide. Workspace file contents are kept up to a memory limit | core, zago (without backends), ide, serde_json |
 | `crates/zago` (`zago`) | A Cargo-compatible driver (binary `zago`, [zago.md](zago.md)): its own TOML parser, Cargo.toml / Cargo.lock, the sources (members, paths, `$CARGO_HOME/registry/src`, the index cache), feature activation as cargo does it (the feature resolver for builds, the dependency resolver for `metadata`), and a zustc workspace (`CrateSpec`) built in process | `zustc` (the root crate) |
 | `crates/minclif` | A small x86-64 backend with a Cranelift-like API (register allocation, turning fields of stack structs into variables, ELF .o). `from_recording` rebuilds a record | ir |
 | `crates/clif` (`zust-clif`) | The Cranelift backend of the session: turns the instruction sequence that minclif built into Cranelift IR and compiles it | minclif, cranelift |
@@ -57,7 +57,8 @@ src.rs ──srcmap (mod x; files)──▶ macros (macro_rules!) ──▶ flat
 | `crates/codegen/src/link.rs` | Extracts the link line from `cc -###`, saves it, and starts the linker directly |
 | `crates/minclif` | Instruction recording, register allocation, x86-64 machine code, ELF .o |
 | `crates/clif` | Recorded instruction sequence → Cranelift IR → machine code |
-| `crates/analyzer/src/lib.rs` | LSP server (holds one `Session` per document and returns diagnostics from `check`; index of the workspace and std) |
+| `crates/analyzer/src/lib.rs` | LSP server (a document outside a workspace: one `Session` per document and diagnostics from `check`; index of the workspace and std) |
+| `crates/analyzer/src/ws.rs` | crate-level diagnostics: the workspace's plan with zago, which files each crate reads, the check of the changed files' crates with the open documents |
 | `crates/ide/src/navigate.rs` / `symbols.rs` | Name resolution for definition, references, hover and completion; symbol lists |
 | `src/main.rs` | CLI (build / check / workspace build) |
 
