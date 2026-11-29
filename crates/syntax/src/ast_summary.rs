@@ -2311,13 +2311,16 @@ fn read_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
     let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &f.items.first()?.kind else { return None };
     let Some(Bound::Trait(_, p)) = bs.first() else { return None };
     let (ps, r) = p.segs.last()?.fn_args.clone()?;
+    // (`Self` in it stays the name, which the impl's resolution gives its self type: hashbrown's `hasher: &dyn
+    // Fn(&mut Self, usize) -> u64` parameter of a `RawTableInner` method)
+    let me = TySyn::Named("Self".into());
     let mut args = Vec::new();
     for t in &ps {
-        args.push(tysyn(t, None).ok()?);
+        args.push(tysyn(t, Some(&me)).ok()?);
     }
     let ret = match r {
         None => TySyn::Prim(Ty::Unit),
-        Some(t) => tysyn(&t, None).ok()?,
+        Some(t) => tysyn(&t, Some(&me)).ok()?,
     };
     Some((kind.to_string(), args, ret))
 }
