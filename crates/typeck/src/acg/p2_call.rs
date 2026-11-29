@@ -2454,6 +2454,13 @@ impl Cx<'_> {
         if bk_act.is_some() {
             self.bk.activate = bk_act;
         }
+        // (a generic method whose result nothing here expects: what the type inference gave the call, for the
+        // parameters only its result names (hashbrown's `let base: *mut u8 = self.data_end().as_ptr();` with `fn
+        // data_end<T>(&self) -> NonNull<T>`))
+        let expected = match expected {
+            None if self.prog.sigs[id as usize].is_generic() => self.peek(e).filter(|&t| !self.prog.has_param(t)),
+            x => x,
+        };
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP);
         // (used there, by the callee's drop of it, so its loans are live while the arguments are made)
         if let Some(h) = consumed_holder {
