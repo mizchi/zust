@@ -4406,7 +4406,17 @@ impl Cx<'_> {
         }
         // (the trait obligations of the callee's bounds: the impls they select, with their regions. A fn pointer type
         // written as a type argument (`indirect::<fn(&())>()`) gives its regions there, which it binds)
-        if !prog.tdb.lt_traits.is_empty() {
+        // (a type argument inference gives from an argument of a fn pointer type (`not_hr(hr_func)` with `hr_func:
+        // fn(&())`, `T: NotHR`): the argument's own tree is the type's, whose regions its fn pointer type binds or
+        // names; the obligation waits for it)
+        let fn_arg = |gi: usize| -> Option<usize> {
+            if !matches!(sol.get(gi), Some(Some(Ty::Fn(_)))) {
+                return None;
+            }
+            sig0.params.iter().position(|&p| p == Ty::Param(gi as u8)).filter(|&i| i >= has_recv as usize)
+        };
+        let defer_obligations = !prog.tdb.lt_traits.is_empty() && turbofish.is_none() && (0..sol.len()).any(|gi| fn_arg(gi).is_some());
+        if !prog.tdb.lt_traits.is_empty() && !defer_obligations {
             let lts2 = lts.clone();
             let mut targs2 = targs.clone();
             if let Some(tf) = turbofish {
@@ -4506,6 +4516,19 @@ impl Cx<'_> {
                 self.rg_reborrow_arg(a, &mut t);
             }
             atrees.push((t.map(|x| (Some(x.0), x.1)), super::borrowck::pos(a)));
+        }
+        if defer_obligations {
+            let mut targs2 = targs.clone();
+            for gi in 0..sol.len() {
+                let Some(i) = fn_arg(gi) else { continue };
+                if let (Some((_, Some((_, at)))), Some(Some(t))) = (atrees.get(i).map(|x| (x.1, x.0.as_ref())), targs2.get(gi)) {
+                    if at.len() == t.len() {
+                        targs2[gi] = Some(at.clone());
+                    }
+                }
+            }
+            let lts2 = lts.clone();
+            self.rg_obligations(id, sol, &lts2, &targs2, sp);
         }
         let rg = &mut self.rg;
         for (i, ((at, asp), pt)) in atrees.iter().zip(&ptrees).enumerate() {

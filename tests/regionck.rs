@@ -6550,3 +6550,35 @@ fn main() {
 }
 "#, &[], "ok");
 }
+
+#[test]
+fn part49_fn_pointer_values_whose_type_inference_gives_in_obligations() {
+    // (each checked with rustc 1.97. A type argument inference takes from an argument of a fn pointer type takes
+    // that argument's tree: the regions its `let`'s annotation binds or names)
+    let src = |call: &str| format!("fn x(_: &()) {{}}\ntrait HR {{}}\nimpl HR for fn(&()) {{}}\nfn hr<T: HR>(_: T) {{}}\ntrait NotHR {{}}\nimpl<'a> NotHR for fn(&'a ()) {{}}\nfn not_hr<T: NotHR>(_: T) {{}}\nfn a<'a>() {{\n    let not_hr_func: fn(&'a ()) = x;\n    let hr_func: fn(&()) = x;\n    let hr_func2: for<'b> fn(&'b ()) = x;\n    let _ = (&not_hr_func, &hr_func, &hr_func2);\n    {call};\n}}\nfn main() {{}}\n");
+    errors_at(&src("hr(not_hr_func)"), &[(13, "implementation of `HR` is not general enough")], "hr");
+    errors_at(&src("not_hr(hr_func)"), &[(13, "implementation of `NotHR` is not general enough")], "not hr");
+    errors_at(&src("not_hr(hr_func2)"), &[(13, "implementation of `NotHR` is not general enough")], "not hr 2");
+    // (the impls as general as the values, and a blanket impl: fine)
+    errors_at(r#"fn x(_: &()) {}
+trait HR {}
+impl HR for fn(&()) {}
+fn hr<T: HR>(_: T) {}
+trait NotHR {}
+impl<'a> NotHR for fn(&'a ()) {}
+fn not_hr<T: NotHR>(_: T) {}
+trait Any2 {}
+impl<T> Any2 for T {}
+fn any<T: Any2>(_: T) {}
+fn a<'a>() {
+    let not_hr_func: fn(&'a ()) = x;
+    let hr_func: fn(&()) = x;
+    hr(hr_func);
+    not_hr(not_hr_func);
+    any(hr_func);
+    any(not_hr_func);
+    hr(x as fn(&()));
+}
+fn main() {}
+"#, &[], "ok");
+}

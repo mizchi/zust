@@ -3452,6 +3452,7 @@ compile-fail	higher-ranked/higher-lifetime-bounds.rs
 run-pass	higher-ranked/higher-ranked-encoding.rs
 compile-fail	higher-ranked/higher-ranked-invalid-bounds.rs
 compile-fail	higher-ranked/higher-ranked-lifetime-error.rs
+compile-fail	higher-ranked/hr-fn-ptr-trait-impl-mismatch-29061.rs
 compile-fail	higher-ranked/hrtb-fn-ptr-impl-not-general-enough-57936.rs
 check-pass	higher-ranked/hrtb-projection-closure-62201.rs
 compile-fail	higher-ranked/hrtb-with-assoc-type-projection.rs
