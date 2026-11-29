@@ -1,0 +1,6 @@
+414 3
+byte 1
+byte 2
+error Some(22)
+byte 3
+[104, 105]
