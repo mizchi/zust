@@ -17,39 +17,39 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-28 17:35 UTC on `d323978`: 53 of 273 crates build (18.9% of their downloads); 1108 errors in 178 packages.
+Survey of 2026-11-29 11:45 UTC on `68b791e`: 54 of 273 crates build (19.6% of their downloads); 1161 errors in 182 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 7.4% | 6 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.2% | 4 |
-| 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 |
-| 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 0 |
+| 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 6.2% | 6 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.5% | 4 |
+| 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.2% | 1 |
+| 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.8% | 0 |
 | 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 6 |
-| 6 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 2.3% | 5 |
-| 7 | recursive type `…` has infinite size | none yet | 1.8% | 0 |
+| 6 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 2.4% | 5 |
+| 7 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.7% | 1 |
 | 8 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
-| 9 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.4% | 0 |
-| 10 | cannot find constant `…` | none yet | 1.3% | 1 |
-| 11 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.3% | 0 |
-| 12 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 1.2% | 0 |
+| 9 | prelude: type `true` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 1 |
+| 10 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 0 |
+| 11 | cannot find constant `…` | none yet | 1.3% | 1 |
+| 12 | `…` return types must be `…` | none yet | 1.3% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 12.5% | 42 | prelude: type `Location` |
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 7.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 | value paths zustc cannot resolve |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 1 | mismatched types (to sort by cause) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 14.2% | 42 | prelude: type `true` |
+| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 6.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.2% | 1 | value paths zustc cannot resolve |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.8% | 1 | mismatched types (to sort by cause) |
 | T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 1 | cannot infer an `impl Trait` return type |
-| T0 | [#266](https://github.com/mizchi/zust/issues/266) | 2.3% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
-| T1 | [#304](https://github.com/mizchi/zust/issues/304) | 1.3% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
+| T0 | [#266](https://github.com/mizchi/zust/issues/266) | 2.4% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
+| T1 | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T1 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.8% | 1 | parser: syntax zustc does not parse |
-| T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zurgo: two versions of one crate in a graph |
+| T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.9% | 1 | parser: syntax zustc does not parse |
+| T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#253](https://github.com/mizchi/zust/issues/253) | 0.7% | 1 | a fn pointer cast to `*mut ()` in a static |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.5% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#305](https://github.com/mizchi/zust/issues/305) | 0.4% | 1 | literals in `assert_eq!` / `debug_assert!` not typed by their use |
@@ -61,7 +61,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.1% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: recursive type `…` has infinite size (1.8%); inherent impls cannot be unsafe (E0197) (1.7%); the trait bound `…` is not satisfied (for `…`) (1.4%); cannot find constant `…` (1.3%); closure may outlive the current function, but it borrows `…`… (1.2%).
+No issue yet, the next to file: the trait bound `…` is not satisfied (for `…`) (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); cannot find constant `…` (1.3%); `…` return types must be `…` (1.3%); closure may outlive the current function, but it borrows `…`… (1.2%).
 
 <!-- /crate-priorities -->
 
@@ -243,12 +243,12 @@ rustc's wasm32-wasip1 builds (tests/wasm/README.md). Left:
 Neither builds yet. `python3 cratebench/ui/run.py` builds their wasm32 crate graphs leaves first and lists the first
 error of each failing crate. Details and the order of the work: [docs/reports/2026-11-21-03-ui-frameworks-wasm.md](docs/reports/2026-11-21-03-ui-frameworks-wasm.md).
 
-- Cargo graphs: `crates/zurgo` ([#28](https://github.com/mizchi/zust/issues/28), [docs/zurgo.md](docs/zurgo.md))
+- Cargo graphs: `crates/zago` ([#28](https://github.com/mizchi/zust/issues/28), [docs/zago.md](docs/zago.md))
   reads Cargo.toml / Cargo.lock, turns on features as cargo does and builds path and crates.io packages (M0); runs
   build scripts and gives their cfgs, `rustc-env` and `OUT_DIR` to the crates (M1). thiserror 2's library builds.
   Builds for wasm32 too (one module per bin, run with cargo's runner variable). Left: two versions of one crate
   (zustc's workspace has one name per crate; renamed dependencies are `extern=ALIAS=NAME`, #249), a crate's own
-  edition, link instructions of build scripts. `zurgo test` runs each test in a process of its own ([#96](https://github.com/mizchi/zust/issues/96));
+  edition, link instructions of build scripts. `zago test` runs each test in a process of its own ([#96](https://github.com/mizchi/zust/issues/96));
   left there: doc tests, `test = false`, building only the chosen targets.
   - What the caches do not see yet:
     - the process environment that an `env!($k)` made by a macro reads (the crate's own environment is in its
@@ -260,19 +260,19 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
     - reads a proc-macro crate's root with its features but not with its own build script's cfgs;
     - evaluates `cfg!` in the arguments of a user's macro named like std's format macros (`print!`) before that
       macro's rules match.
-- Proc macros ([#29](https://github.com/mizchi/zust/issues/29)) run through the toolchain's proc-macro server: zurgo
+- Proc macros ([#29](https://github.com/mizchi/zust/issues/29)) run through the toolchain's proc-macro server: zago
   builds the dylib with rustc, zustc finds the uses by name and expands them (crates/syntax/src/pm.rs). Not yet:
   - hygiene and spans of their output (every span is the call site's);
   - a proc macro among a build script's build-dependencies (rustc builds that script);
   - zustc alone (`zustc build` with no `pm=` dylib, or without the server) still drops an unknown attribute silently
     (`#[wasm_bindgen]`, `#[component]`).
-- Crates that zurgo now reaches and that stop on zustc: anyhow 1.0.104 (`error.rs:808`, E0106), libc 0.2.191 and
+- Crates that zago now reaches and that stop on zustc: anyhow 1.0.104 (`error.rs:808`, E0106), libc 0.2.191 and
   serde_core 1.0.229 (`mod x;` inside a `macro_rules!` body: rustc finds the file where the macro is expanded, zustc
   beside the macro's own file). Their build scripts compile with rustc only (`env::vars()`, `Command` with an
   `OsString`, `Output` and other std gaps).
-- wasm-bindgen-shared 0.2.130 (W0 of [#38](https://github.com/mizchi/zust/issues/38)) builds with zurgo for x86-64 and
+- wasm-bindgen-shared 0.2.130 (W0 of [#38](https://github.com/mizchi/zust/issues/38)) builds with zago for x86-64 and
   for wasm32. An app that calls its whole API prints, under node, what its cargo build prints
-  (`crates/zurgo/tests/zurgo.rs`). Next, the wasm-bindgen crate itself (W1). Its `#[wasm_bindgen]` uses expand
+  (`crates/zago/tests/zago.rs`). Next, the wasm-bindgen crate itself (W1). Its `#[wasm_bindgen]` uses expand
   (proc macros, above), and these no longer stop it: `closures!` (a tt-muncher's `@closure` marker), impls for `&&str`,
   macro calls in an item's expression, doc comments on a cfg'd-out item, `pub extern crate`, `::dep::path`, an
   `extern` block in a function body, a type bound in a `where` clause, `AssertUnwindSafe`, `LocalKey` and
@@ -342,7 +342,7 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   - `None => &[]` in a match whose type is `&'a [u8]`: "type annotations needed for an empty array";
   - zustc's own parser counts the destructuring assignment `(a.x, a.y) = t;` as a `let` (tests/parse.rs).
 - `cratebench/ui/run.py` does not run build scripts: a crate gets cargo's variables (`CARGO_PKG_*`) but not what its
-  script would give (zurgo does both).
+  script would give (zago does both).
 - `x.as_ref()` on text takes the `AsRef` targets of all the bounds in scope, not those of `x`'s own parameter: in
   `fn f<A: AsRef<str>, B: AsRef<[u8]>>(a: A, b: B)` with a text `B`, `b.as_ref()` is inferred as `&str`.
 - `include!("x.rs")` as an item shifts the line numbers after it (`line!()`, panic locations) by the lines of the
@@ -367,13 +367,13 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 - Serialized const arguments drop a local's type annotation (`{ let x: u8 = !0; ... }` in `Buf<{ .. }>`), and a const
   fn's return type through an alias (`type Id<T> = T; const fn f() -> Id<u8>`) is not applied.
 
-## zurgo test against cargo test (cratebench)
+## zago test against cargo test (cratebench)
 
-`cratebench/test.py` runs each cratebench crate's own tests under `cargo test` and `zurgo test`, and compares them
+`cratebench/test.py` runs each cratebench crate's own tests under `cargo test` and `zago test`, and compares them
 test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 match, and CI keeps them so
 (`--check`). Tracking issue for the rest: #200.
 
-- either does not build under zurgo yet. The first error is its `read_write` test's `Left(io::stdin())` read as a
+- either does not build under zago yet. The first error is its `read_write` test's `Left(io::stdin())` read as a
   Read: `the trait bound \`Stdin: Read\` is not satisfied` (the prelude's Stdin / Stdout have no Read / Write impls; the
   test writes to `Left(io::stdout())` too). Its `seek` test (the empty array `Left(io::Cursor::new([]))` typed by the
   one Read impl of Cursor that fits, tests/probe/empty_array_by_impl.rs), its `deref` test

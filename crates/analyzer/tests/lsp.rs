@@ -431,3 +431,142 @@ fn type_inference_like_rust_analyzer() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// A document of a Cargo workspace is checked with its crate (mod ws): `mod a;` and a path dependency resolve (no
+/// false `unsupported item` / `no main function`), an unsaved module shows its own errors at its own lines, a
+/// `#[cfg(test)]` module is checked, and a dependency's own error is not shown
+#[test]
+fn crate_level_diagnostics() {
+    use zust_analyzer::Server;
+    let dir = std::env::temp_dir().join(format!("zust_analyzer_ws_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { path = \"util\" }\n");
+    put("src/main.rs", "mod a;\nfn main() {\n    println!(\"{}\", a::f() + util::g());\n}\n");
+    put("src/a.rs", "pub fn f() -> u32 {\n    1\n}\n");
+    put("util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    // (zago reads a lock file: it has no resolver yet)
+    put("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    put("util/src/lib.rs", "pub fn g() -> u32 {\n    let s: u32 = \"not a number\";\n    2\n}\n");
+    let mut srv = Server::new();
+    let root = format!("file://{}", dir.display());
+    srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": root}}).to_string());
+    let uri = |p: &str| format!("file://{}", dir.join(p).display());
+    // (each publishDiagnostics: uri → its messages)
+    let shown = |out: Vec<String>| -> Vec<(String, Vec<String>)> {
+        out.iter()
+            .map(|m| serde_json::from_str::<Value>(m).unwrap())
+            .filter(|v| v["method"] == "textDocument/publishDiagnostics")
+            .map(|v| (v["params"]["uri"].as_str().unwrap().to_string(), v["params"]["diagnostics"].as_array().unwrap().iter().map(|d| format!("{}: {}", d["range"]["start"]["line"], d["message"].as_str().unwrap())).collect()))
+            .collect()
+    };
+    let open = |srv: &mut Server, p: &str, text: &str, v: u32| {
+        srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri(p), "languageId": "rust", "version": v, "text": text}}}).to_string())
+    };
+    let change = |srv: &mut Server, p: &str, text: &str, v: u32| {
+        srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri(p), "version": v}, "contentChanges": [{"text": text}]}}).to_string())
+    };
+    let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+    assert_eq!(shown(open(&mut srv, "src/main.rs", &main, 1)), [(uri("src/main.rs"), vec![])]);
+    // (a.rs opened with an error, not saved: at line 1 (0-based) of a.rs)
+    let r = shown(open(&mut srv, "src/a.rs", "pub fn f() -> u32 {\n    'c'\n}\n", 1));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/a.rs") && d.len() == 1 && d[0].starts_with("1: mismatched types")), "{r:?}");
+    assert!(r.iter().all(|(u, d)| *u != uri("src/main.rs") || d.is_empty()), "{r:?}");
+    // (fixed: cleared)
+    let r = shown(change(&mut srv, "src/a.rs", "pub fn f() -> u32 {\n    1\n}\n", 2));
+    assert!(r.contains(&(uri("src/a.rs"), vec![])), "{r:?}");
+    // (a #[cfg(test)] module: checked, as rust-analyzer does)
+    let r = shown(change(&mut srv, "src/a.rs", "pub fn f() -> u32 {\n    1\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let x: u8 = \"s\";\n    }\n}\n", 3));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/a.rs") && d.iter().any(|m| m.starts_with("7: mismatched types"))), "{r:?}");
+    // (the dependency's own error is never shown)
+    assert!(r.iter().all(|(u, _)| !u.contains("/util/")), "{r:?}");
+    // (a module added after the plan: `mod b;` in the unsaved main.rs, b.rs written since; b.rs is checked with its
+    // crate, not alone (`no main function`))
+    put("src/b.rs", "pub fn h() -> u32 {\n    3\n}\n");
+    let main2 = "mod a;\nmod b;\nfn main() {\n    println!(\"{}\", a::f() + b::h() + util::g());\n}\n";
+    let r = shown(change(&mut srv, "src/main.rs", main2, 2));
+    assert!(r.contains(&(uri("src/main.rs"), vec![])), "{r:?}");
+    let r = shown(open(&mut srv, "src/b.rs", "pub fn h() -> u32 {\n    3\n}\n", 1));
+    assert!(r.contains(&(uri("src/b.rs"), vec![])) && r.iter().all(|(_, d)| d.iter().all(|m| !m.contains("main"))), "{r:?}");
+    let r = shown(change(&mut srv, "src/b.rs", "pub fn h() -> u32 {\n    \"three\"\n}\n", 2));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/b.rs") && d.len() == 1 && d[0].starts_with("1: mismatched types")), "{r:?}");
+    // (a module not open with an error, then taken out of the crate: its error is cleared)
+    put("src/c.rs", "pub fn k() -> u32 {\n    'k'\n}\n");
+    let main3 = "mod a;\nmod b;\nmod c;\nfn main() {\n    println!(\"{}\", a::f() + b::h() + c::k() + util::g());\n}\n";
+    let r = shown(change(&mut srv, "src/main.rs", main3, 3));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/c.rs") && d.len() == 1), "{r:?}");
+    let r = shown(change(&mut srv, "src/main.rs", main2, 4));
+    assert!(r.contains(&(uri("src/c.rs"), vec![])), "{r:?}");
+    // (a check's result for a version older than the document's is dropped: the newer one's check follows)
+    let b = dir.join("src/b.rs").canonicalize().unwrap();
+    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1))]);
+    assert!(srv.on_event(stale).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Over stdio the crate checks run on the worker and their diagnostics come when ready: a two-file crate's documents
+/// get no false errors, and an error in the unsaved module comes at its line
+#[test]
+fn crate_level_diagnostics_over_stdio() {
+    let dir = std::env::temp_dir().join(format!("zust_analyzer_ws_io_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(dir.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"t\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(dir.join("src/main.rs"), "mod a;\nfn main() {\n    println!(\"{}\", a::f());\n}\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn f() -> u32 {\n    1\n}\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zust-analyzer")).env("ZUST_ANALYZER_NO_STD", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |v: Value| write_msg(&mut stdin, &v.to_string()).unwrap();
+    let uri = |p: &str| format!("file://{}", dir.join(p).display());
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": format!("file://{}", dir.display())}}));
+    let mut next = |want: &str| -> Value {
+        loop {
+            let v: Value = serde_json::from_str(&read_msg(&mut stdout).unwrap().unwrap()).unwrap();
+            if v["method"] == "textDocument/publishDiagnostics" && v["params"]["uri"] == want {
+                return v;
+            }
+        }
+    };
+    let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+    send(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/main.rs"), "languageId": "rust", "version": 1, "text": main}}}));
+    let d = next(&uri("src/main.rs"));
+    assert_eq!(d["params"]["diagnostics"].as_array().unwrap().len(), 0, "{d}");
+    send(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri("src/a.rs"), "languageId": "rust", "version": 1, "text": "pub fn f() -> u32 {\n    true\n}\n"}}}));
+    let d = next(&uri("src/a.rs"));
+    let ds = d["params"]["diagnostics"].as_array().unwrap();
+    assert!(ds.len() == 1 && ds[0]["range"]["start"]["line"] == 1, "{d}");
+    assert_eq!(d["params"]["version"], 1);
+    send(json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}));
+    send(json!({"jsonrpc": "2.0", "method": "exit"}));
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An input that ends inside a message (or with a malformed header) ends the server, with an error: it does not wait
+/// for more
+#[test]
+fn input_error_ends_the_server() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zust-analyzer")).env("ZUST_ANALYZER_NO_STD", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"Content-Length: 100\r\n\r\n{\"jsonrpc\"").unwrap();
+    drop(stdin);
+    let t = std::time::Instant::now();
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if t.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("zust-analyzer did not end after its input ended inside a message");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!st.success());
+}

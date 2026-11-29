@@ -3374,11 +3374,17 @@ fn str_literal(s: &str) -> String {
 /// `include_str!("path")` / `include_bytes!("path")` (path は文字列リテラル、`dir` からの相対) を、ファイルの中身の
 /// リテラル (改行などはエスケープして 1 行に収める: 後ろの行番号を変えない) に置き換える。無ければ None
 pub fn expand_includes(src: &str, dir: &std::path::Path) -> Result<Option<String>, String> {
+    expand_includes_with(src, dir, &|p| std::fs::read(p))
+}
+
+/// [`expand_includes`], reading the included files with `read` (srcmap: an editor's unsaved documents in place of
+/// what is on disk)
+pub fn expand_includes_with(src: &str, dir: &std::path::Path, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>) -> Result<Option<String>, String> {
     // (one look at the source for all three macros)
     if !src.contains("include") {
         return Ok(None);
     }
-    let code = expand_include_code(src, dir, 0)?;
+    let code = expand_include_code(src, dir, 0, read)?;
     let src = code.as_deref().unwrap_or(src);
     if !src.contains("include_str!(") && !src.contains("include_bytes!(") {
         return Ok(code);
@@ -3416,7 +3422,7 @@ pub fn expand_includes(src: &str, dir: &std::path::Path) -> Result<Option<String
             continue;
         };
         let path = dir.join(p);
-        let data = std::fs::read(&path).map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+        let data = read(&path).map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
         out.push_str(&rest[..i]);
         if bytes {
             out.push_str("b\"");
@@ -3484,7 +3490,7 @@ fn include_path(after: &str) -> Option<(String, &str)> {
 
 /// `include!("file.rs")`: the file's code in its place, its own includes expanded relative to it. As a statement /
 /// item (`include!(..);`) the code goes in as is, as an expression in parentheses
-fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32) -> Result<Option<String>, String> {
+fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>) -> Result<Option<String>, String> {
     if !src.contains("include!(") {
         return Ok(None);
     }
@@ -3505,7 +3511,9 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32) -> Result<O
             continue;
         };
         let path = dir.join(&p);
-        let code = std::fs::read_to_string(&path).map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+        let code = read(&path)
+            .and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+            .map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
         // (a `#!` line that is not an inner attribute is a shebang: dropped where items go (outside any braces),
         // kept, as rustc does, in an expression or a statement)
         let top = src[..i].bytes().fold(0i32, |d, b| d + (b == b'{') as i32 - (b == b'}') as i32) == 0;
@@ -3514,7 +3522,7 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32) -> Result<O
             _ => code,
         };
         let sub = dir.join(&p);
-        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1)? {
+        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read)? {
             Some(c) => c,
             None => code,
         };

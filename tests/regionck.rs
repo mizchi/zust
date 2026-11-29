@@ -6550,3 +6550,198 @@ fn main() {
 }
 "#, &[], "ok");
 }
+
+#[test]
+fn part49_fn_pointer_values_whose_type_inference_gives_in_obligations() {
+    // (each checked with rustc 1.97. A type argument inference takes from an argument of a fn pointer type takes
+    // that argument's tree: the regions its `let`'s annotation binds or names)
+    let src = |call: &str| format!("fn x(_: &()) {{}}\ntrait HR {{}}\nimpl HR for fn(&()) {{}}\nfn hr<T: HR>(_: T) {{}}\ntrait NotHR {{}}\nimpl<'a> NotHR for fn(&'a ()) {{}}\nfn not_hr<T: NotHR>(_: T) {{}}\nfn a<'a>() {{\n    let not_hr_func: fn(&'a ()) = x;\n    let hr_func: fn(&()) = x;\n    let hr_func2: for<'b> fn(&'b ()) = x;\n    let _ = (&not_hr_func, &hr_func, &hr_func2);\n    {call};\n}}\nfn main() {{}}\n");
+    errors_at(&src("hr(not_hr_func)"), &[(13, "implementation of `HR` is not general enough")], "hr");
+    errors_at(&src("not_hr(hr_func)"), &[(13, "implementation of `NotHR` is not general enough")], "not hr");
+    errors_at(&src("not_hr(hr_func2)"), &[(13, "implementation of `NotHR` is not general enough")], "not hr 2");
+    // (the impls as general as the values, and a blanket impl: fine)
+    errors_at(r#"fn x(_: &()) {}
+trait HR {}
+impl HR for fn(&()) {}
+fn hr<T: HR>(_: T) {}
+trait NotHR {}
+impl<'a> NotHR for fn(&'a ()) {}
+fn not_hr<T: NotHR>(_: T) {}
+trait Any2 {}
+impl<T> Any2 for T {}
+fn any<T: Any2>(_: T) {}
+fn a<'a>() {
+    let not_hr_func: fn(&'a ()) = x;
+    let hr_func: fn(&()) = x;
+    hr(hr_func);
+    not_hr(not_hr_func);
+    any(hr_func);
+    any(not_hr_func);
+    hr(x as fn(&()));
+}
+fn main() {}
+"#, &[], "ok");
+}
+
+#[test]
+fn part50_the_identity_of_the_lifetimes_a_fn_pointer_type_binds() {
+    // (each checked with rustc 1.97. A lifetime a fn pointer type binds by name is one region wherever it is written in
+    // it: a value whose binder joins two of the place's bound regions through invariant positions is not as general)
+    errors_at("struct Inv<T>(*mut T);\nfn main() {\n    let x: for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'a ()>) = |_, _, _| ();\n    let _y: for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'b ()>) = x;\n}\n", &[(4, "one type is more general than the other (E0308)")], "let");
+    errors_at("struct Inv<T>(*mut T);\ntype A = for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'a ()>);\ntype B = for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'b ()>);\nfn f(x: A) -> B { x }\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "alias");
+    errors_at("struct Inv<T>(*mut T);\nfn f(x: for<'a> fn(Inv<&'a u8>, Inv<&'a u8>)) -> for<'a, 'b> fn(Inv<&'a u8>, Inv<&'b u8>) { x }\nfn main() {}\n", &[(2, "one type is more general than the other (E0308)")], "sig");
+    // (one named twice where the other binds two: fine one way, and where the positions are covariant; what a
+    // signature implies within its fn pointer types (`&'a fn(&'d ())`: 'd: 'a) holds)
+    errors_at(r#"struct Inv<T>(*mut T);
+fn g(x: for<'a, 'b> fn(Inv<&'a u8>, Inv<&'b u8>)) -> for<'a> fn(Inv<&'a u8>, Inv<&'a u8>) { x }
+fn h(x: for<'a> fn(&'a u8, &'a u8)) -> for<'a, 'b> fn(&'a u8, &'b u8) { x }
+fn k<'a, 'd>(x: for<'c> fn(fn(&'c fn(&'c ())))) -> fn(fn(&'a fn(&'d ()))) { x }
+fn pick<'a>(x: &'a u8, _y: &'a u8) -> &'a u8 { x }
+fn main() {
+    let f: for<'a> fn(&'a u8, &'a u8) -> &'a u8 = pick;
+    let g2: for<'a, 'b> fn(&'a u8, &'b u8) -> &'a u8 = |x, _| x;
+    let h2: for<'a> fn(&'a u8, &'a u8) -> &'a u8 = g2;
+    let a = 1;
+    let b = 2;
+    let _ = (f(&a, &b), h2(&a, &b));
+}
+"#, &[], "ok");
+    // (but a binder that names one lifetime at two levels against one that names two: `'a` must outlive `'d`)
+    errors_at("pub fn f<'a, 'd>(x: for<'c> fn(&'c fn(&'c ()))) -> fn(&'a fn(&'d ())) { x }\nfn main() {}\n", &[(1, "lifetime may not live long enough")], "two levels");
+}
+
+#[test]
+fn part51_qualified_paths_and_closure_parameters_with_fn_pointer_types() {
+    // (each checked with rustc 1.97. A path to a trait's item on a type it writes is an obligation of that type, as a
+    // call's bound: a fn pointer type that binds its region where the impl's parameter is one type is not general enough)
+    errors_at("trait Foo {\n    const ASSOC: bool = true;\n}\nimpl<T> Foo for fn(T) {}\nfn main() {\n    let _ = <fn(&u8) as Foo>::ASSOC;\n}\n", &[(6, "implementation of `Foo` is not general enough")], "binder");
+    errors_at("trait Foo {\n    const X: u8 = 1;\n}\nimpl<'a> Foo for fn(&'a u8) {}\nfn main() {\n    let _ = <for<'b> fn(&'b u8) as Foo>::X;\n}\n", &[(6, "implementation of `Foo` is not general enough")], "one lifetime");
+    errors_at("trait Foo {\n    const X: u8 = 1;\n}\nimpl Foo for fn(&'static u32) {}\nfn main() {\n    let _ = <fn(&u32) as Foo>::X;\n}\n", &[(6, "implementation of `Foo` is not general enough")], "static");
+    errors_at("trait Foo {\n    fn f() -> u8 { 2 }\n}\nimpl Foo for &'static u8 {}\nfn g<'a>() -> u8 {\n    <&'a u8 as Foo>::f()\n}\nfn main() { g(); }\n", &[(6, "lifetime may not live long enough")], "call");
+    errors_at(r#"trait Foo {
+    const X: u8 = 1;
+    fn f() -> u8 { 2 }
+}
+impl<'b> Foo for &'b u8 {}
+impl<T> Foo for fn(T) {}
+impl Foo for for<'c> fn(&'c u16) {}
+trait Bar {
+    const Y: u8 = 1;
+}
+impl Bar for fn(&'static u32) {}
+impl<T> Bar for Box<T> {}
+fn g<'a>() -> u8 {
+    <&'a u8 as Foo>::X + <&'a u8 as Foo>::f() + <fn(&'a u8) as Foo>::X + <fn(&u16) as Foo>::X + <fn(&'static u32) as Bar>::Y + <Box<fn(&'a u8)> as Bar>::Y
+}
+fn main() {
+    let _ = g() + <&'static u8 as Foo>::X + <fn(u8) as Foo>::X + <for<'x> fn(&'x u16) as Foo>::X + <Box<fn(&u8)> as Bar>::Y;
+}
+"#, &[], "ok paths");
+    // (a closure's parameter written with a fn pointer type where the bound gives one: the two must be equal, the
+    // bound's binder where the bound has it)
+    errors_at("fn w<F: for<'a> FnOnce(fn(&'a u32), &i32)>(_: F) {}\nfn f<'x>(_: &'x u32) {\n    w(|x: fn(&'x u32), y| {});\n}\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "named");
+    errors_at("fn w<F: for<'a> FnOnce(fn(&'a u32), &i32)>(_: F) {}\nfn main() {\n    w(|x: fn(&u32), y| {});\n}\n", &[(3, "one type is more general than the other (E0308)")], "binds");
+    errors_at("fn w<F: FnOnce(fn(&u32), &i32)>(_: F) {}\nfn f<'x>(_: &'x u32) {\n    w(|x: fn(&'x u32), y| {});\n}\nfn main() {}\n", &[(3, "one type is more general than the other (E0308)")], "names");
+    errors_at("fn w<F: FnOnce(fn(&u8) -> fn(&u16))>(_: F) {}\nfn main() {\n    w(|x: fn(&u8) -> fn(&'static u16)| {});\n}\n", &[(3, "one type is more general than the other (E0308)")], "result");
+    errors_at(r#"fn w<F: FnOnce(for<'b> fn(&'b u8))>(_: F) {}
+fn w2<'c, F: FnOnce(fn(&'c u8))>(_: F, _: &'c u8) {}
+fn w3<F: FnOnce(fn(&u32), &i32)>(_: F) {}
+fn w4<F: for<'a> FnOnce(fn(&'a u32), &i32)>(_: F) {}
+fn g<'x>(y: &'x u8) {
+    w(|x: fn(&u8)| {});
+    w(|x: for<'q> fn(&'q u8)| {});
+    w2(|x: fn(&'x u8)| {}, y);
+    w3(|x: for<'z> fn(&'z u32), y| {});
+    w4(|_x: fn(&u32), y| {});
+}
+fn main() {}
+"#, &[(10, "one type is more general than the other (E0308)")], "closures");
+    // (a generic fn whose parameter is its type parameter, passed where the bound binds the region of that
+    // parameter's type: the type parameter is one type, of one region)
+    errors_at("fn take<T>(_: T) {}\nfn w<F: Fn(&u8)>(_: F) {}\nfn main() {\n    w(take);\n}\n", &[(4, "implementation of `Fn` is not general enough")], "generic fn");
+    errors_at("fn id<T>(t: T) -> T { t }\nfn w<F: for<'a> FnOnce(&'a u8) -> &'a u8>(_: F) {}\nfn main() {\n    w(id);\n}\n", &[(4, "implementation of `FnOnce` is not general enough")], "id");
+    errors_at("struct W<'a>(&'a u8);\nfn take<T>(_: T) {}\nfn w<F: Fn(W<'_>)>(_: F) {}\nfn main() {\n    w(take);\n}\n", &[(5, "implementation of `Fn` is not general enough")], "struct");
+    errors_at(r#"fn take<T>(_: T) {}
+fn take2<T>(_: u8, _: &T) {}
+fn take3<T: ?Sized>(_: &T) {}
+fn w<F: Fn(u8, &u8)>(_: F) {}
+fn w2<'c, F: Fn(&'c u8)>(_: F, _: &'c u8) {}
+fn w3<F: Fn(&str)>(_: F) {}
+fn w4<F: Fn(u8)>(_: F) {}
+fn main() {
+    w(take2);
+    w2(take, &1);
+    w3(take3);
+    w4(take);
+    let v = vec![1u8];
+    v.iter().for_each(take);
+}
+"#, &[], "ok fns");
+}
+
+#[test]
+fn part52_associated_types_of_a_binder_in_fields_and_outlives_no_region_proves() {
+    // (each checked with rustc 1.97. A field that names an associated type of a parameter by its name alone, where
+    // the parameter's bound binds the lifetimes its trait's arguments name: which of them is not known (E0212))
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct S1<I: for<'x> Foo<&'x isize>> {\n    field: Option<I::A>,\n}\nfn main() {}\n", &[(5, "uninferred generic parameters")], "struct");
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct S2<'a, I: for<'x> Foo<&'x isize>> {\n    field: <I as Foo<&'a isize>>::A,\n}\nstruct S3<I> where I: for<'x> Foo<&'x isize> {\n    f: Box<I::A>,\n}\nfn main() {}\n", &[(8, "uninferred generic parameters")], "where");
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nenum E<'b, I: for<'a> Foo<&'a isize>> {\n    V(&'b usize),\n    W { f: I::A },\n}\nfn main() {}\n", &[(6, "uninferred generic parameters")], "enum");
+    // (before an unused parameter of the same struct, which rustc does not judge then)
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct Why<'q, I: for<'l> Foo<&'l isize>> {\n    field: I::A,\n}\nfn main() {}\n", &[(5, "uninferred generic parameters")], "unused");
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct Ok1<'a, I: Foo<&'a isize>> {\n    field: I::A,\n}\nstruct Unused<'q, I: for<'l> Foo<&'l isize>> {\n    field: Option<I>,\n}\nfn main() {}\n", &[(7, "is never used")], "ok");
+    // (a where clause whose type names a lifetime its binder declares and that outlives a lifetime: no region but an
+    // empty one satisfies it, so neither a call proves it nor a closure of the fn's, whose predicates are the fn's)
+    errors_at("fn foo<'a>(_a: &'a u32) where for<'b> &'b (): 'a {}\nfn main() {\n    foo(&10);\n}\n", &[(3, "higher-ranked lifetime error")], "call");
+    errors_at("pub fn crash() where for<'a> &'a (): 'static {\n    || {};\n}\nfn main() {}\n", &[(2, "higher-ranked lifetime error")], "closure");
+    errors_at("struct W<'a>(&'a u8);\nfn crash() where for<'a> W<'a>: 'static {}\nfn main() {\n    crash();\n}\n", &[(4, "higher-ranked lifetime error")], "struct");
+    // (`for<'a> &'a T: 'a` holds of `T = u8` at the call; the closure in the fn proves it of T, which it does not)
+    errors_at("fn a<T>(x: T) -> u8 where for<'a> &'a T: 'a {\n    let f = || 1u8;\n    f() + { let _ = x; 0 }\n}\nfn main() { a(1u8); }\n", &[(2, "higher-ranked lifetime error")], "type parameter");
+    errors_at(r#"fn ok1<I>(i: I) -> usize where for<'a> &'a I: IntoIterator { let f = || 0; f() + { let _ = i; 0 } }
+fn ok2<F>(f: F) where for<'a> F: Fn(&'a u8) + 'static { let g = |y: &u8| f(y); g(&1) }
+fn ok3<'q>(x: &'q u8) -> u8 where &'q u8: Copy { let f = || *x; f() }
+fn ok4<T>(x: T) -> u8 where for<'a> &'a T: 'a { let _ = x; 0 }
+fn ok5() where for<'a> &'a (): 'a { let f = || 1u8; f(); }
+fn main() { ok1(vec![1]); ok2(|_| ()); ok3(&2); ok4(1u8); ok5(); }
+"#, &[], "ok outlives");
+}
+
+#[test]
+fn part53_methods_of_impls_for_references_in_generic_bodies() {
+    // (each checked with rustc 1.97. In a generic body, `x.m()` of `x: &T` where T has no bound of the trait takes the
+    // impl for references by the autoref (Self = &T), and a where clause on a reference to a parameter (`for<'a> &'a
+    // V: Trait`) gives its trait's `&self` methods)
+    errors_at(r#"trait Tr { fn m(&self) -> u8 { 1 } fn n(&self) -> u8; }
+impl<'a, T> Tr for &'a T { fn n(&self) -> u8 { 2 } }
+fn g<T>(x: &T) -> u8 { x.m() + x.n() + (&x).m() }
+fn h<T>(x: &T) -> u8 where for<'a> &'a T: Tr { x.m() }
+pub trait Trait { fn t<F: Fn() -> u8>(&self, f: F) -> u8 { f() } }
+pub fn k<V>(v: &V) -> u8 where for<'a> &'a V: Trait { v.t(f) }
+fn f() -> u8 { 3 }
+impl Trait for &u8 {}
+fn main() { let _ = g(&1u8) + h(&2u8) + k(&3u8); }
+"#, &[], "ok");
+    // (and so the closure in such a fn proves its where clause, which no region does: higher-ranked/trait-bounds/
+    // issue-59311.rs)
+    errors_at("pub trait Trait {\n    fn t<F: Fn()>(&self, _: F) {}\n}\npub fn crash<V>(v: &V)\nwhere\n    for<'a> &'a V: Trait + 'static,\n{\n    v.t(|| {});\n}\nfn main() {}\n", &[(8, "higher-ranked lifetime error")], "closure");
+}
+
+#[test]
+fn part54_binder_scopes_of_where_clauses_and_generic_fns_as_fn_pointers() {
+    // (each checked with rustc 1.97. A binder within a where clause's type declares its lifetimes for that type only:
+    // the bounds name them undeclared (E0261))
+    errors_at("trait Trait1<'a> {}\nfn f() where\n    for<'a> dyn Trait1<'a>: Trait1<'a>,\n    (dyn for<'a> Trait1<'a>): Trait1<'a>,\n{}\nfn main() {}\n", &[(4, "use of undeclared lifetime name `'a` (E0261)")], "dyn binder");
+    errors_at("trait Tr1<'a> {}\nfn g() where (for<'a> fn(&'a u8)): Tr1<'a> {}\nfn main() {}\n", &[(2, "use of undeclared lifetime name `'a` (E0261)")], "fn binder");
+    errors_at(r#"trait Tr1<'a> {}
+trait Tr2<'a, 'b> {}
+struct S<'x>(&'x u8);
+fn f() where for<'a> dyn for<'b> Tr2<'a, 'b>: Tr2<'a, 'a> {}
+fn g() where (dyn for<'a> Tr1<'a>): for<'a> Tr1<'a> {}
+impl<'x> S<'x> { fn h() where dyn for<'y> Tr2<'x, 'y>: Tr1<'x> {} }
+fn k<F>() where F: for<'a> Fn(&'a u8), for<'c> fn(&'c u8): Copy {}
+fn main() {}
+"#, &[], "ok binders");
+    // (a generic fn whose parameter is its type parameter, as a fn pointer type that binds that parameter's region:
+    // the type parameter is one type, of one region)
+    errors_at("fn take<T>(_: T) {}\nfn main() {\n    let _f: fn(&u8) = take;\n}\n", &[(3, "one type is more general than the other (E0308)")], "let");
+    errors_at("fn take<T>(_: T) {}\nfn take2<T>(_: &T) {}\nfn g<'a>(_: &'a u8) { let _f: fn(&'a u8) = take; }\nfn main() { let _a: fn(u8) = take; let _b: fn(&u8) = take2; }\n", &[], "ok lets");
+}

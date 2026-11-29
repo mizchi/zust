@@ -1,6 +1,6 @@
 //! Proc macros, run by the toolchain's proc-macro server (mizchi/zust#29, backend A).
 //!
-//! A proc-macro crate is a dylib that rustc builds (zurgo does it). zustc does not load it itself: the server that
+//! A proc-macro crate is a dylib that rustc builds (zago does it). zustc does not load it itself: the server that
 //! comes with the same toolchain (`rust-analyzer-proc-macro-srv` in rustc's sysroot, built for that rustc's proc_macro
 //! ABI) loads it and expands each use. A use is one of:
 //!
@@ -11,7 +11,7 @@
 //!
 //! The protocol is the server's JSON lines (API version 6, also 2 to 5): a request per line, token trees as flat
 //! arrays (`FlatTree`). Every span is the call site's: proc-macro output has no hygiene of its own in zustc. A use is
-//! found by its name, as zurgo's check found them before: a path (`a::name`) not into std or a tool, or a name
+//! found by its name, as zago's check found them before: a path (`a::name`) not into std or a tool, or a name
 //! brought in by `use` (also renamed). The output is one line (the newlines of the use are kept after it, so the
 //! lines after stay where they were).
 

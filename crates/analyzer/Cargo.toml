@@ -3,13 +3,15 @@ name = "zust-analyzer"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "zustc の LSP サーバ (バイナリ zust-analyzer)。診断は session の Session::check、シンボル・定義・参照・hover・補完は zust-ide。バックエンド (codegen / minclif / Cranelift) に依存しない"
+description = "zustc の LSP サーバ (バイナリ zust-analyzer)。診断は Cargo のワークスペースならクレートごとの検査 (zago の plan と Session::check_workspace_with)、それ以外は Session::check。シンボル・定義・参照・hover・補完は zust-ide。Cranelift には依存しない"
 
 [[bin]]
 name = "zust-analyzer"
 path = "src/main.rs"
 
 [dependencies]
-zust-core = { path = "../core", default-features = false }
+zust-core = { path = "../core" }
+# (the plan of a Cargo workspace for crate-level diagnostics; without Cranelift: build scripts build with minclif)
+zago = { path = "../zago", default-features = false }
 zust-ide = { path = "../ide" }
 serde_json = "1"

@@ -1878,6 +1878,13 @@ impl Inf<'_> {
             let ss = self.prog.struct_index["String"];
             return self.known(Ty::Struct(ss));
         }
+        // (`format_args!(..)`: the prelude's Arguments, which the code generator makes of the formatted String)
+        if name == "format_args" && self.prog.index.contains_key("__exr_fmt_arguments") {
+            if let Some(&a) = self.prog.struct_index.get("Arguments") {
+                self.fmt_width_vars(g);
+                return self.known(Ty::Struct(a));
+            }
+        }
         if name == "dbg" {
             let Some(xs) = ast_closure::macro_args_at(g, self.mbase) else { return self.var() };
             // (`dbg!(a, b)`: the tuple of them)
@@ -2557,13 +2564,26 @@ impl Inf<'_> {
                 (if lit { None } else { self.resolve(a) }, lit)
             })
             .collect();
+        // (and the bindings of the parameters' bounds hold for what they matched: of `impl Conv<u8> for S` and `impl
+        // Conv<char> for S`, `S::conv(v)` is the one whose `I: IntoIterator<Item = ..>` v's Item is, as pick_overload's)
         let takes = |c: u32| {
             let sig = &prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
-            sig.params.iter().skip(skip).zip(&ats).all(|(&pt, &(a, lit))| match a {
+            let fit = sig.params.iter().skip(skip).zip(&ats).all(|(&pt, &(a, lit))| match a {
                 _ if lit => pt.is_int() || prog.has_param(pt),
                 Some(t) => prog.has_param(t) || prog.match_ty(pt, t, &mut sol),
                 None => true,
+            });
+            if !fit {
+                return false;
+            }
+            // (a parameter not solved yet stands for itself: a binding that names it is not known, not a mismatch, and
+            // the bounds of the solved ones are checked all the same: `w.conv(v)` with w: W<T>, T not known here)
+            let args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
+            let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
+            sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
+                Some(a) if !prog.has_param(*a) => bs.iter().all(|b| prog.bindings_fit(*a, b, &names, &args)),
+                _ => true,
             })
         };
         let mut fit = cands.iter().copied().filter(|&c| takes(c));
@@ -2659,6 +2679,26 @@ impl Inf<'_> {
                 }
             }
             return Some((d, sol));
+        }
+        None
+    }
+
+    /// The variable of a `Box<str>` that r is, also behind references
+    fn box_str_of(&mut self, r: u32) -> Option<u32> {
+        let mut x = self.find(r);
+        for _ in 0..8 {
+            match self.shape[x as usize] {
+                Some(Shape::Ref(_, i)) => x = self.find(i),
+                Some(Shape::Bx(i)) => {
+                    let i = self.find(i);
+                    return matches!(self.shape[i as usize], Some(Shape::Known(Ty::Str))).then_some(x);
+                }
+                Some(Shape::Known(t)) => {
+                    let t = Self::strip_refs_ty(t);
+                    return matches!(t, Ty::Box(Ty::Str)).then(|| self.known(t));
+                }
+                _ => return None,
+            }
         }
         None
     }
@@ -2917,6 +2957,21 @@ impl Inf<'_> {
                 let ib = self.prog.struct_index["IntoIter"];
                 return self.adt(ib, vec![el]);
             }
+            // (an array by value of values that need drop, `a.into_iter()`: their iterator, as edition 2021's, which the
+            // code generator makes a Vec's (vec_from); a Copy one's is `a.iter().copied()`, of the same Item. Of a place
+            // only: a receiver inferred here is inferred again below, which a long chain of calls must not do)
+            let mut place = recv;
+            while let Expr::Paren(i) = place {
+                place = i;
+            }
+            if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
+                let r = self.expr(recv);
+                if let Some(Ty::Array(e, _)) = self.resolve(r) {
+                    let ib = self.prog.struct_index["IntoIter"];
+                    let el = self.known(*e);
+                    return self.adt(ib, vec![el]);
+                }
+            }
         }
         // `v.get(a..b)`: Option<&[T]>
         if (n == "get" || n == "get_mut") && matches!(args.first(), Some(Expr::Range(..))) && {
@@ -2940,6 +2995,18 @@ impl Inf<'_> {
             return self.seq_method(recv, n, args);
         }
         let r = self.expr(recv);
+        // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
+        // String, as the code generator's; the others are str's, through the deref below)
+        if args.is_empty() && matches!(n, "clone" | "to_owned" | "into_string") {
+            if let Some(b) = self.box_str_of(r) {
+                if n != "into_string" {
+                    return b;
+                }
+                if let Some(&ss) = self.prog.struct_index.get("String") {
+                    return self.known(Ty::Struct(ss));
+                }
+            }
+        }
         let rv = self.deref_expr(r);
         let root = self.find(rv);
         // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's
@@ -3344,11 +3411,12 @@ impl Inf<'_> {
         if callee.is_none() {
             if let Some(b) = sid {
                 if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
-                    let h = if n == "split" && !matches!(args.first(), Some(Expr::Closure(..))) && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
+                    let fn_pat = self.fn_pattern(args, &avs);
+                    let h = if n == "split" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                         "split_str".to_string()
                     } else if n == "split_whitespace" {
                         "split_ws".to_string()
-                    } else if matches!(args.first(), Some(Expr::Closure(..))) && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
+                    } else if fn_pat && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
                         format!("{n}_fn")
                     } else {
                         n.to_string()
@@ -3499,6 +3567,26 @@ impl Inf<'_> {
         }
     }
 
+    /// Whether a str method's pattern is a function of a char (the prelude's `__exr_str_<m>_fn`): a closure, or a value
+    /// whose type is callable with one argument (a closure in a variable, a fn, a generic fn's `P: FnMut(char) -> bool`)
+    fn fn_pattern(&mut self, args: &[Expr], avs: &[u32]) -> bool {
+        if matches!(args.first(), Some(Expr::Closure(..))) {
+            return true;
+        }
+        let Some(&a) = avs.first() else { return false };
+        if self.callable(a, 1).is_some() {
+            return true;
+        }
+        // (a type parameter with an `FnMut(char) -> bool` bound: the generic fn's own body)
+        let Some(Ty::Param(g)) = self.resolve(a) else { return false };
+        self.gen_root.and_then(|f| self.prog.sigs[f as usize].generics.get(g as usize)).is_some_and(|(_, bs)| {
+            bs.iter().any(|b| {
+                let b = b.trim_start();
+                b.starts_with("FnMut(") || b.starts_with("Fn(") || b.starts_with("FnOnce(")
+            })
+        })
+    }
+
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
         let root = self.find(rv);
@@ -3512,11 +3600,12 @@ impl Inf<'_> {
             _ => None,
         };
         if let Some(pre) = pre {
-            let h = if name == "split" && pre == "__exr_str_" && !matches!(args.first(), Some(Expr::Closure(..))) && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
+            let fn_pat = self.fn_pattern(args, &avs);
+            let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                 "split_str".to_string()
             } else if name == "split_whitespace" {
                 "split_ws".to_string()
-            } else if matches!(args.first(), Some(Expr::Closure(..))) && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
+            } else if fn_pat && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
                 format!("{name}_fn")
             } else {
                 name.to_string()
@@ -3596,6 +3685,24 @@ impl Inf<'_> {
                     }
                 },
                 "is_null" => self.known(Ty::Bool),
+                // (the same pointer, of the other mutability)
+                "cast_mut" => self.known(Ty::Ptr(true, e)),
+                "cast_const" => self.known(Ty::Ptr(false, e)),
+                // (`p.align_offset(a)`: a usize of a usize; `p.write_bytes(val, count)`: a u8 and a usize)
+                "align_offset" => {
+                    let k = self.known(Ty::Usize);
+                    for a in avs {
+                        self.unify(a, k);
+                    }
+                    self.known(Ty::Usize)
+                }
+                "write_bytes" if avs.len() == 2 => {
+                    let b = self.known(Ty::U8);
+                    let k = self.known(Ty::Usize);
+                    self.unify(avs[0], b);
+                    self.unify(avs[1], k);
+                    self.known(Ty::Unit)
+                }
                 // (the argument may be a `*mut` of a `*const` receiver, or the other way: not unified with it)
                 "offset_from" => self.known(Ty::Isize),
                 "read" | "read_volatile" | "read_unaligned" => self.known(*e),

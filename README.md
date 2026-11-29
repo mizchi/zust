@@ -54,10 +54,10 @@ cargo install --path crates/analyzer
 ```
 
 ```bash
-cargo install --path crates/zurgo
+cargo install --path crates/zago
 ```
 
-This puts `zustc`, `zust-analyzer` and `zurgo` in `~/.cargo/bin`. You can also run `cargo build --release --workspace` and use
+This puts `zustc`, `zust-analyzer` and `zago` in `~/.cargo/bin`. You can also run `cargo build --release --workspace` and use
 the binaries in `target/release/` without installing.
 
 ## Using zustc
@@ -122,22 +122,22 @@ zustc build workspace.txt -o target
 - Changing the body of a function in a crate that others depend on does not recompile the dependents; zustc only
   relinks.
 - See `tests/workspace/` for an example.
-- zustc does not read Cargo.toml: zurgo (next section) does.
+- zustc does not read Cargo.toml: zago (next section) does.
 
-### Cargo packages (zurgo)
+### Cargo packages (zago)
 
-`zurgo` builds a Cargo package with zustc: it reads Cargo.toml and Cargo.lock, takes crates.io sources from
+`zago` builds a Cargo package with zustc: it reads Cargo.toml and Cargo.lock, takes crates.io sources from
 `$CARGO_HOME/registry/src` (where `cargo fetch` puts them), turns on features as cargo does, and builds the graph as a
-zustc workspace ([docs/zurgo.md](docs/zurgo.md)).
+zustc workspace ([docs/zago.md](docs/zago.md)).
 
 ```bash
-zurgo run
+zago run
 ```
 
 - Commands: `build`, `run`, `test`, `metadata` (the JSON of `cargo metadata`), `clean`, with cargo's flags for them.
-  `zurgo test` runs each test in a process of its own, all at once, as cargo-nextest does.
+  `zago test` runs each test in a process of its own, all at once, as cargo-nextest does.
 - Output goes to `target/zust/<profile>/`. With `--target wasm32-unknown-unknown`, each bin is a wasm module in
-  `target/zust/wasm32-unknown-unknown/<profile>/`, and `zurgo run` runs it with
+  `target/zust/wasm32-unknown-unknown/<profile>/`, and `zago run` runs it with
   `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER`, as cargo does.
 - Build scripts run as under cargo (compiled by zustc, or by rustc when zustc cannot), and their cfgs, `rustc-env` and
   `OUT_DIR` reach the crates. A proc-macro dependency is built by rustc and run by the toolchain's proc-macro server
@@ -156,7 +156,7 @@ zurgo run
 | `--linker=wild\|mold\|lld\|bfd\|PATH` | choose the linker |
 | `--features=a,b` | enable `#[cfg(feature = "..")]` |
 | `--cfg NAME` / `--cfg NAME="V"` | set a cfg, as rustc's `--cfg` |
-| `--test` | build the `#[test]` functions with a harness: `--list`, and one test per process (see [docs/zurgo.md](docs/zurgo.md#tests)) |
+| `--test` | build the `#[test]` functions with a harness: `--list`, and one test per process (see [docs/zago.md](docs/zago.md#tests)) |
 | `-j N` | at most N worker processes: for code generation, and for `check` (default: the number of CPUs) |
 | `--time` | print the time of each phase and the peak RSS |
 | `--no-cache` | neither read nor write the cache |
@@ -206,10 +206,24 @@ Any other editor works too, as long as its client can start an arbitrary command
 | definition / references / documentHighlight | yes |
 | hover / completion / signatureHelp | yes |
 | rename / prepareRename | yes (edits only files inside the workspace) |
-| publishDiagnostics | yes (diagnostics from zustc's check; code zustc cannot handle may get false diagnostics) |
+| publishDiagnostics | yes (zustc's check of the document's crate, [below](#diagnostics); code zustc cannot handle may get false diagnostics) |
 | semanticTokens / inlayHint / codeAction / formatting | no |
 
 Documents are synced incrementally: didChange receives the ranges an edit changed (or the whole text, if the client sends it).
+
+### Diagnostics
+
+In a Cargo workspace, a document is checked with its crate, as `zago check` checks it: its modules, its dependencies
+(as interfaces) and the other open documents, unsaved text included. The workspace is planned once, in the background
+(features, build scripts and proc macros as a build has them); each edit then checks only the crates that read the
+changed file, and their unchanged functions are not checked again.
+
+- A library's and a binary's code is checked with `cfg(test)` on, so a `#[cfg(test)] mod tests` gets diagnostics too.
+- Only the workspace's own files get diagnostics. A dependency's own errors are zustc's limits, not your code's, and
+  are not shown.
+- A document is checked alone (as one file, as before) when there is no Cargo.toml at the root, when the plan fails
+  (no Cargo.lock, two versions of one crate: the reason is written to stderr), or when no crate of the workspace reads
+  the file.
 
 ### Configuration (environment variables)
 
@@ -218,13 +232,14 @@ Documents are synced incrementally: didChange receives the ranges an edit change
 | `ZUST_ANALYZER_MEM_MB` | how much workspace file text to keep in memory, in MB (default 4). Files beyond it are reread when needed |
 | `ZUST_ANALYZER_NO_STD` | do not index std |
 | `ZUST_ANALYZER_NO_DEPS` | do not index dependency crates |
+| `ZUST_ANALYZER_NO_CRATES` | check each document alone, not with its crate |
 | `ZUST_ANALYZER_SYSROOT` | sysroot to look for the std sources in (default: `rustc --print sysroot`) |
 
 Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTING.md#zust-analyzer-remaining-differences-from-rust-analyzer).
 
 ## Status
 
-Numbers measured <!-- measured -->2026-11-28, f3897d2<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-11-29, 67ce36c<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -236,10 +251,10 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2403 | 1988 (82.7%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1595 (88.0%) |
+| run-pass (builds, runs, same output) | 2403 | 1990 (82.8%) |
+| check-pass (accepted by `zustc check`) | 1813 | 1599 (88.2%) |
 | build-pass | 135 | 105 (77.8%) |
-| compile-fail (rejected at an annotated line) | 7386 | 5552 (75.2%) |
+| compile-fail (rejected at an annotated line) | 7386 | 5561 (75.3%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.
@@ -252,10 +267,10 @@ table, with instruction counts, cache and binary sizes and memory, is in [PERFOR
 <!-- auto:kpi-summary -->
 | | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 133 ms | 594 ms |
-| no-op build | 0.9 ms | 0.8 ms |
-| build after editing one function | 19.7 ms | 71.9 ms |
-| `check` | 44 ms | 196 ms |
+| cold build | 131 ms | 579 ms |
+| no-op build | 1.1 ms | 1.1 ms |
+| build after editing one function | 21.4 ms | 77.8 ms |
+| `check` | 53 ms | 244 ms |
 <!-- /auto:kpi-summary -->
 
 Against `rustc -C incremental` on gen1000 (a snapshot measured by hand): about 6x faster cold, 15x faster after an

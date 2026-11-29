@@ -962,6 +962,12 @@ pub struct Session {
     /// In a check_workspace: each crate's result (and no objects are written)
     #[cfg(feature = "build")]
     ws_diags: Option<Vec<CrateCheck>>,
+    /// In a check_workspace_with: the crates to check (the others are read for their interfaces, not checked), and the
+    /// texts read in place of files (an editor's unsaved documents: (path, text))
+    #[cfg(feature = "build")]
+    ws_only: Option<Vec<String>>,
+    #[cfg(feature = "build")]
+    ws_overlay: Vec<(std::path::PathBuf, String)>,
     /// (keep_for_edits) The last analysis's item summaries by their cache key (as the cache's bytes decode: a summary
     /// encodes every field): the next analysis takes those of its items from here instead of decoding each (and
     /// dropping them after)
@@ -985,7 +991,7 @@ struct ProgKeep {
 
 impl Session {
     pub fn new(opts: Options) -> Session {
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), #[cfg(feature = "build")] ws_diags: None, sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1705,8 +1711,16 @@ impl Session {
             }
         }
         // (struct / enum / union definitions of the program: unused parameters, union fields ..)
+        // (an unused parameter of one whose field is an associated type of a bound with a binder (`field: I::A` with
+        // `I: for<'x> Foo<&'x isize>`): E0212 is reported first (hr_assoc_error); rustc's field has an error type
+        // then, which leaves the parameters' use unjudged)
+        let mut deferred_unused: Option<String> = None;
         for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
             if let Some(e) = &sm.adt_err {
+                if e.starts_with("parameter `") && e.ends_with("is never used") && adt_hr_shorthand(sm, src.get(it.start..it.end).unwrap_or("")) {
+                    deferred_unused.get_or_insert_with(|| format!("{}:1: {e}", it.line));
+                    continue;
+                }
                 // (a union that derives `Clone` without deriving `Copy` may have an `impl Copy for U {}` of its own)
                 if e.ends_with("a union can derive `Clone` only with `Copy`")
                     && sm.unions.iter().any(|u| sums[..user_src].iter().any(|s| s.impl_trait.as_deref() == Some("Copy") && s.impl_self.as_deref() == Some(u.as_str())))
@@ -2510,6 +2524,9 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = deferred_unused {
             return Err(e);
         }
         if let Some(e) = sized_wf_error(&prog, &sums, &src, &items, user) {
@@ -13982,7 +13999,24 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
         if calls_bound {
             continue;
         }
-        let args: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(p.placeholder(id as u32, k as u32, n, bs))).collect();
+        // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
+        // the placeholder's too, marked `&` (only placeholder_method reads them: `v.t(..)` of `v: &V`, Self = &V))
+        let ref_bounds = |n: &str| -> Vec<String> {
+            p.fn_preds
+                .get(&(id as u32))
+                .map(|ps| ps.iter().filter(|(t, _, _)| matches!(t, crate::types::TySyn::Ref(_, i) if matches!(&**i, crate::types::TySyn::Named(x) if x == n))).flat_map(|(_, _, bs)| bs.iter().map(|b| format!("&{b}"))).collect())
+                .unwrap_or_default()
+        };
+        let args: Vec<Ty> = sig
+            .generics
+            .iter()
+            .enumerate()
+            .map(|(k, (n, bs))| {
+                let rb = if p.fn_preds.is_empty() { vec![] } else { ref_bounds(n) };
+                let bs = if rb.is_empty() { bs.clone() } else { bs.iter().cloned().chain(rb).collect() };
+                Ty::Struct(p.placeholder(id as u32, k as u32, n, &bs))
+            })
+            .collect();
         // (a where clause of the fn's, or of its impl's header: `impl<'a, T> Tr for &'a W<T> where &'a T: Tr`)
         let header = match a.items.get(ii).map(|it| it.kind) {
             Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => a.items.get(h as usize).and_then(|it| a.src.get(it.start..it.end)).unwrap_or(""),
@@ -14304,41 +14338,130 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             if binders.is_empty() {
                 continue;
             }
-            for (x, a) in found {
-                let Some((_, bs)) = sig.generics.iter().find(|g| g.0 == x) else { continue };
-                let (mut hr, mut plain) = (None, false);
-                for b in bs {
-                    let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
-                    let tr = tr.rsplit("::").next().unwrap_or(tr);
-                    if !prog.tdb.user.contains(tr) || !prog.assoc_bounds.contains_key(&(tr.to_string(), a.to_string())) {
-                        continue;
-                    }
-                    // (nor a binding's lifetimes, which are of a projection, not of the trait's arguments:
-                    // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs)
-                    let nested = b.contains("for") || b.contains("fn") || b.contains('(') || b.contains('=');
-                    let bound = !nested && b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w.len() > 1 && w.starts_with('\'') && binders.contains(&w));
-                    if bound {
-                        hr = Some(tr);
-                    } else {
-                        plain = true;
-                    }
-                }
-                if hr.is_none() || plain {
-                    continue;
-                }
-                // (at the projection as the signature writes it)
-                let pat = format!("{x}::{a}");
-                let at = sig_text.match_indices(&pat).find(|(i, _)| *i == 0 || !sig_text.as_bytes()[*i - 1].is_ascii_alphanumeric()).map(|(i, _)| i);
-                let (line, col) = match at {
-                    Some(i) => {
-                        let abs = (it.start + i).min(src.len());
-                        (it.line + sig_text[..i].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |n| n + 1) + 1)
-                    }
-                    None => (it.line, 1),
-                };
-                return Some(format!("{line}:{col}: cannot use the associated type of a trait with uninferred generic parameters: `{x}::{a}` is of a bound whose binder's lifetimes are not known here (E0212)"));
+            if let Some(e) = hr_assoc_found(prog, found, &sig.generics, &binders, sig_text, it, src) {
+                return Some(e);
             }
         }
+        // (a struct's or an enum's fields: `struct S<I: for<'x> Foo<&'x isize>> { field: I::A }`)
+        if (!sm.structs.is_empty() || !sm.enums.is_empty()) && !prog.assoc_bounds.is_empty() && adt_shorthand_param(sm) {
+            let mut found = vec![];
+            for (_, fs) in &sm.structs {
+                for (_, t) in fs {
+                    shorthands(t, &mut found);
+                }
+            }
+            for (_, vs) in &sm.enums {
+                for v in vs {
+                    for (_, t) in &v.fields {
+                        shorthands(t, &mut found);
+                    }
+                }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            let it = &items[ii];
+            let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
+            let binders: Vec<&str> = binder_lts(&text);
+            if binders.is_empty() {
+                continue;
+            }
+            let Some(bounds) = adt_generic_bounds(&text) else { continue };
+            if let Some(e) = hr_assoc_found(prog, found, &bounds, &binders, &text, it, src) {
+                return Some(e);
+            }
+        }
+    }
+    None
+}
+
+/// A struct's or an enum's field is an associated type of one of its parameters by its name alone (`I::A`) whose
+/// bound names a lifetime a `for<..>` of the item declares (`I: for<'x> Foo<&'x isize>`): text, the item's. As
+/// hr_assoc_error reads it, before the program's traits are known
+fn adt_hr_shorthand(sm: &Summary, text: &str) -> bool {
+    adt_shorthand_param(sm) && text.contains("for") && adt_generic_bounds(text).is_some_and(|g| g.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('\''))))
+}
+
+/// A field of the struct or enum of summary sm is an associated type of one of its type parameters by its name alone
+/// (`I::A`)
+fn adt_shorthand_param(sm: &Summary) -> bool {
+    use crate::types::TySyn;
+    fn names(t: &TySyn, ps: &[String]) -> bool {
+        match t {
+            TySyn::Assoc(b, n) => (matches!(&**b, TySyn::Named(x) if ps.contains(x)) && !n.starts_with('#')) || names(b, ps),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, ps),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| names(x, ps)),
+            _ => false,
+        }
+    }
+    if sm.adt_generics.is_empty() {
+        return false;
+    }
+    sm.structs.iter().flat_map(|s| s.1.iter()).chain(sm.enums.iter().flat_map(|e| e.1.iter().flat_map(|v| v.fields.iter()))).any(|(_, t)| names(t, &sm.adt_generics))
+}
+
+/// The bounds of a struct's or an enum's type parameters as written (text: the item's), its where clauses' on them
+/// too: (parameter, bounds), as a signature's generics hold them
+fn adt_generic_bounds(text: &str) -> Option<Vec<(String, Vec<String>)>> {
+    use crate::parse::{GParam, ItemKind, Ty as PTy};
+    let f = crate::parse::parse_file(text).ok()?;
+    let g = match &f.items.first()?.kind {
+        ItemKind::Struct(_, g, _) | ItemKind::Enum(_, g, _) | ItemKind::Union(_, g, _) => g,
+        _ => return None,
+    };
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    for p in &g.params {
+        if let GParam::Ty(n, bs, _) = p {
+            out.push((n.clone(), crate::ast_summary::bound_names(bs).ok()?));
+        }
+    }
+    for (t, bs) in &g.preds {
+        let PTy::Path(None, tp) = t else { continue };
+        let [seg] = tp.segs.as_slice() else { continue };
+        if let Some(e) = out.iter_mut().find(|e| e.0 == seg.name && seg.args.is_empty()) {
+            e.1.extend(crate::ast_summary::bound_names(bs).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// hr_assoc_error's judgement of the shorthands `found` of one item: generics, its parameters' bounds; binders, the
+/// lifetimes its `for<..>` declare; text, where the projections are written (from the item's start)
+#[allow(clippy::too_many_arguments)]
+fn hr_assoc_found(prog: &Program, found: Vec<(&str, &str)>, generics: &[(String, Vec<String>)], binders: &[&str], text: &str, it: &SrcItem, src: &str) -> Option<String> {
+    for (x, a) in found {
+        let Some((_, bs)) = generics.iter().find(|g| g.0 == x) else { continue };
+        let (mut hr, mut plain) = (None, false);
+        for b in bs {
+            let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            if !prog.tdb.user.contains(tr) || !prog.assoc_bounds.contains_key(&(tr.to_string(), a.to_string())) {
+                continue;
+            }
+            // (nor a binding's lifetimes, which are of a projection, not of the trait's arguments:
+            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs)
+            let nested = b.contains("for") || b.contains("fn") || b.contains('(') || b.contains('=');
+            let bound = !nested && b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w.len() > 1 && w.starts_with('\'') && binders.contains(&w));
+            if bound {
+                hr = Some(tr);
+            } else {
+                plain = true;
+            }
+        }
+        if hr.is_none() || plain {
+            continue;
+        }
+        // (at the projection as the signature writes it)
+        let pat = format!("{x}::{a}");
+        let at = text.match_indices(&pat).find(|(i, _)| *i == 0 || !text.as_bytes()[*i - 1].is_ascii_alphanumeric()).map(|(i, _)| i);
+        let (line, col) = match at {
+            Some(i) => {
+                let abs = (it.start + i).min(src.len());
+                (it.line + text[..i].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |n| n + 1) + 1)
+            }
+            None => (it.line, 1),
+        };
+        return Some(format!("{line}:{col}: cannot use the associated type of a trait with uninferred generic parameters: `{x}::{a}` is of a bound whose binder's lifetimes are not known here (E0212)"));
     }
     None
 }
