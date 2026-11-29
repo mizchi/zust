@@ -225,7 +225,10 @@ pub fn items(src: &str) -> Vec<StubItem> {
         // The end of an item: `;` or the body's `}` (const / static / use / type go up to the `;`)
         // (`const fn` / `const unsafe fn` / `const async fn` / `const extern "C" fn` are fns)
         let const_fn = |q: usize| id(q, b"const") && (id(q + 1, b"fn") || id(q + 1, b"unsafe") || id(q + 1, b"async") || id(q + 1, b"extern"));
-        let semi_kind = (j..n.min(j + 4)).any(|q| id(q, b"const") && !const_fn(q) || id(q, b"static") || id(q, b"use") || id(q, b"type"));
+        // (not a const generic parameter's `const`, `trait Check<const B: bool> { .. }` (quote's runtime.rs), which
+        // would take the trait and the items after it up to the next `;` for one)
+        let generic_const = |q: usize| q > 0 && (sym(q - 1, b'<') || sym(q - 1, b','));
+        let semi_kind = (j..n.min(j + 4)).any(|q| id(q, b"const") && !const_fn(q) && !generic_const(q) || id(q, b"static") || id(q, b"use") || id(q, b"type"));
         // (`#![..]` (an inner attribute) is one by itself)
         if sym(k, b'#') && sym(k + 1, b'!') && sym(k + 2, b'[') && close[k + 2] != usize::MAX {
             k = close[k + 2] + 1;
@@ -335,7 +338,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                             b"Vec" | b"String" | b"Option" | b"Result" | b"Box" | b"HashMap" | b"HashSet" | b"BTreeMap" | b"BTreeSet" | b"VecDeque" | b"Rc" | b"Arc" | b"Cell" | b"RefCell"
                         );
                         let skip = crate::types::Ty::prim(&String::from_utf8_lossy(x)).is_some()
-                            || matches!(x, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self")
+                            || matches!(x, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false")
                             || (after_for && std_ty);
                         if !skip {
                             let w = String::from_utf8_lossy(x).into_owned();
@@ -410,6 +413,14 @@ mod tests {
         for n in ["abs", "getpid", "environ"] {
             assert!(its[0].names.iter().any(|x| x == n), "{:?}", its[0].names);
         }
+    }
+
+    /// A trait or struct with a const generic parameter ends at its body, not at the next `;` after it
+    #[test]
+    fn const_generic_item_ends_at_its_body() {
+        let src = "pub trait Check<const B: bool>: Sized {\n    fn check(self) {}\n}\nimpl Check<true> for S {}\npub struct W<T, const N: usize>([T; N]);\npub struct R<T>(pub T);\n";
+        let names: Vec<String> = items(src).iter().map(|i| i.names.join("+")).collect();
+        assert_eq!(names, ["Check", "Check+S", "W", "R"]);
     }
 
     #[test]
