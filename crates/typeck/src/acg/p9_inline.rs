@@ -126,8 +126,12 @@ impl<'p> Cx<'p> {
         let s_env = std::mem::replace(&mut self.env, env);
         let s_caps = std::mem::replace(&mut self.caps, caps);
         let s_root = std::mem::replace(&mut self.root, root);
-        // (the callee's own: its parameters declared as its type parameters)
-        let s_gargs = std::mem::replace(&mut self.generic_args, generic_args_of(self.prog, &f.sig.params, root));
+        // (the callee's own: its parameters declared as its type parameters, and a closure's captures that are root's)
+        let mut gargs = generic_args_of(self.prog, &f.sig.params, root);
+        if root != body_id {
+            gargs.extend(super::capture_generic_args(self.prog, root, body_id));
+        }
+        let s_gargs = std::mem::replace(&mut self.generic_args, gargs);
         let s_gparams = std::mem::replace(&mut self.gen_params, gen_params_of(self.prog, f, root, body_id));
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();

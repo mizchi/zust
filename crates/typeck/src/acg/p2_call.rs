@@ -5982,7 +5982,9 @@ impl Cx<'_> {
         // (or str / a slice behind the reference, `q: &Q` with `Q = str`, by a blanket impl of the bound's trait: Self is
         // Q, the str, as the bound says, not the `&str` the method's lookup would take for it (equivalent's
         // `q.equivalent(k)` of `Q: ?Sized + Equivalent<K>`))
-        let unsized_ref = by_ref && matches!(t, Ty::Str | Ty::Slice(_));
+        // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
+        // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
+        let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
         if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || multi() || unsized_ref) {
             return None;
         }
