@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795955652316,
+  "lastUpdate": 1795955655642,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -145694,6 +145694,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/461cf638c600af1cb390cd609a63048b0585a3bd"
         },
         "date": 1795955209901,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.296,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 67.647,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.333,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "82e82a61d711864feef0f996c6f8f3410bc9b044",
+          "message": "CStr::from_bytes_with_nul / from_bytes_until_nul, <&CStr>::default(), and std's Debug of a C string (proc-macro2's tests) (#420)\n\n* CStr::from_bytes_with_nul / from_bytes_until_nul, <&CStr>::default(), and std's Debug of a C string (proc-macro2's tests)\n\nproc-macro2's tests/test.rs failed with \"cannot find value `CStr::from_bytes_with_nul` (unsupported path)\": it builds literals of `Literal::c_string(CStr::from_bytes_with_nul(b\"aA\\0\").unwrap())` and of `<&CStr>::default()`.\n\n- `CStr::from_bytes_with_nul` / `from_bytes_until_nul`, with std's errors (`FromBytesWithNulError::InteriorNul { position }` / `NotNulTerminated`, `FromBytesUntilNulError`) and their messages.\n- `<&CStr>::default()`: the empty C string. A reference's default was the glue's zeroed value, a null `&CStr` (a segfault on use); a `&X` whose type has its own `default() -> &X` now calls it.\n- The Debug of a CStr / CString is std's: the bytes before the 0 in quotes, an ASCII byte as `escape_ascii` writes it (`\\x01`, `\\'`), a char of valid UTF-8 as `escape_debug` does (`é`, `\\u{200b}`), another byte as `\\xNN`. It was the derived `CStr { b: [97, 65, 0] }`.\n\nThe new error types' impls come only with them (the prelude's owner list), and the Debug checks UTF-8 by hand rather than through str::from_utf8, so a program that has CStr already (examples/strings_chars.rs, whose `\"a-b-c\"` reads as a `c\"...\"` literal) takes no more than its own.\n\ntests/acg/cstr_from_bytes.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Review: Error for CStr's constructor errors; CStr::default without vec!\n\n- FromBytesWithNulError / FromBytesUntilNulError implement Error, as std's do: an `E: Error` bound and `Box<dyn Error>` take them.\n- `CStr::default` builds its byte with `Vec::new()` and `push`, as CString::default does: vec!'s helpers are selected by the program's text.\n\ntests/acg/cstr_from_bytes.rs takes both errors through `E: Error` and `Box<dyn Error>`, and matches rustc's output.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T21:24:25+09:00",
+          "tree_id": "a3f2091d807bab4c06ba7f4eafe2c22447c1f2f0",
+          "url": "https://github.com/mizchi/zust/commit/82e82a61d711864feef0f996c6f8f3410bc9b044"
+        },
+        "date": 1795955655037,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
