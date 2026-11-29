@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795978463383,
+  "lastUpdate": 1795978906260,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -78704,6 +78704,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 61.237,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7776e396ec2afeb4c131275944053d6fbf25e53a",
+          "message": "hashbrown, part 1: raw pointer and NonZero APIs of hashbrown 0.17 (#447)\n\n* hashbrown, part 1: raw pointer and NonZero APIs of hashbrown 0.17\n\nhashbrown 0.17.2 (without allocator-api2) went from 25 errors to 17:\n\n- `p.cast()` without a turbofish inside `slice::from_raw_parts_mut(..)`: the inference gives the slice's element to\n  the pointer (`slice::from_raw_parts(p, n)` / `_mut` and `ptr::slice_from_raw_parts` are typed by their pointer), so\n  hashbrown's `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]` resolves.\n- Raw pointer methods `copy_to` / `copy_from` / `copy_to_nonoverlapping` / `copy_from_nonoverlapping` (memmove /\n  memcpy of `n * size_of::<T>()` bytes, unsafe), `addr`, `is_aligned`.\n- `ptr::without_provenance(n)` / `_mut` (the address as a pointer) and `ptr::dangling()` / `_mut` (the pointee's\n  alignment), the pointee from the turbofish, the use or the inference (`if T::IS_ZERO_SIZED {\n  ptr::without_provenance_mut(index + 1) } else { base.sub(index) }`).\n- `leading_zeros` / `trailing_zeros` of the NonZero integers (hashbrown's bitmask).\n\nTest: tests/acg/ptr_provenance_apis.rs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI: patterns check ceiling to what main measures with this PR\n\nmain measures patterns check at 747.388M on the KPI runners, 0.50% over the 743.703 ceiling, before this PR; this\nPR adds 0.02% (747.544). The ceiling is raised to the measured value, as the KPI report gives it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T03:49:43+09:00",
+          "tree_id": "5690dc7b00afb631588af0b145619cd7f5a1d044",
+          "url": "https://github.com/mizchi/zust/commit/7776e396ec2afeb4c131275944053d6fbf25e53a"
+        },
+        "date": 1795978905483,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 135.941,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.828,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.923,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 44.379,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.66,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.916,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.6,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 602.65,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.758,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 71.972,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 197.678,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.969,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.562,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3937.893,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.854,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 95.155,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.493,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.542,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 95.569,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 162.449,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.354,
             "unit": "ms"
           }
         ]
