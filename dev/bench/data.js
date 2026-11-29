@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795950097611,
+  "lastUpdate": 1795950586265,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -74411,6 +74411,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.558,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d7931ba0e30b5dd22d8c0cbc6ffadfcdc1207227",
+          "message": "Symbols of trait impls' methods by the trait's arguments, not by overload number (proc-macro2 + proc_macro link) (#414)\n\nA program using proc-macro2 failed to link: \"Duplicate symbols detected: _xproc_macro__TokenStream.from, defined in proc_macro.o and proc_macro2.o\". zago's proc_macro has `impl From<TokenTree> for TokenStream`, proc-macro2 `impl From<fallback::TokenStream> for proc_macro::TokenStream`. Overloads of one name got their symbols' numbers (`from`, `from#1`, ..) in the order the build's program has them, and a crate's build has its own items first and its dependencies' after, pruned to what it reaches: proc-macro2's object defined its own as `from`, `from#1`, `from#2` and called proc_macro's as `from#3`, which proc_macro's own object defines as `from`.\n\n- The symbol of a trait impl's method has the trait's type arguments in it (`_xa__T.From_u8_.from`), as PartialEq<X>'s / PartialOrd<X>'s already had: the same in every build that compiles or calls it.\n- An overload's number goes into its symbol only where another overload of the name has the same symbol still (inherent methods of one name for two instances of a type).\n\ntests/workspace.rs's from_impls_of_one_type_in_two_crates_link (a crate's `From<u8>` / `From<bool>` for its T, a dependent crate's `From<X>` / `From<Y>` for it, a bin calling all four) links and prints what rustc's build prints; it failed to link before. A proc-macro2 probe (parse, walk, build and print token streams) now links and runs, and prints what cargo's build prints, with and without -O.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T20:02:52+09:00",
+          "tree_id": "87bda0cae1f01ce7b5b4991e756b3cc2437bfb3f",
+          "url": "https://github.com/mizchi/zust/commit/d7931ba0e30b5dd22d8c0cbc6ffadfcdc1207227"
+        },
+        "date": 1795950585574,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 174.3,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.16,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 26.126,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 71.314,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.297,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.662,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 798.456,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 733.397,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.054,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 91.78,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 322.041,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.344,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.176,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3934.39,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.8,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 120.985,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.107,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.476,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.902,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 235.388,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 79.468,
             "unit": "ms"
           }
         ]
