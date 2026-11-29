@@ -936,13 +936,16 @@ mod tests {
     /// (#254), while a call, and a name in an `if` head before its block, are values
     #[test]
     fn a_tuple_field_and_a_struct_literal_take_the_type() {
-        let src = "mod mylibc {\n    mod unix {\n        mod gnu {\n            pub struct sysinfo { pub uptime: i64 }\n            pub struct up;\n        }\n        pub use self::gnu::*;\n        pub fn sysinfo(info: *mut sysinfo) -> i32 { 0 }\n        pub const up: i64 = 1;\n    }\n    pub use self::unix::*;\n}\npub struct SysInfo(pub mylibc::sysinfo);\npub enum E<T> { V(T, mylibc::sysinfo) }\nfn main() {\n    let mut s = mylibc::sysinfo { uptime: 0 };\n    let _ = mylibc::sysinfo(&mut s);\n    if 1 == mylibc::up { }\n}\n";
+        let src = "mod mylibc {\n    mod unix {\n        mod gnu {\n            pub struct sysinfo { pub uptime: i64 }\n            pub struct up;\n        }\n        pub use self::gnu::*;\n        pub fn sysinfo(info: *mut sysinfo) -> i32 { 0 }\n        pub const up: i64 = 1;\n    }\n    pub use self::unix::*;\n}\npub struct SysInfo(pub mylibc::sysinfo);\npub enum E<T> { V(T, mylibc::sysinfo) }\nfn one() -> i64 { 1 }\nfn main() {\n    let mut s = mylibc::sysinfo { uptime: 0 };\n    let _ = mylibc::sysinfo(&mut s);\n    if 1 == mylibc::up { }\n    if { 1i64 } == mylibc::up { }\n    if unsafe { one() } == mylibc::up { }\n}\n";
         let out = rename_module_collisions_in(src, &["mylibc".to_string()]).unwrap();
         assert!(out.contains("pub struct SysInfo(pub mylibc__unix__gnu__sysinfo);"), "{out}");
         assert!(out.contains("V(T, mylibc__unix__gnu__sysinfo)"), "{out}");
         assert!(out.contains("let mut s = mylibc__unix__gnu__sysinfo { uptime: 0 };"), "{out}");
         assert!(out.contains("let _ = mylibc__unix__sysinfo(&mut s);"), "{out}");
         assert!(out.contains("if 1 == mylibc__unix__up { }"), "{out}");
+        // (a block expression in the head, which a `}` ends and an operator goes on after, is no statement's end)
+        assert!(out.contains("if { 1i64 } == mylibc__unix__up { }"), "{out}");
+        assert!(out.contains("if unsafe { one() } == mylibc__unix__up { }"), "{out}");
     }
 
     /// A fn's generic parameter after `->` stays the parameter beside an import of its name (`use std::cell::Cell as C;`
@@ -5731,15 +5734,20 @@ fn pub_before(toks: &[(u8, usize, usize)], s: &[u8], kw: usize) -> bool {
 
 /// Whether token q is in the head of an `if` / `while` / `match` / `for .. in` (lexer tokens, s their text), back to
 /// the start of its statement or arm at its bracket depth: a `{` after a name there opens the block, as no struct
-/// literal is written in a head unparenthesized
+/// literal is written in a head unparenthesized. A block an expression goes on after (an operator, `.`, `?`, `as`,
+/// `)` / `]` follows its `}`: `if unsafe { f() } == libc::X {`) is part of the head; another `}` ends a statement
 fn in_cond_head(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
+    let goes_on = |k: usize| {
+        k < toks.len()
+            && ((toks[k].0 == 1 && b"=!<>+-*/%&|^.?)]".contains(&s[toks[k].1])) || (toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"as"))
+    };
     let (mut p, mut d, mut n) = (q, 0i32, 0);
     while p > 0 && n < 400 {
         p -= 1;
         n += 1;
         if sym(p, b')') || sym(p, b']') || sym(p, b'}') {
-            if d == 0 && sym(p, b'}') {
+            if d == 0 && sym(p, b'}') && !goes_on(p + 1) {
                 return false;
             }
             d += 1;
