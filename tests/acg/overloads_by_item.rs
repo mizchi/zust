@@ -115,6 +115,60 @@ impl Other for Vec<u8> {
     }
 }
 
+// (a call that names the trait, `Tag::tag(&w, v)` / `<W<u8> as Tag<char>>::tag(&w, v)`, of impls whose results are of
+// one type: the impl is the one of v's Item, not the trait's first)
+trait Tag<A> {
+    fn tag<I: IntoIterator<Item = A>>(&self, it: I) -> usize;
+}
+
+impl<T> Tag<u8> for W<T> {
+    fn tag<I: IntoIterator<Item = u8>>(&self, it: I) -> usize {
+        it.into_iter().count()
+    }
+}
+
+impl<T> Tag<char> for W<T> {
+    fn tag<I: IntoIterator<Item = char>>(&self, it: I) -> usize {
+        it.into_iter().count() * 10
+    }
+}
+
+// (impls for `&Bag` and for `&mut Bag` of other Items: a `&mut Bag` argument's Item is the second's, with no
+// coercion to `&Bag`)
+struct Bag(Vec<u8>);
+
+impl<'a> IntoIterator for &'a Bag {
+    type Item = u8;
+    type IntoIter = std::vec::IntoIter<u8>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.clone().into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Bag {
+    type Item = char;
+    type IntoIter = std::vec::IntoIter<char>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|&b| b as char).collect::<Vec<char>>().into_iter()
+    }
+}
+
+trait Kind<A> {
+    fn kind<I: IntoIterator<Item = A>>(it: I) -> &'static str;
+}
+
+impl Kind<u8> for S {
+    fn kind<I: IntoIterator<Item = u8>>(_: I) -> &'static str {
+        "bytes"
+    }
+}
+
+impl Kind<char> for S {
+    fn kind<I: IntoIterator<Item = char>>(_: I) -> &'static str {
+        "chars"
+    }
+}
+
 fn main() {
     let a = TokenStream::from_iter(vec![TokenTree::Ident("x".into()), TokenTree::Punct('+')]);
     let b = TokenStream::from_iter(vec![a.clone(), a.clone()]);
@@ -135,4 +189,7 @@ fn main() {
     println!("{} {}", wn + 1, ws);
     let v: Vec<u8> = vec![3, 4];
     println!("{} {}", v.other(), w.shout(v) + 1);
+    println!("{} {} {} {}", w.tag(vec!['a']), Tag::tag(&w, vec!['a', 'b']), Tag::tag(&w, vec![1u8]), <W<u8> as Tag<char>>::tag(&w, vec!['c']));
+    let mut bag = Bag(vec![b'o', b'k']);
+    println!("{} {} {}", S::kind(&bag), S::kind(&mut bag), bag.0.len());
 }

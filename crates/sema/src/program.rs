@@ -7509,15 +7509,16 @@ impl Program {
         if !bound.contains('=') || !matches!(tr, "IntoIterator" | "Iterator") {
             return true;
         }
-        // (t's Item of an Iterator / IntoIterator impl, else std's: not an Item of another trait of t's)
+        // (t's Item of an Iterator / IntoIterator impl, else std's: not an Item of another trait of t's. The impl for
+        // t itself, no coercion: `&mut Bag`'s, not that of `&Bag`, which a `&mut Bag` argument would coerce to)
         let item = || {
-            let fits = |a: &AssocDef| a.name == "Item" && a.ngat == 0 && matches!(a.trait_name.as_str(), "Iterator" | "IntoIterator") && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
+            let fits = |a: &AssocDef| a.name == "Item" && a.ngat == 0 && matches!(a.trait_name.as_str(), "Iterator" | "IntoIterator") && self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]);
             self.assocs
                 .iter()
                 .find(|a| fits(a))
                 .and_then(|a| {
                     let mut sol = vec![None; a.ngen];
-                    self.match_ty(a.self_ty, t, &mut sol);
+                    self.match_ty_exact(a.self_ty, t, &mut sol);
                     Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
                 })
                 .or_else(|| self.std_into_iter_assoc(t, "Item"))

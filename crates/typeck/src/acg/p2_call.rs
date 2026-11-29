@@ -3928,50 +3928,6 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`a::M::m(&x)`: the impl of the trait the call named, also through the deref coercion; never an inherent
-        // method of the same name)
-        if let Some((m, tr)) = &self.explicit_trait {
-            let name = &self.prog.names[id as usize];
-            // (an impl for a reference, `impl PartialEq for &X`: its methods are `X::__ref_eq`)
-            let last = name.rsplit("::").next().map(|l| l.split('#').next().unwrap_or(l));
-            // (an impl for `&&T` too: every `__ref_` off)
-            let bare = last.map(|mut l| {
-                while let Some(b) = l.strip_prefix("__ref_") {
-                    l = b;
-                }
-                l
-            });
-            if last == Some(m.as_str()) || bare == Some(m.as_str()) {
-                let of_tr = |c: u32| base(c) == Some(tr.as_str());
-                // (one for the receiver's own type first: `&[T]`'s impl, not `&mut [T]`'s)
-                let exact = |c: u32| {
-                    let sig = &self.prog.sigs[c as usize];
-                    sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
-                };
-                if let Some(&c) = cands.iter().find(|&&c| of_tr(c) && exact(c)).or_else(|| cands.iter().find(|&&c| of_tr(c) && fits(c, at))) {
-                    return c;
-                }
-                if let Some(c) = deref.and_then(|d| cands.iter().copied().find(|&c| of_tr(c) && fits(c, d))) {
-                    return c;
-                }
-                if let Some(&c) = cands.iter().find(|&&c| of_tr(c)) {
-                    return c;
-                }
-            }
-        }
-        // (inherent methods of one name in impls for disjoint instances, `W<&T>::copied` / `W<&mut T>::copied`: the one
-        // whose self type is the receiver's own, no coercion)
-        let inherent_only = cands.iter().all(|&c| self.prog.sigs[c as usize].impl_trait.is_none() && self.prog.sigs[c as usize].has_self);
-        if inherent_only {
-            let exact = |c: u32, at: Ty| {
-                let sig = &self.prog.sigs[c as usize];
-                let mut sol = vec![None; sig.generics.len()];
-                sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol))
-            };
-            if let Some(&c) = cands.iter().find(|&&c| exact(c, at)) {
-                return c;
-            }
-        }
         // (the arguments past the first parameter's, which `at` is)
         let rest: &[&Expr] = if recv.is_some() { args } else { args.get(1..).unwrap_or(&[]) };
         // (of the impls that fit, one whose parameters' bounds hold for what they matched: `impl<T: Into<J>, E> Tr for
@@ -4006,6 +3962,60 @@ impl Cx<'_> {
             sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol))
                 && sig.params.iter().skip(1).zip(rest).all(|(&pt, a)| self.peek(a).is_none_or(|t| self.prog.has_param(t) || self.prog.match_ty(pt, t, &mut sol)))
         };
+        // (`a::M::m(&x)`: the impl of the trait the call named, also through the deref coercion; never an inherent
+        // method of the same name)
+        if let Some((m, tr)) = &self.explicit_trait {
+            let name = &self.prog.names[id as usize];
+            // (an impl for a reference, `impl PartialEq for &X`: its methods are `X::__ref_eq`)
+            let last = name.rsplit("::").next().map(|l| l.split('#').next().unwrap_or(l));
+            // (an impl for `&&T` too: every `__ref_` off)
+            let bare = last.map(|mut l| {
+                while let Some(b) = l.strip_prefix("__ref_") {
+                    l = b;
+                }
+                l
+            });
+            if last == Some(m.as_str()) || bare == Some(m.as_str()) {
+                let of_tr = |c: u32| base(c) == Some(tr.as_str());
+                // (one for the receiver's own type first: `&[T]`'s impl, not `&mut [T]`'s)
+                let exact = |c: u32| {
+                    let sig = &self.prog.sigs[c as usize];
+                    sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
+                };
+                // (and of the trait's impls with other arguments, `impl Tag<u8> for W` / `impl Tag<char> for W`, the one
+                // whose parameters take the arguments and whose bounds hold for them: `Tag::tag(&w, v)` with v's
+                // `IntoIterator<Item = ..>`, as for a method call below; the receiver's own type first all the same)
+                let takes = |c: u32| args_fit(c) && bounds_hold(c, at);
+                let found = cands
+                    .iter()
+                    .find(|&&c| of_tr(c) && exact(c) && takes(c))
+                    .or_else(|| cands.iter().find(|&&c| of_tr(c) && fits(c, at) && takes(c)))
+                    .or_else(|| cands.iter().find(|&&c| of_tr(c) && exact(c)))
+                    .or_else(|| cands.iter().find(|&&c| of_tr(c) && fits(c, at)));
+                if let Some(&c) = found {
+                    return c;
+                }
+                if let Some(c) = deref.and_then(|d| cands.iter().copied().find(|&c| of_tr(c) && fits(c, d))) {
+                    return c;
+                }
+                if let Some(&c) = cands.iter().find(|&&c| of_tr(c)) {
+                    return c;
+                }
+            }
+        }
+        // (inherent methods of one name in impls for disjoint instances, `W<&T>::copied` / `W<&mut T>::copied`: the one
+        // whose self type is the receiver's own, no coercion)
+        let inherent_only = cands.iter().all(|&c| self.prog.sigs[c as usize].impl_trait.is_none() && self.prog.sigs[c as usize].has_self);
+        if inherent_only {
+            let exact = |c: u32, at: Ty| {
+                let sig = &self.prog.sigs[c as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol))
+            };
+            if let Some(&c) = cands.iter().find(|&&c| exact(c, at)) {
+                return c;
+            }
+        }
         let first_fit = |pick: &dyn Fn(u32) -> bool| {
             let mut fit = cands.iter().copied().filter(|&c| pick(c) && fits(c, at));
             let first = fit.next()?;
