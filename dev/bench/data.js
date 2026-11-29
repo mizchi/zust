@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795960559926,
+  "lastUpdate": 1795960563470,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -147536,6 +147536,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/eb0ed77e394081a004423a812ff7ec219976dedc"
         },
         "date": 1795959589707,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.966,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8283dd810a807c2daf245ddeb71847df62d55ecb",
+          "message": "str patterns: std's char predicates (`char::is_numeric`), and closures for contains / rfind / split_once / replace (#429)\n\n- a path `char::is_alphabetic` / is_numeric / is_whitespace / .. (the char methods that take the char by value)\n  is a fn pattern (`s.split(char::is_numeric)`, `s.trim_start_matches(char::is_alphabetic)`); it was taken\n  for a &str and left the string as it was\n- __exr_str_contains_fn / rfind_fn / split_once_fn / replace_fn: `s.contains(|c: char| ..)` was \"no method\n  `contains` on `&str`\"\n- the `_fn` helpers decode the chars in place (__exr_decode_at) instead of `s.chars()`: a `.chars()` in the\n  prelude does not select `__exr_str_chars`, so a program that never wrote `.chars` failed with \"internal:\n  `__exr_str_chars` is missing from the prelude\"\n- tests/acg/str_fn_patterns.rs, str_fn_patterns_bare.rs (no `.chars` in the program), against rustc\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T22:48:41+09:00",
+          "tree_id": "df18e3e97f9948b345a5fbd7122ec922162ed712",
+          "url": "https://github.com/mizchi/zust/commit/8283dd810a807c2daf245ddeb71847df62d55ecb"
+        },
+        "date": 1795960562638,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
