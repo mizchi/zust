@@ -2522,6 +2522,8 @@ fn link_names_and_members_rustc_rejects() {
     assert_eq!(first("unsafe trait U {}\nstruct Foo;\nunsafe impl U for Foo {}\nfn main() {}\n"), None, "an unsafe trait's impl");
     assert_eq!(first("unsafe trait U<const N: u8> {}\nstruct Foo;\nunsafe impl U<{ 1 }> for Foo {}\nfn main() {}\n"), None, "an unsafe trait's impl with a block in its arguments");
     assert_eq!(first("unsafe trait U<const N: bool> {}\nstruct Foo;\nunsafe impl U<{ 1 < 2 }> for Foo {}\nfn main() {}\n"), None, "an unsafe trait's impl with `<` in a block in its arguments");
+    assert_eq!(first("unsafe trait U {}\nstruct Foo;\nunsafe impl U /* < */ for Foo {}\nfn main() {}\n"), None, "an unsafe trait impl with angle punctuation in a comment");
+    assert_eq!(first("unsafe trait U<T> {}\nstruct Foo;\nunsafe impl U<[u8; (1 < 2) as usize]> for Foo {}\nfn main() {}\n"), None, "an unsafe trait impl with a comparison in an array length");
     assert_eq!(first("struct Foo<const N: u8>;\nunsafe impl Foo<{ 1 < 2 }> {}\nfn main() {}\n"), e(2, "inherent impls cannot be unsafe (E0197)"), "an unsafe inherent impl with `<` in a block in its arguments");
     assert_eq!(first("struct Foo<const N: u8>;\nunsafe impl Foo<{ 1 }> where for<'a> &'a (): Sized {}\nfn main() {}\n"), e(2, "inherent impls cannot be unsafe (E0197)"), "an unsafe inherent impl with a higher-ranked where predicate");
     assert_eq!(first("#[repr(i32)]\nenum Foo {}\nfn main() {}\n"), e(1, "unsupported representation for zero-variant enum (E0084)"), "a zero-variant enum's repr");

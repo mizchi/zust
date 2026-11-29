@@ -12364,26 +12364,15 @@ fn impl_has_trait_separator(
 ) -> bool {
     let start = it.end - rest.len();
     let mut cursor = start;
-    let (mut angle, mut nest, mut block) = (0i32, 0i32, 0i32);
+    let mut depth = ImplHeaderDepth::default();
     for &(a, b) in &it.idents {
         let (a, b) = (a as usize, b as usize);
         if a < start || b > head_end {
             continue;
         }
-        for (i, &c) in src.as_bytes()[cursor..a].iter().enumerate() {
-            match c {
-                b'{' => block += 1,
-                b'}' => block -= 1,
-                _ if block > 0 => {}
-                b'<' => angle += 1,
-                b'>' if !(i > 0 && matches!(src.as_bytes()[cursor + i - 1], b'-' | b'=')) => angle -= 1,
-                b'(' | b'[' => nest += 1,
-                b')' | b']' => nest -= 1,
-                _ => {}
-            }
-        }
+        advance_impl_header_depth(src, cursor, a, &mut depth);
         cursor = b;
-        if angle <= 0 && nest <= 0 && block == 0 {
+        if depth.angle <= 0 && depth.nest <= 0 && depth.block == 0 {
             match src.get(a..b) {
                 Some("for") => return true,
                 Some("where") => return false,
@@ -12394,24 +12383,103 @@ fn impl_has_trait_separator(
     false
 }
 
+#[derive(Default)]
+struct ImplHeaderDepth {
+    angle: i32,
+    nest: i32,
+    square: i32,
+    block: i32,
+}
+
+/// Advances header nesting while ignoring comments. Comparisons inside bracketed array types must not change the
+/// surrounding generic-argument depth (`U<[u8; (1 < 2) as usize]>`).
+fn advance_impl_header_depth(src: &str, start: usize, end: usize, depth: &mut ImplHeaderDepth) {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    while i < end {
+        if bytes.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < end && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let mut comments = 1usize;
+            while i < end && comments > 0 {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    comments += 1;
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    comments -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let c = bytes[i];
+        match c {
+            b'{' => depth.block += 1,
+            b'}' => depth.block -= 1,
+            _ if depth.block > 0 => {}
+            b'[' => {
+                depth.square += 1;
+                depth.nest += 1;
+            }
+            b']' => {
+                depth.square -= 1;
+                depth.nest -= 1;
+            }
+            b'(' => depth.nest += 1,
+            b')' => depth.nest -= 1,
+            b'<' if depth.square == 0 => depth.angle += 1,
+            b'>' if depth.square == 0 && !(i > 0 && matches!(bytes[i - 1], b'-' | b'=')) => {
+                depth.angle -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// The offset in an impl's head (the text after `impl`) of the `{` that opens its body: the first one outside the
 /// generic arguments and brackets (`Tr<{ 1 }> for Foo {` opens at the last)
 fn impl_body_brace(head: &str) -> Option<usize> {
     let b = head.as_bytes();
-    let (mut angle, mut nest, mut block) = (0i32, 0i32, 0i32);
-    for (i, &c) in b.iter().enumerate() {
-        match c {
-            b'{' if angle <= 0 && nest <= 0 && block == 0 => return Some(i),
-            b'{' => block += 1,
-            b'}' => block -= 1,
-            // angle brackets inside a block of the arguments (`{ N < 2 }`) are not generic arguments
-            _ if block > 0 => {}
-            b'<' => angle += 1,
-            b'>' if !(i > 0 && matches!(b[i - 1], b'-' | b'=')) => angle -= 1,
-            b'(' | b'[' => nest += 1,
-            b')' | b']' => nest -= 1,
-            _ => {}
+    let mut depth = ImplHeaderDepth::default();
+    let mut i = 0;
+    while i < b.len() {
+        if b.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
+        if b.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let mut comments = 1usize;
+            while i < b.len() && comments > 0 {
+                if b.get(i..i + 2) == Some(b"/*") {
+                    comments += 1;
+                    i += 2;
+                } else if b.get(i..i + 2) == Some(b"*/") {
+                    comments -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'{' && depth.angle <= 0 && depth.nest <= 0 && depth.block == 0 {
+            return Some(i);
+        }
+        advance_impl_header_depth(head, i, i + 1, &mut depth);
+        i += 1;
     }
     None
 }
