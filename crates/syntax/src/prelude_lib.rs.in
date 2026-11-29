@@ -154,6 +154,20 @@ pub unsafe fn __core_ptr_swap<T>(a: *mut T, b: *mut T) {
         b.write(t);
     }
 }
+// (`ptr::swap_nonoverlapping(x, y, count)`: count values of T swapped, a byte at a time (hashbrown's rehash))
+pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
+    let n = count * core::mem::size_of::<T>();
+    let (a, b) = (x as *mut u8, y as *mut u8);
+    let mut i = 0;
+    while i < n {
+        unsafe {
+            let t = *a.add(i);
+            *a.add(i) = *b.add(i);
+            *b.add(i) = t;
+        }
+        i += 1;
+    }
+}
 // `T::default()` / `Default::default()` / derive(Default): 本体は型ごとに codegen が作る
 // (0 で埋めてから、手書きの impl Default を持つフィールドはそれを呼ぶ)
 fn __exr_default<T>() -> T {
