@@ -1202,10 +1202,7 @@ fn srv_typed(srv: &Server, uri: &str, fi: &FileIndex, off: usize) -> Option<Stri
     let line = before.bytes().filter(|&c| c == b'\n').count() as u32 + 1;
     let col = before[ls..].chars().count() as u32;
     match &doc.ws_table {
-        Some(t) => {
-            let i = t.partition_point(|x| (x.0, x.1) < (line, col));
-            t.get(i).filter(|x| x.0 == line && x.1 == col).map(|x| x.2.to_string())
-        }
+        Some(t) => zust_core::session::seg_type_at(t, line, col).map(|x| x.to_string()),
         None => doc.s.type_at(line, col).map(str::to_string),
     }
 }

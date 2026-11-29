@@ -1294,7 +1294,7 @@ impl Session {
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
-            self.types = self.ws_types.remove(name).unwrap_or_default();
+            self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
         let diags = self.check(&src);
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
@@ -1303,19 +1303,65 @@ impl Session {
         // (its types at their files' places, as its errors are put)
         if self.record_types {
             let map = &self.ctx.map;
-            // (by file: the table is in the combined source's order, a file's lines together)
-            let mut t: Vec<(String, Vec<(u32, u32, std::sync::Arc<str>)>)> = vec![];
-            for (l, c, ty) in std::mem::take(&mut self.type_table) {
-                let (f, fl) = map.locate(l);
-                let col = map.fix_col(l, c + 1).saturating_sub(1);
+            // (by file: the parts are in the combined source's order, a file's lines together. A part is of one item,
+            // in one file: placed again by its first line, its entries shared; fixed where the combined source's
+            // columns differ from the file's (SrcMap::colfix), and those kept for the next check)
+            let mut colfix = map.colfix.clone();
+            colfix.sort_unstable();
+            let fixed = &mut self.rec.fixed;
+            let mut seen: FxSet<std::sync::Arc<str>> = FxSet::default();
+            let mut t: Vec<(String, Vec<super::TypeSeg>)> = vec![];
+            for mut s in std::mem::take(&mut self.type_table) {
+                let (f, fl) = map.locate(s.start);
+                let d = fl as i64 - s.start as i64;
+                let (lo, hi) = (colfix.partition_point(|x| x.0 < s.start), colfix.partition_point(|x| x.0 <= s.end));
+                if lo < hi {
+                    let fixes: Vec<(u32, u32, i32)> = colfix[lo..hi].iter().map(|&(l, c, cum)| (l - s.start, c, cum)).collect();
+                    seen.insert(s.root.clone());
+                    let hit = fixed.get(&s.root).filter(|e| std::sync::Arc::ptr_eq(&e.0, &s.ents) && e.1 == fixes).map(|e| e.2.clone());
+                    s.ents = match hit {
+                        Some(e) => e,
+                        None => {
+                            let (off, start) = (s.off, s.start);
+                            // (SrcMap::fix_col on the part's lines' fixes only)
+                            let col_of = |line: u32, col: u32| -> u32 {
+                                let mut sh = 0;
+                                for &(l, c, cum) in &fixes {
+                                    if l + start == line && c <= col {
+                                        sh = cum;
+                                    }
+                                }
+                                (col as i64 - sh as i64).max(0) as u32
+                            };
+                            // (the combined source's column of an entry of the item's first line counts from the
+                            // line's start; kept from the item's start, as TypeSeg's are)
+                            let c0 = s.col0;
+                            let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(
+                                s.ents
+                                    .iter()
+                                    .map(|(l, c, ty)| {
+                                        let sh = if *l == 1 { c0 } else { 0 };
+                                        (*l, col_of((*l as i64 + off) as u32, c + sh + 1).saturating_sub(1 + sh), ty.clone())
+                                    })
+                                    .collect(),
+                            );
+                            fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
+                            e
+                        }
+                    };
+                }
+                s.off += d;
+                s.start = (s.start as i64 + d) as u32;
+                s.end = (s.end as i64 + d) as u32;
                 match t.last_mut() {
-                    Some((g, v)) if g == f => v.push((fl, col, ty)),
-                    _ => t.push((f.to_string(), vec![(fl, col, ty)])),
+                    Some((g, v)) if g == f => v.push(s),
+                    _ => t.push((f.to_string(), vec![s])),
                 }
             }
+            fixed.retain(|r, _| seen.contains(r));
             self.ws_table.push((name.clone(), t));
-            let ty = std::mem::take(&mut self.types);
-            self.ws_types.insert(name.clone(), ty);
+            let rec = std::mem::take(&mut self.rec);
+            self.ws_types.insert(name.clone(), rec);
         }
         self.ctx = CrateCtx::default();
         out
@@ -1493,7 +1539,7 @@ impl Session {
 
     /// (record_types) The types the last check_workspace_with gave the checked crates' expressions: by crate, by file
     /// as its errors name it, (line, column from 0, type)
-    pub fn take_ws_types(&mut self) -> Vec<(String, Vec<(String, Vec<(u32, u32, std::sync::Arc<str>)>)>)> {
+    pub fn take_ws_types(&mut self) -> Vec<(String, Vec<(String, Vec<super::TypeSeg>)>)> {
         std::mem::take(&mut self.ws_table)
     }
 

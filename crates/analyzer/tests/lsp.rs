@@ -632,9 +632,9 @@ fn types_from_the_crate_check() {
     };
     put("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { path = \"util\" }\n");
     put("src/main.rs", "mod a;\nmod b;\nfn main() {\n    let k = util::g(3);\n    println!(\"{} {} {}\", a::f(), a::h(&k), b::w(&k));\n}\n");
-    let b = "pub fn w<T: Clone>(t: &T) -> T {\n    let u = t.clone();\n    u\n}\npub fn z() -> u64 {\n    let v = \"7\".parse().unwrap();\n    let n: u64 = v;\n    n\n}\n";
+    let b = "pub fn w<T: Clone>(t: &T) -> T {\n    let u = t.clone();\n    u\n}\npub fn z() -> u64 {\n    let v = \"7\".parse().unwrap();\n    let n: u64 = v;\n    n\n}\npub fn y() -> u64 {\n    let q = z() + 0; let p = q.into(); let r: u128 = p; r as u64\n}\n";
     put("src/b.rs", b);
-    let a = "pub fn f() -> u64 {\n    let s = \"7\";\n    let v = s.parse().unwrap();\n    let n: u64 = v;\n    n\n}\npub fn h<T: Clone>(t: &T) -> T {\n    t.clone()\n}\n";
+    let a = "pub fn f() -> u64 {\n    let s = \"7\";\n    let v = s.parse().unwrap();\n    let n: u64 = v;\n    n\n}\npub fn h<T: Clone>(t: &T) -> T {\n    t.clone()\n}\npub fn z() -> u32 {\n    1\n}\n";
     put("src/a.rs", a);
     put("util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     put("util/src/lib.rs", "pub fn g(x: u16) -> u16 {\n    x + 1\n}\n");
@@ -671,10 +671,15 @@ fn types_from_the_crate_check() {
     assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "t.clone()", "clone"), "T");
     assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "    u", "u").contains("u: T"));
     assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
+    // (on a line where the combined source's columns are not the file's (`z`, named in two modules, renamed): at the
+    // file's column)
+    assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "p = q.into", "q"), "u64");
+    assert_eq!(ask(&mut srv, "src/b.rs", b, "zustc/typeAt", "r as u64", "r"), "u128");
     // (a check's table from an earlier opening of the uri, at the same version: not this text's)
     let bp = dir.join("src/b.rs").canonicalize().unwrap();
     let (li, l) = b.lines().enumerate().find(|(_, l)| l.contains("let n: u64 = v")).unwrap();
-    let fake: zust_analyzer::ws::Types = vec![(li as u32 + 1, l.rfind('v').unwrap() as u32, "bool".into())];
+    let at = li as u32 + 1;
+    let fake: zust_analyzer::ws::Types = vec![zust_analyzer::ws::TypeSeg { root: "z".into(), start: at, end: at, reach: at, off: 0, col0: 0, ents: std::sync::Arc::new(vec![(at, l.rfind('v').unwrap() as u32, "bool".into())]) }];
     let old = zust_analyzer::Ev::Shown(vec![], vec![(bp.clone(), json!(1), 0)], [(bp.clone(), Some(fake))].into_iter().collect());
     srv.on_event(old);
     assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
