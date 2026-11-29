@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-29 16:13 UTC on `2c05807`: 55 of 273 crates build (20.3% of their downloads); 1172 errors in 181 packages.
+Survey of 2026-11-29 17:41 UTC on `acd80b2`: 55 of 273 crates build (20.3% of their downloads); 1171 errors in 180 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 13.3% | 43 | prelude: type `Location` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 13.2% | 42 | prelude: type `Location` |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.9% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.2% | 1 | value paths zustc cannot resolve |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.1% | 1 | mismatched types (to sort by cause) |
