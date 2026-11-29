@@ -11288,6 +11288,11 @@ impl<'a> Arguments<'a> {
     }
 }
 
+// (`std::fmt::format(args)`: the text, anyhow's `format_err`, #254)
+pub fn __core_format(args: Arguments) -> String {
+    args.__args_s
+}
+
 // (`format_args!(..)`: an Arguments of the formatted text)
 fn __exr_fmt_arguments<G>(s: String) -> Arguments<'static> {
     Arguments { __args_s: s, __args_p: PhantomData }

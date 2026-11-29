@@ -1714,8 +1714,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     continue;
                 }
                 // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
+                // (but `fmt::format(args)`, a path's last segment, is the fn)
                 if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
                     && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
+                    && !(*n == "format" && after_path)
                 {
                     continue;
                 }
