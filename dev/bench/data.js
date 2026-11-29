@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795955213867,
+  "lastUpdate": 1795955648878,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -75365,6 +75365,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.785,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "82e82a61d711864feef0f996c6f8f3410bc9b044",
+          "message": "CStr::from_bytes_with_nul / from_bytes_until_nul, <&CStr>::default(), and std's Debug of a C string (proc-macro2's tests) (#420)\n\n* CStr::from_bytes_with_nul / from_bytes_until_nul, <&CStr>::default(), and std's Debug of a C string (proc-macro2's tests)\n\nproc-macro2's tests/test.rs failed with \"cannot find value `CStr::from_bytes_with_nul` (unsupported path)\": it builds literals of `Literal::c_string(CStr::from_bytes_with_nul(b\"aA\\0\").unwrap())` and of `<&CStr>::default()`.\n\n- `CStr::from_bytes_with_nul` / `from_bytes_until_nul`, with std's errors (`FromBytesWithNulError::InteriorNul { position }` / `NotNulTerminated`, `FromBytesUntilNulError`) and their messages.\n- `<&CStr>::default()`: the empty C string. A reference's default was the glue's zeroed value, a null `&CStr` (a segfault on use); a `&X` whose type has its own `default() -> &X` now calls it.\n- The Debug of a CStr / CString is std's: the bytes before the 0 in quotes, an ASCII byte as `escape_ascii` writes it (`\\x01`, `\\'`), a char of valid UTF-8 as `escape_debug` does (`é`, `\\u{200b}`), another byte as `\\xNN`. It was the derived `CStr { b: [97, 65, 0] }`.\n\nThe new error types' impls come only with them (the prelude's owner list), and the Debug checks UTF-8 by hand rather than through str::from_utf8, so a program that has CStr already (examples/strings_chars.rs, whose `\"a-b-c\"` reads as a `c\"...\"` literal) takes no more than its own.\n\ntests/acg/cstr_from_bytes.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Review: Error for CStr's constructor errors; CStr::default without vec!\n\n- FromBytesWithNulError / FromBytesUntilNulError implement Error, as std's do: an `E: Error` bound and `Box<dyn Error>` take them.\n- `CStr::default` builds its byte with `Vec::new()` and `push`, as CString::default does: vec!'s helpers are selected by the program's text.\n\ntests/acg/cstr_from_bytes.rs takes both errors through `E: Error` and `Box<dyn Error>`, and matches rustc's output.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T21:24:25+09:00",
+          "tree_id": "a3f2091d807bab4c06ba7f4eafe2c22447c1f2f0",
+          "url": "https://github.com/mizchi/zust/commit/82e82a61d711864feef0f996c6f8f3410bc9b044"
+        },
+        "date": 1795955648159,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 130.428,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.72,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.864,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 42.676,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.547,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.658,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 596.157,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.665,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 69.228,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 192.368,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.809,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 630.735,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.774,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.829,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 92.374,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 43.161,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 53.295,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.246,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 150.324,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.712,
             "unit": "ms"
           }
         ]
