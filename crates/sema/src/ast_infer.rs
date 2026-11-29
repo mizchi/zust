@@ -2338,6 +2338,43 @@ impl Inf<'_> {
                 }
             }
         }
+        // (`<_ as Bazoom<&u32>>::method(a, &b, c)`: the trait's arguments a qualified path writes are the trait's
+        // parameters after Self (a const one's left out), and an argument of a parameter they give is of that type)
+        if let Expr::Path(Some(q), p) = f {
+            if let [tseg, mseg] = p.segs.as_slice() {
+                let decl = self.prog.traits.get(&tseg.name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(mseg.name.as_str())));
+                if let (Some(d), false) = (decl, tseg.args.is_empty()) {
+                    let sig = &self.prog.sigs[d as usize];
+                    let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
+                    let known = |t: Ty| !self.prog.has_param(t);
+                    if let (Some(s0), Some(t)) = (sol.first_mut(), self.parse_ty(q).filter(|&t| known(t))) {
+                        *s0 = Some(t);
+                    }
+                    let tys = tseg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                    for (k, t) in tys.enumerate() {
+                        if sig.generics.get(1 + k).is_some_and(|g| g.1.iter().any(|b| b == "__const")) {
+                            continue;
+                        }
+                        if let (Some(x), Some(t)) = (sol.get_mut(1 + k), self.parse_ty(t).filter(|&t| known(t))) {
+                            *x = Some(t);
+                        }
+                    }
+                    if sol.iter().skip(1).any(|x| x.is_some()) && sig.params.len() == args.len() {
+                        let (ps, ret) = (sig.params.clone(), sig.ret);
+                        let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
+                        for (a, pt) in avs.into_iter().zip(ps) {
+                            let pt = self.prog.partial_subst(pt, &sol);
+                            if !self.prog.has_param(pt) {
+                                let k = self.known(pt);
+                                self.unify(a, k);
+                            }
+                        }
+                        let ret = self.prog.partial_subst(ret, &sol);
+                        return if self.prog.has_param(ret) { self.var() } else { self.known(ret) };
+                    }
+                }
+            }
+        }
         let callee = match f {
             Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_some()) => None,
             Expr::Path(None, p) => self.fn_by(p),
