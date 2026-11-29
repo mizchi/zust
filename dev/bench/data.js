@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795928022101,
+  "lastUpdate": 1795928025321,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -102760,6 +102760,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 164.09,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8945bbb6b18e82c0c4ebaed6b83ee3b018c19ccd",
+          "message": "Overloads by the argument's Item: FromIterator / Extend impls for one type (#393)\n\nOne type can have two impls of the same trait with different arguments (`impl FromIterator<A> for S` / `impl FromIterator<B> for S`, the same for Extend or a program's trait, as in proc-macro2's fallback TokenStream). zustc always called the first impl, whatever the argument held.\n\n- Program::bindings_fit (new): whether a type fits a bound's bindings as far as they are known (binding_mismatch's, plus std's Iterator / IntoIterator Item, read from an Iterator / IntoIterator impl whose self type matches exactly, else std's element type).\n- pick_overload (codegen): the candidates' generics are solved from every argument, and bounds_hold asks bindings_fit; an unsolved generic stands for itself and is unknown, not a mismatch. A call that names the trait (`Tag::tag(&w, v)`, `<W<u8> as Tag<char>>::tag(..)`) prefers the impl whose arguments fit and whose bounds hold, receiver's own type first.\n- pick_by_trait_args (inference): the same check, so the result is typed by the impl that is called.\n\ntests/acg/overloads_by_item.rs covers TokenStream from_iter / extend, Conv<u8> / Conv<char>, a generic receiver, named-trait and qualified calls, an unrelated trait's Item, and &Bag / &mut Bag impls; its output matches rustc's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T13:47:45+09:00",
+          "tree_id": "773d7d89e817d52f984aeaf046ee3cb5385b2810",
+          "url": "https://github.com/mizchi/zust/commit/8945bbb6b18e82c0c4ebaed6b83ee3b018c19ccd"
+        },
+        "date": 1795928024766,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.139,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.87,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.053,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 12.446,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.157,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.284,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.843,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 386.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 164.188,
             "unit": "MiB"
           }
         ]
