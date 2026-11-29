@@ -1356,6 +1356,7 @@ compile-fail	check-cfg/cfg-crate-features.rs
 check-pass	check-cfg/cfg-select.rs
 check-pass	check-cfg/nested-cfg.rs
 check-pass	closure-expected-type/expect-fn-supply-fn-multiple.rs
+compile-fail	closure-expected-type/expect-fn-supply-fn.rs
 check-pass	closure-expected-type/expect-infer-var-supply-ty-with-bound-region.rs
 check-pass	closure-expected-type/expect-infer-var-supply-ty-with-free-region.rs
 compile-fail	closure-expected-type/expect-two-infer-vars-supply-ty-with-bound-region.rs
@@ -5415,6 +5416,7 @@ compile-fail	nll/issue-69114-static-mut-ty.rs
 compile-fail	nll/issue-69114-static-ty.rs
 compile-fail	nll/issue-73159-rpit-static.rs
 compile-fail	nll/issue-95272.rs
+compile-fail	nll/issue-97997.rs
 compile-fail	nll/issue-98170.rs
 compile-fail	nll/issue-98693.rs
 check-pass	nll/lint-no-err.rs
