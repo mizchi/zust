@@ -147,6 +147,13 @@ impl Cx<'_> {
                                 let what = if self.prog.structs[sid as usize].is_enum { "enum" } else { "struct" };
                                 self.lifetime_arity(sid, p, what)?;
                             }
+                        } else if let Some(&n) = self.prog.alias_lts.get(&s.name) {
+                            // (an alias of the program's: `Alias<'a, 'a, T>` of `type Alias<'a, T>`)
+                            let (n, k) = (n as usize, s.args.iter().filter(|a| matches!(a, GArg::Lifetime(_))).count());
+                            if k != n {
+                                let (ns, ks) = (if n == 1 { "" } else { "s" }, if k == 1 { " was" } else { "s were" });
+                                return err(SP, format!("type alias takes {n} lifetime argument{ns} but {k} lifetime argument{ks} supplied (E0107)"));
+                            }
                         }
                     }
                 }
@@ -3990,7 +3997,9 @@ impl Cx<'_> {
         }
         let fid = self.fn_item(a)?;
         let fs = &prog.sigs[fid as usize];
-        if !user(fid) || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != bps.len() {
+        // (or std's `convert::identity`, whose signature the prelude writes as std does)
+        let exact = |i: u32| user(i) || prog.names[i as usize] == "__core_identity";
+        if !exact(fid) || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() || fs.params.len() != bps.len() {
             return None;
         }
         let callee: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();

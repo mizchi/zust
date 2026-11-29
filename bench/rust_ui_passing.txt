@@ -4082,6 +4082,7 @@ run-pass	late-bound-lifetimes/issue-36381.rs
 check-pass	late-bound-lifetimes/issue-47511.rs
 compile-fail	late-bound-lifetimes/issue-80618.rs
 check-pass	late-bound-lifetimes/late_bound_through_alias.rs
+compile-fail	late-bound-lifetimes/mismatched_arg_count.rs
 check-pass	late-bound-lifetimes/predicate-is-global.rs
 run-pass	layout/aggregate-lang/struct-align.rs
 run-pass	layout/aggregate-lang/struct-offsets.rs
@@ -4253,6 +4254,7 @@ compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-using-fn-items.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-using-impl-items.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-using-trait-objects.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions.rs
+compile-fail	lifetimes/lifetime-errors/issue_74400.rs
 compile-fail	lifetimes/lifetime-errors/iterator-next-extra-named-lifetime.rs
 compile-fail	lifetimes/lifetime-errors/liveness-assign-imm-local-notes.rs
 compile-fail	lifetimes/lifetime-errors/mut-slice-struct-lifetime-transmute.rs
