@@ -17,32 +17,32 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-29 12:02 UTC on `67ce36c`: 54 of 273 crates build (19.6% of their downloads); 1161 errors in 182 packages.
+Survey of 2026-11-29 12:44 UTC on `a2d2373`: 54 of 273 crates build (19.6% of their downloads); 1157 errors in 182 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 6.2% | 6 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.5% | 4 |
-| 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.2% | 1 |
-| 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.8% | 0 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.6% | 4 |
+| 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 |
+| 4 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.9% | 0 |
 | 5 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 6 |
 | 6 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 2.4% | 5 |
-| 7 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.7% | 1 |
-| 8 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
-| 9 | prelude: type `true` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 1 |
-| 10 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 0 |
-| 11 | cannot find constant `…` | none yet | 1.3% | 1 |
-| 12 | `…` return types must be `…` | none yet | 1.3% | 0 |
+| 7 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
+| 8 | prelude: type `true` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 1 |
+| 9 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 0 |
+| 10 | cannot find constant `…` | none yet | 1.3% | 1 |
+| 11 | `…` return types must be `…` | none yet | 1.3% | 0 |
+| 12 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.2% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 14.2% | 42 | prelude: type `true` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 14.3% | 42 | prelude: type `true` |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 6.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.2% | 1 | value paths zustc cannot resolve |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.8% | 1 | mismatched types (to sort by cause) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.6% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.3% | 1 | value paths zustc cannot resolve |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.9% | 1 | mismatched types (to sort by cause) |
 | T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.6% | 1 | cannot infer an `impl Trait` return type |
 | T0 | [#266](https://github.com/mizchi/zust/issues/266) | 2.4% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T1 | [#304](https://github.com/mizchi/zust/issues/304) | 1.4% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
@@ -61,7 +61,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.1% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: the trait bound `…` is not satisfied (for `…`) (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); cannot find constant `…` (1.3%); `…` return types must be `…` (1.3%); closure may outlive the current function, but it borrows `…`… (1.2%).
+No issue yet, the next to file: inherent impls cannot be unsafe (E0197) (1.7%); cannot find constant `…` (1.3%); `…` return types must be `…` (1.3%); the trait bound `…` is not satisfied (for `…`) (1.2%); closure may outlive the current function, but it borrows `…`… (1.2%).
 
 <!-- /crate-priorities -->
 

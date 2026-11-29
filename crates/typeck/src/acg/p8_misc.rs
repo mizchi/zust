@@ -762,6 +762,17 @@ impl Cx<'_> {
         let Some(t) = t else {
             return err(SP, "cannot infer the type of `default()`; annotate it");
         };
+        // (`<&CStr>::default()`: a reference's default the prelude's type gives as its own `default() -> &'static X`;
+        // the glue's would be a null reference)
+        if let Ty::Ref(false, Ty::Struct(sid)) = t {
+            let name = format!("{}::default", self.prog.structs[self.prog.base_of(*sid) as usize].name);
+            if let Some(&id) = self.prog.index.get(&name) {
+                let s = &self.prog.sigs[id as usize];
+                if s.params.is_empty() && matches!(s.ret, Ty::Ref(false, Ty::Struct(r)) if self.prog.base_of(*r) == self.prog.base_of(*sid)) {
+                    return self.call_named(&name, vec![], &[], SP).map(Some);
+                }
+            }
+        }
         self.call_named("__exr_default", vec![t], &[], SP).map(Some)
     }
 

@@ -6745,3 +6745,25 @@ fn main() {}
     errors_at("fn take<T>(_: T) {}\nfn main() {\n    let _f: fn(&u8) = take;\n}\n", &[(3, "one type is more general than the other (E0308)")], "let");
     errors_at("fn take<T>(_: T) {}\nfn take2<T>(_: &T) {}\nfn g<'a>(_: &'a u8) { let _f: fn(&'a u8) = take; }\nfn main() { let _a: fn(u8) = take; let _b: fn(&u8) = take2; }\n", &[], "ok lets");
 }
+
+#[test]
+fn part55_closure_parameters_written_with_another_type_than_the_bound_gives() {
+    // (each checked with rustc 1.97. A closure's parameter written with another type than the bound of a callee of the
+    // program's gives it, regions aside: E0631, at the call)
+    errors_at("fn f1<F>(_: F) where F: Fn(&(), &()) {}\nfn main() {\n    f1(|_: (), _: ()| {});\n}\n", &[(3, "type mismatch in closure arguments")], "unit");
+    errors_at("fn g2<F>(_: F) where F: Fn(&(), fn(&())) {}\nfn main() {\n    g2(|_: (), _: ()| {});\n}\n", &[(3, "type mismatch in closure arguments")], "fn pointer");
+    errors_at(r#"struct W<'a>(&'a u8);
+type Foo<'a> = fn(&'a u32);
+fn w<T, F: Fn(T)>(t: T, f: F) { f(t) }
+fn w2<F: Fn(&str, W<'_>, Foo<'_>)>(_: F) {}
+fn w3<F: FnMut(&mut Vec<u8>) -> usize>(mut f: F) -> usize { let mut v = vec![1]; f(&mut v) }
+fn w4<F: Fn((u8, &u16))>(_: F) {}
+fn main() {
+    w(1, |x: u8| { let _ = x; });
+    w(1u16, |x: u16| { let _ = x; });
+    w2(|s: &str, x: W<'_>, f: Foo<'_>| { let _ = (s, x, f); });
+    let _ = w3(|v: &mut Vec<u8>| v.len());
+    w4(|(a, b): (u8, &u16)| { let _ = (a, b); });
+}
+"#, &[], "ok");
+}
