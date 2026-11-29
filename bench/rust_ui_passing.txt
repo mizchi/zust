@@ -8293,6 +8293,7 @@ run-pass	traits/core-marker-name-shadowing-issue-2284.rs
 compile-fail	traits/cross-fn-cache-hole.rs
 check-pass	traits/cycle-generic-bound.rs
 run-pass	traits/cycle-type-trait.rs
+run-pass	traits/default-method-lifetime-params-13204.rs
 run-pass	traits/default-method/bound-subst.rs
 run-pass	traits/default-method/bound-subst2.rs
 run-pass	traits/default-method/bound-subst3.rs
@@ -8892,6 +8893,7 @@ compile-fail	ufcs/ufcs-qpath-self-mismatch.rs
 run-pass	ufcs/ufcs-trait-object-format.rs
 run-pass	unboxed-closures/issue-18652.rs
 run-pass	unboxed-closures/issue-18661.rs
+run-pass	unboxed-closures/self-param-space-conflict-in-unboxed-closure-18685.rs
 compile-fail	unboxed-closures/unboxed-closure-feature-gate.rs
 compile-fail	unboxed-closures/unboxed-closure-immutable-capture.rs
 compile-fail	unboxed-closures/unboxed-closure-no-cyclic-sig.rs
