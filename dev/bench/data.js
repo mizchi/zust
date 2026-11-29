@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795960567018,
+  "lastUpdate": 1795961318550,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -76478,6 +76478,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 52.102,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4e3003381ee800345a75e76ddcd4ab47b3e4b539",
+          "message": "Consts that depend on Self or a type parameter: trait defaults through blanket impls, generic impls per instance, size_of of generic types in array lengths (#431)\n\n* sema, typeck: size_of / align_of of any sized type in a constant, by its layout (#373)\n\nThe constant evaluator knew the size of primitives, pointers and aliases of them only. It now reads the layout code\ngeneration gives a struct, an enum, an instance, a tuple or an array (exact_layout): once the layouts are settled, or,\nwhile they are laid out (a field's array length), of a definition laid out already whose fields agree with it. A\nfield's constant length lays out first the types its size_of calls name, through the constants it reads\n(layout_names_of). Array lengths and const arguments keep the type as written (const_ty_text): `NonNull<u8>`,\n`[u32; 3]`, `Option<NonNull<T>>`.\n\n`Self` in an associated constant: of an impl with no parameters, its self type when Program evaluates it\n(const_self); of a generic impl, the instance the use names, whose parameters are bound when typeck inlines it\n(const_generics, `Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`); of a trait's\ndefault, the type the use names, also through a blanket impl (hashbrown's `T::IS_ZERO_SIZED` of\n`impl<T> SizedTypeProperties for T {}`), but not when a blanket impl has its own.\n\nsemver, hashbrown (and hashlink, rustc_version through them), regex-automata's `[u8; PatternID::SIZE]` and\ntwox-hash's `split_first_chunk::<BYTES_IN_LANE>()` get past `cannot evaluate size_of::<T>() in a constant`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* survey: map `cannot evaluate size_of::<T>() in a constant` to #373\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* typeck, probe: no destructuring assignment our parser counts as a let; the Self probe returns its tags by value\n\n- p5_loops_macros.rs: restore Self with two assignments. `(a, b) = saved;` made parses_like_syn count one let and\n  two paths more than syn.\n- size_of_const_self.rs: hashbrown's `static_empty` returned `&ALIGNED_TAGS.tags`. zustc does not promote a\n  reference to a constant to static memory (on main too: `fn f() -> &'static [u8; 8] { &C.tags }` reads a dead\n  temporary), so the probe read stack garbage and its output depended on the driver. It returns the tags by value.\n- issues.tsv: drop the `cannot evaluate size_of` line. #373 is closed, and #423 covers other errors.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* rust_ui: associated-consts/associated-const-type-parameters.rs passes (a generic impl's const per instance)\n\n`impl<T: Foo> Foo for Proxy<T> { const X: i32 = T::X; }` read as `<Proxy<Abc> as Foo>::X`: the impl's T is bound to\nthe instance the use names (const_generics).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* KPI ceiling: traits check 1151.518\n\nmain's base already measures 1150.8M, 0.44% above the 1145.768 ceiling. This branch's per-instance constant\nevaluation adds +0.06%, which puts the head 0.50% above it, over the 0.5% tolerance. Every other KPI is within its\nceiling.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T14:01:52Z",
+          "tree_id": "c9637d918771b106b80033d23e2bca16d5bc443b",
+          "url": "https://github.com/mizchi/zust/commit/4e3003381ee800345a75e76ddcd4ab47b3e4b539"
+        },
+        "date": 1795961317879,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 169.648,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.083,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 25.184,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 69.679,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.191,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.839,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.266,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 728.961,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.007,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 88.559,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 318.019,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.32,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.13,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.196,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.515,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 113.112,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.816,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.407,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.977,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 230.779,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.632,
             "unit": "ms"
           }
         ]
