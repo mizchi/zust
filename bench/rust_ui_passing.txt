@@ -3480,6 +3480,7 @@ compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-fn.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-contravariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-covariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-invariant.rs
+run-pass	higher-ranked/trait-bounds/hrtb-fn-like-trait-object.rs
 run-pass	higher-ranked/trait-bounds/hrtb-fn-like-trait.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-higher-ranker-supertraits-transitive.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-higher-ranker-supertraits.rs
@@ -3488,6 +3489,7 @@ compile-fail	higher-ranked/trait-bounds/hrtb-just-for-static.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-malformed-lifetime-generics.rs
 run-pass	higher-ranked/trait-bounds/hrtb-opt-in-copy.rs
 run-pass	higher-ranked/trait-bounds/hrtb-parse.rs
+compile-fail	higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs
 run-pass	higher-ranked/trait-bounds/hrtb-precedence-of-plus-where-clause.rs
 run-pass	higher-ranked/trait-bounds/hrtb-precedence-of-plus.rs
 run-pass	higher-ranked/trait-bounds/hrtb-resolve-lifetime.rs
