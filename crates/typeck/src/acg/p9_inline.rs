@@ -134,6 +134,7 @@ impl<'p> Cx<'p> {
         let s_cix = std::mem::take(&mut self.closure_ix);
         let s_hint = self.closure_hint.take();
         let s_seg = self.seg_self.take();
+        let s_segt = self.seg_targs.take();
         let s_lb = std::mem::take(&mut self.loop_bounds);
         let s_pb = self.pending_bound.take();
         let s_pp = self.pending_pair.take();
@@ -175,6 +176,7 @@ impl<'p> Cx<'p> {
         self.closure_ix = s_cix;
         self.closure_hint = s_hint;
         self.seg_self = s_seg;
+        self.seg_targs = s_segt;
         self.loop_bounds = s_lb;
         self.pending_bound = s_pb;
         self.pending_pair = s_pp;

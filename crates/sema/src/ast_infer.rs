@@ -59,6 +59,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "next_multiple_of"
             | "div_ceil"
             | "wrapping_add_signed"
+            | "checked_add_signed"
             | "next_power_of_two"
             | "isqrt"
             | "try_into"
@@ -472,6 +473,7 @@ pub fn infer_ctx_margs(
     s.finish_bound_hints();
     s.finish_collects();
     s.finish_assocs();
+    s.finish_gen_fns();
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -577,6 +579,50 @@ impl Inf<'_> {
         let mut pp = PPath::of(p);
         pp.segs.last_mut()?.args = false;
         self.prog.struct_by_p(&pp, self.self_sid)
+    }
+
+    /// A fn named as a value (`f`, `S::new`): its fn pointer type
+    fn fn_path_value(&mut self, p: &Path) -> u32 {
+        // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
+        if self.fn_by(p).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
+            let v = self.var();
+            self.intrinsic_vals.push(v);
+            return v;
+        }
+        match self.fn_by(p) {
+            Some(id) if !self.prog.sigs[id as usize].is_generic() && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) => {
+                let s = &self.prog.sigs[id as usize];
+                let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
+                self.known(Ty::Fn(f))
+            }
+            // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
+            // pointer type, so that a call through it knows its arguments' types)
+            Some(id) if self.prog.sigs[id as usize].impl_of.is_none() && self.prog.sigs[id as usize].trait_of.is_none() => {
+                let ng = self.prog.sigs[id as usize].generics.len();
+                let ts: Option<Vec<Ty>> = p.segs.last().map(|sg| sg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).map(|t| self.parse_ty(t)).collect()).unwrap_or(None);
+                match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
+                    Some(ts) => {
+                        let s = &self.prog.sigs[id as usize];
+                        let f = intern_fn(FnTy { params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
+                        self.known(Ty::Fn(f))
+                    }
+                    None => self.gen_fn_value(id, p),
+                }
+            }
+            Some(id) => self.gen_fn_value(id, p),
+            None => self.var(),
+        }
+    }
+
+    /// A generic fn named as a value with no type arguments written (`map(Path::new)`): a variable that a call through
+    /// it gives the instance's types (Solver::gen_fns). Not a trait's method: its impl is the receiver's
+    fn gen_fn_value(&mut self, id: u32, p: &Path) -> u32 {
+        let v = self.var();
+        let sig = &self.prog.sigs[id as usize];
+        if sig.is_generic() && sig.trait_of.is_none() && p.segs.iter().all(|s| s.args.is_empty()) {
+            self.gen_fns.push((v, id, None));
+        }
+        v
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
@@ -1687,17 +1733,10 @@ impl Inf<'_> {
                                 {
                                     self.adt_ctor(sid, None, vec![])
                                 }
-                                // (`S::into_inner` as a value, `it.map(TokenStream::unwrap_stable)`: a fn pointer
-                                // of its signature, as a one-segment path's, so that a bound `F: FnMut(T) -> B` learns
-                                // B from it (proc-macro2's Extend<TokenStream>, which quote calls))
-                                _ => match self.fn_by(p) {
-                                    Some(id) if !self.prog.sigs[id as usize].is_generic() => {
-                                        let s = &self.prog.sigs[id as usize];
-                                        let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
-                                        self.known(Ty::Fn(f))
-                                    }
-                                    _ => self.var(),
-                                },
+                                // (`map(PathBuf::as_path)`, `it.map(TokenStream::unwrap_stable)`: a fn through its
+                                // type's or module's path, as a one-segment path's, so that a bound `F: FnMut(T) -> B`
+                                // learns B from it (proc-macro2's Extend<TokenStream>, which quote calls))
+                                _ => self.fn_path_value(p),
                             },
                         }
                     }
@@ -1740,31 +1779,7 @@ impl Inf<'_> {
                     let sid = self.struct_by(p).unwrap();
                     self.adt_ctor(sid, None, vec![])
                 }
-                None => match self.fn_by(p) {
-                    Some(id)
-                        if !self.prog.sigs[id as usize].is_generic()
-                            && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) =>
-                    {
-                        let s = &self.prog.sigs[id as usize];
-                        let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
-                        self.known(Ty::Fn(f))
-                    }
-                    // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
-                    // pointer type, so that a call through it knows its arguments' types)
-                    Some(id) if self.prog.sigs[id as usize].impl_of.is_none() && self.prog.sigs[id as usize].trait_of.is_none() => {
-                        let ng = self.prog.sigs[id as usize].generics.len();
-                        let ts: Option<Vec<Ty>> = p.segs.last().map(|sg| sg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).map(|t| self.parse_ty(t)).collect()).unwrap_or(None);
-                        match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
-                            Some(ts) => {
-                                let s = &self.prog.sigs[id as usize];
-                                let f = intern_fn(FnTy { params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
-                                self.known(Ty::Fn(f))
-                            }
-                            None => self.var(),
-                        }
-                    }
-                    _ => self.var(),
-                },
+                None => self.fn_path_value(p),
             },
             Expr::Unary(op, x, _) => {
                 let v = self.expr(x);
@@ -2433,6 +2448,43 @@ impl Inf<'_> {
                             }
                         }
                         return v;
+                    }
+                }
+            }
+        }
+        // (`<_ as Bazoom<&u32>>::method(a, &b, c)`: the trait's arguments a qualified path writes are the trait's
+        // parameters after Self (a const one's left out), and an argument of a parameter they give is of that type)
+        if let Expr::Path(Some(q), p) = f {
+            if let [tseg, mseg] = p.segs.as_slice() {
+                let decl = self.prog.traits.get(&tseg.name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(mseg.name.as_str())));
+                if let (Some(d), false) = (decl, tseg.args.is_empty()) {
+                    let sig = &self.prog.sigs[d as usize];
+                    let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
+                    let known = |t: Ty| !self.prog.has_param(t);
+                    if let (Some(s0), Some(t)) = (sol.first_mut(), self.parse_ty(q).filter(|&t| known(t))) {
+                        *s0 = Some(t);
+                    }
+                    let tys = tseg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                    for (k, t) in tys.enumerate() {
+                        if sig.generics.get(1 + k).is_some_and(|g| g.1.iter().any(|b| b == "__const")) {
+                            continue;
+                        }
+                        if let (Some(x), Some(t)) = (sol.get_mut(1 + k), self.parse_ty(t).filter(|&t| known(t))) {
+                            *x = Some(t);
+                        }
+                    }
+                    if sol.iter().skip(1).any(|x| x.is_some()) && sig.params.len() == args.len() {
+                        let (ps, ret) = (sig.params.clone(), sig.ret);
+                        let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
+                        for (a, pt) in avs.into_iter().zip(ps) {
+                            let pt = self.prog.partial_subst(pt, &sol);
+                            if !self.prog.has_param(pt) {
+                                let k = self.known(pt);
+                                self.unify(a, k);
+                            }
+                        }
+                        let ret = self.prog.partial_subst(ret, &sol);
+                        return if self.prog.has_param(ret) { self.var() } else { self.known(ret) };
                     }
                 }
             }
@@ -3292,7 +3344,20 @@ impl Inf<'_> {
                 _ => (obj, None),
             };
             let own = self.prog.traits.get(trn).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
+            // (a supertrait's method takes the arguments the supertrait is written with: `trait Bar: Foo<u8>`)
+            let sup = match own {
+                Some(_) => None,
+                None if self.prog.trait_super_args.is_empty() => None,
+                None => self.prog.dyn_methods(trn).into_iter().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)).and_then(|d| {
+                    let dt = self.prog.sigs[d as usize].trait_of.as_deref()?;
+                    let oargs = crate::program::written_type_args(written.unwrap_or(""));
+                    let w = self.prog.super_written(trn, &oargs, dt.rsplit("::").next().unwrap_or(dt))?;
+                    let (_, rest) = w.split_once('<')?;
+                    Some((d, rest.trim_end().strip_suffix('>').unwrap_or(rest).to_string()))
+                }),
+            };
             let decl = own
+                .or(sup.as_ref().map(|x| x.0))
                 .or_else(|| self.prog.prim_method(Ty::Dyn(tr), n).filter(|&d| self.prog.sigs[d as usize].has_self))
                 // (or a default method of a trait the object implements, `impl MyTrait for dyn Tr {}`)
                 .or_else(|| {
@@ -3313,7 +3378,8 @@ impl Inf<'_> {
                 }
                 // (the trait's parameters from the object's arguments, its lifetimes and bindings left out: `dyn
                 // FnLike<isize, isize>` gives A and R isize)
-                if let (Some(w), Some(_)) = (written.filter(|_| own == Some(d)), sig.trait_of.as_deref()) {
+                let written = if own == Some(d) { written } else { sup.as_ref().filter(|x| x.0 == d).map(|x| x.1.as_str()) };
+                if let (Some(w), Some(_)) = (written, sig.trait_of.as_deref()) {
                     let tys = crate::program::written_type_args(w);
                     for (i, a) in tys.into_iter().enumerate() {
                         if let (Some(x @ None), Ok(Expr::Cast(_, pt))) = (sol.get_mut(1 + i), crate::parse::parse_expr(&format!("0 as {a}"))) {
@@ -3563,6 +3629,12 @@ impl Inf<'_> {
                     if let Some(&id) = self.prog.index.get(&format!("__exr_str_{h}")) {
                         return self.apply_helper(id, tf, avs);
                     }
+                    // (else a trait's method implemented for `str` (`impl Tr for str`, the prelude's `as_os_str` of
+                    // an OsString, which is a String): through String's deref, as rustc's autoderef reaches it)
+                    if let Some(id) = self.prog.prim_method(Ty::Str, n).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some()) {
+                        let s = self.known(Ty::Str);
+                        return self.apply_recv(Some(id), avs, s);
+                    }
                 }
             }
         }
@@ -3607,7 +3679,9 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "splitn" if self.prog.index.contains_key(&format!("__exr_slice_{n}")) => {
+            "split_first" | "split_last" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+                if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
+            {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
                 self.apply_seq_helper(id, el, avs)
             }
@@ -3867,7 +3941,7 @@ impl Inf<'_> {
                 rv
             }
             // (the argument is the signed type of the receiver's width)
-            "wrapping_add_signed" => {
+            "wrapping_add_signed" | "checked_add_signed" => {
                 let st = match self.resolve(rv) {
                     Some(Ty::U8) => Some(Ty::I8),
                     Some(Ty::U16) => Some(Ty::I16),
@@ -3881,7 +3955,11 @@ impl Inf<'_> {
                     let k = self.known(st.unwrap_or(Ty::Isize));
                     self.unify(a, k);
                 }
-                rv
+                if name == "checked_add_signed" {
+                    self.option_of(rv)
+                } else {
+                    rv
+                }
             }
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {

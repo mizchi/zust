@@ -3435,6 +3435,26 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         }
     }
     sm.hdr_regions = crate::regions::hdr_regions(g, None);
+    // (the supertraits' arguments are well formed under the trait's bounds: `trait Baz<'a, Y>: Foo<&'a Y>` needs
+    // `Y: 'a` (E0309), `Foo<&'static Y>` `Y: 'static` (E0310). Only those that name the trait's own lifetimes or
+    // 'static: a higher-ranked one's (`for<'a> Foo<&'a Y>`) are not checked so)
+    {
+        let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        for b in supers {
+            let Bound::Trait(false, p) = b else { continue };
+            let t = PTy::Path(None, p.clone());
+            let mut ls = vec![];
+            named_lifetimes_deep(&t, &mut ls, 0);
+            if ls.is_empty() || !ls.iter().all(|l| l == "'static" || own.contains(&l.as_str())) || !crate::wf::bounds_have_refs(&Generics { params: vec![], preds: vec![(t.clone(), vec![])] }) {
+                continue;
+            }
+            let mut k = crate::wf::Known::default();
+            k.add_generics(g);
+            if let Some(e) = k.check(&t, false, 0) {
+                return Err(crate::wf::at(e));
+            }
+        }
+    }
     // (`trait Wedding<'t>: 't`: what Self must outlive)
     let mut self_outlives = vec![];
     for b in supers {
@@ -3503,6 +3523,20 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));
+    }
+    // (the supertraits that write type arguments, as written: a method of one through the trait's object takes them,
+    // `trait Bar: Foo<u8>` / `trait Bar: for<'a> Foo<&'a ()>` (Program::trait_super_args))
+    let sargs: Vec<String> = supers
+        .iter()
+        .filter_map(|b| match b {
+            Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_none() && s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_)))).map(|s| s.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if !sargs.is_empty() {
+        // (the trait's type parameters first, which the supertraits' arguments may name: `trait Bar<X, Y>: Foo<Y>`)
+        let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        sm.trait_generics.push(("#supers_args".to_string(), std::iter::once(tps.join(",")).chain(sargs).collect()));
     }
     if !self_outlives.is_empty() {
         sm.trait_generics.push((crate::types::SELF_OUTLIVES.to_string(), self_outlives));

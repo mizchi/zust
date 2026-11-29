@@ -15,4 +15,4 @@ traits edit	360.304	0.5	c228cbb5
 crates no-op	11.247	2	61c00e5b
 crates edit	330.988	0.5	96e8e697
 patterns check	747.544	0.5	b9011398
-patterns edit	265.178	0.5	ec7f25b4
+patterns edit	266.586	0.5	c23c10e4

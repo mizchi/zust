@@ -1634,6 +1634,7 @@ check-pass	coercion/fake-sized-ptr-cast.rs
 run-pass	coercion/fn-item-to-dyn-any.rs
 build-pass	coercion/fudge-inference/fudge-eager-resolve-breakage-2.rs
 check-pass	coercion/fudge-inference/fudge-eager-resolve-breakage-3.rs
+run-pass	coercion/generic-fn-items-in-array-literal.rs
 compile-fail	coercion/hr_alias_normalization_leaking_vars.rs
 check-pass	coercion/index-coercion-over-indexmut-72002.rs
 check-pass	coercion/infer-coerce-unsized-trait-object.rs
@@ -1979,6 +1980,7 @@ compile-fail	consts/const-eval/issue-43197.rs
 check-pass	consts/const-eval/issue-47971.rs
 check-pass	consts/const-eval/issue-50706.rs
 check-pass	consts/const-eval/issue-51300.rs
+check-pass	consts/const-eval/issue-53157.rs
 check-pass	consts/const-eval/issue-53401.rs
 run-pass	consts/const-eval/issue-64908.rs
 run-pass	consts/const-eval/issue-64970.rs
@@ -3502,6 +3504,7 @@ check-pass	higher-ranked/trait-bounds/hrtb-unused-lifetime.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-wrong-kind.rs
 run-pass	higher-ranked/trait-bounds/infer-assoc-type-projection-type.rs
 run-pass	higher-ranked/trait-bounds/issue-36139-normalize-closure-sig.rs
+run-pass	higher-ranked/trait-bounds/issue-39292.rs
 check-pass	higher-ranked/trait-bounds/issue-42114.rs
 check-pass	higher-ranked/trait-bounds/issue-43623.rs
 compile-fail	higher-ranked/trait-bounds/issue-46989.rs
@@ -3703,6 +3706,7 @@ compile-fail	impl-trait/projection-mismatch-in-impl-where-clause.rs
 build-pass	impl-trait/projection.rs
 check-pass	impl-trait/recursive-auto-trait.rs
 check-pass	impl-trait/recursive-impl-trait-type-direct.rs
+compile-fail	impl-trait/recursive-impl-trait-type-through-non-recursive.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant-closure.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant.rs
 compile-fail	impl-trait/rpit-not-sized.rs
@@ -3933,6 +3937,7 @@ compile-fail	inference/cannot-infer-closure-circular.rs
 compile-fail	inference/char-as-str-multi.rs
 compile-fail	inference/char-as-str-single.rs
 check-pass	inference/closure-arg-lifetime-by-ref.rs
+run-pass	inference/collection-type-copy-behavior-12909.rs
 compile-fail	inference/deref-suggestion.rs
 compile-fail	inference/dont-collect-stmts-from-parent-body.rs
 compile-fail	inference/erase-type-params-in-label.rs
@@ -8663,6 +8668,7 @@ run-pass	type-inference/float-type-inference-unification-14382.rs
 check-pass	type-inference/generalize-subtyped-variables.rs
 compile-fail	type-inference/index-expr-ambiguous-type.rs
 run-pass	type-inference/issue-113283-alllocator-trait-eq.rs
+run-pass	type-inference/partial-type-hint-12909.rs
 compile-fail	type-inference/swap-with-unspecified-type.rs
 compile-fail	type-inference/type-inference-none-in-generic-ref.rs
 compile-fail	type-inference/type-inference-unconstrained-none.rs
