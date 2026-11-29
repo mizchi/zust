@@ -13120,6 +13120,13 @@ impl<T: 'static> LocalKey<T> {
     }
 }
 
+/// `std::panic::catch_unwind(f)`: f's value, as `Ok`. zustc does not unwind: a panic in f ends the process with
+/// the panic's message and exit code 101, where std would give `Err` with the payload (proc-macro2's fallback.rs
+/// guards a call that does not panic with it)
+fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any + Send>> {
+    Ok(f())
+}
+
 /// `std::panic::AssertUnwindSafe` (the value as it is: a type that wraps it, with its own impls, `impl Tr for
 /// AssertUnwindSafe<T>`, and derefs to it)
 #[derive(Clone, Copy, Debug, Default)]
