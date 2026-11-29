@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795947489978,
+  "lastUpdate": 1795947493463,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -105724,6 +105724,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 166.871,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "11e7b2f2357a92209be7f03f8b374777344c9346",
+          "message": "A str method's pattern that is a function by its type, not only a closure literal (proc-macro2's parse.rs) (#409)\n\nproc-macro2's `Cursor::starts_with_fn<Pattern: FnMut(char) -> bool>` failed with \"mismatched types: expected `&str`, found `{closure#0}<char, bool>`\" on `self.rest.starts_with(f)`. The prelude has `__exr_str_<m>_fn` versions of the str methods for a closure pattern (starts_with, ends_with, find, split, trim_*_matches), but they were chosen only for a closure written in the call.\n\nNow the type decides, in the code generator and in inference: a closure in a variable (`s.starts_with(digit)`), a generic fn's `P: FnMut(char) -> bool` (its instances, and its body by the bound), and a fn (`s.starts_with(is_x)`) take the `_fn` version too.\n\ntests/acg/str_fn_pattern.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:04:27+09:00",
+          "tree_id": "7ce61fda51c7683884156a13b8c382d2ad48eb79",
+          "url": "https://github.com/mizchi/zust/commit/11e7b2f2357a92209be7f03f8b374777344c9346"
+        },
+        "date": 1795947492901,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.167,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.905,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.074,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 11.876,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.05,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.007,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 228.716,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 167.5,
             "unit": "MiB"
           }
         ]
