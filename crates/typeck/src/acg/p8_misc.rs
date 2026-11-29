@@ -503,7 +503,7 @@ impl Cx<'_> {
 
     /// Writes the clone of the value of t at src to dst
     pub(crate) fn clone_into(&mut self, src: Value, dst: Value, t: Ty) -> R<()> {
-        if !self.needs_drop(t) {
+        if self.clone_trivial(t, 0) {
             self.copy(dst, src, t);
             return Ok(());
         }
@@ -589,14 +589,15 @@ impl Cx<'_> {
                 let (es, _) = self.prog.size_align(e);
                 let op = self.b.ins().load(PTR, mf(), src, 0);
                 let n = self.b.ins().load(types::I64, mf(), src, 8);
-                let bytes = self.b.ins().imul_imm_s(n, es.max(1) as i64);
+                // (no bytes for zero-sized elements: the allocation is one byte, at the least)
+                let bytes = self.b.ins().imul_imm_s(n, es as i64);
                 let one = self.b.ins().iconst(types::I64, 1);
                 let sz = self.b.ins().umax(bytes, one);
                 let asig = self.prog.sigs[alloc as usize].clone();
                 let fr = self.fref(alloc, &asig);
                 let call = self.b.ins().call(fr, &[sz]);
                 let np = self.b.inst_results(call)[0];
-                if self.needs_drop(e) {
+                if !self.clone_trivial(e, 0) {
                     let head = self.b.create_block();
                     let body = self.b.create_block();
                     let done = self.b.create_block();
@@ -643,8 +644,30 @@ impl Cx<'_> {
     }
 
     /// The clone of one element: types that need no drop are copied, others call __exr_clone::<t>
+    /// Whether cloning t is copying its bytes: it needs no drop, and it is Copy (whose clone std's slices copy too) or
+    /// no clone of its own is in it (a hand-written `impl Clone`, which may do anything)
+    pub(crate) fn clone_trivial(&self, t: Ty, depth: u32) -> bool {
+        if self.needs_drop(t) {
+            return false;
+        }
+        if depth > 8 || self.prog.implements(t, "Copy") {
+            return true;
+        }
+        match t {
+            Ty::Struct(sid) => {
+                if self.prog.method(sid, "clone").is_some() {
+                    return false;
+                }
+                let sd = &self.prog.structs[sid as usize];
+                sd.fields.iter().map(|f| f.1).chain(sd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).all(|ft| self.clone_trivial(ft, depth + 1))
+            }
+            Ty::Array(e, _) => self.clone_trivial(*e, depth + 1),
+            _ => true,
+        }
+    }
+
     pub(crate) fn clone_elem(&mut self, src: Value, dst: Value, t: Ty) -> R<()> {
-        if !self.needs_drop(t) {
+        if self.clone_trivial(t, 0) {
             self.copy(dst, src, t);
             return Ok(());
         }

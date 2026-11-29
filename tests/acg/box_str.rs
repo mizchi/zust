@@ -36,6 +36,27 @@ struct W {
     s: Box<str>,
 }
 
+// (an element with a clone of its own and nothing to drop: its clone is called, not its bytes copied)
+#[derive(Debug)]
+struct E(u32);
+
+impl Clone for E {
+    fn clone(&self) -> E {
+        E(self.0 + 1)
+    }
+}
+
+// (and zero-sized elements: no bytes to copy)
+#[derive(Clone, Debug)]
+struct V {
+    es: Box<[E]>,
+    zs: Box<[()]>,
+}
+
+fn make_box() -> Box<str> {
+    Box::from("abc")
+}
+
 fn main() {
     let b: Box<str> = Box::from("hey");
     println!("{} {} {:?}", b, b.len(), b);
@@ -55,4 +76,11 @@ fn main() {
     let w = W { xs: vec!["a".to_string(), "bc".to_string()].into_boxed_slice(), ys: vec![1u16, 2, 3].into_boxed_slice(), s: Box::from("") };
     let w2 = w.clone();
     println!("{:?} {:?}", w, w2);
+    let v = V { es: vec![E(1), E(5)].into_boxed_slice(), zs: vec![(), ()].into_boxed_slice() };
+    println!("{:?}", v.clone());
+    // (a temporary Box compared through `*`: dropped at the statement's end)
+    for _ in 0..3 {
+        print!("{} ", *make_box() == *"abc");
+    }
+    println!();
 }

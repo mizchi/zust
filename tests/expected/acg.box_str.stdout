@@ -5,3 +5,5 @@ foo foo true true true
 true true true
 true false
 W { xs: ["a", "bc"], ys: [1, 2, 3], s: "" } W { xs: ["a", "bc"], ys: [1, 2, 3], s: "" }
+V { es: [E(2), E(6)], zs: [(), ()] }
+true true true 

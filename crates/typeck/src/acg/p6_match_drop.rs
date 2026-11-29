@@ -2525,7 +2525,17 @@ impl Cx<'_> {
         // (`*a == *b` with a: &str / Box<str> / &[T] / Box<[T]>: the unsized places compared by reference too, as
         // `*self.sym == *other` (#315))
         if let Expr::Unary(op, x, _) = strip_paren(e) {
-            if let (true, Some(Ty::Ref(_, i @ (Ty::Str | Ty::Slice(_))) | Ty::Box(i @ (Ty::Str | Ty::Slice(_))))) = (op == "*", self.peek(x)) {
+            if let (true, Some(xt @ (Ty::Ref(_, i @ (Ty::Str | Ty::Slice(_))) | Ty::Box(i @ (Ty::Str | Ty::Slice(_)))))) = (op == "*", self.peek(x)) {
+                // (x no place, `*make_box() == *"abc"`: its value, the same pair as the reference; a Box of it is a
+                // temporary of the statement, owned so that it is dropped at its end)
+                if !is_place_expr(x) {
+                    let (v, t) = self.expr(x, Some(xt))?;
+                    let Some(v) = v else { return Ok((None, Ty::Never)) };
+                    if matches!(t, Ty::Box(_)) {
+                        self.own_temp(v, t);
+                    }
+                    return Ok((Some(v), Ty::Ref(false, i)));
+                }
                 let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
                 return self.expr(r, Some(Ty::Ref(false, i)));
             }
