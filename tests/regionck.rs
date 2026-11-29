@@ -6850,3 +6850,31 @@ trait D<'a, 'b: 'a>: Foo<&'a &'b u8> {}
 fn main() {}
 "#, &[], "ok");
 }
+
+#[test]
+fn part58_lifetime_arguments_of_calls() {
+    // (each checked with rustc 1.97. A path that writes lifetime arguments for a fn with a late-bound lifetime (one
+    // its parameters name and no bound does, an elided one of its parameters, an unused one) is E0794 unless it
+    // writes as many as the early-bound ones; without a late-bound one, one for each own lifetime (E0107))
+    errors_at("fn late<'a>(x: &'a u8) -> &'a u8 { x }\nfn main() {\n    let _ = late::<'static>(&1);\n}\n", &[(3, "E0794")], "late");
+    errors_at("fn early<'a>() -> &'a u8 { &1 }\nfn main() {\n    let _ = early::<'static>();\n    let _ = early::<'static, 'static>();\n}\n", &[(4, "function takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)")], "count");
+    errors_at("fn f() {}\nfn main() {\n    f::<'static>();\n}\n", &[(3, "function takes 0 lifetime arguments but 1 lifetime argument was supplied (E0107)")], "none");
+    errors_at("struct S;\nimpl S { fn early<'a, 'b>(self) -> (&'a u8, &'b u8) { loop {} } }\nfn main() {\n    S.early::<'static>();\n}\n", &[(4, "method takes 2 lifetime arguments but 1 lifetime argument was supplied (E0107)")], "method count");
+    // (a method call's, and a path's that writes as many as the early-bound ones: the late_bound_lifetime_arguments
+    // lint, an error only where it is denied)
+    errors_at("struct S;\nimpl S { fn late<'a>(self, _x: &'a u8) {} fn late_early<'a, 'b>(self, _: &'a u8) -> &'b u8 { loop {} } }\nfn main() {\n    S.late::<'static>(&0);\n    let _ = S::late_early::<'static>(S, &0);\n}\n", &[], "lint warn");
+    errors_at("#![deny(late_bound_lifetime_arguments)]\nstruct S;\nimpl S { fn late<'a>(self, _x: &'a u8) {} }\nfn main() {\n    S.late::<'static>(&0);\n}\n", &[(5, "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")], "lint deny");
+    // (the lifetimes written are the callee's: `lt::<'a>()` is a `&'a ()`, which is no `&'upper ()` of `'upper: 'a`)
+    errors_at(r#"fn lt<'a: 'a>() -> &'a () { &() }
+fn covariance<'a, 'upper>() where 'upper: 'a {
+    let _: &'upper () = lt::<'a>();
+}
+fn ok<'a, 'lower>() where 'a: 'lower {
+    let _: &'lower () = lt::<'a>();
+    let _: &'static () = lt::<'static>();
+    fn g<'a, T>(_x: T) -> &'a u8 { &1 }
+    let _: &'static u8 = g::<'static, u8>(1);
+}
+fn main() {}
+"#, &[(3, "lifetime may not live long enough")], "region");
+}
