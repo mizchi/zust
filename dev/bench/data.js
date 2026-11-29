@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795974062917,
+  "lastUpdate": 1795974066133,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -181550,6 +181550,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d4b09cf2a2fe6c3f2bb7f8cb395927b5bbdc988e"
         },
         "date": 1795969038276,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1992,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1601,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5565,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "acd80b245e0dad19c7858535c5fdc3e00d35fe08",
+          "message": "Dependency pruning: an item with a const generic parameter ends at its body (#438)\n\nstub::items took `pub trait CheckHasIterator<const B: bool>: Sized { .. }` (quote's runtime.rs) for a `const` item, as\na `const` was among its first tokens, and ran it to the next `;`: the trait, `impl CheckHasIterator<true> for ..`,\n`pub mod ext { .. }` and `pub struct RepInterp<T>(pub T);` were one item, named CheckHasIterator. A program using\n`quote!` reaches the impls of RepInterp (by `T`) and not that item, so the struct was blanked out and its impl\nwas \"cannot find type `RepInterp` in this scope\". A `const` right after `<` or `,` is a const parameter's.\n\nAlso `true` / `false` in an impl's header (`impl Check<true> for S`) are not names that reach it.\n\nstub::tests::const_generic_item_ends_at_its_body.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T02:33:59+09:00",
+          "tree_id": "9fc925ac24ef2ea1dd80139a67792e743354db0c",
+          "url": "https://github.com/mizchi/zust/commit/acd80b245e0dad19c7858535c5fdc3e00d35fe08"
+        },
+        "date": 1795974065662,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
