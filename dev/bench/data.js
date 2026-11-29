@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795982318778,
+  "lastUpdate": 1795982322280,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -185260,6 +185260,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ab1e00452432e2c5ef8ed6a5008611fbf6561724"
         },
         "date": 1795981909519,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1997,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1608,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5575,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "137a120e217151977f577e2639d7fd40bc9385a6",
+          "message": "A Vec drops its elements first to last, as std's (#446) (#453)\n\n- Vec::truncate (and so clear and a Vec's drop) drops the elements past the new\n  length in index order, as std's drop_in_place of the slice; resize shrinks\n  through it, and grows with clones for all but the last new element, which is\n  the value itself (vec![x; n] too)\n- VecDeque::truncate drops the elements past n front to back\n- flatten / flat_map: the inner Vec they reverse to pop from is turned back on\n  their drop, so the elements not taken still go first to last\n- probes drop_order_vec, drop_order_containers and drop_order_flatten (rustc\n  1.97); vec_splice_lazy now drops its Vec instead of forgetting it\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T19:48:41Z",
+          "tree_id": "d0d59d6823d4b57b26d46bbeb3bd3f3502835fa5",
+          "url": "https://github.com/mizchi/zust/commit/137a120e217151977f577e2639d7fd40bc9385a6"
+        },
+        "date": 1795982321538,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
