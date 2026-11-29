@@ -5995,6 +5995,93 @@ impl Cx<'_> {
         None
     }
 
+    /// `<Q as Tr>::m(a, b..)` with Q a builtin type (a slice, an array, `str`, a primitive) and Tr one of std's traits
+    /// the program has no impl of for Q (the builtin ones: `<[u8] as PartialOrd<[u8]>>::partial_cmp`): the block
+    /// `{ let __q: &Q = a; __q.m(b..) }`, a's form (`&Q`, `&mut Q`, `Q`) as it is passed, so a coerces to Q's
+    /// reference as rustc's call does (`&Bytes` derefs to `&[u8]`) and the method is Q's (#265)
+    pub(crate) fn builtin_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+        let [.., tr, m] = &p.segs[..] else { return None };
+        let std_trait = matches!(
+            tr.name.as_str(),
+            "PartialEq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Display" | "Clone" | "ToString" | "AsRef" | "AsMut" | "Borrow" | "ToOwned"
+                | "Iterator" | "IntoIterator" | "LowerHex" | "UpperHex" | "Binary" | "Octal"
+        );
+        if !std_trait || self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(tr.name.as_str())) {
+            return None;
+        }
+        let qt = self.parse_ty(q).ok()?;
+        let builtin = matches!(qt, Ty::Slice(_) | Ty::Array(..) | Ty::Str | Ty::Bool | Ty::Char) || qt.is_int() || qt.is_float();
+        if !builtin || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+            return None;
+        }
+        Some(self.ufcs_block(q, tr, m, p.pos, first, rest))
+    }
+
+    /// `S::clone(&guard)` / `S::eq(&a, &b)` of a trait S derives (no fn of that name, which a derive does not make):
+    /// as `<S as Clone>::clone(..)`, the method call on the argument as a `&S`, so a guard or Box derefs to S (#265)
+    pub(crate) fn derived_ufcs(&self, func: &Expr, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+        let [ty, m] = &p.segs[..] else { return None };
+        let tr = match m.name.as_str() {
+            "clone" => "Clone",
+            "eq" | "ne" => "PartialEq",
+            "partial_cmp" | "lt" | "le" | "gt" | "ge" => "PartialOrd",
+            "cmp" => "Ord",
+            _ => return None,
+        };
+        if p.global || !self.prog.struct_index.contains_key(ty.name.as_str()) || self.callee(func).is_some() || self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some() {
+            return None;
+        }
+        let q = crate::parse::Ty::Path(None, Path { global: false, segs: vec![ty.clone()], pos: p.pos });
+        let tr = crate::parse::Seg { name: tr.to_string(), args: vec![], fn_args: None, text: tr.to_string() };
+        Some(self.ufcs_block(&q, &tr, m, p.pos, first, rest))
+    }
+
+    /// `{ let __q: &Q = a; (*__q).m(b..) }` (a's form, `&Q` / `&mut Q` / `Q`, as it is passed); a comparison's other
+    /// operand as `&Rhs` too, and `==` / `<` .. for `eq` / `lt` ..
+    fn ufcs_block(&self, q: &crate::parse::Ty, tr: &crate::parse::Seg, m: &crate::parse::Seg, pos: crate::parse::Pos, first: &Expr, rest: &[Expr]) -> Expr {
+        let ann = match self.peek(first) {
+            Some(Ty::Ref(mt, _)) => crate::parse::Ty::Ref(None, mt, Box::new(q.clone())),
+            _ => q.clone(),
+        };
+        use crate::parse::{Pat, Stmt};
+        let span = crate::parse::Span { start: pos, at: pos };
+        let by_ref = matches!(ann, crate::parse::Ty::Ref(..));
+        let bind = |n: &str, t: crate::parse::Ty, e: &Expr| Stmt::Let(Pat::Ident(false, false, n.to_string(), None), Some(t), Some(e.clone()), None, Default::default());
+        let deref = |n: &str| Expr::Unary("*".to_string(), Box::new(crate::acg::path_expr(n)), Default::default());
+        let mut stmts = vec![bind("__q", ann, first)];
+        let mut margs = rest.to_vec();
+        // (a comparison's other operand as `&Rhs`, Rhs the trait's argument or Q: `&[u8; 2]` coerces to `&[u8]`)
+        let cmp = matches!((tr.name.as_str(), m.name.as_str()), ("PartialEq", "eq" | "ne") | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge") | ("Ord", "cmp"));
+        if cmp && by_ref && rest.len() == 1 {
+            let rhs = match tr.args.first() {
+                Some(crate::parse::GArg::Ty(t)) => t.clone(),
+                _ => q.clone(),
+            };
+            stmts.push(bind("__o", crate::parse::Ty::Ref(None, false, Box::new(rhs)), &rest[0]));
+            // (`==` / `<` ..: a slice has no `eq` / `lt` method of its own)
+            let op = match m.name.as_str() {
+                "eq" => Some("=="),
+                "ne" => Some("!="),
+                "lt" => Some("<"),
+                "le" => Some("<="),
+                "gt" => Some(">"),
+                "ge" => Some(">="),
+                _ => None,
+            };
+            if let Some(op) = op {
+                let b = Expr::Binary(op.to_string(), Box::new(deref("__q")), Box::new(deref("__o")), span);
+                stmts.push(Stmt::Expr(b, false));
+                return Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() });
+            }
+            margs = vec![crate::acg::path_expr("__o")];
+        }
+        // (`(*__q).m(..)`: the receiver Q, so the method is Q's impl, not one for `&Q`)
+        let recv = if by_ref { Expr::Paren(Box::new(deref("__q"))) } else { crate::acg::path_expr("__q") };
+        let call = Expr::MethodCall(Box::new(recv), m.name.clone(), m.args.clone(), margs, span);
+        stmts.push(Stmt::Expr(call, false));
+        Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
+    }
+
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
         let Expr::Call(func, cargs) = e else { return None };
         let Expr::Path(qself, p) = &**func else { return None };

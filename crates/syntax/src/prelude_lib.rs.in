@@ -4363,6 +4363,14 @@ pub struct Formatter {
     indent: usize,
 }
 
+/// `fmt::Alignment`, what `Formatter::align` gives
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alignment {
+    Left,
+    Right,
+    Center,
+}
+
 pub trait Display {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError>;
 }
@@ -4521,6 +4529,21 @@ impl Formatter {
     }
     pub fn precision(&self) -> Option<usize> {
         if self.has_prec { Some(self.prec) } else { None }
+    }
+    // (`{:<8}` / `{:>8}` / `{:^8}`, and the fill character, `' '` unless one is given) (#265)
+    pub fn align(&self) -> Option<Alignment> {
+        if self.align == 1 {
+            Some(Alignment::Left)
+        } else if self.align == 2 {
+            Some(Alignment::Right)
+        } else if self.align == 3 {
+            Some(Alignment::Center)
+        } else {
+            None
+        }
+    }
+    pub fn fill(&self) -> char {
+        self.fill_c
     }
     // 幅・精度・寄せを効かせて文字列を書く
     pub fn pad(&mut self, s: &str) -> Result<(), __FmtError> {
@@ -6246,7 +6269,7 @@ pub trait Read {
         while at < buf.len() {
             let n = self.read(&mut buf[at..])?;
             if n == 0 {
-                return Err(IoError { code: -3, os: false });
+                return Err(IoError { code: -3, os: false, cx: 0 });
             }
             at += n;
         }
@@ -6268,7 +6291,7 @@ pub trait Write {
         while at < buf.len() {
             let n = self.write(&buf[at..])?;
             if n == 0 {
-                return Err(IoError { code: -4, os: false });
+                return Err(IoError { code: -4, os: false, cx: 0 });
             }
             at += n;
         }
@@ -6378,7 +6401,7 @@ fn __exr_cursor_seek(len: usize, pos: &mut u64, to: SeekFrom) -> Result<u64, IoE
             *pos = n;
             Ok(n)
         }
-        None => Err(IoError { code: 22, os: true }),
+        None => Err(IoError { code: 22, os: true, cx: 0 }),
     }
 }
 
@@ -6538,6 +6561,16 @@ impl<R: Read> Read for BufReader<R> {
 pub struct IoError {
     code: i32,
     os: bool,
+    // (`io::Error::new(kind, e)`'s: the address of its __IoCustom, never freed, so the error stays Copy; 0 for the
+    // others) (#265)
+    cx: usize,
+}
+
+// (the kind by its name, so that Debug / Display, which every program with io errors has, do not take the enum)
+struct __IoCustom {
+    kind: String,
+    msg: String,
+    dbg: String,
 }
 
 unsafe extern "C" {
@@ -6664,7 +6697,11 @@ pub enum ErrorKind {
 }
 
 fn __exr_io_kind_of<G>(code: i32, os: bool) -> ErrorKind {
-    match __exr_io_kind::<()>(code, os) {
+    __exr_io_kind_named::<()>(__exr_io_kind::<()>(code, os))
+}
+
+fn __exr_io_kind_named<G>(name: &str) -> ErrorKind {
+    match name {
         "NotFound" => ErrorKind::NotFound,
         "PermissionDenied" => ErrorKind::PermissionDenied,
         "ConnectionRefused" => ErrorKind::ConnectionRefused,
@@ -6711,20 +6748,39 @@ fn __exr_io_kind_of<G>(code: i32, os: bool) -> ErrorKind {
 }
 
 impl IoError {
+    // (the error as text, its Display and its Debug, as std's `Custom { kind, error }` shows them)
+    pub fn new<E: Display + Debug>(kind: ErrorKind, error: E) -> IoError {
+        let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
+        unsafe {
+            p.write(__IoCustom { kind: format!("{:?}", kind), msg: format!("{}", error), dbg: format!("{:?}", error) });
+        }
+        IoError { code: 0, os: false, cx: p as usize }
+    }
+    pub fn other<E: Display + Debug>(error: E) -> IoError {
+        IoError::new(ErrorKind::Other, error)
+    }
+    fn __custom(&self) -> &__IoCustom {
+        unsafe { &*(self.cx as *const __IoCustom) }
+    }
     pub fn kind(&self) -> ErrorKind {
+        if self.cx != 0 {
+            return __exr_io_kind_named::<()>(self.__custom().kind.as_str());
+        }
         __exr_io_kind_of::<()>(self.code, self.os)
     }
     pub fn last_os_error() -> IoError {
-        IoError { code: unsafe { *__exr_errno_location() }, os: true }
+        IoError { code: unsafe { *__exr_errno_location() }, os: true, cx: 0 }
     }
     pub fn from_raw_os_error(code: i32) -> IoError {
-        IoError { code: code, os: true }
+        IoError { code: code, os: true, cx: 0 }
     }
     pub fn raw_os_error(&self) -> Option<i32> {
         if self.os { Some(self.code) } else { None }
     }
     fn __message(&self) -> &str {
-        if self.os {
+        if self.cx != 0 {
+            self.__custom().msg.as_str()
+        } else if self.os {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         } else if self.code == -1 {
             "stream did not contain valid UTF-8"
@@ -6767,6 +6823,12 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, __exr_io_kind::<()>(self.code, true));
             __exr_fmt_str::<()>(f, ", message: ");
             __exr_fmt_str_debug::<()>(f, self.__message());
+            __exr_fmt_str::<()>(f, " }");
+        } else if self.cx != 0 {
+            __exr_fmt_str::<()>(f, "Custom { kind: ");
+            __exr_fmt_str::<()>(f, self.__custom().kind.as_str());
+            __exr_fmt_str::<()>(f, ", error: ");
+            __exr_fmt_str::<()>(f, self.__custom().dbg.as_str());
             __exr_fmt_str::<()>(f, " }");
         } else {
             // (OpenOptions' errors, -5 .. -7, are std's io::Error::new ones: `Custom { kind, error }`)
@@ -6874,7 +6936,7 @@ pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
     let v = __exr_fs_read(path)?;
     match String::from_utf8(v) {
         Ok(s) => Ok(s),
-        Err(_) => Err(IoError { code: -1, os: false }),
+        Err(_) => Err(IoError { code: -1, os: false, cx: 0 }),
     }
 }
 
@@ -8482,7 +8544,7 @@ impl Command {
                     __exr_close(out[0]);
                     __exr_close(err[0]);
                 }
-                return Err(IoError { code: e, os: true });
+                return Err(IoError { code: e, os: true, cx: 0 });
             }
             Ok((pid, out[0], err[0]))
         }
@@ -9362,6 +9424,22 @@ impl<T> Arc<T> {
     }
     pub fn as_ref(&self) -> &T {
         unsafe { &(*self.__bx()).val }
+    }
+    // (the value's address; the count stays, for from_raw to take back) (#265)
+    pub fn into_raw(this: Arc<T>) -> *const T {
+        let v = unsafe { &(*this.__bx()).val as *const T };
+        __core_forget(this);
+        v
+    }
+    pub fn as_ptr(this: &Arc<T>) -> *const T {
+        unsafe { &(*this.__bx()).val as *const T }
+    }
+    // (the box is the value's address less the value's offset in __RcBox<T>, which a box at any aligned address
+    // gives)
+    pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
+        let b = core::mem::align_of::<__RcBox<T>>() as *const __RcBox<T>;
+        let off = (&(*b).val as *const T as usize) - (b as usize);
+        Arc { p: (ptr as usize - off) as *mut u8 }
     }
 }
 
@@ -12117,6 +12195,18 @@ impl<T> NonNull<T> {
     }
     pub fn cast<U>(self) -> NonNull<U> {
         NonNull { p: self.p as *mut U }
+    }
+}
+
+// (`NonNull::from(&x)` / `NonNull::from(&mut x)`) (#265)
+impl<T> From<&T> for NonNull<T> {
+    fn from(r: &T) -> NonNull<T> {
+        NonNull { p: r as *const T as *mut T }
+    }
+}
+impl<T> From<&mut T> for NonNull<T> {
+    fn from(r: &mut T) -> NonNull<T> {
+        NonNull { p: r as *mut T }
     }
 }
 
@@ -16901,6 +16991,72 @@ impl __Radix for usize {
     }
 }
 
+// (i128 / u128: the same reading, in u128)
+fn __exr_parse_radix128<G>(s: &str, radix: u32, signed: bool, max: u128, neg_max: u128) -> Result<(bool, u128), ParseIntError> {
+    let b = s.as_bytes();
+    if b.len() == 0 {
+        return Err(ParseIntError { kind: IntErrorKind::Empty });
+    }
+    let mut i = 0;
+    let mut neg = false;
+    if b[0] == b'+' || (b[0] == b'-' && signed) {
+        neg = b[0] == b'-';
+        i = 1;
+        if b.len() == 1 {
+            return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+        }
+    }
+    let lim = if neg { neg_max } else { max };
+    let r = radix as u128;
+    let mut v: u128 = 0;
+    let mut over = false;
+    while i < b.len() {
+        let c = b[i];
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u128
+        } else if c >= b'a' && c <= b'z' {
+            (c - b'a') as u128 + 10
+        } else if c >= b'A' && c <= b'Z' {
+            (c - b'A') as u128 + 10
+        } else {
+            99
+        };
+        if d >= r {
+            return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
+        }
+        if !over {
+            if d > lim || v > (lim - d) / r {
+                over = true;
+            } else {
+                v = v * r + d;
+            }
+        }
+        i += 1;
+    }
+    if over {
+        return Err(ParseIntError {
+            kind: if neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
+        });
+    }
+    Ok((neg, v))
+}
+impl __Radix for i128 {
+    fn from_str_radix(s: &str, radix: u32) -> Result<i128, ParseIntError> {
+        match __exr_parse_radix128::<()>(s, radix, true, 170141183460469231731687303715884105727, 170141183460469231731687303715884105728) {
+            Ok((n, v)) => Ok(if n { (v as i128).wrapping_neg() } else { v as i128 }),
+            Err(e) => Err(e),
+        }
+    }
+}
+impl __Radix for u128 {
+    fn from_str_radix(s: &str, radix: u32) -> Result<u128, ParseIntError> {
+        match __exr_parse_radix128::<()>(s, radix, false, 340282366920938463463374607431768211455, 0) {
+            Ok((_, v)) => Ok(v),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 fn __exr_str_parse<T: FromStr>(s: &str) -> Result<T, T::Err> {
     <T as FromStr>::from_str(s)
 }
@@ -17735,7 +17891,7 @@ pub struct File {
 fn __exr_file_open<G>(p: &[u8], flags: i32, mode: i32) -> Result<File, IoError> {
     // (a NUL inside the path would end it there: std's InvalidInput)
     if __exr_has_nul::<()>(p) {
-        return Err(IoError { code: -8, os: false });
+        return Err(IoError { code: -8, os: false, cx: 0 });
     }
     let c = __exr_c_path::<()>(p);
     loop {
@@ -17940,13 +18096,13 @@ impl OpenOptions {
         } else if self.__o_read {
             0
         } else {
-            return Err(IoError { code: if creates { -6 } else { -5 }, os: false });
+            return Err(IoError { code: if creates { -6 } else { -5 }, os: false, cx: 0 });
         };
         if !self.__o_write && !self.__o_append && creates {
-            return Err(IoError { code: -6, os: false });
+            return Err(IoError { code: -6, os: false, cx: 0 });
         }
         if self.__o_append && self.__o_truncate && !self.__o_create_new {
-            return Err(IoError { code: -7, os: false });
+            return Err(IoError { code: -7, os: false, cx: 0 });
         }
         if self.__o_create_new {
             fl |= 0xc0;
@@ -18131,7 +18287,7 @@ unsafe extern "C" {
 // `fs::set_permissions(p, perm)`: chmod(2)
 pub fn __core_set_permissions<P>(path: P, perm: Permissions) -> Result<(), IoError> {
     if __exr_has_nul::<()>(path.__as_bytes()) {
-        return Err(IoError { code: -8, os: false });
+        return Err(IoError { code: -8, os: false, cx: 0 });
     }
     let c = __exr_c_path::<()>(path.__as_bytes());
     if unsafe { __exr_chmod(c.as_ptr(), perm.__pm_mode) } != 0 {
@@ -18143,7 +18299,7 @@ pub fn __core_set_permissions<P>(path: P, perm: Permissions) -> Result<(), IoErr
 // `fs::metadata(p)`: stat(2), which follows a symlink
 pub fn __core_metadata<P>(path: P) -> Result<Metadata, IoError> {
     if __exr_has_nul::<()>(path.__as_bytes()) {
-        return Err(IoError { code: -8, os: false });
+        return Err(IoError { code: -8, os: false, cx: 0 });
     }
     let c = __exr_c_path::<()>(path.__as_bytes());
     let mut m = Metadata { __md: [0u64; 18] };
@@ -18210,7 +18366,7 @@ fn __exr_read_to_string<R: Read + ?Sized>(r: &mut R, buf: &mut String) -> Result
         }
         Err(_) => match ret {
             Err(e) => Err(e),
-            Ok(_) => Err(IoError { code: -1, os: false }),
+            Ok(_) => Err(IoError { code: -1, os: false, cx: 0 }),
         },
     }
 }
