@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795948288716,
+  "lastUpdate": 1795948292056,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -105952,6 +105952,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 167.5,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4123f5c4503cef5f1d53f53fbbcdfacc529027eb",
+          "message": "Closures in a trait's default methods (proc-macro2's fallback.rs) (#411)\n\nproc-macro2's `FromStr2::from_str_checked` failed with \"internal: unregistered closure\": a trait's default method or associated function with a closure in its body did not compile at all (`trait T { fn f(&self) -> i32 { let g = || 1; g() } }`). The summary of a trait's member fn never lifted its closures, as an impl's method's summary does, so no closure fn or struct was made for them.\n\n- A trait member's body has its closures lifted too, each with the trait's `Self` among its parameters.\n- In the closure's instance, `Self` is the type the instance gives that parameter, so `Self::from_str(src)` / `Self::make(src)` in it resolve as in the method's own body.\n\ntests/acg/trait_default_closures.rs matches rustc's output, with and without -O, and is clean under valgrind. Two tests/ui run-pass tests pass now (traits/default-method-lifetime-params-13204.rs, unboxed-closures/self-param-space-conflict-in-unboxed-closure-18685.rs): the baseline has them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:25:06+09:00",
+          "tree_id": "83ec4d099ae9712df297bf1be07323e726d94147",
+          "url": "https://github.com/mizchi/zust/commit/4123f5c4503cef5f1d53f53fbbcdfacc529027eb"
+        },
+        "date": 1795948291475,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.285,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.926,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.954,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 13.369,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.248,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.222,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.233,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 238.343,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 167.441,
             "unit": "MiB"
           }
         ]
