@@ -1,3 +1,5 @@
+3 100
+FilesystemLoop Unsupported
 true false 8
 Ok(20) Err(9) Ok("a") Err(5)
 NotFound true PermissionDenied

@@ -44,7 +44,17 @@ mod bigint {
     }
 }
 
+// (a trait default without self of a builtin's name: `i32::abs(x)` is still i32's)
+trait OtherAbs {
+    fn abs(x: i32) -> i32 {
+        x + 99
+    }
+}
+impl OtherAbs for i32 {}
+
 fn main() {
+    println!("{} {}", i32::abs(-3), <i32 as OtherAbs>::abs(1));
+    println!("{:?} {:?}", io::Error::from_raw_os_error(40).kind(), io::Error::from_raw_os_error(95).kind());
     println!("{} {} {}", is_leap(2024), is_leap(2023), (-7i64).unsigned_abs().wrapping_add(1));
     println!("{:?} {:?} {:?} {:?}", state(1), state(9), name(0), name(5));
     let e = io::Error::from_raw_os_error(2);
