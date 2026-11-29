@@ -2203,6 +2203,7 @@ compile-fail	consts/recursive-const-stack-overflow.rs
 check-pass	consts/recursive-type.rs
 run-pass	consts/references.rs
 run-pass	consts/repeat_match.rs
+run-pass	consts/rvalue-static-promotion.rs
 check-pass	consts/self_normalization.rs
 check-pass	consts/self_normalization2.rs
 run-pass	consts/short-circuit-or-with-const-bool.rs
