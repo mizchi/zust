@@ -12335,7 +12335,7 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
         } else if let Some(rest) = t.strip_prefix("unsafe").and_then(|r| r.trim_start().strip_prefix("impl")) {
             // (E0197: `unsafe impl S {}`, an inherent impl)
             let head_end = it.end - rest.len() + impl_body_brace(rest).unwrap_or(rest.len());
-            if !it.idents.iter().take_while(|&&(a, _)| (a as usize) < head_end).any(|&(a, b)| src.get(a as usize..b as usize) == Some("for")) {
+            if !impl_has_trait_separator(src, it, rest, head_end) {
                 let line = it.line + text[..text.len() - t.len()].matches('\n').count();
                 return Some(format!("{line}:1: inherent impls cannot be unsafe (E0197)"));
             }
@@ -12352,6 +12352,46 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
         }
     }
     None
+}
+
+/// Whether an `impl` header contains the trait separator `for`, rather than a `for` in a generic argument or
+/// `where` predicate.
+fn impl_has_trait_separator(
+    src: &str,
+    it: &SrcItem,
+    rest: &str,
+    head_end: usize,
+) -> bool {
+    let start = it.end - rest.len();
+    let mut cursor = start;
+    let (mut angle, mut nest, mut block) = (0i32, 0i32, 0i32);
+    for &(a, b) in &it.idents {
+        let (a, b) = (a as usize, b as usize);
+        if a < start || b > head_end {
+            continue;
+        }
+        for (i, &c) in src.as_bytes()[cursor..a].iter().enumerate() {
+            match c {
+                b'{' => block += 1,
+                b'}' => block -= 1,
+                _ if block > 0 => {}
+                b'<' => angle += 1,
+                b'>' if !(i > 0 && matches!(src.as_bytes()[cursor + i - 1], b'-' | b'=')) => angle -= 1,
+                b'(' | b'[' => nest += 1,
+                b')' | b']' => nest -= 1,
+                _ => {}
+            }
+        }
+        cursor = b;
+        if angle <= 0 && nest <= 0 && block == 0 {
+            match src.get(a..b) {
+                Some("for") => return true,
+                Some("where") => return false,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// The offset in an impl's head (the text after `impl`) of the `{` that opens its body: the first one outside the
