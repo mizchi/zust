@@ -761,3 +761,39 @@ fn check_workspace_with_overlay_and_only() {
     assert!(r.iter().any(|c| c.name == "dep" && c.errors.iter().any(|e| e.contains("dep/lib.rs:2:18: mismatched types"))), "{:?}", r.iter().map(|c| (&c.name, &c.errors)).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two crates' impls of `From<..>` for one type of the first (zago's proc_macro has `From<TokenTree> for TokenStream`,
+/// proc-macro2 `From<fallback::TokenStream> for proc_macro::TokenStream`): each has a symbol of its own in every build.
+/// An overload's number (`from#1`) depends on the build's crates and items, so two objects defined one symbol and the
+/// link failed ("Duplicate symbols detected: _xa__T.from")
+#[test]
+fn from_impls_of_one_type_in_two_crates_link() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_from_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put(
+        "a/lib.rs",
+        "#[derive(Debug)]\npub struct T(pub String);\nimpl From<u8> for T {\n    fn from(x: u8) -> T {\n        T(format!(\"u8 {x}\"))\n    }\n}\nimpl From<bool> for T {\n    fn from(x: bool) -> T {\n        T(format!(\"bool {x}\"))\n    }\n}\npub fn of_u8(x: u8) -> T {\n    T::from(x)\n}\n",
+    );
+    put(
+        "b/lib.rs",
+        "pub struct X(pub i32);\npub struct Y(pub char);\nimpl From<X> for a::T {\n    fn from(x: X) -> a::T {\n        a::T(format!(\"X {}\", x.0))\n    }\n}\nimpl From<Y> for a::T {\n    fn from(y: Y) -> a::T {\n        a::T(format!(\"char {}\", y.0))\n    }\n}\npub fn both(c: char) -> (a::T, a::T) {\n    (a::T::from(Y(c)), a::T::from(true))\n}\n",
+    );
+    put(
+        "app/main.rs",
+        "fn main() {\n    let t: a::T = b::X(3).into();\n    println!(\"{:?} {:?} {:?}\", t, a::T::from(7u8), a::of_u8(1));\n    println!(\"{:?} {:?}\", b::both('z'), a::T::from(false));\n}\n",
+    );
+    put("ws.txt", "lib a a/lib.rs\nlib b b/lib.rs a\nbin app app/main.rs a b\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let target = dir.join("target");
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    s.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    let want = "T(\"X 3\") T(\"u8 7\") T(\"u8 1\")\n(T(\"char z\"), T(\"bool true\")) T(\"bool false\")\n";
+    assert_eq!((out.as_str(), code), (want, Some(0)), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

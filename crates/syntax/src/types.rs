@@ -640,6 +640,8 @@ pub struct Owner {
     pub self_ty: TySyn,
     /// The trait of `impl Trait for S`
     pub impl_trait: Option<String>,
+    /// The trait's type arguments (`impl From<u8> for S`: `u8`), for the symbols of the impl's methods
+    pub trait_args: Vec<TySyn>,
     /// The impl's type parameters (`Self` for a trait)
     pub generics: Vec<(String, Vec<String>)>,
     pub is_trait: bool,
