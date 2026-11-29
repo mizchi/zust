@@ -17,14 +17,14 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-29 18:54 UTC on `e5c3e67`: 55 of 273 crates build (20.3% of their downloads); 1351 errors in 178 packages.
+Survey of 2026-11-29 19:10 UTC on `1b8512d`: 59 of 273 crates build (21.5% of their downloads); 1307 errors in 174 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 6.2% | 4 |
-| 2 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 5.0% | 2 |
-| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.3% | 0 |
-| 4 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.1% | 4 |
+| 1 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 4.7% | 2 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 0 |
+| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.4% | 0 |
+| 4 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 4 |
 | 5 | conflicting implementations of trait `…` for `…` | none yet | 3.8% | 5 |
 | 6 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 2.0% | 0 |
 | 7 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
@@ -38,15 +38,15 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 13.4% | 46 | prelude: type `Location` |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 6.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 5.0% | 1 | value paths zustc cannot resolve |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.3% | 1 | mismatched types (to sort by cause) |
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.1% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T1 | [#304](https://github.com/mizchi/zust/issues/304) | 2.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 13.7% | 46 | prelude: type `Location` |
+| T0 | [#265](https://github.com/mizchi/zust/issues/265) | 4.7% | 1 | value paths zustc cannot resolve |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.4% | 1 | mismatched types (to sort by cause) |
+| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T0 | [#304](https://github.com/mizchi/zust/issues/304) | 2.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.3% | 1 | parser: syntax zustc does not parse |
+| T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.0% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
-| T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#253](https://github.com/mizchi/zust/issues/253) | 0.7% | 1 | a fn pointer cast to `*mut ()` in a static |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.5% | 1 | deref coercion through a program's own `Deref` impl |
