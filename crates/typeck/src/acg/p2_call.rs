@@ -2546,9 +2546,13 @@ impl Cx<'_> {
                 self.prog.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v)
             })
         };
+        // (`&Trait`: a where clause's on a reference to the parameter, the session's. Its Self is the reference: only
+        // a `&self` method is taken so, whose receiver is the parameter's reference either way (a `self` one would
+        // move the parameter out of it, a `&mut self` one borrow it mutably))
         bs.iter().find_map(|b| {
             let tr = b.split('<').next().unwrap_or(b).trim();
-            decls(tr)?.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name))
+            let by_ref = tr.starts_with('&');
+            decls(tr.trim_start_matches('&'))?.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name) && (!by_ref || self.prog.recv_code(d) == 1))
         })
     }
 
@@ -5630,7 +5634,12 @@ impl Cx<'_> {
     fn ref_impl_walk(&self, all: &[crate::program::RefImplFn], rt: Ty, method: &str, param: Option<usize>, k: usize) -> Option<(u32, usize, Option<bool>)> {
         let gens = self.prog.sigs.get(self.root as usize).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.as_str());
-        self.prog.ref_impl_walk(all, rt, method, param, k, gens, named, &|x| self.own_method(x, method))
+        let r = self.prog.ref_impl_walk(all, rt, method, param, k, gens, named, &|x| self.own_method(x, method));
+        // (a type parameter with no bound of the trait, in the program's code: the impl for references by its steps)
+        match (r, param) {
+            (None, Some(p)) if self.user_code && p < gens.len() => self.prog.ref_impl_walk_unbounded(all, rt, method, p, k, gens, named),
+            _ => r,
+        }
     }
 
     /// Program::ref_impl_fn
