@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795963231679,
+  "lastUpdate": 1795963235064,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -110740,6 +110740,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 113.812,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "88d7f91815efa6afabe13f5f143935ac4aa1c6ef",
+          "message": "#254: own types lost to a projection's trait arguments, an associated type, a shallower fn (typenum, parking_lot, nix) (#430)\n\n* #254: own types lost to a projection's trait arguments, an associated type, a shallower fn (typenum, parking_lot, nix)\n\n- A projection whose self type is no parameter and whose trait arguments are\n  (typenum's `<() as PrivateDiv<N, D, Q, R, I>>::Quotient`) keeps the arguments: the\n  `#targs:` projection of the tuple (self type, arguments..), which assoc_of0\n  normalizes by the impl whose self type and arguments match once they are known.\n  It was looked up by the self type alone, where `()` has several impls.\n- An impl's or a trait's associated type, `type Duration = Duration;` (parking_lot's\n  RawMutexTimed impls), is no type of the program's (shadowed_defs): std's `Duration`\n  is no longer renamed away from the program's signatures.\n- A tuple struct's or variant's field and a struct literal's name (not in an `if` /\n  `while` / `match` / `for` head) are types' places in the module renaming: nix's\n  `struct SysInfo(libc::sysinfo);` takes libc's struct, which globs bring from deeper\n  down than unix's `fn sysinfo` (also `libc::stat`, `sigaction`, `statfs`).\n- Review of #376: `vec::Drain` is std's only through a `use` of std's `vec` with no\n  `mod vec` of the program's (std_vec_drain writes it as a marker of the same length),\n  so a program's own `vec::Drain` stays its own. The program's own modules that\n  std_module_aliases leaves out are read from the source before prep, which blanks\n  `mod`s (outside dependency crates); and expand_module_aliases expands `use\n  std::error;` inside the program's `mod error` again, skipping an outside import only\n  where its scope declares a module of its name (bumpalo's `mod alloc`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* #254: vec::Drain rewritten after the prelude selection; the field-place scan gated; rust_ui baseline (+3)\n\n- std_vec_drain runs after select_with, whose scan looks for `vec::Drain` anyway\n  (SelectCache::vec_drain): no scan of its own of every source.\n- The scan back to a tuple field's parenthesis only for a name a `(` / `,` / `pub` /\n  `)` / `]` comes before and a `,` / `)` / `<` after.\n- rust_ui: nll/vimwiki-core-regression.rs and traits/issue-66768.rs (check-pass) and\n  traits/normalize/normalize-conflicting-impls.rs (compile-fail) pass, by the\n  projection's trait arguments.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* KPI ceiling: traits check 1152.032 (main's base already measures 1151.3M, 0.48% above the old one)\n\nThis PR adds +0.06% (0.7M) to traits check, for keeping typenum's\n`<() as PrivateDiv<N, D, ..>>::Quotient` as a projection with its trait arguments;\nmain's base is already 0.48% above the 1145.768 ceiling, so the head was 0.55% over.\nThe ceiling is what CI measured on the head (8c5e3a69). Every other KPI is within its\nceiling.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* #254 review: a block expression in a condition head does not end in_cond_head's scan\n\n`if unsafe { f() } == libc::X {` / `if { 1i64 } == m::C {`: a `}` that an operator, `.`, `?`,\n`as`, `)` or `]` follows closes a block inside the expression, so the scan goes on to the\n`if`, and the name before the `{` stays a value's (no struct literal there). Another `}`\nstill ends a statement. The lexer test takes both lines, with the const.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T14:32:19Z",
+          "tree_id": "3588fb5b0c16983d1f6891d373ec2741e98fdc0f",
+          "url": "https://github.com/mizchi/zust/commit/88d7f91815efa6afabe13f5f143935ac4aa1c6ef"
+        },
+        "date": 1795963234420,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.429,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.155,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.324,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 11.656,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.457,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.518,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.734,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 282.25,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 113.547,
             "unit": "MiB"
           }
         ]
