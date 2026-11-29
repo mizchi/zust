@@ -808,6 +808,8 @@ pub struct Program {
     /// The program (not the prelude) has a static not declared `mut`: an assignment is checked against it
     pub any_immutable_static: bool,
     /// An alias of the program's names a lifetime that is not its own (`type S = &'static u8;`): see
+    /// The program's type aliases with lifetime parameters, how many (Summary::alias_lts)
+    pub alias_lts: FxMap<String, u8>,
     /// Summary::alias_fixed_lts
     pub alias_fixed_lt: bool,
     /// Summary::alias_rcodes: an alias without parameters → the region codes of its body (those of the aliases in it
@@ -1750,6 +1752,7 @@ impl Program {
             early_syn: FxMap::default(),
             const_generics: FxMap::default(),
             alias_fixed_lt: false,
+            alias_lts: FxMap::default(),
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
             impl_targs: FxMap::default(),
@@ -1889,6 +1892,9 @@ impl Program {
                 }
             }
             p.alias_fixed_lt |= !sm.alias_fixed_lts.is_empty();
+            for (n, k) in &sm.alias_lts {
+                p.alias_lts.insert(n.clone(), *k);
+            }
             for (n, c) in &sm.alias_rcodes {
                 p.alias_rcodes.insert(n.clone(), c.clone());
             }

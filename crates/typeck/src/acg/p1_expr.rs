@@ -147,6 +147,13 @@ impl Cx<'_> {
                                 let what = if self.prog.structs[sid as usize].is_enum { "enum" } else { "struct" };
                                 self.lifetime_arity(sid, p, what)?;
                             }
+                        } else if let Some(&n) = self.prog.alias_lts.get(&s.name) {
+                            // (an alias of the program's: `Alias<'a, 'a, T>` of `type Alias<'a, T>`)
+                            let (n, k) = (n as usize, s.args.iter().filter(|a| matches!(a, GArg::Lifetime(_))).count());
+                            if k != n {
+                                let (ns, ks) = (if n == 1 { "" } else { "s" }, if k == 1 { " was" } else { "s were" });
+                                return err(SP, format!("type alias takes {n} lifetime argument{ns} but {k} lifetime argument{ks} supplied (E0107)"));
+                            }
                         }
                     }
                 }

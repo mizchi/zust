@@ -569,6 +569,9 @@ pub struct Summary {
     /// A forwarding method's `_` parameter given the path of its type as a value, (method, the path's last segment):
     /// a forward only when that is a unit struct, not a const or static of the same name (Program::note_ref_impl checks)
     pub ref_impl_unit_args: Vec<(String, String)>,
+    /// A type alias's own lifetime parameters, how many (`type Alias<'a, T> = ..`: 1), when it has some: a use that
+    /// writes another number is E0107
+    pub alias_lts: Vec<(String, u8)>,
 }
 
 /// A trait's declaration: the lifetimes Self must outlive (`trait Wedding<'t>: 't`) are the item `#outlives` of

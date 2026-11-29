@@ -3387,6 +3387,9 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     sm.adt_defaults = adt_defaults(g, &names)?;
     sm.aliases.push((n.clone(), names, tysyn(t, None)?));
     let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+    if !own.is_empty() {
+        sm.alias_lts.push((n.clone(), own.len().min(255) as u8));
+    }
     let mut named = vec![];
     crate::regions::lifetimes_in(t, &mut named);
     if named.iter().any(|l| l != "'_" && !own.contains(&l.as_str())) {
