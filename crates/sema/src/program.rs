@@ -8757,6 +8757,11 @@ impl Program {
         }
     }
 
+    /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
+    pub fn is_prelude_rc(&self, base: u32) -> bool {
+        matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
         self.index
             .get(&format!(
