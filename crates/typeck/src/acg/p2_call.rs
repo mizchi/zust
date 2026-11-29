@@ -2454,14 +2454,15 @@ impl Cx<'_> {
         if bk_act.is_some() {
             self.bk.activate = bk_act;
         }
-        // (a generic method whose result nothing here expects: what the type inference gave the call, for the
-        // parameters only its result names (hashbrown's `let base: *mut u8 = self.data_end().as_ptr();` with `fn
-        // data_end<T>(&self) -> NonNull<T>`))
-        let expected = match expected {
-            None if self.prog.sigs[id as usize].is_generic() => self.peek(e).filter(|&t| !self.prog.has_param(t)),
-            x => x,
-        };
+        // (a generic method whose result nothing here expects: what the type inference gave the call, the hint for
+        // the parameters only its result names (hashbrown's `let base: *mut u8 = self.data_end().as_ptr();` with `fn
+        // data_end<T>(&self) -> NonNull<T>`), as an expected type would be, and nothing else)
+        let peek0 = self.peek_ret.take();
+        if expected.is_none() && self.prog.sigs[id as usize].is_generic() {
+            self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
+        }
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP);
+        self.peek_ret = peek0;
         // (used there, by the callee's drop of it, so its loans are live while the arguments are made)
         if let Some(h) = consumed_holder {
             self.bk_drop_held(&[h], SP);
@@ -3703,6 +3704,14 @@ impl Cx<'_> {
             }
         }
         // 引数から決まらない型パラメータは期待される戻り値型から (`let s: S<i64> = S::new()`)
+        // (or, of a method call nothing expects a type of, the type inference's: peek_ret)
+        let ret_hint = ret_hint.or_else(|| match self.peek_ret {
+            Some((c, t)) if c == id => {
+                self.peek_ret = None;
+                Some(t)
+            }
+            _ => None,
+        });
         if let Some(rt) = ret_hint.filter(|_| sol.iter().any(|s| s.is_none())) {
             let mut s2 = sol.clone();
             if self.prog.match_ty(sig.ret, rt, &mut s2) {
