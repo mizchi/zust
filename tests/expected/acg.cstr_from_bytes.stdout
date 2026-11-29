@@ -1,0 +1,13 @@
+"aA" [97, 65]
+InteriorNul { position: 1 } | data provided contains an interior nul byte at byte position 1 | NotNulTerminated | data provided is not nul terminated
+"" true
+Ok([120, 121])
+"t\tq\"é" "t\tq\"é"
+true
+"\x01\x7f\x1b"
+"\u{200b}"
+"é❤"
+"😀"
+"\\\"\'\t\r\n"
+"\u{301}"
+"\xed\xa0\x80"
