@@ -532,6 +532,36 @@ pub fn expr_pos(e: &Expr) -> Pos {
 
 /// An error at e (`line:col: msg`, the line in the item's own text, which the caller places), or with no position
 /// when e has none
+/// where_clause's E0261 of a predicate whose type (tokens ty) declares lifetimes in a binder of its own (`dyn
+/// for<'a> ..`, `for<'a> fn(..)`) that its bounds (tokens bs) use outside any binder that declares them: neither the
+/// predicate's (`binder`), the item's (g), nor one within the bounds (`: for<'a> Tr<'a>`)
+fn binder_scope_error(ty: &[Tok], bs: &[Tok], binder: &[GArg], g: &Generics) -> Option<String> {
+    let is_lt = |t: &Tok| t.text.len() > 1 && t.text.starts_with('\'') && !t.text.ends_with('\'');
+    let binders_in = |ts: &[Tok]| -> Vec<String> {
+        let mut out = vec![];
+        for (k, t) in ts.iter().enumerate() {
+            if t.text == "for" && ts.get(k + 1).is_some_and(|x| x.text == "<") {
+                out.extend(ts[k + 2..].iter().take_while(|x| x.text != ">").filter(|x| is_lt(x)).map(|x| x.text.clone()));
+            }
+        }
+        out
+    };
+    let nested = binders_in(ty);
+    if nested.is_empty() {
+        return None;
+    }
+    let own = binders_in(bs);
+    let declared = |l: &str| {
+        l == "'static"
+            || l == "'_"
+            || own.iter().any(|x| x == l)
+            || binder.iter().any(|a| matches!(a, GArg::Lifetime(x) if x == l))
+            || g.params.iter().any(|p| matches!(p, GParam::Lifetime(x) if x == l))
+    };
+    let t = bs.iter().find(|t| is_lt(t) && nested.contains(&t.text) && !declared(&t.text))?;
+    Some(format!("{}:{}: use of undeclared lifetime name `{}` (E0261)", t.line, t.col + 1, t.text))
+}
+
 pub fn err_at_expr(e: &Expr, msg: &str) -> String {
     match expr_pos(e) {
         p if p.line != 0 => format!("{}:{}: {msg}", p.line, p.col + 1),
@@ -3152,6 +3182,11 @@ impl Parser {
                 let bs = self.bounds();
                 self.pred_binder = pb;
                 let mut bs = bs?;
+                // (E0261: a lifetime of the bounds that only a binder within the type declares (`(dyn for<'a>
+                // Trait1<'a>): Trait1<'a>`): that binder's scope is its type, not the predicate)
+                if let Some(e) = binder_scope_error(&self.toks[st..at], &self.toks[at..self.i], &binder, g) {
+                    return Err(e);
+                }
                 for b in &bs {
                     if let Bound::Trait(_, p) = b {
                         self.hr_output_check(&binder, p, at, Some(&t))?;
