@@ -90,7 +90,7 @@ The prelude has `Option`/`Result`, `Vec`, `String`, `HashMap`/`HashSet`, `BTreeM
 `RangeFull` as types, `Fuse`, `iter::Empty`, `NonNull`, `Pin` (a plain pointer: `Pin::new`, `get_mut`, `into_inner`,
 deref), `std::task` (`Poll`, `Context`, `Waker::noop`) and the `Future` trait for futures implemented and polled by
 hand, `UnsafeCell`, `PhantomData`, atomics, `mpsc`, `mem::*`, `ptr::{read, write, drop_in_place, null}`,
-`iter::{repeat, once, empty, repeat_with, successors}`, `reverse` / `fill` / `rotate_left` / `rotate_right` on arrays
+`iter::{repeat, once, empty, repeat_with, successors, from_fn}`, `reverse` / `fill` / `rotate_left` / `rotate_right` on arrays
 and slices, `Vec::from` / `.into()` of an array, a slice, a `&str` or a String (not yet of a `Box<[T]>`, a `VecDeque`
 or a `BinaryHeap`), formatting, stdin/stdout/fs/env/process basics.
 
