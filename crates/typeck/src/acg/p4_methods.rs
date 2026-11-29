@@ -583,7 +583,7 @@ impl Cx<'_> {
             // split / lines / trim / starts_with / ends_with / contains / find: prelude fns
             "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains" | "find"
                 if !(mc_name.to_string() == "split" && mc_args.first().is_some_and(|a| self.peek(a) != Some(Ty::Char)))
-                    && !matches!(mc_args.first(), Some(Expr::Closure(..)))
+                    && !self.fn_pattern(mc_args.first())
                     && self.prog.index.contains_key(match mc_name.to_string().as_str() {
                     "split" => "__exr_str_split",
                     "split_whitespace" => "__exr_str_split_ws",
@@ -668,9 +668,10 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
-                let h = if m == "split" && !matches!(mc_args.first(), Some(Expr::Closure(..))) {
+                let fn_pat = self.fn_pattern(mc_args.first());
+                let h = if m == "split" && !fn_pat {
                     "split_str"
-                } else if matches!(mc_args.first(), Some(Expr::Closure(..)))
+                } else if fn_pat
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
                     fname.as_str()
@@ -683,6 +684,21 @@ impl Cx<'_> {
                 return err(SP, format!("no method `{m}` on `&str`"));
             }
         }))
+    }
+
+    /// Whether a str method's pattern is a function of a char, for the prelude's `__exr_str_<m>_fn`: a closure, or a
+    /// value of a closure's or a fn pointer's type (`s.starts_with(digit)` with a closure in a variable, a generic
+    /// fn's `P: FnMut(char) -> bool` (proc-macro2's `Cursor::starts_with_fn`), `s.contains(is_x)` of a fn)
+    pub(crate) fn fn_pattern(&self, a: Option<&Expr>) -> bool {
+        let Some(a) = a else { return false };
+        if matches!(strip_paren(a), Expr::Closure(..)) {
+            return true;
+        }
+        let Some(mut t) = self.peek(a) else { return false };
+        while let Ty::Ref(_, i) = t {
+            t = *i;
+        }
+        self.closure_sig(t).is_some_and(|(ps, _)| ps.len() == 1)
     }
 
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
