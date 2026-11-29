@@ -1875,6 +1875,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
     // program may never name)
+    // (Wrapping / Saturating arithmetic: their impls' trait and the integers' methods they call)
+    if need.contains("Wrapping") || need.contains("Saturating") {
+        need.extend(["__WrapSat", "__w_add", "__w_sub", "__w_mul", "__s_add", "__s_sub", "__s_mul", "wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub", "saturating_mul"]);
+    }
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
@@ -2587,6 +2591,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_panic_fmt");
     }
     let mut dur_ops = false;
+    let mut wrap_ops = false;
     let mut fmt_write = false;
     let mut any_trait = false;
     // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .. that the program names: the helper codegen calls for each)
@@ -2651,6 +2656,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // (the prelude's Duration impls + - * / and += -=; Duration is also chosen as the argument of `thread::sleep`,
         // so this is checked inside the loop)
+        // (Wrapping / Saturating's + - * and += -= *=, with a wrapper or an integer on the right)
+        if !wrap_ops && (need.contains("Wrapping") || need.contains("Saturating")) {
+            wrap_ops = true;
+            changed = true;
+            op_impls.extend(["Add", "Sub", "Mul", "AddAssign", "SubAssign", "MulAssign"]);
+            need.extend(["add", "sub", "mul", "add_assign", "sub_assign", "mul_assign"]);
+        }
         if !dur_ops && need.contains("Duration") {
             dur_ops = true;
             op_impls.extend(["Add", "Sub", "Mul", "Div", "AddAssign", "SubAssign"]);

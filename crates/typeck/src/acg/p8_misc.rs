@@ -333,10 +333,19 @@ impl Cx<'_> {
     /// A Range / RangeFrom / RangeTo / RangeInclusive / RangeToInclusive value written as a path or a field (`b.get(r)` with `r: Range<usize>`, #304): the
     /// range expression of its fields, `r.start..r.end`, which `get` / `get_mut` read as a written range
     pub(crate) fn range_of_value(&self, e: &Expr) -> Option<Expr> {
+        // (a place read again for each field: a path, a field, a deref of one (`(*r).clone()` with `r: &Range<usize>`))
+        fn plain(e: &Expr) -> bool {
+            match strip_paren(e) {
+                Expr::Path(..) => true,
+                Expr::Field(x, ..) => plain(x),
+                Expr::Unary(op, x, _) => op == "*" && plain(x),
+                _ => false,
+            }
+        }
         // (`r.clone()` of a place reads as the place: its fields are Copy indices)
         let e = match strip_paren(e) {
-            Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() && matches!(strip_paren(x), Expr::Path(..) | Expr::Field(..)) => x,
-            x @ (Expr::Path(..) | Expr::Field(..)) => x,
+            Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() && plain(x) => x,
+            x if plain(x) => x,
             _ => return None,
         };
         let Some(Ty::Struct(sid)) = self.peek(e) else { return None };

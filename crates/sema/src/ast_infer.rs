@@ -1466,7 +1466,46 @@ impl Inf<'_> {
                 }
             }
             "<<=" | ">>=" => self.known(Ty::Unit),
-            "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" => {
+            // (a struct's with impls for two right operands, `AddAssign<Saturating<u8>>` and `AddAssign<u8>` (std's
+            // Saturating, #304): the one the right operand's type picks, an integer literal the one for a number; the
+            // operands are not unified)
+            "+=" | "-=" | "*=" => {
+                let m = match op {
+                    "+=" => "add_assign",
+                    "-=" => "sub_assign",
+                    _ => "mul_assign",
+                };
+                let found = match self.resolve(l) {
+                    Some(Ty::Struct(sid)) if adt => self.prog.method(sid, m),
+                    _ => None,
+                };
+                let group = found.and_then(|id| self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")));
+                if let (Some(_), Some(g)) = (found, group) {
+                    if g.len() > 1 {
+                        let g = g.clone();
+                        let rt = self.resolve(r);
+                        let pick: Vec<u32> = g
+                            .iter()
+                            .copied()
+                            .filter(|&c| {
+                                let sig = &self.prog.sigs[c as usize];
+                                let Some(&pt) = sig.params.get(1) else { return false };
+                                match rt {
+                                    Some(t) => self.prog.match_ty(pt, t, &mut vec![None; sig.generics.len()]),
+                                    None => !matches!(pt, Ty::Struct(_)),
+                                }
+                            })
+                            .collect();
+                        if let [c] = pick.as_slice() {
+                            self.apply_recv(Some(*c), vec![r], l);
+                            return self.known(Ty::Unit);
+                        }
+                    }
+                }
+                self.unify(l, r);
+                self.known(Ty::Unit)
+            }
+            "/=" | "%=" | "^=" | "&=" | "|=" => {
                 self.unify(l, r);
                 self.known(Ty::Unit)
             }
@@ -2081,11 +2120,30 @@ impl Inf<'_> {
 
     fn index(&mut self, base: &Expr, ix: &Expr) -> u32 {
         let b = self.expr(base);
-        if let Expr::Range(lo, hi, _) = ix {
-            for x in lo.iter().chain(hi.iter()) {
-                let v = self.expr(x);
-                let k = self.known(Ty::Usize);
-                self.unify(v, k);
+        // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
+        // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
+        let range_val = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+            && {
+                let d = self.deref_expr(b);
+                let r = self.find(d);
+                self.elem_of(b).is_some()
+                    || match self.shape[r as usize] {
+                        Some(Shape::Known(Ty::Str)) => true,
+                        Some(Shape::Known(Ty::Struct(sid))) => self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String",
+                        _ => false,
+                    }
+            }
+            && {
+                let v = self.expr(ix);
+                self.is_range_value(v)
+            };
+        if matches!(ix, Expr::Range(..)) || range_val {
+            if let Expr::Range(lo, hi, _) = ix {
+                for x in lo.iter().chain(hi.iter()) {
+                    let v = self.expr(x);
+                    let k = self.known(Ty::Usize);
+                    self.unify(v, k);
+                }
             }
             let d = self.deref_expr(b);
             let r = self.find(d);
@@ -3209,7 +3267,7 @@ impl Inf<'_> {
         // `v.get(a..b)`: Option<&[T]>
         if (n == "get" || n == "get_mut")
             && (matches!(args.first(), Some(Expr::Range(..)))
-                || matches!(args, [a] if matches!(a, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..)) && {
+                || matches!(args, [a] if matches!(a, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..)) && {
                     let v = self.expr(a);
                     self.is_range_value(v)
                 }))

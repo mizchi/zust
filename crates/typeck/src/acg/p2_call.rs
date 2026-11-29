@@ -101,6 +101,18 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
+        if let Expr::MethodCall(r, m, g, a, sp) = e {
+            if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
+                if let Some(nr) = self.range_value_index(strip_paren(r)) {
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
+                    if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.method_call(ne, expected);
+                }
+            }
+        }
         // (a method may take its receiver `&mut`: what a match knew of the local's variant is forgotten)
         if let (Expr::MethodCall(r, ..), false) = (e, self.known_var.is_empty()) {
             self.forget_variant(r);

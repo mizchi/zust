@@ -3516,6 +3516,10 @@ impl Cx<'_> {
                 }
             },
             Expr::Cast(_, ty) => self.parse_ty(ty).ok(),
+            // (`s[r]` / `&s[r]` with a Range value: the slice of its written range)
+            Expr::Index(_, ix, _) | Expr::Ref(_, ix) if !matches!(&**ix, Expr::Range(..)) && self.range_value_index(e).is_some() => {
+                self.peek(&self.range_value_index(e)?)
+            }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
                 loop {

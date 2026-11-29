@@ -371,6 +371,10 @@ impl Cx<'_> {
     // --- place (lvalue) ---------------------------------------------------
 
     pub(crate) fn place(&mut self, e: &Expr) -> R<Place> {
+        if let Some(ne) = self.range_value_index(e) {
+            let ne: &Expr = self.keep_expr(ne);
+            return self.place(ne);
+        }
         let outer = self.bk.place_depth == 0;
         self.bk.place_depth += 1;
         let r = self.place_inner(e).map_err(|m| self.at(err_pos(e), m));
@@ -852,7 +856,40 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// `s[r]` / `&s[r.clone()]` with `r` a Range value (quick-xml's `slice[(*r).clone()]`, #304) of a sequence or a
+    /// string: the index of the written range of its fields, as the type inference reads it
+    pub(crate) fn range_value_index(&self, e: &Expr) -> Option<Expr> {
+        match e {
+            Expr::Index(b, k, sp) if !matches!(&**k, Expr::Range(..)) => {
+                let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
+                    Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
+                    Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.prog.structs[self.prog.base_of(sid) as usize].name == "String",
+                    _ => false,
+                };
+                if !seq {
+                    return None;
+                }
+                let r = self.range_of_value(k)?;
+                Some(Expr::Index(b.clone(), Box::new(r), *sp))
+            }
+            Expr::Ref(m, x) => {
+                let ni = self.range_value_index(x)?;
+                Some(Expr::Ref(*m, Box::new(ni)))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn expr(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        if matches!(e, Expr::Index(..) | Expr::Ref(_, _)) {
+            if let Some(ne) = self.range_value_index(e) {
+                let ne: &Expr = self.keep_expr(ne);
+                if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                return self.expr(ne, expected);
+            }
+        }
         // (no value has an unsized type: `&S { .. }` where `&S<[T]>` is expected makes an `S<[T; N]>`, then coerced)
         let expected = expected.filter(|t| !t.is_dst_struct());
         if self.user_code && matches!(e, Expr::MethodCall(..) | Expr::Index(..)) {
