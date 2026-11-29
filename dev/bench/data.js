@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795938933906,
+  "lastUpdate": 1795941386386,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -72503,6 +72503,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.872,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5dce26c59a7adbebf3104d9aac90805d0495d7d2",
+          "message": "Rc::get_mut, Rc::make_mut, Rc::as_ptr (proc-macro2's rcvec.rs) (#399)\n\nproc-macro2's RcVec failed with \"cannot find value `Rc::get_mut` (unsupported path)\": the prelude's Rc had no get_mut, make_mut or as_ptr.\n\n- `Rc::get_mut`: `Some(&mut T)` while this is the one Rc (zustc has no Weak: the strong count tells).\n- `Rc::make_mut` (T: Clone): the value in place while this is the one Rc, else a clone of it in a new Rc this one becomes. Taking it also takes the clone helper codegen calls for it, for a program that writes no `clone` itself.\n- `Rc::as_ptr`: the value's address.\n\nThe prelude takes the three only when the program's source writes their names (asked once per name): other prelude items name `as_ptr` / `get_mut`, so every program using Rc would take them for nothing (examples/shared.rs's cache went past its size budget).\n\ntests/acg/rc_get_mut.rs (rcvec.rs's shape) and tests/acg/rc_make_mut_no_clone.rs match rustc's output, with and without -O, and are clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T17:30:09+09:00",
+          "tree_id": "286fed9a6f54f3dbb0ae22abbd6a92e37fdfb775",
+          "url": "https://github.com/mizchi/zust/commit/5dce26c59a7adbebf3104d9aac90805d0495d7d2"
+        },
+        "date": 1795941385784,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 129.405,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.712,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.612,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.995,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.184,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 125.58,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.354,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 588.086,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.772,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 70.78,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 194.771,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.672,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 600.568,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3930.351,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.238,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 91.135,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.578,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 54.992,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.083,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 168.956,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.784,
             "unit": "ms"
           }
         ]
