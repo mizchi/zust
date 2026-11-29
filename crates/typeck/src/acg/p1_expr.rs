@@ -2613,7 +2613,12 @@ impl Cx<'_> {
         // (`S::<u32> { t: 1 }`: the struct without the turbofish, which gives its type arguments)
         let (pp, targs) = self.turbofish_split(path);
         let mut written = None;
-        let found = match self.prog.struct_by_p(&PPath::of(path), self.self_sid) {
+        // (or through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+        let aliased = || match path.segs.as_slice() {
+            [s] if s.args.is_empty() => self.prog.alias_struct(&s.name),
+            _ => None,
+        };
+        let found = match self.prog.struct_by_p(&PPath::of(path), self.self_sid).or_else(aliased) {
             Some(s) => Some(s),
             None => match targs {
                 Some(ta) => match self.prog.struct_by_p(&pp, self.self_sid) {

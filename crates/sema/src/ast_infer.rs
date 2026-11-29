@@ -1736,9 +1736,14 @@ impl Inf<'_> {
                     let v = self.expr(x);
                     args.push((n.clone(), v));
                 }
+                // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+                let aliased = || match p.segs.as_slice() {
+                    [s] if s.args.is_empty() => self.prog.alias_struct(&s.name),
+                    _ => None,
+                };
                 if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
-                } else if let Some(sid) = self.struct_by(p) {
+                } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
                     self.adt_ctor(sid, None, args)
                 } else if let Some(sid) = self.struct_by_turbofish(p) {
                     // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
@@ -3141,12 +3146,15 @@ impl Inf<'_> {
             dt = Some(*i);
         }
         if let Some(Ty::Dyn(tr)) = dt {
-            // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`)
-            let decl = self
-                .prog
-                .traits
-                .get(crate::types::dyn_autos(tr).0)
-                .and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)))
+            // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`. A generic
+            // trait's by its name, its arguments written after it: `dyn FnLike<isize, isize>`)
+            let obj = crate::types::dyn_autos(tr).0;
+            let (trn, written) = match obj.split_once('<') {
+                Some((t, rest)) if !t.trim().contains(' ') && !t.trim().is_empty() => (t.trim(), Some(rest.trim_end().strip_suffix('>').unwrap_or(rest))),
+                _ => (obj, None),
+            };
+            let own = self.prog.traits.get(trn).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
+            let decl = own
                 .or_else(|| self.prog.prim_method(Ty::Dyn(tr), n).filter(|&d| self.prog.sigs[d as usize].has_self))
                 // (or a default method of a trait the object implements, `impl MyTrait for dyn Tr {}`)
                 .or_else(|| {
@@ -3164,6 +3172,31 @@ impl Inf<'_> {
                 let mut sol = vec![None; sig.generics.len()];
                 if let (false, Some(&p0 @ Ty::Ref(m, _))) = (sol.is_empty(), sig.params.first()) {
                     self.prog.match_ty(p0, Ty::Ref(m, crate::types::intern(Ty::Dyn(tr))), &mut sol);
+                }
+                // (the trait's parameters from the object's arguments, its lifetimes and bindings left out: `dyn
+                // FnLike<isize, isize>` gives A and R isize)
+                if let (Some(w), Some(_)) = (written.filter(|_| own == Some(d)), sig.trait_of.as_deref()) {
+                    let (mut args, mut d, mut st, mut prev) = (vec![], 0i32, 0usize, ' ');
+                    for (k, c) in w.char_indices() {
+                        match c {
+                            '<' | '(' | '[' => d += 1,
+                            '>' if prev != '-' => d -= 1,
+                            ')' | ']' => d -= 1,
+                            ',' if d == 0 => {
+                                args.push(w[st..k].trim());
+                                st = k + 1;
+                            }
+                            _ => {}
+                        }
+                        prev = c;
+                    }
+                    args.push(w[st..].trim());
+                    let tys: Vec<&str> = args.into_iter().filter(|a| !a.is_empty() && !a.starts_with('\'') && !a.contains('=')).collect();
+                    for (i, a) in tys.into_iter().enumerate() {
+                        if let (Some(x @ None), Ok(Expr::Cast(_, pt))) = (sol.get_mut(1 + i), crate::parse::parse_expr(&format!("0 as {a}"))) {
+                            *x = self.parse_ty(&pt).filter(|&t| !self.prog.has_param(t));
+                        }
+                    }
                 }
                 // (a default's trait parameters from the one impl for the object: `impl<T> Get<T> for dyn Obj<T>`
                 // through `dyn Obj<u8>`, T u8)

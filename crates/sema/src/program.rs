@@ -10005,26 +10005,27 @@ impl Program {
         if id == "Self" {
             return self_sid;
         }
-        self.struct_index.get(id).copied().or_else(|| self.alias_struct(id))
+        self.struct_index.get(id).copied()
     }
 
     /// The struct an alias names when the alias passes its own type parameters to it, in order (`type Bar<'a> =
-    /// Foo<'a>`, `type P<T> = Pair<T>`): a struct expression or pattern written with the alias is one of the struct's
+    /// Foo<'a>`, `type P<T> = Pair<T>`): a struct expression written with the alias is one of the struct's (the alias
+    /// is a type, not a value: `A(0, 1)` of a tuple struct is not found through it)
     pub fn alias_struct(&self, n: &str) -> Option<u32> {
-        let (mut ps, mut t) = self.aliases.get(n).map(|a| (&a.0, &a.1))?;
+        let mut a = self.aliases.get(n)?;
         for _ in 0..8 {
-            let (s, args): (&String, &[TySyn]) = match t {
+            let (s, args): (&String, &[TySyn]) = match &a.1 {
                 TySyn::Named(s) => (s, &[]),
-                TySyn::App(s, a) => (s, a.as_slice()),
+                TySyn::App(s, x) => (s, x.as_slice()),
                 _ => return None,
             };
-            if args.len() != ps.len() || args.iter().zip(ps.iter()).any(|(a, p)| !matches!(a, TySyn::Named(x) if x == p)) {
+            if args.len() != a.0.len() || args.iter().zip(a.0.iter()).any(|(t, p)| !matches!(t, TySyn::Named(x) if x == p)) {
                 return None;
             }
             if let Some(&sid) = self.struct_index.get(s) {
                 return (self.structs[sid as usize].generics.len() == args.len()).then_some(sid);
             }
-            (ps, t) = self.aliases.get(s).map(|a| (&a.0, &a.1))?;
+            a = self.aliases.get(s)?;
         }
         None
     }
