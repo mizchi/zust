@@ -2251,8 +2251,8 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                             b"}" if semi_only => d -= 1,
                             b"<" if angled && d == 0 => ang += 1,
                             b">" if angled && d == 0 && !(toks[j].1 > 0 && matches!(s[toks[j].1 - 1], b'-' | b'=')) => ang -= 1,
-                            b"{" if angled && d == 0 && ang > 0 => d += 1,
-                            b"}" if angled && d > 0 && ang > 0 => d -= 1,
+                            b"{" if angled && ang > 0 => d += 1,
+                            b"}" if angled && ang > 0 && d > 0 => d -= 1,
                             b";" if d == 0 => {
                                 end = Some(j);
                                 break;
