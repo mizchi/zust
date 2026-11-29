@@ -1204,6 +1204,7 @@ impl Cx<'_> {
         if k >= TRAP_SITE_MAX {
             return TrapCode::unwrap_user(4);
         }
+        self.restore_caller();
         let info = if self.caller_loc {
             (kind as u32) << 27
         } else {
@@ -1227,6 +1228,35 @@ impl Cx<'_> {
         };
         self.traps.push((info, m));
         TrapCode::unwrap_user(TRAP_SITE_BASE + k as u8)
+    }
+
+    /// In a user `#[track_caller]` fn, before a panic: `__EXR_CALLER` back to where the fn was called (a call in
+    /// the body may have stored its own)
+    pub(crate) fn restore_caller(&mut self) {
+        if let (Some((v, t)), Some(&ci), Some(&ti)) = (self.caller_in, self.prog.const_index.get("__EXR_CALLER"), self.prog.const_index.get("__EXR_CALLER_TAB")) {
+            let a = self.static_sym(ci);
+            self.b.ins().store(mf(), v, a, 0);
+            let a = self.static_sym(ti);
+            self.b.ins().store(mf(), t, a, 0);
+        }
+    }
+
+    /// Before a call to a user `#[track_caller]` fn: where it is called (line << 16 | column), marked (bit 63) as
+    /// counted in this crate's panic table, whose address goes in `__EXR_CALLER_TAB` (the callee may be another
+    /// crate's). In a `#[track_caller]` fn, where that one was called (restore_caller)
+    pub(crate) fn store_tc_caller(&mut self, loc: i64) {
+        if self.caller_in.is_some() {
+            self.restore_caller();
+            return;
+        }
+        let ix = &self.prog.const_index;
+        let (Some(&ci), Some(&ti), Some(&tt)) = (ix.get("__EXR_CALLER"), ix.get("__EXR_CALLER_TAB"), ix.get("__EXR_TRAP_TABLE")) else { return };
+        let v = self.b.ins().iconst(types::I64, loc | i64::MIN);
+        let a = self.static_sym(ci);
+        self.b.ins().store(mf(), v, a, 0);
+        let t = self.static_sym(tt);
+        let a = self.static_sym(ti);
+        self.b.ins().store(mf(), t, a, 0);
     }
 
     /// The value, if it is an integer constant (to skip the division-by-zero check of `x % 4`)
@@ -1509,6 +1539,7 @@ impl Cx<'_> {
                                 };
                                 let l = self.b.ins().iconst(types::I32, sl);
                                 let c = self.b.ins().iconst(types::I32, sc);
+                                self.restore_caller();
                                 let sref = Ty::Ref(false, intern(Ty::Str));
                                 self.call_named("__exr_panic_fmt", vec![Ty::Unit], &[(pv, sref), (s, Ty::Ref(false, intern(st))), (l, Ty::U32), (c, Ty::U32)], SP)?;
                             }
@@ -1812,9 +1843,10 @@ impl Cx<'_> {
             let cont = self.b.create_block();
             self.b.ins().brif(ok, cont, &[], pb, &[]);
             self.b.switch_to_block(pb);
-            let (sl, sc) = self.loc(span);
+            let (sl, sc) = if self.caller_in.is_some() { (0, 0) } else { self.loc(span) };
             let ln = self.b.ins().iconst(types::I32, sl as i64);
             let cl = self.b.ins().iconst(types::I32, sc as i64);
+            self.restore_caller();
             let _ = self.call_named("__exr_panic_index", vec![Ty::Unit], &[(len, Ty::Usize), (i, Ty::Usize), (ln, Ty::U32), (cl, Ty::U32)], span);
             self.b.ins().trap(TrapCode::unwrap_user(3));
             self.b.switch_to_block(cont);
@@ -1834,6 +1866,7 @@ impl Cx<'_> {
                 let cl = self.b.append_block_param(pb, types::I32);
                 let cur = self.b.current_block().unwrap();
                 self.b.switch_to_block(pb);
+                self.restore_caller();
                 let _ = self.call_named("__exr_panic_index", vec![Ty::Unit], &[(l, Ty::Usize), (x, Ty::Usize), (ln, Ty::U32), (cl, Ty::U32)], span);
                 self.b.ins().trap(TrapCode::unwrap_user(3));
                 self.b.switch_to_block(cur);
@@ -1841,7 +1874,7 @@ impl Cx<'_> {
                 pb
             }
         };
-        let (sl, sc) = self.loc(span);
+        let (sl, sc) = if self.caller_in.is_some() { (0, 0) } else { self.loc(span) };
         let ln = self.b.ins().iconst(types::I32, sl as i64);
         let cl = self.b.ins().iconst(types::I32, sc as i64);
         let cont = self.b.create_block();

@@ -10,6 +10,13 @@ pub fn run(n: i64) {
         let x: Option<u8> = None;
         println!("{}", x.unwrap());
     }
+    if n == 4 {
+        println!("{}", u::nonneg(-n));
+    }
+    if n == 6 {
+        println!("{}", u::Gauge(-n).check());
+    }
+    println!("track {}", u::nonneg(n) + u::Gauge(n).check());
     println!("pick {}", u::pick(&[4, 5], 1));
     println!("div {}", geom::div(10, n));
 }

@@ -108,7 +108,7 @@ ordering_inline.binary_bytes 15313
 ordering_inline.cache_bytes 23732
 ordering_inline.object_bytes 16884
 shared.binary_bytes 56725
-shared.cache_bytes 105297
+shared.cache_bytes 110669
 shared.object_bytes 85764
 sorting.binary_bytes 74029
 sorting.cache_bytes 117191

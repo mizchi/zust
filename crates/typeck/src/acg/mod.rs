@@ -481,14 +481,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         stmt_i: 0,
         loc_used: false,
         index_panic_block: None,
-        caller_loc: matches!(
-            prog.names.get(body_id as usize).map(|n| n.as_str()),
-            Some(
-                "Option::unwrap" | "Option::expect" | "Result::unwrap" | "Result::expect" | "Result::unwrap_err" | "Result::expect_err"
-                    | "RefCell::borrow" | "RefCell::borrow_mut"
-            )
-        ) && prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from),
+        caller_loc: caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id),
         caller_locs: vec![],
+        caller_in: None,
         self_sid: env.self_sid,
         sret: None,
         fresh: Default::default(),
@@ -1196,6 +1191,30 @@ pub enum AtBind {
     Ref(bool),
 }
 
+/// The prelude methods whose panics report where they were called (std's `#[track_caller]` ones): a call to one
+/// stores its location in `__EXR_CALLER`
+pub(crate) fn caller_loc_fn(prog: &Program, id: u32) -> bool {
+    matches!(
+        prog.names.get(id as usize).map(|n| n.as_str()),
+        Some(
+            "Option::unwrap" | "Option::expect" | "Result::unwrap" | "Result::expect" | "Result::unwrap_err" | "Result::expect_err"
+                | "RefCell::borrow" | "RefCell::borrow_mut"
+        )
+    ) && prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from)
+}
+
+/// Where a call that stores its location for the callee's panics is (Cx::caller_locs)
+#[derive(Clone, Copy)]
+pub enum CallAt {
+    /// line << 16 | column, stored already before the receiver and the arguments
+    Loc(i64),
+    /// the position, its location computed only for a call that stores it (one to a `#[track_caller]` fn: a fn's
+    /// code depends on the lines only where it stores one)
+    Pos(Sp),
+    /// in a `#[track_caller]` fn: where that fn was called from (Cx::caller_in)
+    CallerIn,
+}
+
 pub struct Cx<'p> {
     pub b: FunctionBuilder,
     /// 借用検査の記録
@@ -1229,8 +1248,13 @@ pub struct Cx<'p> {
     pub index_panic_block: Option<Block>,
     pub caller_loc: bool,
     /// The method calls being lowered that store their location for a panic in the callee (`unwrap`, a RefCell's
-    /// `borrow`): (the method's name, line << 16 | column)
-    pub caller_locs: Vec<(String, i64)>,
+    /// `borrow`), or that may reach a user `#[track_caller]` fn: (the fn's name, where the call is, only for a user
+    /// `#[track_caller]` callee)
+    pub caller_locs: Vec<(String, CallAt, bool)>,
+    /// A user `#[track_caller]` fn's: `__EXR_CALLER` and `__EXR_CALLER_TAB` as they were on entry (where the fn was
+    /// called), stored back before
+    /// its panics and before the calls to the track_caller fns it makes (CallAt::CallerIn in caller_locs)
+    pub caller_in: Option<(Value, Value)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
@@ -2193,6 +2217,16 @@ impl Cx<'_> {
         }
         if self.is_main && self.prog.panic_handler.is_none() && self.prog.index.contains_key("__exr_rt_init") {
             let _ = self.call_named("__exr_rt_init", vec![Ty::Unit], &[], SP);
+        }
+        // (a `#[track_caller]` fn: the location its caller stored, before any call in the body overwrites it)
+        if self.prog.track_caller.contains(&self.rg.base) && self.prog.panic_handler.is_none() {
+            if let (Some(&ci), Some(&ti)) = (self.prog.const_index.get("__EXR_CALLER"), self.prog.const_index.get("__EXR_CALLER_TAB")) {
+                let a = self.static_sym(ci);
+                let v = self.b.ins().load(types::I64, mf(), a, 0);
+                let a = self.static_sym(ti);
+                let t = self.b.ins().load(types::I64, mf(), a, 0);
+                self.caller_in = Some((v, t));
+            }
         }
         if let Some(Stmt::Expr(e, false)) = f.block.stmts.last() {
             self.mark_ret_call(e);
