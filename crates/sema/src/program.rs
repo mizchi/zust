@@ -789,6 +789,12 @@ pub struct Program {
     pub trait_supers: FxMap<String, Vec<String>>,
     /// trait → its supertraits Copy / Clone (`trait Num: Copy`), which trait_supers leaves out
     pub trait_marker_supers: FxMap<String, Vec<String>>,
+    /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
+    /// the trait is generic and they name none of the impl's parameters
+    pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
+    /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
+    pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
     /// A trait's lifetime parameters and its supertraits as written, with their lifetimes (crate::types::LT_SUPERS)
     pub trait_lt_supers: FxMap<String, (Vec<String>, Vec<String>)>,
     /// What a trait's `Self` must outlive (`trait Tr<'a>: 'a`): "static", or the index of the trait's lifetime parameter
@@ -1725,6 +1731,8 @@ impl Program {
             trait_supers: FxMap::default(),
             trait_marker_supers: FxMap::default(),
             trait_lt_supers: FxMap::default(),
+            trait_super_args: FxMap::default(),
+            impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             any_immutable_static: false,
             static_copy: FxSet::default(),
@@ -2730,6 +2738,10 @@ impl Program {
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
                 }
+                if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_args").and_then(|g| g.1.split_first()) {
+                    let tps: Vec<String> = tps.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
+                    p.trait_super_args.insert(tr.clone(), (tps, sups.to_vec()));
+                }
                 if let Some((_, ls)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::LT_SUPERS) {
                     if let Some((lts, sups)) = ls.split_first() {
                         let lts: Vec<String> = lts.split(',').filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
@@ -2778,6 +2790,19 @@ impl Program {
                 n.ends_with("::partial_cmp") && n.contains("::<PartialOrd<")
             })
             .collect();
+        // (the trait arguments of the program's impls of its generic traits, for each of their methods, when they name
+        // none of the impl's parameters: `impl Get<u64> for S`'s `get` is not `Get<u8>`'s (Cx::impl_targs_differ))
+        for i in 0..p.names.len() {
+            let Some(ii) = p.item_of.get(i).copied().flatten().map(|x| x as usize).filter(|&x| x < user) else { continue };
+            let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
+            let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
+            let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+            if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
+                if !args.iter().any(|&a| p.has_param(a)) {
+                    p.impl_fn_targs.insert(i as u32, args);
+                }
+            }
+        }
         // 4. Trait impls (from the summaries of the impl headers)
         // (traits with an impl for `&T` of a type parameter T)
         // (the traits of `impl<T> Tr for &T` / `&mut T` (whether mut), and of `impl<T> Tr for T`)
@@ -5149,8 +5174,9 @@ impl Program {
                     "ilog", "ilog2", "ilog10", "checked_ilog", "checked_ilog2", "checked_ilog10", "midpoint", "reverse_bits", "overflowing_div",
                     "overflowing_rem", "wrapping_div", "wrapping_rem", "saturating_mul", "saturating_div", "checked_next_power_of_two",
                     "checked_next_multiple_of", "checked_isqrt", "checked_div_euclid", "checked_rem_euclid", "wrapping_div_euclid", "wrapping_rem_euclid",
-                    // (not `cast_signed`, `checked_add_signed` and the like, which the compiler does not lower: a trait's
-                    // method of the name is the program's, #360; `wrapping_add_signed` is, an unsigned integer's)
+                    // (not `cast_signed`, `saturating_add_signed` and the like, which the compiler does not lower: a
+                    // trait's method of the name is the program's, #360; `wrapping_add_signed` / `checked_add_signed`
+                    // are, an unsigned integer's)
                     "is_multiple_of", "checked_neg",
                     "wrapping_neg", "overflowing_neg", "leading_ones", "trailing_ones", "abs_diff", "isqrt",
                 ];
@@ -5161,7 +5187,7 @@ impl Program {
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
                         let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg");
-                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_next_power_of_two");
+                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
                             && !(unsigned_only && u.signed())
@@ -10105,6 +10131,44 @@ impl Program {
         None
     }
 
+    /// The supertrait named dn of trait tr (through supertraits of supertraits) as written with its type arguments,
+    /// tr's own type parameters in them replaced by the object's (args, written as text): `Foo < u64 >` of `trait
+    /// Bar<X, Y>: Foo<Y>` through `dyn Bar<u8, u64>`. None when no supertrait on the way writes arguments, or one
+    /// deeper than tr's own names its trait's parameters, or one trait names dn twice
+    pub fn super_written(&self, tr: &str, args: &[&str], dn: &str) -> Option<String> {
+        if self.trait_super_args.is_empty() {
+            return None;
+        }
+        let (mut todo, mut seen) = (vec![tr], Vec::<&str>::new());
+        while let Some(t) = todo.pop() {
+            if seen.contains(&t) || seen.len() > 16 {
+                continue;
+            }
+            seen.push(t);
+            if let Some((tps, sups)) = self.trait_super_args.get(t) {
+                let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn);
+                // (the trait twice, with two sets of arguments (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`):
+                // which one a call means is not told here)
+                if sups.iter().filter(named).count() > 1 {
+                    return None;
+                }
+                if let Some(s) = sups.iter().find(named) {
+                    let mut out = vec![];
+                    for tok in s.split(' ') {
+                        match tps.iter().position(|p| p == tok) {
+                            Some(i) if t == tr => out.push(*args.get(i)?),
+                            Some(_) => return None,
+                            None => out.push(tok),
+                        }
+                    }
+                    return Some(out.join(" "));
+                }
+            }
+            todo.extend(self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')).map(|x| x.as_str()));
+        }
+        None
+    }
+
     /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
@@ -10207,6 +10271,7 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),

@@ -1,0 +1,8 @@
+/sdk/lib
+um/x64
+["ucrt", "um"]
+/etc/ssl
+/usr/lib/ssl
+[8, 14, 12]
+[2, 40, 600]
+[2, 1]
