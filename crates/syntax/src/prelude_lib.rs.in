@@ -11994,6 +11994,16 @@ impl<T> NonNull<T> {
     }
 }
 
+// (a slice's: its length, from the pointer's pair (hashbrown's `block.len()` of what its allocator gives))
+impl<T> NonNull<[T]> {
+    pub fn len(self) -> usize {
+        unsafe { (&*self.p).len() }
+    }
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// `std::cell::UnsafeCell`
 pub struct UnsafeCell<T> {
     value: T,
