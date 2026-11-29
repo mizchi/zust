@@ -1,0 +1,25 @@
+[package]
+name = "zago"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A Cargo-compatible build driver for zustc"
+
+[[bin]]
+name = "zago"
+path = "src/main.rs"
+required-features = ["backends"]
+
+[features]
+# (Cranelift and wasm32, as the zustc binary has them. Without it the library builds native code with minclif and has
+#  no wasm32: what zust-analyzer uses, which does not link Cranelift)
+default = ["backends"]
+backends = ["dep:zustc"]
+
+[dependencies]
+# (the compiler, in process)
+zust-core = { path = "../core" }
+zustc = { path = "../..", optional = true }
+
+[dev-dependencies]
+serde_json = "1"

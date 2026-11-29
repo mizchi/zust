@@ -2,7 +2,7 @@
 //! summaries (`TySyn`) and of the program (`Ty`) carry no regions: the region checker reads these beside them.
 
 use crate::parse::{Bound, FnSig as PSig, GArg, GParam, Generics, Path, Ty as PTy};
-use crate::types::{RAdtSyn, RImplSyn, RSigSyn, R_BOUND, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
+use crate::types::{is_bound_code, RAdtSyn, RImplSyn, RSigSyn, R_BOUND, R_BOUND_N, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
 
 const PRIMS: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str",
@@ -125,6 +125,21 @@ fn bounds_name_lt(bs: &[Bound]) -> bool {
 }
 
 /// t names the lifetime l anywhere (fn pointer, `dyn` and `impl` types too)
+/// t names the type `n` (a one-segment path: a type parameter), anywhere in it
+pub fn mentions_ty(t: &PTy, n: &str) -> bool {
+    match t {
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mentions_ty(i, n),
+        PTy::Tuple(ts) => ts.iter().any(|x| mentions_ty(x, n)),
+        PTy::Fn(ps, r) => ps.iter().any(|x| mentions_ty(x, n)) || mentions_ty(r, n),
+        PTy::Path(q, p) => {
+            (p.segs.len() == 1 && p.segs[0].name == n && q.is_none())
+                || q.as_deref().is_some_and(|q| mentions_ty(q, n))
+                || p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) | GArg::Bind(_, x) if mentions_ty(x, n))))
+        }
+        _ => false,
+    }
+}
+
 pub fn mentions_lt(t: &PTy, l: &str) -> bool {
     let in_path = |p: &crate::parse::Path| {
         p.segs.iter().any(|s| {
@@ -474,6 +489,8 @@ pub struct Slots<'a> {
     /// A fn signature's bounds: what a bound on a type implies of its parts goes here (RSigSyn::derived); None for
     /// the others, which keep the mark only
     pub derived: Option<(Vec<(String, u8, u8)>, Vec<(String, String, u8)>)>,
+    /// The lifetimes the outermost fn pointer type around (in_fn > 0) binds by name, in order (R_BOUND_N)
+    pub bound: Vec<String>,
 }
 
 impl<'a> Slots<'a> {
@@ -487,7 +504,7 @@ impl<'a> Slots<'a> {
                 GParam::Const(..) => {}
             }
         }
-        Slots { any: !lts.is_empty(), lts, tparams, self_slots: outer.map(|o| o.self_slots.as_slice()).unwrap_or(&[]), self_paths: outer.map(|o| o.self_paths.as_slice()).unwrap_or(&[]), in_fn: 0, derived: None }
+        Slots { any: !lts.is_empty(), lts, tparams, self_slots: outer.map(|o| o.self_slots.as_slice()).unwrap_or(&[]), self_paths: outer.map(|o| o.self_paths.as_slice()).unwrap_or(&[]), in_fn: 0, derived: None, bound: vec![] }
     }
 
     /// The outlives relations the well-formedness of the self types of projections in t implies
@@ -505,7 +522,24 @@ impl<'a> Slots<'a> {
     pub fn code(&mut self, l: Option<&str>) -> u8 {
         match l {
             None | Some("'_") if self.in_fn > 0 => R_BOUND,
-            Some(l) if self.in_fn > 0 && l != "'static" && !self.lts.iter().any(|x| x == l) => R_BOUND,
+            Some(l) if self.in_fn > 0 && l != "'static" && !self.lts.iter().any(|x| x == l) => {
+                let k = match self.bound.iter().position(|x| x == l) {
+                    // (named twice: its uses are one region, which elided ones are not, so the codes say something)
+                    Some(k) => {
+                        self.any = true;
+                        k
+                    }
+                    None => {
+                        self.bound.push(l.to_string());
+                        self.bound.len() - 1
+                    }
+                };
+                if k < 8 {
+                    R_BOUND_N + k as u8
+                } else {
+                    R_BOUND
+                }
+            }
             None | Some("'_") => R_ELIDED,
             Some("'static") => {
                 self.any = true;
@@ -621,6 +655,9 @@ impl<'a> Slots<'a> {
                 }
                 self.slots(r, false, out);
                 self.in_fn -= 1;
+                if self.in_fn == 0 {
+                    self.bound.clear();
+                }
             }
             PTy::Path(Some(_), _) | PTy::Impl(_) | PTy::Infer | PTy::Macro(_) => out.push(R_UNKNOWN),
             PTy::Never => {}
@@ -989,7 +1026,7 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     }
     let (mut outlives, mut ty_outlives) = (vec![], vec![]);
     s.bounds(g, &mut outlives, &mut ty_outlives);
-    let bound = self_slots.iter().chain(trait_args.iter().flatten()).any(|&c| c == R_BOUND);
+    let bound = self_slots.iter().chain(trait_args.iter().flatten()).any(|&c| is_bound_code(c));
     let fn_param = fn_ptr_param(self_ty, false, &tps, 0) || last.args.iter().any(|a| matches!(a, GArg::Ty(t) if fn_ptr_param(t, false, &tps, 0)));
     if !s.any && !bound && !fn_param && outlives.is_empty() {
         return None;
@@ -1013,6 +1050,109 @@ pub fn has_fn_ptr(t: &PTy, depth: u32) -> bool {
         PTy::Tuple(ts) => ts.iter().any(|x| has_fn_ptr(x, depth + 1)),
         PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) if has_fn_ptr(x, depth + 1)))),
         _ => false,
+    }
+}
+
+/// t (a bound's parameter as written: `Fn(&u8)`) has a region the bound binds: an elided one or a lifetime not
+/// among `fixed` (the callee's) nor 'static, outside fn pointer, `dyn` and `impl` types (which bind their own)
+pub fn binds_region(t: &PTy, fixed: &[String], depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let bound = |l: Option<&str>| match l {
+        None | Some("'_") => true,
+        Some("'static") => false,
+        Some(l) => !fixed.iter().any(|x| x == l),
+    };
+    match t {
+        PTy::Ref(l, _, i) => bound(l.as_deref()) || binds_region(i, fixed, depth + 1),
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => binds_region(i, fixed, depth + 1),
+        PTy::Tuple(ts) => ts.iter().any(|x| binds_region(x, fixed, depth + 1)),
+        PTy::Path(None, p) => p.segs.iter().any(|s| {
+            s.args.iter().any(|a| match a {
+                GArg::Lifetime(l) => bound(Some(l)),
+                GArg::Ty(x) => binds_region(x, fixed, depth + 1),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// What the region at one place of a closure's parameter, or of the type a bound gives it, is inside a fn pointer
+/// type: one that type binds, one the bound binds (the closure's), one of the function's or 'static, or no matter
+#[derive(Clone, Copy, PartialEq)]
+enum BindKind {
+    Fn,
+    Closure,
+    Free,
+    Skip,
+}
+
+/// A closure's parameter written `ann` against the type `exp` the bound it is passed to gives it (both as written,
+/// walked together), inside fn pointer types: false where one binds a region the other does not (`|x: fn(&u32)|`
+/// for `for<'a> FnOnce(fn(&'a u32))`, `|x: fn(&'x u32)|` for `FnOnce(fn(&u32))`: rustc demands the two be equal,
+/// E0308). Into `named`, the lifetimes `ann` names (the function's, 'static) where `exp` has a region the bound
+/// binds (`|x: fn(&'x u32)|` for `for<'a> FnOnce(fn(&'a u32))`). `outer`: the function's lifetimes; `callee`: the
+/// callee's; `nested`: those a fn pointer type of the bound binds by name (`for<'b> fn(&'b u32)`). Types that do
+/// not match as written are not looked into
+#[allow(clippy::too_many_arguments)]
+pub fn closure_fn_binders(ann: &PTy, exp: &PTy, outer: &[String], callee: &[String], nested: &[&str], in_fn: u32, named: &mut Vec<String>, depth: u32) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    let region = |la: Option<&str>, le: Option<&str>, named: &mut Vec<String>| -> bool {
+        if in_fn == 0 {
+            return true;
+        }
+        let a = match la {
+            None | Some("'_") => BindKind::Fn,
+            Some("'static") => BindKind::Free,
+            Some(l) if outer.iter().any(|x| x == l) => BindKind::Free,
+            Some(_) => BindKind::Fn,
+        };
+        let e = match le {
+            None | Some("'_") => BindKind::Fn,
+            Some("'static") => BindKind::Skip,
+            Some(l) if callee.iter().any(|x| x == l) => BindKind::Skip,
+            Some(l) if nested.contains(&l) => BindKind::Fn,
+            Some(_) => BindKind::Closure,
+        };
+        match (a, e) {
+            (BindKind::Fn, BindKind::Closure) | (BindKind::Free, BindKind::Fn) => false,
+            (BindKind::Free, BindKind::Closure) => {
+                if let Some(l) = la {
+                    named.push(l.to_string());
+                }
+                true
+            }
+            _ => true,
+        }
+    };
+    let go = |a: &PTy, e: &PTy, f: u32, named: &mut Vec<String>| closure_fn_binders(a, e, outer, callee, nested, f, named, depth + 1);
+    match (ann, exp) {
+        (PTy::Ref(la, ma, ia), PTy::Ref(le, me, ie)) if ma == me => region(la.as_deref(), le.as_deref(), named) && go(ia, ie, in_fn, named),
+        (PTy::Ptr(_, ia), PTy::Ptr(_, ie)) | (PTy::Slice(ia), PTy::Slice(ie)) | (PTy::Array(ia, _), PTy::Array(ie, _)) => go(ia, ie, in_fn, named),
+        (PTy::Tuple(xs), PTy::Tuple(ys)) if xs.len() == ys.len() => xs.iter().zip(ys).all(|(a, e)| go(a, e, in_fn, named)),
+        (PTy::Fn(pa, ra), PTy::Fn(pe, re)) if pa.len() == pe.len() => pa.iter().zip(pe).all(|(a, e)| go(a, e, in_fn + 1, named)) && go(ra, re, in_fn + 1, named),
+        (PTy::Path(None, pa), PTy::Path(None, pe)) => {
+            let (Some(sa), Some(se)) = (pa.segs.last(), pe.segs.last()) else { return true };
+            if sa.name != se.name || sa.args.len() != se.args.len() || sa.fn_args.is_some() || se.fn_args.is_some() {
+                return true;
+            }
+            for (x, y) in sa.args.iter().zip(&se.args) {
+                let ok = match (x, y) {
+                    (GArg::Lifetime(la), GArg::Lifetime(le)) => region(Some(la), Some(le), named),
+                    (GArg::Ty(a), GArg::Ty(e)) => go(a, e, in_fn, named),
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
     }
 }
 

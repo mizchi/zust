@@ -249,12 +249,12 @@
       "path": "docs/ja/reports/2026-11-21-03-ui-frameworks-wasm.md",
       "role": "historical"
     },
-    "docs_reports_2026-11-21-04-zurgo-m0.en": {
-      "path": "docs/reports/2026-11-21-04-zurgo-m0.md",
+    "docs_reports_2026-11-21-04-zago-m0.en": {
+      "path": "docs/reports/2026-11-21-04-zago-m0.md",
       "role": "historical"
     },
-    "docs_reports_2026-11-21-04-zurgo-m0.ja": {
-      "path": "docs/ja/reports/2026-11-21-04-zurgo-m0.md",
+    "docs_reports_2026-11-21-04-zago-m0.ja": {
+      "path": "docs/ja/reports/2026-11-21-04-zago-m0.md",
       "role": "historical"
     },
     "docs_reports_2026-11-21-05-region-check-2.en": {
@@ -305,12 +305,12 @@
       "path": "docs/ja/reports/2026-11-22-03-region-check-7.md",
       "role": "historical"
     },
-    "docs_reports_2026-11-22-04-zurgo-build-scripts.en": {
-      "path": "docs/reports/2026-11-22-04-zurgo-build-scripts.md",
+    "docs_reports_2026-11-22-04-zago-build-scripts.en": {
+      "path": "docs/reports/2026-11-22-04-zago-build-scripts.md",
       "role": "historical"
     },
-    "docs_reports_2026-11-22-04-zurgo-build-scripts.ja": {
-      "path": "docs/ja/reports/2026-11-22-04-zurgo-build-scripts.md",
+    "docs_reports_2026-11-22-04-zago-build-scripts.ja": {
+      "path": "docs/ja/reports/2026-11-22-04-zago-build-scripts.md",
       "role": "historical"
     },
     "docs_reports_2026-11-22-05-region-check-8.en": {
@@ -665,14 +665,14 @@
       }
     },
     {
-      "id": "docs_reports_2026-11-21-04-zurgo-m0",
-      "topic": "The Japanese file docs/ja/reports/2026-11-21-04-zurgo-m0.md is a faithful translation of docs/reports/2026-11-21-04-zurgo-m0.md",
+      "id": "docs_reports_2026-11-21-04-zago-m0",
+      "topic": "The Japanese file docs/ja/reports/2026-11-21-04-zago-m0.md is a faithful translation of docs/reports/2026-11-21-04-zago-m0.md",
       "mode": "translation",
       "reference": {
-        "source": "docs_reports_2026-11-21-04-zurgo-m0.en"
+        "source": "docs_reports_2026-11-21-04-zago-m0.en"
       },
       "target": {
-        "source": "docs_reports_2026-11-21-04-zurgo-m0.ja"
+        "source": "docs_reports_2026-11-21-04-zago-m0.ja"
       }
     },
     {
@@ -742,14 +742,14 @@
       }
     },
     {
-      "id": "docs_reports_2026-11-22-04-zurgo-build-scripts",
-      "topic": "The Japanese file docs/ja/reports/2026-11-22-04-zurgo-build-scripts.md is a faithful translation of docs/reports/2026-11-22-04-zurgo-build-scripts.md",
+      "id": "docs_reports_2026-11-22-04-zago-build-scripts",
+      "topic": "The Japanese file docs/ja/reports/2026-11-22-04-zago-build-scripts.md is a faithful translation of docs/reports/2026-11-22-04-zago-build-scripts.md",
       "mode": "translation",
       "reference": {
-        "source": "docs_reports_2026-11-22-04-zurgo-build-scripts.en"
+        "source": "docs_reports_2026-11-22-04-zago-build-scripts.en"
       },
       "target": {
-        "source": "docs_reports_2026-11-22-04-zurgo-build-scripts.ja"
+        "source": "docs_reports_2026-11-22-04-zago-build-scripts.ja"
       }
     },
     {

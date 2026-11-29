@@ -1,0 +1,2 @@
+[4, 4] (Poly(3), Poly(3)) [8, 16, 24]
+Ok(Lit(5)) Err("invalid") Err("invalid digit found in string")

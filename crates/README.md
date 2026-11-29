@@ -4,7 +4,7 @@ zustc is split into layers. Each crate depends only on the ones below it, so the
 use the front end and the type checker without the code generator.
 
 ```
-                         zustc (src/: CLI)        zurgo (Cargo-compatible driver)
+                         zustc (src/: CLI)        zago (Cargo-compatible driver)
                                    \                 /
   zust-analyzer (LSP) ──────────── zust-core (session: Session, cache, build)
         │                            │            │
@@ -32,7 +32,7 @@ use the front end and the type checker without the code generator.
 | zust-ide | [ide](ide/README.md) | editor analyses from tokens alone: symbols, definitions, references, hover, completion |
 | zust-analyzer | [analyzer](analyzer/README.md) | the LSP server (stdio) |
 | zust-fuzz | [fuzz](fuzz/README.md) | mutation-based fuzzing of the front end and the checker: panics, hangs, crashes, the two macro expanders against each other |
-| zurgo | [zurgo](zurgo/README.md) | a Cargo-compatible build driver for zustc: manifests, lockfiles, features, build scripts, `zurgo test` |
+| zago | [zago](zago/README.md) | a Cargo-compatible build driver for zustc: manifests, lockfiles, features, build scripts, `zago test` |
 | zustscript | [zustscript](zustscript/README.md) | an experimental language on top of zust; outside the workspace, with its own CI |
 
 Rules that hold across the crates:

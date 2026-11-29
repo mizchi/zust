@@ -7,12 +7,12 @@ usage: python3 cratebench/popular/run.py [CRATE ...] [--json PATH] [--markdown P
 Each apps/<crate>/ is a small program that uses the crate's main API and prints deterministic text (Cargo.toml pins
 the crate with `=`, Cargo.lock pins the rest). For each one:
   1. `cargo run --locked --release` builds it with rustc: its stdout is the expected output.
-  2. `zurgo run` builds the same package with zustc (Cargo.toml, Cargo.lock, features and build scripts as cargo
+  2. `zago run` builds the same package with zustc (Cargo.toml, Cargo.lock, features and build scripts as cargo
      uses them) and runs it.
   3. status: pass (same stdout) | mismatch | run-fail (exit code) | build-fail | timeout | rustc-fail
      For a build failure, `failing_crate` is the crates.io package the first error points into (or the app itself).
 --rustc-only checks step 1 alone (on any platform, e.g. to verify a new app).
-Results: out/popular/<crate>/ (expected.txt, actual.txt, zurgo.log) and the --json / --markdown summaries.
+Results: out/popular/<crate>/ (expected.txt, actual.txt, zago.log) and the --json / --markdown summaries.
 """
 import argparse
 import json
@@ -24,7 +24,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-ZURGO = os.environ.get("ZURGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zurgo")
+ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 OUT = os.path.join(ROOT, "out/popular")
 TIMEOUT = 900
 REG = re.compile(r"index\.crates\.io-[0-9a-f]+/([A-Za-z0-9_.-]+?)-(\d+\.\d+\.\d+[^/]*)/")
@@ -79,10 +79,10 @@ def check(app, rustc_only):
     if rustc_only:
         r["status"] = "rustc-ok"
         return r
-    code, actual, err, secs = run([ZURGO, "run"], d, {"CARGO_TARGET_DIR": os.path.join(out, "target")})
+    code, actual, err, secs = run([ZAGO, "run"], d, {"CARGO_TARGET_DIR": os.path.join(out, "target")})
     r["zustc_seconds"] = round(secs, 1)
     open(os.path.join(out, "actual.txt"), "w").write(actual)
-    open(os.path.join(out, "zurgo.log"), "w").write(err)
+    open(os.path.join(out, "zago.log"), "w").write(err)
     built = os.path.exists(os.path.join(out, "target", "zust", "debug"))
     if code is None:
         r["status"] = "timeout"
@@ -122,8 +122,8 @@ def main():
     ap.add_argument("--rustc-only", action="store_true")
     a = ap.parse_args()
     apps = a.crates or sorted(os.listdir(os.path.join(HERE, "apps")))
-    if not a.rustc_only and not os.path.exists(ZURGO):
-        sys.exit(f"{ZURGO} is missing: run cargo build --release --workspace first")
+    if not a.rustc_only and not os.path.exists(ZAGO):
+        sys.exit(f"{ZAGO} is missing: run cargo build --release --workspace first")
     rows = []
     for app in apps:
         r = check(app, a.rustc_only)

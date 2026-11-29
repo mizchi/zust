@@ -69,7 +69,7 @@
     <h1>Which crates zustc builds</h1>
     <p class="lede" id="lede">Loading the data…</p>
     <p class="note">The top crates of crates.io by recent downloads, and a few more (tokio with all its features, embassy),
-      each one the only dependency of a probe library with its default features, built by zurgo for x86_64 Linux.
+      each one the only dependency of a probe library with its default features, built by zago for x86_64 Linux.
       Measured <span id="asof">—</span>. The same tables are in
       <a href="https://github.com/mizchi/zust/blob/main/CRATES_SUPPORT.md">CRATES_SUPPORT.md</a>.</p>
   </section>
@@ -93,7 +93,7 @@
 
   <section class="sec" id="categories">
     <h2>Status by category</h2>
-    <p class="note">One bar per category, one segment per status (a crate's status is the first that applies: zurgo cannot
+    <p class="note">One bar per category, one segment per status (a crate's status is the first that applies: zago cannot
       plan its graph, its own code has errors, a dependency's code has errors, the build fails, it builds). Crates of one
       kind tend to stop zustc in the same places. Point at a segment for its crates.</p>
     <div class="legend" id="st-legend"></div>
@@ -136,8 +136,8 @@
   </section>
 
   <section class="sec" id="gaps">
-    <h2>Graphs zurgo cannot plan, names zustc cannot find</h2>
-    <p class="note">Left: zurgo's own gaps, before zustc reads anything; each stops every crate whose graph has it. Right:
+    <h2>Graphs zago cannot plan, names zustc cannot find</h2>
+    <p class="note">Left: zago's own gaps, before zustc reads anything; each stops every crate whose graph has it. Right:
       the names zustc cannot find. <em>std</em>: the crate does not define it, so the prelude lacks it (a small
       addition each); <em>crate</em>: one of the crate's own items, which zustc lost (name resolution, cfg, a macro's
       output).</p>
@@ -171,8 +171,8 @@
       <li><code>python3 cratebench/survey/survey.py run</code> (cratebench/survey/README.md) writes, for each crate of
         crates.tsv, a probe package in a temporary directory, with the crate pinned with <code>=</code> and the versions of
         cratebench/survey/Cargo.lock. cargo fetches the sources from crates.io; nothing is vendored.</li>
-      <li><code>zurgo check</code> gives each crate of the probe's graph its errors; when there are none,
-        <code>zurgo build</code> compiles and links the crate and its dependencies.</li>
+      <li><code>zago check</code> gives each crate of the probe's graph its errors; when there are none,
+        <code>zago build</code> compiles and links the crate and its dependencies.</li>
       <li>Proc-macro crates run on the host, where rustc builds them; the crates that use them test them. Crates for other
         platforms (windows-*, wasm-bindgen, …) are listed, not probed.</li>
       <li>The category comes from the crate's crates.io categories, corrected by name where they say little

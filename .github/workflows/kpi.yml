@@ -1,16 +1,22 @@
 name: KPI
 
 # Every push to a pull request: the KPIs of bench/kpi_track.py (instruction counts of zustc on generated programs,
-# generic traits and cratebench's crates; one zust-analyzer session; build cache size) for the merge base and for the
-# head, measured on the same runner image, and one comment on the PR that shows the change and keeps the result of
+# generic traits and cratebench's crates; one zust-analyzer session; build cache size) for main as it is now and for
+# the head merged into it (GitHub's merge commit of the pull request, refs/pull/N/merge), measured on the same runner
+# image, and one comment on the PR that shows the change and keeps the result of
 # every push (bench/kpi_pr.py). A change past +1% is a ::warning::. A KPI above its ceiling in bench/kpi_ratchet.txt by
 # more than the ceiling's tolerance fails the job (bench/kpi_ratchet.py): a cost below the noise of one comparison with
 # the base adds up over pull requests, a ceiling does not move with them. Every push to main lowers the ceilings that
 # main measures below (the `ratchet` job, a commit of its own); only an edit of the file in a pull request raises one.
 #
+# Why the merge, not the head against its merge base: a pull request measured against the main it branched from does
+# not see what the commits merged since then do together with its own. Each one passed against its own base, and main
+# still grew (traits check: the PRs #380..#405 summed to -0.25% against their bases, main grew +0.27% meanwhile). The
+# merge commit is what main becomes; its first parent is main now.
+#
 # The base's numbers are cached by what they depend on (the trees of the code and the benchmarks at the base, the
-# toolchain and valgrind's versions), so a push whose merge base was measured before builds and measures the head
-# only. Every push to main measures main and keeps it there, for the pull requests whose merge base it is (a cache
+# toolchain and valgrind's versions), so a push whose base was measured before builds and measures the head
+# only. Every push to main measures main and keeps it there, for the pull requests based on it (a cache
 # saved on main is read by every pull request; one saved by a pull request only by that one).
 #
 # The sections are measured in three parts on runners side by side, the base's beside the head's (`plan` lists the parts,
@@ -52,9 +58,9 @@ jobs:
       env: ${{ steps.keys.outputs.env }}
       installer: ${{ steps.keys.outputs.installer }}
     steps:
+      # (a pull request: its merge commit, github.sha; a push: main's commit)
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       # (valgrind as the measuring jobs install it, from the packages ci.yml keeps or else from the mirror: the key
@@ -85,7 +91,9 @@ jobs:
             } | sha256sum | cut -c1-24
           }
           if [ "${{ github.event_name }}" = pull_request ]; then
-            base=$(git merge-base HEAD ${{ github.event.pull_request.base.sha }})
+            # (the merge commit's first parent is main as GitHub merged it; its second is the pull request's head)
+            [ "$(git rev-parse HEAD^2)" = "${{ github.event.pull_request.head.sha }}" ] || { echo "::error::HEAD is not the merge of the head"; exit 1; }
+            base=$(git rev-parse HEAD^1)
             echo "base_sha=$base" >> "$GITHUB_OUTPUT"
             echo "base=kpi-v3-$(kpi_key "$base")" >> "$GITHUB_OUTPUT"
           fi
@@ -105,7 +113,7 @@ jobs:
       - name: List the parts to measure
         id: parts
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ github.sha }}
           BASE_SHA: ${{ steps.keys.outputs.base_sha }}
           MEASURE_BASE: ${{ github.event_name == 'pull_request' && steps.base_cache.outputs.cache-hit != 'true' }}
         run: |
@@ -136,11 +144,25 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.parts) }}
     name: measure ${{ matrix.side }} (${{ matrix.part }})
     steps:
+      # (the head of a pull request is its merge commit, under refs/pull/N/merge, which is not one of the branches a
+      # full fetch takes: checked out by that ref, then the commit plan saw is made sure of (the ref moves when main
+      # does))
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.sha }}
+          ref: ${{ (matrix.side == 'head' && github.event_name == 'pull_request') && github.ref || matrix.sha }}
           # (the LSP session reads a snapshot of an older commit: git archive)
           fetch-depth: 0
+      - name: Check out the planned commit
+        env:
+          SHA: ${{ matrix.sha }}
+        run: |
+          # (each command on its own: `-e` does not stop at the left side of a `&&` that fails)
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            git fetch -q origin "$SHA"
+            git checkout -q --detach "$SHA"
+          fi
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not the planned $SHA"; exit 1; }
+          git log -1 --format='measuring %H (%s)'
       - name: Fetch cratebench's crates
         if: contains(matrix.part, 'crates') || matrix.part == 'all'
         run: git submodule update --init --depth 1 cratebench/vendor
@@ -226,9 +248,8 @@ jobs:
       run:
         shell: bash
     steps:
+      # (a pull request: its merge commit, whose bench/kpi_ratchet.txt is main's with the pull request's changes)
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@v4
         with:
           pattern: kpi-*
@@ -294,7 +315,7 @@ jobs:
           fi
           status=0
           python3 bench/kpi_pr.py --base ~/kpi/base.txt --head ~/kpi/head.txt \
-            --base-sha "$BASE_SHA" --head-sha ${{ github.event.pull_request.head.sha }} \
+            --base-sha "$BASE_SHA" --head-sha ${{ github.event.pull_request.head.sha }} --merge-sha ${{ github.sha }} \
             --pr ${{ github.event.pull_request.number }} --repo ${{ github.repository }} \
             --ratchet bench/kpi_ratchet.txt "${ratchet_base[@]}" --env "$PLANNED" \
             --out "$RUNNER_TEMP/kpi.md" || status=$?
@@ -302,7 +323,7 @@ jobs:
           exit $status
 
   # (every push to main: main's KPIs against the ceilings of bench/kpi_ratchet.txt, one above its own a ::warning::
-  # (a pull request is checked at its head, against its merge base: two that each passed may together pass one); and
+  # (a pull request is checked merged into main as it was then: two merged one after the other may together pass one); and
   # the ceilings that main measures below by more than their tolerance become what it measured, and in another environment all of them do, in a commit on main that skips CI. The
   # only job that writes to the repository; it runs main's code. A ceiling changed on main since this commit is left as
   # it is: the next push's run lowers from there)

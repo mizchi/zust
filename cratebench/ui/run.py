@@ -4,7 +4,7 @@ usage: python3 cratebench/ui/run.py [APP ...] [--rustc]   (at the repository roo
   APP: a name in apps/ (dioxus / leptos). All of them if omitted
   --rustc: first checks with cargo build --target wasm32-unknown-unknown that rustc can build it
 
-The crate list is `zurgo metadata --filter-platform wasm32-unknown-unknown` (Cargo.lock versions, resolved features;
+The crate list is `zago metadata --filter-platform wasm32-unknown-unknown` (Cargo.lock versions, resolved features;
 the same as `cargo metadata`). cargo is used only to fetch sources (`cargo fetch`).
 Only the crates that go into the wasm (those reached from the app without passing through a proc-macro) are built. proc-macros and the crates they use
 run on the host, and zustc has no way to run proc-macros, so they are only counted.
@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 ZUSTC = os.path.join(ROOT, "target/release/zustc")
-ZURGO = os.path.join(ROOT, "target/release/zurgo")
+ZAGO = os.path.join(ROOT, "target/release/zago")
 OUT = os.path.join(ROOT, "out/cratebench-ui")
 TARGET = "wasm32-unknown-unknown"
 
@@ -71,9 +71,9 @@ def on_target(platform):
 
 def metadata(app):
     d = os.path.join(HERE, "apps", app)
-    # (cargo only downloads the sources; zurgo reads the graph, as cargo metadata would give it)
+    # (cargo only downloads the sources; zago reads the graph, as cargo metadata would give it)
     subprocess.run(["cargo", "fetch", "--locked", "--target", TARGET], cwd=d, capture_output=True, text=True, check=True)
-    r = subprocess.run([ZURGO, "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=d, capture_output=True, text=True,
+    r = subprocess.run([ZAGO, "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=d, capture_output=True, text=True,
                        check=True)
     return json.loads(r.stdout)
 
@@ -89,7 +89,7 @@ def lines_of(d):
 
 
 def cargo_env(p, t):
-    """cargo's variables for `env!` that a crate sees without its build script (zurgo gives the same ones)"""
+    """cargo's variables for `env!` that a crate sees without its build script (zago gives the same ones)"""
     v = p["version"]
     core, _, pre = v.split("+")[0].partition("-")
     major, minor, patch = (core.split(".") + ["0", "0", "0"])[:3]

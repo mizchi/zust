@@ -1,0 +1,9 @@
+[package]
+name = "pm-api"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# (a test package of zago, not a member of zust's workspace: a crate that is no proc-macro crate and writes
+#  `extern crate proc_macro;`, as proc-macro2 does)
+[workspace]
