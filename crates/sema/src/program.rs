@@ -844,6 +844,10 @@ pub struct Program {
     /// The declared type (as written) of a constant whose type is not known yet during layout (`[u8; 1]`, `(u8,)`):
     /// what an element or field of it is before its type is resolved
     pub early_syn: FxMap<u32, crate::types::TySyn>,
+    /// The self type (over its parameters) and the type parameters of the impl of an associated constant whose
+    /// initializer names them or `Self`, for an impl with type parameters only: a use binds them to the instance it
+    /// names (`Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
+    pub const_generics: FxMap<u32, (Ty, Vec<String>)>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
     /// Consts and statics
@@ -1693,6 +1697,7 @@ impl Program {
             assoc_regions: FxMap::default(),
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
+            const_generics: FxMap::default(),
             alias_fixed_lt: false,
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
@@ -2297,7 +2302,7 @@ impl Program {
         // The types of consts / statics
         let mut k = 0;
         for (it, sm) in items.iter().zip(sums) {
-            for (n, t, _) in &sm.consts {
+            for (n, t, e) in &sm.consts {
                 if anon_const(n) {
                     continue;
                 }
@@ -2307,6 +2312,17 @@ impl Program {
                     Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
+                // (one of a generic impl whose initializer names its parameters or `Self`: see const_generics)
+                if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
+                    let hs = &sums[h as usize];
+                    let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
+                    if !gn.is_empty() && only_tys && gn.iter().chain(&["Self"]).any(|w| names_word(e, w)) {
+                        if let Some(st) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok()) {
+                            p.const_generics.insert(k as u32, (st, gn.iter().map(|g| g.to_string()).collect()));
+                        }
+                    }
+                }
                 k += 1;
             }
             for (n, t, _, _) in &sm.statics {
@@ -5966,7 +5982,7 @@ impl Program {
                 self.prim_const_t(t, k)
             }
             // (`size_of::<T>()` / `align_of::<T>()` of a primitive, a pointer or an alias of one: an array length in
-            //  libc 0.2, `[u8; 128 - 2 * size_of::<c_int>()]`. Other types are not known here)
+            //  libc 0.2, `[u8; 128 - 2 * size_of::<c_int>()]`. Other types by their layout, below)
             Expr::Call(f, args)
                 if args.is_empty()
                     && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "size_of" | "align_of") && s.args.len() == 1)
@@ -9796,6 +9812,12 @@ fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mu
         TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth, held),
         _ => false,
     }
+}
+
+/// Whether the text e has the word w (`Self` in `size_of::<Self>()`, not in `SelfRef`)
+pub fn names_word(e: &str, w: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    e.match_indices(w).any(|(i, _)| !e[..i].ends_with(word) && !e[i + w.len()..].starts_with(word))
 }
 
 pub use crate::types::TYS;
