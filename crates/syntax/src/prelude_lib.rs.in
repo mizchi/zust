@@ -10736,6 +10736,11 @@ impl<'a> Arguments<'a> {
     }
 }
 
+// (`format_args!(..)`: an Arguments of the formatted text)
+fn __exr_fmt_arguments<G>(s: String) -> Arguments<'static> {
+    Arguments { __args_s: s, __args_p: PhantomData }
+}
+
 impl<'a> Display for Arguments<'a> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.buf.push_str(&self.__args_s);
