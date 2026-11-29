@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795956140500,
+  "lastUpdate": 1795956570502,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -75683,6 +75683,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.005,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7bb42136658724ead5199de5dcff43260dc42fc5",
+          "message": "The panic runtime for a #![no_std] crate that uses std (proc-macro2's panics in a std program) (#422)\n\n* The panic runtime for a #![no_std] crate that uses std (proc-macro2's panics in a std program)\n\nproc-macro2 is `#![no_std]` with `extern crate std;`. A program using it died by a silent SIGILL where rustc's build prints \"Ident is not allowed to be empty; use Option<Ident>\" (`Ident::new(\"\", span)`), and `panic!(\"{:?} is not a valid Ident\", string)` printed \"explicit panic\". The prelude left the trap runtime (the SIGILL handler and the trap tables that turn a trap into the panic's message) and the formatted panic out of every build whose text said `no_std`, and a workspace build's text has its dependencies' in it.\n\nNow those are left out only of a no_std crate that does not use std (no `std::` path; `extern crate std;` is gone from the text by then): a `#![no_std]` crate that uses std, and so every std program that has one, gets them, as a std crate does.\n\ntests/workspace.rs's no_std_lib_with_std_panics_with_messages: a no_std library's formatted panic and its `a + b` overflow print rustc's messages and end with 101. proc-macro2's tests/test.rs under `zago test`: its 11 should_panic tests of Ident::new panic with their messages.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI ratchet: crates edit -> 330.988, the panic runtime of no_std crates that use std\n\nadler2 (+2.1 M) and rustc-hash (+1.6 M), `#![no_std]` crates that use std (`std::` paths), now take the trap runtime that a std crate (fnv, hex) takes: without it a panic in them (an overflow, an index out of range, an unwrap) ended the program by a silent SIGILL. The ceiling is the head's count on the workflow's runners (the KPI comment's line).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* jev-lint: the docs check's judgments of this session's commits\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T21:41:32+09:00",
+          "tree_id": "c4453b792f6613f9f3aca2e5a6485010f20e0daa",
+          "url": "https://github.com/mizchi/zust/commit/7bb42136658724ead5199de5dcff43260dc42fc5"
+        },
+        "date": 1795956569767,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 127.859,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.648,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.551,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 40.955,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.5,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.086,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.558,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.665,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 591.724,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.664,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 62.8,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 189.082,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.984,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.445,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.183,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 630.727,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3931.866,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.397,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 83.792,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.607,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.812,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.569,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 139.955,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.603,
             "unit": "ms"
           }
         ]
