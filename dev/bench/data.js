@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795982322280,
+  "lastUpdate": 1795982704633,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -79658,6 +79658,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 62.067,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5f6907f862e433c1c1056d26a4a6be6bd33f31dc",
+          "message": "hashbrown, part 4: a ScopeGuard of an impl FnMut, as prepare_resize returns it (#456)\n\nA program using hashbrown 0.17.2 (without allocator-api2) now builds its own crate with no error; what is left are\nhashbrown's borrow-check false positives.\n\n- The declared type around a return's `impl` (`Result<ScopeGuard<Self, impl FnMut(&mut Self) + 'a>, E>`) with\n  `Self` in it: read with `Self` a name, which the env gives the impl's self type (it failed the read, and the body\n  alone left E open: \"cannot infer the `impl Trait` return type\").\n- A generic fn's: Program::opaque_generic keeps that declared type with its holes (session::opaque_holes), which each\n  instance's inference (Insts::request, solver) merges the body's type into, as a fn without parameters had it.\n- A field through a user Deref of a base whose type the inference did not give (an instance's `impl Trait`,\n  `let mut new_table = self.prepare_resize(..)?; new_table.growth_left -= ..`): the Deref's target's field, the base\n  (a place without effects) read again.\n\nTest: tests/acg/scopeguard_impl_return.rs.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T04:58:44+09:00",
+          "tree_id": "eeb9654bcc800978c19409f0e779a93043b36183",
+          "url": "https://github.com/mizchi/zust/commit/5f6907f862e433c1c1056d26a4a6be6bd33f31dc"
+        },
+        "date": 1795982704215,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 133.441,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.778,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.513,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.167,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.758,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.147,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 800.491,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 590.025,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.759,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 69.352,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 193.998,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 57.152,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.791,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3937.243,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.034,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 82.834,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.374,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.238,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.28,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 144.083,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.091,
             "unit": "ms"
           }
         ]
