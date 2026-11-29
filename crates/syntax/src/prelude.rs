@@ -2122,7 +2122,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // SIGILL, silent
     if uses_std {
         need.extend(["__exr_err_str", "__exr_fflush", "__exr_write", "__exr_exit"]);
-        need.extend(["__exr_rt_init", "__exr_on_trap", "__exr_sigaction", "__EXR_TRAP_TABLE", "__EXR_KIND_MSG", "__EXR_KIND_OFF", "__EXR_SA", "__exr_err_num", "__exr_panic_index", "__exr_tab_uv", "__EXR_CALLER", "__exr_tab_file", "__exr_panic_head_at", "__exr_trap_search"]);
+        need.extend(["__exr_rt_init", "__exr_on_trap", "__exr_sigaction", "__EXR_TRAP_TABLE", "__EXR_KIND_MSG", "__EXR_KIND_OFF", "__EXR_SA", "__exr_err_num", "__exr_panic_index", "__exr_tab_uv", "__EXR_CALLER", "__EXR_CALLER_TAB", "__exr_tab_file", "__exr_panic_head_at", "__exr_trap_search"]);
 
     }
     // (Duration's as_millis / as_micros / as_nanos return u128)

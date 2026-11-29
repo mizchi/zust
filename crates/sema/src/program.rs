@@ -586,6 +586,8 @@ impl<T> std::ops::Deref for CloneMutex<T> {
 
 #[derive(Clone)]
 pub struct Program {
+    /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
+    pub track_caller: FxSet<u32>,
     /// All fns (user-defined + extern). The index is the u32 fn ID
     pub names: Vec<String>,
     pub index: FxMap<String, u32>,
@@ -1068,6 +1070,10 @@ pub struct Insts {
     /// that its well-formedness needs (E0310), nothing else (an instance's T may be a type with a region the check
     /// takes as fresh)
     pub recheck_static: FxSet<u32>,
+    /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
+    /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
+    /// so are the closures they request
+    pub record_only: FxSet<u32>,
     /// Of those, the instances of fns that a where clause bounds (the fn's, its impl's): a parameter's bounds there
     /// may not be its own (`where &'a T: Trait`)
     pub where_bound: FxSet<u32>,
@@ -1201,6 +1207,7 @@ impl Insts {
             lenient: false,
             recheck: FxSet::default(),
             recheck_static: FxSet::default(),
+            record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),
             fx_log: vec![],
@@ -1782,6 +1789,7 @@ impl Program {
             deref_to_seq: Default::default(),
             deref_mut_of: Default::default(),
             has_drop: false,
+            track_caller: Default::default(),
             assocs: vec![],
             assoc_bounds: Default::default(),
             opaque_generic: Default::default(),
@@ -2575,6 +2583,9 @@ impl Program {
                 // (closure `call`s take their parent's parameters: not their own)
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
                     pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
+                }
+                if ss.track_caller {
+                    p.track_caller.insert(p.sigs.len() as u32);
                 }
                 p.sigs.push(FnSig {
                     params,

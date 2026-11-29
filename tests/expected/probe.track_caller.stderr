@@ -1,0 +1,42 @@
+
+thread '<unnamed>' panicked at src/main.rs:97:37:
+formatted 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread '<unnamed>' panicked at src/main.rs:98:37:
+literal
+
+thread '<unnamed>' panicked at src/main.rs:99:37:
+called `Option::unwrap()` on a `None` value
+
+thread '<unnamed>' panicked at src/main.rs:100:37:
+called `Option::unwrap()` on a `None` value
+
+thread '<unnamed>' panicked at src/main.rs:101:37:
+assertion `left == right` failed
+  left: 1
+ right: 2
+
+thread '<unnamed>' panicked at src/main.rs:102:37:
+index out of bounds: the len is 2 but the index is 5
+
+thread '<unnamed>' panicked at src/main.rs:103:37:
+after a call
+
+thread '<unnamed>' panicked at src/main.rs:20:9:
+plain
+
+thread '<unnamed>' panicked at src/main.rs:105:40:
+9 is over 3
+
+thread '<unnamed>' panicked at src/main.rs:109:9:
+empty slice
+
+thread '<unnamed>' panicked at src/main.rs:113:18:
+assertion failed: n <= self.0
+
+thread '<unnamed>' panicked at src/main.rs:118:9:
+index out of bounds: the len is 2 but the index is 4
+
+thread 'main' panicked at src/main.rs:122:7:
+10 is over 3

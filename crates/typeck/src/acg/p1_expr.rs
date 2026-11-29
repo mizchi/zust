@@ -371,6 +371,15 @@ impl Cx<'_> {
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
         }
+        // (a path or a field read as a place, `v` of `v.len()` / `&v`, `x` of `&s.x` / `s.x = 1`: its type, for the
+        // editor's table)
+        if self.types_rec && self.inline_depth == 0 {
+            match (e, &r) {
+                (Expr::Path(_, p), Ok(pl)) => super::rec_type(p.pos, pl.ty()),
+                (Expr::Field(.., sp), Ok(pl)) => super::rec_type(sp.at, pl.ty()),
+                _ => {}
+            }
+        }
         r
     }
 
@@ -803,6 +812,14 @@ impl Cx<'_> {
             self.bk.in_ret -= 1;
         }
         let r = r?;
+        // (Inline::record: the type at the expression's own token, a path's start, a method's or a field's name)
+        if self.types_rec && self.inline_depth == 0 {
+            match e {
+                Expr::Path(_, p) => super::rec_type(p.pos, r.1),
+                Expr::MethodCall(.., sp) | Expr::Field(.., sp) => super::rec_type(sp.at, r.1),
+                _ => {}
+            }
+        }
         // (a tuple struct's or an enum's value built by its constructor or named by its variant's path (`St(Some(x))`,
         // `En::A(x)`, `En::<T>::B`), of a type that bounds a type parameter by 'static: the type is well formed)
         if self.rg.on && self.inline_depth == 0 && matches!(e, Expr::Path(..) | Expr::Call(..)) {
@@ -4616,7 +4633,18 @@ impl Cx<'_> {
             _ => None,
         };
         let prev = std::mem::replace(&mut self.explicit_trait, forced);
+        // (a call that may reach a `#[track_caller]` fn: where it is, for the callee's panics (call_fn_inner))
+        let n = self.caller_locs.len();
+        if let (Expr::Call(func, _), false) = (c, self.prog.track_caller.is_empty()) {
+            if let Expr::Path(_, p) = &**func {
+                if let Some(s) = p.segs.last() {
+                    let at = if self.caller_in.is_some() { super::CallAt::CallerIn } else { super::CallAt::Pos(p.pos) };
+                    self.caller_locs.push((s.name.clone(), at, true));
+                }
+            }
+        }
         let r = self.call_inner(c, expected);
+        self.caller_locs.truncate(n);
         self.explicit_trait = prev;
         r
     }

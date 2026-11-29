@@ -376,6 +376,9 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_b
             }
         }
     }
+    if inl.record.is_some() && insts.lock().unwrap().record_only.contains(&id) {
+        return compile_record_only(prog, insts, id, f, line_base, inl);
+    }
     let mut rerun = false;
     let r = compile_once(prog, insts, id, f, line_base, inl, false, &mut rerun);
     if rerun && r.is_ok() {
@@ -385,6 +388,76 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_b
         return compile_once(prog, insts, id, f, line_base, inl, true, &mut rerun);
     }
     r
+}
+
+/// An instance made only for the editor's table of types (Insts::record_only): its types are recorded, nothing of
+/// it is reported. The closures it requests are made for the table too. (Out of compile_once: a branch of its own
+/// there made LLVM outline Cx's drop glue, +0.1% of a check with nothing recorded)
+#[cold]
+#[inline(never)]
+fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_base: u32, inl: &Inline) -> R<(Compiled, Vec<u32>)> {
+    let n0 = insts.lock().unwrap().pending.len();
+    let mut rerun = false;
+    let r = compile_once(prog, insts, id, f, line_base, inl, false, &mut rerun);
+    let mut g = insts.lock().unwrap();
+    // (what it requested: the instances pending since it began (a session that records checks one fn at a time))
+    let new: Vec<u32> = g.pending.get(n0..).unwrap_or(&[]).to_vec();
+    g.record_only.extend(new);
+    let (sig, ret) = { let s = g.sig(prog, id); (s.params.iter().filter_map(|&t| clif_ty(t)).collect(), vec![]) };
+    drop(g);
+    Ok(match r {
+        Ok((c, req)) => (c, req),
+        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]),
+    })
+}
+
+thread_local! {
+    /// (Inline::record) the types the fn being lowered on this thread gives its expressions: (position, type). Not
+    /// a Vec of Cx's, nor a local of compile_once: either made LLVM outline Cx's drop glue there, field by field
+    /// (+0.2% of a check with nothing recorded)
+    static TYPES_REC: std::cell::RefCell<Vec<(crate::parse::Pos, Ty)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn rec_begin() {
+    TYPES_REC.with(|r| r.borrow_mut().clear());
+}
+
+/// (Inline::record) the type at a position of the fn being lowered
+#[cold]
+#[inline(never)]
+pub(crate) fn rec_type(at: crate::parse::Pos, t: Ty) {
+    if at.line != 0 {
+        TYPES_REC.with(|r| r.borrow_mut().push((at, t)));
+    }
+}
+
+/// (Inline::record) a fn's recorded types into the sink, under its name; none too, for a body that no longer has
+/// what it had. Out of compile_once, whose size decides what of it is inlined (Cx's drop)
+#[cold]
+#[inline(never)]
+fn record_types(prog: &Program, inl: &Inline, body_id: u32, root: u32, line_base: u32) {
+    let rec = TYPES_REC.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let Some(sink) = inl.record.as_ref() else { return };
+    if line_base >> 20 != 0 {
+        return;
+    }
+    // (not a type that holds a closure's: zustc names it by its fn (`f::{closure0}<..>`), the index shows it as
+    // rustc does, `impl Fn(u32) -> u32`)
+    // (one too deep to see through: as one that does)
+    fn holds_closure(prog: &Program, t: Ty, d: u32) -> bool {
+        d >= 8
+            || match t {
+                Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => holds_closure(prog, *i, d + 1),
+                Ty::Struct(s) => prog.closure_of_struct.contains_key(&prog.base_of(s)) || prog.structs[s as usize].args.iter().any(|&a| holds_closure(prog, a, d + 1)),
+                _ => false,
+            }
+    }
+    let mut v: Vec<(u32, u32, String)> = rec.into_iter().filter(|&(_, t)| !holds_closure(prog, t, 0)).map(|(p, t)| (p.line, p.col, crate::traits::display_ty(prog, t).replace('#', ""))).collect();
+    v.sort();
+    v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    sink.lock().unwrap().insert(prog.names[body_id as usize].clone(), (prog.names[root as usize].clone(), v));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -449,6 +522,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
     let gen_params = gen_params_of(prog, f, root, body_id);
     let ((lets, _, _), margs, texts) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params);
     let bk_level = if user_code { borrowck::level() } else { 0 };
+    // (Inline::record: a user fn's own body, or the placeholder instance of a generic one, whose types name its
+    // parameters; not a concrete instance)
+    // (and a closure's of a fn that is not generic: its instance's arguments are its captures' types)
+    let rec_types = inl.record.is_some() && user_code && (placeholder || inst_args.as_ref().is_none_or(|a| a.is_empty()) || (prog.closures.contains_key(&body_id) && !prog.sigs[root as usize].is_generic()));
+    if rec_types {
+        rec_begin();
+    }
     let mut cx = Cx {
         b: FunctionBuilder::new(&clif_sig(&sig)),
         bk: borrowck::Bk { on: bk_level > 0, level: bk_level, line_base, fnmut_ret, ..Default::default() },
@@ -481,14 +561,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         stmt_i: 0,
         loc_used: false,
         index_panic_block: None,
-        caller_loc: matches!(
-            prog.names.get(body_id as usize).map(|n| n.as_str()),
-            Some(
-                "Option::unwrap" | "Option::expect" | "Result::unwrap" | "Result::expect" | "Result::unwrap_err" | "Result::expect_err"
-                    | "RefCell::borrow" | "RefCell::borrow_mut"
-            )
-        ) && prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from),
+        caller_loc: caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id),
         caller_locs: vec![],
+        caller_in: None,
         self_sid: env.self_sid,
         sret: None,
         fresh: Default::default(),
@@ -561,6 +636,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         deref_depth: 0,
         inlined: 0,
         try_into_hint: None,
+        // (a user fn's own body, or the placeholder instance of a generic one: its types name its parameters)
+        types_rec: rec_types,
     };
     let r = if prog.index.get(crate::prelude::DROP_GLUE) == Some(&body_id) {
         cx.drop_glue_body(&sig)
@@ -581,6 +658,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
     } else {
         cx.body(f, &sig)
     };
+    // (the types recorded, under the fn's name: lines from its line base, as its errors give them)
+    if cx.types_rec {
+        record_types(prog, inl, body_id, root, line_base);
+    }
     // (the struct types' implied relations, for the next functions: taken when the check began)
     if cx.rg.imp_taken {
         let ic = std::mem::take(&mut cx.rg.imp_cache);
@@ -1196,6 +1277,30 @@ pub enum AtBind {
     Ref(bool),
 }
 
+/// The prelude methods whose panics report where they were called (std's `#[track_caller]` ones): a call to one
+/// stores its location in `__EXR_CALLER`
+pub(crate) fn caller_loc_fn(prog: &Program, id: u32) -> bool {
+    matches!(
+        prog.names.get(id as usize).map(|n| n.as_str()),
+        Some(
+            "Option::unwrap" | "Option::expect" | "Result::unwrap" | "Result::expect" | "Result::unwrap_err" | "Result::expect_err"
+                | "RefCell::borrow" | "RefCell::borrow_mut"
+        )
+    ) && prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from)
+}
+
+/// Where a call that stores its location for the callee's panics is (Cx::caller_locs)
+#[derive(Clone, Copy)]
+pub enum CallAt {
+    /// line << 16 | column, stored already before the receiver and the arguments
+    Loc(i64),
+    /// the position, its location computed only for a call that stores it (one to a `#[track_caller]` fn: a fn's
+    /// code depends on the lines only where it stores one)
+    Pos(Sp),
+    /// in a `#[track_caller]` fn: where that fn was called from (Cx::caller_in)
+    CallerIn,
+}
+
 pub struct Cx<'p> {
     pub b: FunctionBuilder,
     /// 借用検査の記録
@@ -1229,8 +1334,13 @@ pub struct Cx<'p> {
     pub index_panic_block: Option<Block>,
     pub caller_loc: bool,
     /// The method calls being lowered that store their location for a panic in the callee (`unwrap`, a RefCell's
-    /// `borrow`): (the method's name, line << 16 | column)
-    pub caller_locs: Vec<(String, i64)>,
+    /// `borrow`), or that may reach a user `#[track_caller]` fn: (the fn's name, where the call is, only for a user
+    /// `#[track_caller]` callee)
+    pub caller_locs: Vec<(String, CallAt, bool)>,
+    /// A user `#[track_caller]` fn's: `__EXR_CALLER` and `__EXR_CALLER_TAB` as they were on entry (where the fn was
+    /// called), stored back before
+    /// its panics and before the calls to the track_caller fns it makes (CallAt::CallerIn in caller_locs)
+    pub caller_in: Option<(Value, Value)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
@@ -1358,6 +1468,8 @@ pub struct Cx<'p> {
     /// 展開している本体の続きのブロック (return / 末尾の値はここへ飛ぶ)
     pub inline_ret: Option<Block>,
     pub inline_depth: u32,
+    /// (Inline::record) the types this fn's expressions have are recorded (rec_type)
+    pub types_rec: bool,
     /// The overloaded derefs a field access is lowered through so far (`(*s.deref()).f`, then again): at most rustc's
     /// default recursion limit (128), then E0055
     pub deref_depth: u32,
@@ -2193,6 +2305,16 @@ impl Cx<'_> {
         }
         if self.is_main && self.prog.panic_handler.is_none() && self.prog.index.contains_key("__exr_rt_init") {
             let _ = self.call_named("__exr_rt_init", vec![Ty::Unit], &[], SP);
+        }
+        // (a `#[track_caller]` fn: the location its caller stored, before any call in the body overwrites it)
+        if self.prog.track_caller.contains(&self.rg.base) && self.prog.panic_handler.is_none() {
+            if let (Some(&ci), Some(&ti)) = (self.prog.const_index.get("__EXR_CALLER"), self.prog.const_index.get("__EXR_CALLER_TAB")) {
+                let a = self.static_sym(ci);
+                let v = self.b.ins().load(types::I64, mf(), a, 0);
+                let a = self.static_sym(ti);
+                let t = self.b.ins().load(types::I64, mf(), a, 0);
+                self.caller_in = Some((v, t));
+            }
         }
         if let Some(Stmt::Expr(e, false)) = f.block.stmts.last() {
             self.mark_ret_call(e);
