@@ -321,6 +321,11 @@ pub struct SigSyn {
     /// W<T>: Bar`): the type, the trait of a qualified path (`Tr`; empty otherwise), the bounds. The trait solver
     /// proves them as goals once the parameters are known (issue #2)
     pub preds: Vec<(TySyn, String, Vec<String>)>,
+    /// The fn's where clauses whose type names a lifetime their binder declares and that outlive a lifetime
+    /// (`for<'b> &'b (): 'a`): no region but an empty one satisfies them, so rustc proves them nowhere ("higher-ranked
+    /// lifetime error" at a call, and at a closure of the fn's, whose own predicates they are). Each as the note
+    /// writes it, `for<'b> &'b (): '_`
+    pub hr_outlives: Vec<String>,
     /// The fn's own type parameters (not its impl's or trait's) declared `?Sized`; its other own ones must be sized at
     /// a call (E0277, Program::fn_sized_gens)
     pub own_unsized: Vec<String>,

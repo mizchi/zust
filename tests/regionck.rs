@@ -6678,3 +6678,29 @@ fn main() {
 }
 "#, &[], "ok fns");
 }
+
+#[test]
+fn part52_associated_types_of_a_binder_in_fields_and_outlives_no_region_proves() {
+    // (each checked with rustc 1.97. A field that names an associated type of a parameter by its name alone, where
+    // the parameter's bound binds the lifetimes its trait's arguments name: which of them is not known (E0212))
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct S1<I: for<'x> Foo<&'x isize>> {\n    field: Option<I::A>,\n}\nfn main() {}\n", &[(5, "uninferred generic parameters")], "struct");
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct S2<'a, I: for<'x> Foo<&'x isize>> {\n    field: <I as Foo<&'a isize>>::A,\n}\nstruct S3<I> where I: for<'x> Foo<&'x isize> {\n    f: Box<I::A>,\n}\nfn main() {}\n", &[(8, "uninferred generic parameters")], "where");
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nenum E<'b, I: for<'a> Foo<&'a isize>> {\n    V(&'b usize),\n    W { f: I::A },\n}\nfn main() {}\n", &[(6, "uninferred generic parameters")], "enum");
+    // (before an unused parameter of the same struct, which rustc does not judge then)
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct Why<'q, I: for<'l> Foo<&'l isize>> {\n    field: I::A,\n}\nfn main() {}\n", &[(5, "uninferred generic parameters")], "unused");
+    errors_at("pub trait Foo<T> {\n    type A;\n}\nstruct Ok1<'a, I: Foo<&'a isize>> {\n    field: I::A,\n}\nstruct Unused<'q, I: for<'l> Foo<&'l isize>> {\n    field: Option<I>,\n}\nfn main() {}\n", &[(7, "is never used")], "ok");
+    // (a where clause whose type names a lifetime its binder declares and that outlives a lifetime: no region but an
+    // empty one satisfies it, so neither a call proves it nor a closure of the fn's, whose predicates are the fn's)
+    errors_at("fn foo<'a>(_a: &'a u32) where for<'b> &'b (): 'a {}\nfn main() {\n    foo(&10);\n}\n", &[(3, "higher-ranked lifetime error")], "call");
+    errors_at("pub fn crash() where for<'a> &'a (): 'static {\n    || {};\n}\nfn main() {}\n", &[(2, "higher-ranked lifetime error")], "closure");
+    errors_at("struct W<'a>(&'a u8);\nfn crash() where for<'a> W<'a>: 'static {}\nfn main() {\n    crash();\n}\n", &[(4, "higher-ranked lifetime error")], "struct");
+    // (`for<'a> &'a T: 'a` holds of `T = u8` at the call; the closure in the fn proves it of T, which it does not)
+    errors_at("fn a<T>(x: T) -> u8 where for<'a> &'a T: 'a {\n    let f = || 1u8;\n    f() + { let _ = x; 0 }\n}\nfn main() { a(1u8); }\n", &[(2, "higher-ranked lifetime error")], "type parameter");
+    errors_at(r#"fn ok1<I>(i: I) -> usize where for<'a> &'a I: IntoIterator { let f = || 0; f() + { let _ = i; 0 } }
+fn ok2<F>(f: F) where for<'a> F: Fn(&'a u8) + 'static { let g = |y: &u8| f(y); g(&1) }
+fn ok3<'q>(x: &'q u8) -> u8 where &'q u8: Copy { let f = || *x; f() }
+fn ok4<T>(x: T) -> u8 where for<'a> &'a T: 'a { let _ = x; 0 }
+fn ok5() where for<'a> &'a (): 'a { let f = || 1u8; f(); }
+fn main() { ok1(vec![1]); ok2(|_| ()); ok3(&2); ok4(1u8); ok5(); }
+"#, &[], "ok outlives");
+}

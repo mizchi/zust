@@ -932,6 +932,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),
+        hr_outlives: if HRTB_TEXT.get() { hr_outlives_preds(&sig.generics, owner.and_then(|o| o.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[])) } else { vec![] },
     })
 }
 
@@ -964,10 +965,45 @@ fn other_preds(g: &Generics, self_ty: Option<&TySyn>, params: &[&str]) -> Vec<(T
     out
 }
 
+/// SigSyn::hr_outlives of a fn's generics g (outer: the lifetimes its impl or trait declares). A lifetime of the
+/// predicate's type that neither declares is its binder's: the parser keeps no `for<..>`, and the item writes one
+/// (HRTB_TEXT). (A binder's lifetime as the bound, `for<'a> T: 'a`, was read as 'static)
+fn hr_outlives_preds(g: &Generics, outer: &[String]) -> Vec<String> {
+    let declared: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).chain(outer.iter().map(|s| s.as_str())).collect();
+    let mut out = vec![];
+    for (t, bs) in &g.preds {
+        if !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))) {
+            continue;
+        }
+        let mut ls = vec![];
+        named_lifetimes(t, &mut ls);
+        let mut bound: Vec<String> = ls.into_iter().filter(|l| l != "'static" && l != "'_" && !declared.contains(&l.as_str())).collect();
+        bound.dedup();
+        if bound.is_empty() {
+            continue;
+        }
+        // (a bound 'static only may be the binder's lifetime, as the parser reads `for<'a> &'a T: 'a`: that holds where
+        // the type's other parts outlive every region (`for<'a> &'a (): 'a`, of `T = u8` at a call), not of a type
+        // parameter in the fn (a closure's: "`S` does not live long enough"). `?`: only a closure reports it)
+        let tparams: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        let only_static = bs.iter().all(|b| !matches!(b, Bound::Lifetime(l) if l != "'static"));
+        let of_param = tparams.iter().any(|n| crate::regions::mentions_ty(t, n));
+        if only_static && !of_param && !STATIC_TEXT.get() {
+            continue;
+        }
+        let maybe = only_static && (of_param || !STATIC_TEXT.get());
+        out.push(format!("{}for<{}> {}: '_", if maybe { "?" } else { "" }, bound.join(", "), crate::parse::ty_text(t)));
+    }
+    out
+}
+
 thread_local! {
     /// The item being summarized writes `for<..>` (a higher-ranked binder, which the parser does not keep): the
     /// lifetimes in its `impl` and `dyn` types may be the binder's, and are not checked against the declared ones
     static HRTB_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The item being summarized writes `'static`: a bound 'static of a where clause may be written, not a binder's
+    /// lifetime the parser read so (`for<'a> &'a (): 'a`)
+    static STATIC_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// named_lifetimes, and in `impl` and `dyn` types too (their bounds, associated type bindings, `Fn(..)` sugar)
@@ -3978,7 +4014,10 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
     };
     let f = parse_file(&text)?;
     // (`for<`, also with spaces or a line break before the `<`)
-    HRTB_TEXT.with(|c| c.set(text.match_indices("for").any(|(i, _)| text[i + 3..].trim_start().starts_with('<'))));
+    let hrtb = text.match_indices("for").any(|(i, _)| text[i + 3..].trim_start().starts_with('<'));
+    HRTB_TEXT.with(|c| c.set(hrtb));
+    // (read only where a `for<..>` is: hr_outlives_preds)
+    STATIC_TEXT.with(|c| c.set(hrtb && text.contains("'static")));
     let Some(item) = f.items.first() else { return Ok(Summary::default()) };
     // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
     // `trait Shadow<'a>`)

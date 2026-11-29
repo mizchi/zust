@@ -4365,6 +4365,13 @@ impl Cx<'_> {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             return err(span, format!("call to unsafe function `{n}` is unsafe and requires unsafe block (E0133)"));
         }
+        // (a callee with a where clause no region proves (`where for<'b> &'b (): 'a`, SigSyn::hr_outlives))
+        if !self.prog.hr_outlives.is_empty() && self.user_code {
+            let hs = self.prog.item_of.get(id as usize).copied().flatten().and_then(|i| self.prog.hr_outlives.get(&i));
+            if let Some(n) = hs.and_then(|hs| hs.iter().find(|h| !h.starts_with('?'))) {
+                return err(span, format!("higher-ranked lifetime error (could not prove `{n}`)"));
+            }
+        }
         let sig0 = self.prog.sigs[id as usize].clone();
         // (a callee that requires 'static (`fn f<T: 'static>`, `&'static T`): checked from its arguments on
         // (`f(&g())`: the temporary))
