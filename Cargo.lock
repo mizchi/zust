@@ -758,6 +758,7 @@ name = "zust-analyzer"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "zago",
  "zust-core",
  "zust-ide",
 ]

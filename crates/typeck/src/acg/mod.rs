@@ -2114,7 +2114,7 @@ impl Cx<'_> {
                             continue;
                         }
                         let Ok(t) = self.parse_ty(subj) else { continue };
-                        let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None };
+                        let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                         let mut codes = vec![];
                         sl.slots(subj, false, &mut codes);
                         let lts = self.rg.lts.clone();
@@ -2648,7 +2648,7 @@ impl Cx<'_> {
                     // (or a fn pointer type that binds a lifetime it names (`for<'b> fn(&'b u32)`), which the value's
                     // type may not: rel_fn. Not one that elides them (`fn(&i32) -> &i32`): a call through a local of it
                     // keeps its argument's loan without the region check)
-                    if !self.rg.on && self.rg.eligible && ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a))) {
+                    if !self.rg.on && self.rg.eligible && ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a)) || regionck::alias_binds_twice(self.prog, a)) {
                         self.rg_late_on();
                     }
                     // (`let _ = Foo;` with Foo a unit struct (or a const) is a value: dropped at once)
@@ -2875,7 +2875,7 @@ impl Cx<'_> {
                     let static_cast = || matches!(strip_paren(init), Expr::Cast(_, t) if crate::regions::mentions_static(t));
                     let ctor_lts = || self.prog.path_lts && self.inline_depth == 0 && crate::regions::writes_path_lts(init);
                     let proj = |a: &crate::parse::Ty| matches!(a, crate::parse::Ty::Path(Some(_), _)) && !self.prog.assoc_regions.is_empty();
-                    if !self.rg.on && self.rg.eligible && (static_cast() || ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a))) || ctor_lts()) {
+                    if !self.rg.on && self.rg.eligible && (static_cast() || ann_ty.as_ref().is_some_and(|a| crate::regions::mentions_static(a) || proj(a) || (crate::regions::fn_ptr_ref(a, false, 0) && crate::regions::names_lt(a)) || regionck::alias_binds_twice(self.prog, a)) || ctor_lts()) {
                         self.rg_late_on();
                     }
                     let let_sp0 = std::mem::replace(&mut self.rg.let_sp, *let_at);

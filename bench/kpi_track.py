@@ -82,6 +82,10 @@ def traits_kpis(n=50):
     build = [ZUSTC, src, "-o", exe]
     run_measured(build)
     check = min(instructions([ZUSTC, "check", "-j", "1", src]) for _ in range(3))
+    # (a build under valgrind does not take the stamps' shortcut, and leaves the cache the edit build reads: without
+    # it, the cache of the build above is another compiler's (the stat of /proc/self/exe is valgrind's), and the edit
+    # build is a whole one, by forked workers. Until 2026-11-29 it was, and its count was one worker's)
+    instructions(build, env={"ZUSTC_NO_STAMP": "1"})
     gen_t(3)
     edit = instructions(build)
     return check, edit
@@ -222,7 +226,9 @@ def write_md(rows):
            "inference, so since 2026-11-19 two more workloads are measured: traits (bench/gen_traits.py 50: generic "
            "traits with associated types, bounds, iterator chains, closures, dyn) and crates (cratebench's six crates, "
            "real code, as a lib and its app; the sum over them). Since 2026-11-20, patterns (bench/gen_patterns.py mix 4: "
-           "the shapes of application code, check and an edit build).",
+           "the shapes of application code, check and an edit build). Since 2026-11-29, traits edit is the build after "
+           "the edit that the cache makes incremental (~360 M); the rows before have the count of one of the workers of a "
+           "whole build (~58 M), whichever finished first.",
            "",
            "| date | commit | change | no-op build (M instr) | edit one fn (M instr) | check (M instr) | cache (KiB) | LSP session (G instr) | traits check (M) | traits edit (M) | crates no-op (M) | crates edit (M) | patterns check (M) | patterns edit (M) | tests/ui run / check / build / compile-fail |",
            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]

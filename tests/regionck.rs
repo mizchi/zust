@@ -6582,3 +6582,99 @@ fn a<'a>() {
 fn main() {}
 "#, &[], "ok");
 }
+
+#[test]
+fn part50_the_identity_of_the_lifetimes_a_fn_pointer_type_binds() {
+    // (each checked with rustc 1.97. A lifetime a fn pointer type binds by name is one region wherever it is written in
+    // it: a value whose binder joins two of the place's bound regions through invariant positions is not as general)
+    errors_at("struct Inv<T>(*mut T);\nfn main() {\n    let x: for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'a ()>) = |_, _, _| ();\n    let _y: for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'b ()>) = x;\n}\n", &[(4, "one type is more general than the other (E0308)")], "let");
+    errors_at("struct Inv<T>(*mut T);\ntype A = for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'a ()>);\ntype B = for<'a, 'b> fn(Inv<&'a &'b ()>, Inv<&'b &'a ()>, Inv<&'b ()>);\nfn f(x: A) -> B { x }\nfn main() {}\n", &[(4, "one type is more general than the other (E0308)")], "alias");
+    errors_at("struct Inv<T>(*mut T);\nfn f(x: for<'a> fn(Inv<&'a u8>, Inv<&'a u8>)) -> for<'a, 'b> fn(Inv<&'a u8>, Inv<&'b u8>) { x }\nfn main() {}\n", &[(2, "one type is more general than the other (E0308)")], "sig");
+    // (one named twice where the other binds two: fine one way, and where the positions are covariant; what a
+    // signature implies within its fn pointer types (`&'a fn(&'d ())`: 'd: 'a) holds)
+    errors_at(r#"struct Inv<T>(*mut T);
+fn g(x: for<'a, 'b> fn(Inv<&'a u8>, Inv<&'b u8>)) -> for<'a> fn(Inv<&'a u8>, Inv<&'a u8>) { x }
+fn h(x: for<'a> fn(&'a u8, &'a u8)) -> for<'a, 'b> fn(&'a u8, &'b u8) { x }
+fn k<'a, 'd>(x: for<'c> fn(fn(&'c fn(&'c ())))) -> fn(fn(&'a fn(&'d ()))) { x }
+fn pick<'a>(x: &'a u8, _y: &'a u8) -> &'a u8 { x }
+fn main() {
+    let f: for<'a> fn(&'a u8, &'a u8) -> &'a u8 = pick;
+    let g2: for<'a, 'b> fn(&'a u8, &'b u8) -> &'a u8 = |x, _| x;
+    let h2: for<'a> fn(&'a u8, &'a u8) -> &'a u8 = g2;
+    let a = 1;
+    let b = 2;
+    let _ = (f(&a, &b), h2(&a, &b));
+}
+"#, &[], "ok");
+    // (but a binder that names one lifetime at two levels against one that names two: `'a` must outlive `'d`)
+    errors_at("pub fn f<'a, 'd>(x: for<'c> fn(&'c fn(&'c ()))) -> fn(&'a fn(&'d ())) { x }\nfn main() {}\n", &[(1, "lifetime may not live long enough")], "two levels");
+}
+
+#[test]
+fn part51_qualified_paths_and_closure_parameters_with_fn_pointer_types() {
+    // (each checked with rustc 1.97. A path to a trait's item on a type it writes is an obligation of that type, as a
+    // call's bound: a fn pointer type that binds its region where the impl's parameter is one type is not general enough)
+    errors_at("trait Foo {\n    const ASSOC: bool = true;\n}\nimpl<T> Foo for fn(T) {}\nfn main() {\n    let _ = <fn(&u8) as Foo>::ASSOC;\n}\n", &[(6, "implementation of `Foo` is not general enough")], "binder");
+    errors_at("trait Foo {\n    const X: u8 = 1;\n}\nimpl<'a> Foo for fn(&'a u8) {}\nfn main() {\n    let _ = <for<'b> fn(&'b u8) as Foo>::X;\n}\n", &[(6, "implementation of `Foo` is not general enough")], "one lifetime");
+    errors_at("trait Foo {\n    const X: u8 = 1;\n}\nimpl Foo for fn(&'static u32) {}\nfn main() {\n    let _ = <fn(&u32) as Foo>::X;\n}\n", &[(6, "implementation of `Foo` is not general enough")], "static");
+    errors_at("trait Foo {\n    fn f() -> u8 { 2 }\n}\nimpl Foo for &'static u8 {}\nfn g<'a>() -> u8 {\n    <&'a u8 as Foo>::f()\n}\nfn main() { g(); }\n", &[(6, "lifetime may not live long enough")], "call");
+    errors_at(r#"trait Foo {
+    const X: u8 = 1;
+    fn f() -> u8 { 2 }
+}
+impl<'b> Foo for &'b u8 {}
+impl<T> Foo for fn(T) {}
+impl Foo for for<'c> fn(&'c u16) {}
+trait Bar {
+    const Y: u8 = 1;
+}
+impl Bar for fn(&'static u32) {}
+impl<T> Bar for Box<T> {}
+fn g<'a>() -> u8 {
+    <&'a u8 as Foo>::X + <&'a u8 as Foo>::f() + <fn(&'a u8) as Foo>::X + <fn(&u16) as Foo>::X + <fn(&'static u32) as Bar>::Y + <Box<fn(&'a u8)> as Bar>::Y
+}
+fn main() {
+    let _ = g() + <&'static u8 as Foo>::X + <fn(u8) as Foo>::X + <for<'x> fn(&'x u16) as Foo>::X + <Box<fn(&u8)> as Bar>::Y;
+}
+"#, &[], "ok paths");
+    // (a closure's parameter written with a fn pointer type where the bound gives one: the two must be equal, the
+    // bound's binder where the bound has it)
+    errors_at("fn w<F: for<'a> FnOnce(fn(&'a u32), &i32)>(_: F) {}\nfn f<'x>(_: &'x u32) {\n    w(|x: fn(&'x u32), y| {});\n}\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "named");
+    errors_at("fn w<F: for<'a> FnOnce(fn(&'a u32), &i32)>(_: F) {}\nfn main() {\n    w(|x: fn(&u32), y| {});\n}\n", &[(3, "one type is more general than the other (E0308)")], "binds");
+    errors_at("fn w<F: FnOnce(fn(&u32), &i32)>(_: F) {}\nfn f<'x>(_: &'x u32) {\n    w(|x: fn(&'x u32), y| {});\n}\nfn main() {}\n", &[(3, "one type is more general than the other (E0308)")], "names");
+    errors_at("fn w<F: FnOnce(fn(&u8) -> fn(&u16))>(_: F) {}\nfn main() {\n    w(|x: fn(&u8) -> fn(&'static u16)| {});\n}\n", &[(3, "one type is more general than the other (E0308)")], "result");
+    errors_at(r#"fn w<F: FnOnce(for<'b> fn(&'b u8))>(_: F) {}
+fn w2<'c, F: FnOnce(fn(&'c u8))>(_: F, _: &'c u8) {}
+fn w3<F: FnOnce(fn(&u32), &i32)>(_: F) {}
+fn w4<F: for<'a> FnOnce(fn(&'a u32), &i32)>(_: F) {}
+fn g<'x>(y: &'x u8) {
+    w(|x: fn(&u8)| {});
+    w(|x: for<'q> fn(&'q u8)| {});
+    w2(|x: fn(&'x u8)| {}, y);
+    w3(|x: for<'z> fn(&'z u32), y| {});
+    w4(|_x: fn(&u32), y| {});
+}
+fn main() {}
+"#, &[(10, "one type is more general than the other (E0308)")], "closures");
+    // (a generic fn whose parameter is its type parameter, passed where the bound binds the region of that
+    // parameter's type: the type parameter is one type, of one region)
+    errors_at("fn take<T>(_: T) {}\nfn w<F: Fn(&u8)>(_: F) {}\nfn main() {\n    w(take);\n}\n", &[(4, "implementation of `Fn` is not general enough")], "generic fn");
+    errors_at("fn id<T>(t: T) -> T { t }\nfn w<F: for<'a> FnOnce(&'a u8) -> &'a u8>(_: F) {}\nfn main() {\n    w(id);\n}\n", &[(4, "implementation of `FnOnce` is not general enough")], "id");
+    errors_at("struct W<'a>(&'a u8);\nfn take<T>(_: T) {}\nfn w<F: Fn(W<'_>)>(_: F) {}\nfn main() {\n    w(take);\n}\n", &[(5, "implementation of `Fn` is not general enough")], "struct");
+    errors_at(r#"fn take<T>(_: T) {}
+fn take2<T>(_: u8, _: &T) {}
+fn take3<T: ?Sized>(_: &T) {}
+fn w<F: Fn(u8, &u8)>(_: F) {}
+fn w2<'c, F: Fn(&'c u8)>(_: F, _: &'c u8) {}
+fn w3<F: Fn(&str)>(_: F) {}
+fn w4<F: Fn(u8)>(_: F) {}
+fn main() {
+    w(take2);
+    w2(take, &1);
+    w3(take3);
+    w4(take);
+    let v = vec![1u8];
+    v.iter().for_each(take);
+}
+"#, &[], "ok fns");
+}

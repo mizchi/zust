@@ -89,6 +89,14 @@ pub fn plan_labeled(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, 
     plan_keeping(g, o, None)
 }
 
+/// The plan of a check from an editor (zust-analyzer): plan_labeled, with the crates' own errors kept as `zago check`
+/// keeps them, (crate, error)
+pub fn plan_for_check(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>, Vec<(String, String)>)> {
+    let mut errs = vec![];
+    let (crates, labels) = plan_keeping(g, o, Some(&mut errs))?;
+    Ok((crates, labels, errs))
+}
+
 /// plan_labeled; with `errs` (a check), a crate the proc-macro stubs' check cannot read, or that uses a stub's
 /// macro, is not an error of the plan but the crate's own: (crate, error) in errs
 /// The `proc_macro` crate outside a procedural macro (its API, every function of which panics but `is_available`)
@@ -201,6 +209,27 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         let missing: Vec<&String> = o.bins.iter().filter(|b| !seen.contains(b)).collect();
         if !missing.is_empty() {
             return Err(format!("no bin target named `{}`", missing.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("`, `")));
+        }
+    }
+    // (two packages of one library name, found before the build scripts run: what follows would stop at it anyway,
+    //  after seconds of building them)
+    {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in order.iter().map(|n| n.0).chain(pms.iter().map(|n| n.0)) {
+            let Some(lib) = &g.pkgs[p].m.lib else { continue };
+            match seen.get(lib.name.as_str()) {
+                Some(&other) if other != p => {
+                    return Err(format!(
+                        "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
+                        lib.name,
+                        g.pkgs[other].display(),
+                        g.pkgs[p].display()
+                    ));
+                }
+                _ => {
+                    seen.insert(lib.name.as_str(), p);
+                }
+            }
         }
     }
     // (build scripts, dependencies first)
