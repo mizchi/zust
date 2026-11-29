@@ -1241,6 +1241,18 @@ impl Insts {
                 // (zustc check's last round: a type with a placeholder in it (`&G#`) may meet the bound by a where clause
                 // of the generic fn the request comes from (`&'max G: Get`), which is not known here)
                 if self.lenient && prog.holds_placeholder(t, 0) && !prog.is_placeholder_ty(t) {
+                    // (but a reference to a placeholder whose impl's where clauses ask of the placeholder a higher-ranked
+                    // bound its bounds give for some lifetime only: `&mut T: for<'a> Foo<&'a isize>` with `impl<'a, X, F>
+                    // Foo<X> for &'a mut F where F: Foo<X> + Bar<X>` and `T: Bar<&'b isize>`
+                    // (higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs). It holds whatever the caller's
+                    // parameters are, so it is reported from a placeholder instance)
+                    if tr.contains('\'') && !prog.tdb.user.is_empty() && matches!(t, Ty::Ref(_, Ty::Struct(s)) if prog.structs[*s as usize].placeholder.is_some()) {
+                        let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
+                        if let Some(goal) = prog.tdb.hr_env_lacks_via_impl(prog, t, tr, lts) {
+                            let tn = goal.split(": ").nth(1).unwrap_or("").split('<').next().unwrap_or("").trim().to_string();
+                            return Err(format!("implementation of `{tn}` is not general enough: the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
+                        }
+                    }
                     continue;
                 }
                 // (a trait of the program's: by the trait solver, so an impl's where clauses count (`impl<T: Bar> Foo
@@ -1279,6 +1291,9 @@ impl Insts {
                         return Err(format!("the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
                     }
                 }
+                // (or of a reference to one, through the impl for it whose where clauses ask that of the placeholder:
+                // `&mut T: for<'a> Foo<&'a isize>` with `impl<'a, X, F> Foo<X> for &'a mut F where F: Foo<X> + Bar<X>`
+                // and `T: Bar<&'b isize>`, higher-ranked/trait-bounds/hrtb-perfect-forwarding.rs)
                 // (the solver's answer, asked once: the check below asks the same goal again)
                 let mut held: Option<crate::traits::Ans> = None;
                 if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
@@ -9990,7 +10005,28 @@ impl Program {
         if id == "Self" {
             return self_sid;
         }
-        self.struct_index.get(id).copied()
+        self.struct_index.get(id).copied().or_else(|| self.alias_struct(id))
+    }
+
+    /// The struct an alias names when the alias passes its own type parameters to it, in order (`type Bar<'a> =
+    /// Foo<'a>`, `type P<T> = Pair<T>`): a struct expression or pattern written with the alias is one of the struct's
+    pub fn alias_struct(&self, n: &str) -> Option<u32> {
+        let (mut ps, mut t) = self.aliases.get(n).map(|a| (&a.0, &a.1))?;
+        for _ in 0..8 {
+            let (s, args): (&String, &[TySyn]) = match t {
+                TySyn::Named(s) => (s, &[]),
+                TySyn::App(s, a) => (s, a.as_slice()),
+                _ => return None,
+            };
+            if args.len() != ps.len() || args.iter().zip(ps.iter()).any(|(a, p)| !matches!(a, TySyn::Named(x) if x == p)) {
+                return None;
+            }
+            if let Some(&sid) = self.struct_index.get(s) {
+                return (self.structs[sid as usize].generics.len() == args.len()).then_some(sid);
+            }
+            (ps, t) = self.aliases.get(s).map(|a| (&a.0, &a.1))?;
+        }
+        None
     }
 
     /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)

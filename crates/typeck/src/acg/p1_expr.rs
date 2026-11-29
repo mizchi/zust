@@ -3973,6 +3973,33 @@ impl Cx<'_> {
         fs.params.iter().zip(ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0))
     }
 
+    /// `&id` as `&dyn for<'a> Fn(&'a u8) -> &'a u8`: the generic fn of the program's fid, whose parameter is one of its
+    /// type parameters itself where the trait object's `Fn(..)` (its text d) gives a type with a region it binds
+    /// (generic_fn_hr, of a trait object: its elided lifetimes and its binder's, not the function's). The object's
+    /// trait (`Fn`), else None
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn generic_fn_dyn_hr(&self, fid: u32, d: &str) -> Option<String> {
+        let prog = self.prog;
+        let fs = &prog.sigs[fid as usize];
+        let user = prog.item_of.get(fid as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
+        if !user || !fs.is_generic() || fs.trait_of.is_some() || fs.impl_of.is_some() {
+            return None;
+        }
+        let text = crate::types::dyn_autos(d).0;
+        let f = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(crate::parse::Ty::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return None };
+        let Some(crate::parse::Bound::Trait(_, p)) = bs.first() else { return None };
+        let seg = p.segs.last()?;
+        let (ps, _) = seg.fn_args.clone()?;
+        if ps.len() != fs.params.len() || !matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+            return None;
+        }
+        let own: Vec<String> = prog.sigs.get(self.root as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.clone()).unwrap_or_default();
+        let hit = fs.params.iter().zip(&ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0));
+        hit.then(|| seg.name.clone())
+    }
+
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {
         let pt = match pt {
             Ty::Ref(_, i) => *i,
