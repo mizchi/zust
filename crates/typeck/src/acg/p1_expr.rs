@@ -2239,6 +2239,35 @@ impl Cx<'_> {
         }
     }
 
+    /// a value of t is not promoted to static data: it, or what a reference in it points to (promoted with it:
+    /// `&&D(7)`, `&(1u8, &D(9))`), needs dropping or has a type parameter, or it can change behind a shared reference
+    fn promote_blocked(&self, t: Ty) -> bool {
+        self.interior_mut(t, 0) || self.drop_or_param_within(t, &mut vec![])
+    }
+
+    /// t, or a type a field, an element or a reference of it reaches, needs dropping or has a type parameter (each type
+    /// once: a recursive type ends; one of very many parts counts as having one)
+    fn drop_or_param_within(&self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        if seen.len() >= 256 {
+            return true;
+        }
+        seen.push(t);
+        if self.needs_drop(t) || self.prog.has_param(t) {
+            return true;
+        }
+        match t {
+            Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) => self.drop_or_param_within(*i, seen),
+            Ty::Struct(sid) => {
+                let sd = &self.prog.structs[sid as usize];
+                sd.fields.iter().any(|f| self.drop_or_param_within(f.1, seen)) || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.drop_or_param_within(f.1, seen)))
+            }
+            _ => false,
+        }
+    }
+
     /// whether the constant expression e is made of parts the constant evaluator reads exactly (literals, struct /
     /// tuple / array / variant constructors, and constants that are such too): only those are promoted
     fn const_pure(&self, e: &Expr, depth: u32) -> bool {
@@ -2303,7 +2332,7 @@ impl Cx<'_> {
             (Some(Ty::Slice(et)), Expr::Repeat(_, n)) => Some(Ty::Array(et, u32::try_from(self.prog.eval_const(n, 0).ok()?).ok()?)),
             _ => None,
         });
-        let t = t.filter(|&t| !self.needs_drop(t) && !self.prog.has_param(t) && !self.interior_mut(t, 0))?;
+        let t = t.filter(|&t| !self.promote_blocked(t))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
         if dv.bytes.is_empty() {
             return None;
@@ -2387,7 +2416,7 @@ impl Cx<'_> {
                 return Ok(r);
             }
         }
-        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.needs_drop(t) && !cx.prog.has_param(t) && !cx.interior_mut(t, 0));
+        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked(t));
         if !m {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
             let re = match strip_paren(rexpr) {
