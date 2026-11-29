@@ -2940,7 +2940,8 @@ impl Cx<'_> {
                     if prog.has_param(h) || prog.names_placeholder(h, 0) || crate::regions::has_hole(a) {
                         continue;
                     }
-                    let Ok(at) = self.parse_ty(a) else { continue };
+                    // (the annotation as the closure's signature resolved it: its `call`'s parameters after `__env`)
+                    let Some(&at) = sig0.params.get(i + 1) else { continue };
                     if at != h && !prog.has_param(at) && !prog.names_placeholder(at, 0) {
                         return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", prog.tn(at), prog.tn(h))));
                     }
