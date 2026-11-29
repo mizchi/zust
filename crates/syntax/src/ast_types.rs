@@ -327,7 +327,13 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 // (`+ Send` / `+ Sync` are kept, in that order: they decide the object's own auto traits)
                 (Some(s), _) => {
                     let has = |n: &str| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.name == n)));
-                    let mut s = s;
+                    // (`Self` in it is the impl's self type, named where the type is written: hashbrown's `hasher: &dyn
+                    // Fn(&mut Self, usize) -> u64` of a `RawTableInner` method is that type also where `RawTable<T>`'s
+                    // method passes a closure to it, whose own Self is another)
+                    let mut s = match self_ty {
+                        Some(TySyn::Named(n)) if n != "Self" && s.contains("Self") => replace_self_word(&s, n),
+                        _ => s,
+                    };
                     for a in ["Send", "Sync"] {
                         if has(a) {
                             s.push_str(" + ");
@@ -572,6 +578,26 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             None => TySyn::Named(s),
         },
     })
+}
+
+/// s with each word `Self` (not part of a longer name) as n
+fn replace_self_word(s: &str, n: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(k) = rest.find("Self") {
+        let before = rest[..k].chars().next_back();
+        let after = rest[k + 4..].chars().next();
+        out.push_str(&rest[..k]);
+        if before.is_some_and(word) || after.is_some_and(word) {
+            out.push_str("Self");
+        } else {
+            out.push_str(n);
+        }
+        rest = &rest[k + 4..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The type name an associated const's path starts with: `Self` in an impl is its self type (`impl Sealed for u8`:
