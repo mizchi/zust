@@ -959,6 +959,14 @@ pub struct Session {
     const_lines: Vec<usize>,
     /// their fns' names' prefix (CONST_CHECK_FN, or another when the program writes that)
     const_fn: String,
+    /// (an editor: zust-analyzer) record the types of the user's expressions in a check (Session::type_at)
+    pub record_types: bool,
+    /// Their types by fn's body (Inline::record): the fn whose line base they are from, what they are of (rec_token),
+    /// and the types. Kept for the fns a later check does not check again; one whose item, its layout or the
+    /// program's interface has changed since (or that is gone) is not of the source
+    types: FxMap<String, (String, Option<RecToken>, Vec<(u32, u32, String)>)>,
+    /// The last check's types at their places in its source: (line, column from 0, type), sorted
+    type_table: Vec<(u32, u32, String)>,
     /// In a check_workspace: each crate's result (and no objects are written)
     #[cfg(feature = "build")]
     ws_diags: Option<Vec<CrateCheck>>,
@@ -991,7 +999,7 @@ struct ProgKeep {
 
 impl Session {
     pub fn new(opts: Options) -> Session {
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), record_types: false, types: FxMap::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -10949,7 +10957,8 @@ impl Session {
             Ok((req, Some(e)))
         };
         let per_job = std::env::var("ZUSTC_CHECK_FORK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1);
-        let jobs = if check_only { self.opts.jobs.min(ids.len() / per_job).max(1) } else { 1 };
+        // (not when recording types: a child's records would stay in it)
+        let jobs = if check_only && a.inl.record.is_none() { self.opts.jobs.min(ids.len() / per_job).max(1) } else { 1 };
         if jobs <= 1 || !single_threaded() {
             return ids.iter().map(|&id| one(id)).collect();
         }
@@ -13313,8 +13322,40 @@ impl Diagnostic {
 impl Session {
     /// 型検査だけを行い、全診断を返す (`zustc check` と LSP)。到達しない関数も、総称関数は要求されたインスタンスごとに
     /// 検査する (コード生成までしてエラーを集め、結果はキャッシュに入れる: 次の検査・ビルドはそれを使う)。prelude の中の診断は出さない
+    /// The type of the user's expression at the token that starts at (line, column from 0) of the last check's
+    /// source, when `record_types` is on: a path's start, a method's or a field's name
+    pub fn type_at(&self, line: u32, col: u32) -> Option<&str> {
+        let i = self.type_table.partition_point(|x| (x.0, x.1) < (line, col));
+        self.type_table.get(i).filter(|x| x.0 == line && x.1 == col).map(|x| x.2.as_str())
+    }
+
+    /// The recorded types at their places in the analyzed source: each fn's lines from its line base (its item's
+    /// start), put back where the source wrote them as its errors are (unhoist_err)
+    fn types_at(&self, a: &Analysis) -> Vec<(u32, u32, String)> {
+        let mut out = vec![];
+        for (root, _, v) in self.types.values() {
+            let Some(ii) = a.prog.index.get(root).and_then(|&id| a.prog.item_of.get(id as usize).copied().flatten()) else { continue };
+            if ii >= a.prog.prelude_from {
+                continue;
+            }
+            let lb = a.items[ii as usize].line as u32 - 1;
+            for (l, c, t) in v {
+                let e = unhoist_err(a, format!("{}:{}: t", lb + l, c + 1));
+                let mut it = e.split(':');
+                if let (Some(Ok(l)), Some(Ok(c))) = (it.next().map(str::parse::<u32>), it.next().map(str::parse::<u32>)) {
+                    out.push((l, c.saturating_sub(1), t.clone()));
+                }
+            }
+        }
+        out.sort();
+        out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        out
+    }
+
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
         let user_lines = src.bytes().filter(|&c| c == b'\n').count() + 1;
+        // (a check that stops before the fns, at a parse error: no table, not the last text's)
+        self.type_table.clear();
         self.checking = true;
         let r = self.analyze(src);
         self.checking = false;
@@ -13341,6 +13382,9 @@ impl Session {
         // (ビルドの Blob があればそれも検査済みとして使う)
         let check_only = std::env::var_os("ZUSTC_CHECK_CODEGEN").is_none();
         a.inl.check_only = check_only;
+        if self.record_types {
+            a.inl.record = Some(Mutex::new(FxMap::default()));
+        }
         let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
         let (mut n_keys, mut n_hit, mut n_checked, mut n_memo) = (0, 0, 0, 0);
         let insts = Mutex::new(Insts::new(&a.prog));
@@ -13383,6 +13427,8 @@ impl Session {
         // (a wave's functions to check, and what each gives the record: id, name, body, requested, ok)
         let mut todo: Vec<(u32, String, String, Key, Key)> = vec![];
         let mut recs: Vec<(u32, String, String, Option<Vec<u32>>, bool)> = vec![];
+        // (recording types: the bodies checked for want of a record)
+        let mut rec_missed: Vec<String> = vec![];
         loop {
             while !wave.is_empty() {
                 for &id in &wave {
@@ -13399,7 +13445,12 @@ impl Session {
                     // (記録から: 本体が同じなら、要求していたインスタンスを名前で辿る)
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
-                    if let Some(o) = &mut old {
+                    // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
+                    let rec_miss = self.record_types && !self.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, &body));
+                    if rec_miss {
+                        rec_missed.push(body.clone());
+                    }
+                    if let Some(o) = old.as_mut().filter(|_| !rec_miss) {
                         if o.ents.get(&name).is_some_and(|e| e.ok && Some(e.body_hash) == body_hash(&e.body)) {
                             if let Some(e) = o.ents.remove(&name) {
                                 n_memo += 1;
@@ -13430,6 +13481,7 @@ impl Session {
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)
                     let hit = match self.get(k).and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)) {
+                        _ if rec_miss => None,
                         Some(b) => Some(b),
                         None if check_only => self.get(kc).and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)),
                         None => None,
@@ -13534,7 +13586,7 @@ impl Session {
             }
             placeholders = true;
             ph_round = true;
-            wave = placeholder_wave(&a, &insts);
+            wave = placeholder_wave(&a, &insts, self.record_types);
             wave.retain(|id| !done.contains(id));
             if wave.is_empty() {
                 break;
@@ -13542,6 +13594,23 @@ impl Session {
         }
         if keep && !unnamed {
             self.chk = Some(memo);
+        }
+        if let Some(sink) = a.inl.record.take() {
+            let hash = |name: &str| rec_token(&a, name);
+            for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
+                let h = hash(&b);
+                self.types.insert(b, (root, h, v));
+            }
+            // (one checked that records nothing (a prelude fn's instance, a generic fn's concrete one): it has
+            // none, and the next check takes it from the record as before)
+            for b in rec_missed {
+                let h = hash(&b);
+                self.types.entry(b).or_insert_with(|| (String::new(), h, vec![]));
+            }
+            // (the records of bodies that are no longer in the source (a closure taken out), or not as they were checked
+            // (an edit undone: its item's check may come from the cache, recording nothing): out)
+            self.types.retain(|b, e| e.1.is_some() && e.1 == hash(b));
+            self.type_table = self.types_at(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
@@ -13893,7 +13962,10 @@ fn bound_names_lt(b: &str) -> bool {
 /// The program's generic fns (not a trait's default methods, not a closure's body, not a dependency's) that no
 /// instance was requested of: one instance of each with a placeholder for each type parameter (Program::placeholder),
 /// as `zustc check` checks every fn. The ids requested
-fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
+///
+/// With `record` (the editor's table of types): also the user's generic fns those leave out, made only for the table
+/// (Insts::record_only), so that a generic fn's types are shown with its parameters' names
+fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: bool) -> Vec<u32> {
     let p = &a.prog;
     let mut g = insts.lock().unwrap();
     g.lenient = true;
@@ -13918,6 +13990,8 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
     static_adts.dedup();
     for id in 0..p.names.len() {
         let sig = &p.sigs[id];
+        // (one that zustc check leaves out, made only for the table)
+        let mut skipped = false;
         // (a trait's default method no impl uses: its `Self` is a placeholder too, bounded by the trait)
         if !sig.is_generic() || !sig.has_body || p.closures.contains_key(&(id as u32)) {
             continue;
@@ -13935,7 +14009,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
                     && sig.generics.iter().any(|(_, bs)| !bs.iter().any(|b| b == "'static"))
                     && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| static_adts.iter().any(|n| names_word(body, n)));
                 if !moves && !statics {
-                    continue;
+                    if !record {
+                        continue;
+                    }
+                    skipped = true;
                 }
                 (moves, statics)
             }
@@ -13985,7 +14062,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
             })
         });
         if calls_bound {
-            continue;
+            if !record {
+                continue;
+            }
+            skipped = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
         // the placeholder's too, marked `&` (only placeholder_method reads them: `v.t(..)` of `v: &V`, Self = &V))
@@ -14013,6 +14093,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
         let wheres = body.contains("where") || header.contains("where");
         let r = g.request(p, id as u32, args);
         if let Ok(iid) = r {
+            if skipped {
+                g.record_only.insert(iid);
+                continue;
+            }
             if recheck {
                 g.recheck.insert(iid);
             }
@@ -14025,6 +14109,20 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>) -> Vec<u32> {
         }
     }
     std::mem::take(&mut g.pending)
+}
+
+/// What a body's recorded types are of (Session::types): its item's hash, the program's interface (a declaration out of
+/// the fn changed and changed back may give its check from the cache, with the types of neither) and the item's text
+/// as written (the hash leaves out white space and comments, which move the positions)
+type RecToken = (Key, u64, u64);
+
+fn rec_token(a: &Analysis, name: &str) -> Option<RecToken> {
+    use std::hash::{Hash, Hasher};
+    let &id = a.prog.index.get(name)?;
+    let it = &a.items[a.prog.item_of[id as usize]? as usize];
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    a.src.get(it.start..it.end)?.hash(&mut h);
+    Some((it.hash, a.iface_fp, h.finish()))
 }
 
 /// Whether a text names w as a word of its own (`St` in `St::<T>(x)`, not in `Store`)

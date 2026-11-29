@@ -5,7 +5,8 @@ documentSymbol, workspace/symbol, definition, references, hover and completion.
 
 - Each open document has its own `Session` with an in-memory cache. Every open and change runs `Session::check`
   and publishes diagnostics. Unchanged fns are skipped by their "checked" mark, so the response time follows the size
-  of the change.
+  of the change. The check also records the types it gives the expressions (`Session::record_types`), which hover
+  and `zustc/typeAt` read before the index's guess.
 - Symbols, definitions and references come from zust-ide's index of the open documents and the workspace's `.rs`
   files, remembered by mtime and size. `ZUST_ANALYZER_MEM_MB` (default 4) is the budget of the workspace index's
   text, not a bound on all memory: files past it keep their definitions and names only, and are read again when a
