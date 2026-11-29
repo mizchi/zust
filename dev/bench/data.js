@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795947496658,
+  "lastUpdate": 1795947499932,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -171533,6 +171533,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ec1597bbd27d8ed35ccc56121a694a681936d4ab"
         },
         "date": 1795947054808,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 82.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 1988,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1597,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5556,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "11e7b2f2357a92209be7f03f8b374777344c9346",
+          "message": "A str method's pattern that is a function by its type, not only a closure literal (proc-macro2's parse.rs) (#409)\n\nproc-macro2's `Cursor::starts_with_fn<Pattern: FnMut(char) -> bool>` failed with \"mismatched types: expected `&str`, found `{closure#0}<char, bool>`\" on `self.rest.starts_with(f)`. The prelude has `__exr_str_<m>_fn` versions of the str methods for a closure pattern (starts_with, ends_with, find, split, trim_*_matches), but they were chosen only for a closure written in the call.\n\nNow the type decides, in the code generator and in inference: a closure in a variable (`s.starts_with(digit)`), a generic fn's `P: FnMut(char) -> bool` (its instances, and its body by the bound), and a fn (`s.starts_with(is_x)`) take the `_fn` version too.\n\ntests/acg/str_fn_pattern.rs matches rustc's output, with and without -O, and is clean under valgrind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE",
+          "timestamp": "2026-11-29T19:04:27+09:00",
+          "tree_id": "7ce61fda51c7683884156a13b8c382d2ad48eb79",
+          "url": "https://github.com/mizchi/zust/commit/11e7b2f2357a92209be7f03f8b374777344c9346"
+        },
+        "date": 1795947499352,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
