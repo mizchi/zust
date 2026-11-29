@@ -565,6 +565,22 @@ impl Cx<'_> {
                             Ok(Place::Mem(a, o + foff as i32, ft))
                         }
                     }
+                    // (a type the inference did not give the base, so the Deref above was not tried: an instance's
+                    // `impl Trait` (hashbrown's `let mut new_table = self.prepare_resize(..)?;`, a ScopeGuard, then
+                    // `new_table.growth_left`): its Deref's target's field, the base read again (a place without effects)
+                    None if self.deref_depth < 128 && self.pure_place(base) && self.user_deref_sid(base, sid).is_some() => {
+                        let d = self.user_deref_sid(base, sid).unwrap();
+                        let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), crate::parse::Span::default()));
+                        if let Expr::Field(p, _, _) = f2 {
+                            if let Expr::Paren(u) = &**p {
+                                self.deref_shared(u);
+                            }
+                        }
+                        self.deref_depth += 1;
+                        let r = self.place(f2);
+                        self.deref_depth -= 1;
+                        r
+                    }
                     None => err(SP, format!("no field `{fname}` on type `{}`", self.prog.structs[sid as usize].name)),
                 }
             }
