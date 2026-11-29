@@ -5149,8 +5149,9 @@ impl Program {
                     "ilog", "ilog2", "ilog10", "checked_ilog", "checked_ilog2", "checked_ilog10", "midpoint", "reverse_bits", "overflowing_div",
                     "overflowing_rem", "wrapping_div", "wrapping_rem", "saturating_mul", "saturating_div", "checked_next_power_of_two",
                     "checked_next_multiple_of", "checked_isqrt", "checked_div_euclid", "checked_rem_euclid", "wrapping_div_euclid", "wrapping_rem_euclid",
-                    // (not `cast_signed`, `checked_add_signed` and the like, which the compiler does not lower: a trait's
-                    // method of the name is the program's, #360; `wrapping_add_signed` is, an unsigned integer's)
+                    // (not `cast_signed`, `saturating_add_signed` and the like, which the compiler does not lower: a
+                    // trait's method of the name is the program's, #360; `wrapping_add_signed` / `checked_add_signed`
+                    // are, an unsigned integer's)
                     "is_multiple_of", "checked_neg",
                     "wrapping_neg", "overflowing_neg", "leading_ones", "trailing_ones", "abs_diff", "isqrt",
                 ];
@@ -5161,7 +5162,7 @@ impl Program {
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
                         let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg");
-                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_next_power_of_two");
+                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
                             && !(unsigned_only && u.signed())
@@ -10207,6 +10208,7 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
