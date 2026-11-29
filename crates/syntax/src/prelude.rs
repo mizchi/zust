@@ -541,7 +541,7 @@ const ITER_NAMES: &[&str] = &[
     "Iterator", "next", "map", "filter", "filter_map", "collect", "sum", "product", "count",
     "fold", "for_each", "any", "all", "find", "position", "rposition", "partition", "cycle", "nth", "zip", "chain", "take", "skip",
     "take_while", "copied", "cloned", "into_iter", "flat_map", "flatten", "step_by", "peekable", "skip_while", "scan",
-    "inspect", "find_map", "unzip", "map_while",
+    "inspect", "find_map", "unzip",
 ];
 
 /// Adds a prelude item's identifiers to need (Iterator method names only in a method call's position)
@@ -1013,6 +1013,10 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 
 /// The mark in need of a path `Vec::from` (no prelude item has the name)
 const VEC_FROM: &str = "#Vec::from";
+
+/// The mark in need of a call of `bytes` (`r.bytes()`, `Read::bytes(r)`), not a field or a local of the name: Read's
+/// `bytes()` and the IoBytes it makes only with one
+const BYTES_CALL: &str = "#bytes()";
 
 /// Whether the identifier at `a` (a `from`) ends a path `Vec::from` or `Vec::<T>::from` (white space around `::` too)
 fn vec_path_before(b: &[u8], a: usize) -> bool {
@@ -1588,6 +1592,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
                     names.push(VEC_FROM);
                 }
+                if *n == "bytes" && (after_path || method_call_at(bytes, a as usize, b as usize)) && !names.contains(&BYTES_CALL) {
+                    names.push(BYTES_CALL);
+                }
                 if !names.contains(n) {
                     names.push(n);
                 }
@@ -2052,9 +2059,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("io::") && (sc.has("io::Error") || sc.has("io::Result")) {
         need.extend(["IoError", "Result"]);
     }
-    // (`io::Bytes<R>` is the prelude's IoBytes (its `Bytes` is str's; std_adapter_args), whose name does not appear;
-    // and Read's `bytes()` makes one, which a field or a local named `bytes` is no reason for)
-    if (need.contains("Bytes") && sc.has("io::")) || (need.contains("bytes") && need.contains("Read") && (sc.has(".bytes(") || sc.has("::bytes"))) {
+    // (`io::Bytes<R>` is the prelude's IoBytes (its `Bytes` is str's; std_adapter_args), whose name does not appear: a
+    // `Bytes` beside `Read`, which names R's bound; and Read's `bytes()` makes one, which a field or a local named
+    // `bytes` is no reason for: BYTES_CALL. No search of the source: this is on the way of every build)
+    if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
     // (`thread::Result<T>` is a join's result: the prelude's __ThreadPanic is its Err)

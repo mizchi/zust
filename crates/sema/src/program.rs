@@ -5594,7 +5594,11 @@ impl Program {
                 }
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let mut id = id;
-                if args.len() != self.structs[id as usize].generics.len() && self.struct_item.get(id as usize).is_some_and(|&i| i >= self.std_items_from) {
+                // (by the name first: this is on the way of every type application)
+                if matches!(n.as_str(), "Map" | "FilterMap" | "Scan" | "MapWhile" | "Peekable" | "Copied" | "Cloned" | "Flatten" | "FlatMap" | "Split" | "MatchIndices" | "Bytes")
+                    && args.len() != self.structs[id as usize].generics.len()
+                    && self.struct_item.get(id as usize).is_some_and(|&i| i >= self.std_items_from)
+                {
                     match self.std_adapter_args(id, &args) {
                         // (str's `Split<'a, char>`: the prelude's Split, no instance of it)
                         Some((sid, full)) if full.is_empty() => return Ok(Ty::Struct(sid)),
