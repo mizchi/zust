@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795962405825,
+  "lastUpdate": 1795962821495,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -76955,6 +76955,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.176,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eab1a64437f4820b353a9baa8f6b0c813218343a",
+          "message": "quote, part 1: const bool trait args, `Display::fmt(&s[..], f)`, &CString as &CStr, `x.into()` by its bound, Extend overloads by a Map's Item (#434)\n\n* quote, part 1: const bool trait args, `Display::fmt(&s[..], f)`, &CString as &CStr, `x.into()` by its bound, Extend overloads by a Map's Item\n\nThe quote crate stopped at runtime.rs:65; each of these was the next error in it (or in proc-macro2 under it):\n\n- `impl CheckHasIterator<true> for HasIterator<true>`: a `true` / `false` in an impl's trait arguments, which the\n  parser reads as a type path, is a const argument (bool_arg), as in a type's (\"cannot find type `true`\")\n- `fmt::Display::fmt(&id[..], f)`: the path call made a method call keeps the `&` of a range index, an unsized place\n  (\"range indexing needs a reference\")\n- `Literal::c_string(self)` with `self: &CString`: the deref coercion to `&CStr` (CString's `as_c_str`, selected\n  with both types)\n- `self.extend(iter::once(token.into()))` with `U: Into<TokenTree>`: inference types `token.into()` by the bound of\n  the parameter's type (it was `bool`, or a parameter not solved)\n- `streams.into_iter()` of an iterator (`I = Once<T>`): itself, std's `impl<I: Iterator> IntoIterator for I`; and\n  `S::f` as a value (a path of two segments) a fn pointer of its signature: `.map(TokenStream::unwrap_stable)` tells\n  its Item, so of `Extend<TokenTree>` / `Extend<TokenStream>` the call takes the one its Item is\n\ntests/acg/quote_shapes.rs, against rustc. quote now stops at fallback.rs:310 (`.flatten()` of an iterator of a type\nof the program's that is IntoIterator).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* Inference: look for `Into<X>` bounds only in fns whose bounds name Into (traits check KPI)\n\nThe scan of every parameter's bounds allocated a squeezed copy of each bound in every fn inferred: traits check\n+0.19%. Now a fn none of whose bounds mention Into skips it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-29T23:24:07+09:00",
+          "tree_id": "02eaa5824a25b41020f37f2995a1d8f38f6c6d95",
+          "url": "https://github.com/mizchi/zust/commit/eab1a64437f4820b353a9baa8f6b0c813218343a"
+        },
+        "date": 1795962821160,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 125.593,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.657,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 15.799,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.034,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 24.121,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.891,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.371,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 580.121,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.623,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 63.193,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 188.437,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.723,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.275,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3935.683,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 53.946,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 80.376,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 41.907,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.153,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 89.678,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 125.089,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 37.89,
             "unit": "ms"
           }
         ]
