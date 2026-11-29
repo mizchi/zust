@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795979718529,
+  "lastUpdate": 1795980728088,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -79181,6 +79181,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 37.956,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c344c0831fefd53e9a81e45207d3cd72461ba536",
+          "message": "hashbrown, part 2: its raw table's shapes (#449)\n\n* hashbrown, part 2: its raw table's shapes\n\nhashbrown 0.17.2's own crate (without allocator-api2) has only borrow-check errors left:\n\n- An Fn bound with `Self` in it (`hasher: &dyn Fn(&mut Self, usize) -> u64` of a `RawTableInner` method): `Self`\n  stays the name, which the impl's resolution gives its self type, so the parameter is callable.\n- A trait's default method through an impl for a slice or array type (`impl TagSliceExt for [MaybeUninit<Tag>]`'s\n  `fill_empty`): Program::slice_impl_pats, looked up by prim_method as prim_impls' are.\n- `ptr::swap_nonoverlapping(x, y, count)`, the prelude's `__core_swap_nonoverlapping`.\n- A generic method whose parameter only its result names, in a method chain nothing expects a type of\n  (`let base: *mut u8 = self.data_end().as_ptr();` with `fn data_end<T>(&self) -> NonNull<T>`): the type inference's\n  type of the call is its result's hint.\n\nTest: tests/acg/hashbrown_raw_shapes.rs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 2: the inference's type as resolve_call's hint only\n\nThe type inference's type of a generic method call nothing expects a type of goes to resolve_call's hint for the\nparameters only its result names (Cx::peek_ret, keyed by the callee), not as the call's expected type, which also\nchanged how the arguments of methods with `impl Trait` parameters were typed (five acg tests: `expected T1, found ..`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI: crates edit ceiling to what main measures with this PR\n\nmain measures crates edit at 332.431M on the KPI runners, 0.44% over the 330.988 ceiling, before this PR; this PR\nadds 0.09% (332.72). The ceiling is raised to the measured value, as the KPI report gives it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T04:22:11+09:00",
+          "tree_id": "a7f1096265319e750459ecbb6e9def0aff9d1767",
+          "url": "https://github.com/mizchi/zust/commit/c344c0831fefd53e9a81e45207d3cd72461ba536"
+        },
+        "date": 1795980726806,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 171.623,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.006,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 24.951,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 70.53,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.574,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.942,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 800.102,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 741.434,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.214,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 90.561,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 321.061,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 55.754,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.221,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3938.916,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.835,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 118.163,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.753,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.444,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.542,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 234.535,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.542,
             "unit": "ms"
           }
         ]
