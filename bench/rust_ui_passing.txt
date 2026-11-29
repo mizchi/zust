@@ -349,6 +349,7 @@ run-pass	associated-types/issue-47139-1.rs
 run-pass	associated-types/issue-47139-2.rs
 check-pass	associated-types/issue-48010.rs
 check-pass	associated-types/issue-48551.rs
+check-pass	associated-types/issue-50301.rs
 run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
 compile-fail	associated-types/issue-64855.rs
@@ -1547,6 +1548,7 @@ run-pass	closures/old-closure-iter-2.rs
 check-pass	closures/or-patterns-issue-137467.rs
 run-pass	closures/pass-lifetime-fn-to-generic-fnonce.rs
 compile-fail	closures/print/closure-print-generic-2.rs
+run-pass	closures/region-obligations-closure-and-projection.rs
 compile-fail	closures/return-in-closure-with-fn-bound.rs
 compile-fail	closures/return-value-lifetime-error.rs
 run-pass	closures/semistatement-in-lambda.rs
