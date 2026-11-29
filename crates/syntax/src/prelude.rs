@@ -252,7 +252,7 @@ const OP_TRAITS: &[&str] = &[
     "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
     "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
     "Shl", "Shr", "Index", "IndexMut", "From", "Deref", "IntoIterator", "Error", "AsRef", "AsMut", "Into", "Borrow", "BorrowMut",
-    "FromIterator", "Extend",
+    "FromIterator", "Extend", "Sum", "Product",
 ];
 
 /// The trait's name, when h declares an operator trait (computed once per item)
@@ -2423,6 +2423,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse");
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
+    // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
+    // position (ITER_NAMES), so its own `fn sum` does not bring it)
+    for (tr, m) in [("Sum", "sum"), ("Product", "product")] {
+        if op_impls.contains(&tr) {
+            need.insert(m);
+        }
+    }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
         op_impls.extend(["Deref", "From", "IntoIterator"]);

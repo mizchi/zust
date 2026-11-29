@@ -1086,11 +1086,19 @@ impl Cx<'_> {
         // trees.into_iter().collect()`: `<C>::from_iter(it)`, as std's collect is. The prelude's collect goes through its
         // own __FromIter, which no program implements; of several impls (`FromIterator<TokenTree>` /
         // `FromIterator<TokenStream>`), pick_overload takes the one of the iterator's Item)
-        if method == "collect" && margs.is_empty() {
-            if let Some((id, target)) = self.user_from_iter(e, recv, gargs, expected) {
+        // (`it.sum::<S>()` / `product` likewise, S a type of the program's with an impl of Sum / Product: `S::sum(it)`
+        // (writeable's `lens.iter().copied().sum::<LengthHint>()`); a number's sum is the prelude's own, #250)
+        let via = match method {
+            "collect" => Some(("from_iter", "FromIterator")),
+            "sum" => Some(("sum", "Sum")),
+            "product" => Some(("product", "Product")),
+            _ => None,
+        };
+        if let (Some((via_fn, via_tr)), true) = (via, margs.is_empty()) {
+            if let Some((id, target)) = self.user_from_iter(e, recv, gargs, expected, method, via_fn, via_tr) {
                 // (among the target's FromIterator impls only, by the iterator's Item: not an inherent `from_iter` of the
                 // type, which collect does not call; the choice is kept for the call)
-                let prev = std::mem::replace(&mut self.explicit_trait, Some(("from_iter".to_string(), "FromIterator".to_string())));
+                let prev = std::mem::replace(&mut self.explicit_trait, Some((via_fn.to_string(), via_tr.to_string())));
                 let chosen = self.pick_overload(id, None, &[&*recv], Some(target));
                 self.explicit_trait = prev;
                 self.keep_overload.set(Some(chosen));
@@ -2837,23 +2845,26 @@ impl Cx<'_> {
     /// else the type expected of it or inferred for it), and that type: what the call is then (method_call_inner).
     /// One for that instance (`impl FromIterator<u16> for Bucket<u16>`, not `Bucket<u8>`'s), never an inherent
     /// `from_iter` of the type; none where the receiver has a `collect` of its own, which the call is
-    fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>) -> Option<(u32, Ty)> {
+    /// (`m` the iterator's method, `via` / `tr` the fn and trait it goes through: collect / from_iter / FromIterator,
+    /// sum / sum / Sum, product / product / Product)
+    #[allow(clippy::too_many_arguments)]
+    fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>, m: &str, via: &str, tr: &str) -> Option<(u32, Ty)> {
         let target = match gargs {
             [GArg::Ty(t)] => self.parse_ty(t).ok(),
             [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
             _ => None,
         }?;
         let Ty::Struct(sid) = target else { return None };
-        if self.prog.has_param(target) || self.own_collect(recv) {
+        if self.prog.has_param(target) || self.own_collect(recv, m) {
             return None;
         }
         let prog = self.prog;
-        let first = prog.method(sid, "from_iter")?;
+        let first = prog.method(sid, via)?;
         let name = &prog.names[first as usize];
         let group = prog.overloads.get(name).or_else(|| prog.overloads.get(name.split('#').next().unwrap_or(name)));
         let fits = |c: u32| {
             let sig = &prog.sigs[c as usize];
-            let of_from_iter = sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some("FromIterator"));
+            let of_from_iter = sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr));
             let own = prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
             let of_target = sig.self_ty.is_some_and(|st| prog.match_ty_exact(st, target, &mut vec![None; sig.generics.len()]));
             !sig.has_self && of_from_iter && own && of_target
@@ -2867,10 +2878,10 @@ impl Cx<'_> {
 
     /// The receiver of a `collect()` has a method `collect` of the program's: an inherent one of its type, or a trait's
     /// of the program's for it (or for any type), which the call takes before std's Iterator::collect
-    fn own_collect(&self, recv: &Expr) -> bool {
+    fn own_collect(&self, recv: &Expr, m: &str) -> bool {
         let Some(base) = self.peek(recv).map(|t| self.strip_refs(t)) else { return false };
         let prog = self.prog;
-        prog.fns_named("collect").is_some_and(|fs| {
+        prog.fns_named(m).is_some_and(|fs| {
             fs.iter().any(|&c| {
                 let s = &prog.sigs[c as usize];
                 s.has_self

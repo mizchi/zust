@@ -13460,6 +13460,14 @@ pub trait BorrowMut {
 pub trait FromIterator {
     fn from_iter<I>(iter: I) -> Self;
 }
+// (`impl Sum<LengthHint> for LengthHint`: a program's own, which `it.sum::<LengthHint>()` calls; a number's sum is
+// Iterator::sum's) (#250)
+pub trait Sum {
+    fn sum<I>(iter: I) -> Self;
+}
+pub trait Product {
+    fn product<I>(iter: I) -> Self;
+}
 // (`impl Extend<bool> for BitVec`: a program's own; Vec's, String's and the collections' `extend` are their own methods)
 pub trait Extend {
     fn extend<I>(&mut self, iter: I);
