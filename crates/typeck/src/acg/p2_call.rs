@@ -6096,13 +6096,29 @@ impl Cx<'_> {
         let span = crate::parse::Span { start: pos, at: pos };
         let by_ref = matches!(ann, crate::parse::Ty::Ref(..));
         let bind = |n: &str, t: crate::parse::Ty, e: &Expr| Stmt::Let(Pat::Ident(false, false, n.to_string(), None), Some(t), Some(e.clone()), None, Default::default());
-        let deref = |n: &str| Expr::Unary("*".to_string(), Box::new(crate::acg::path_expr(n)), Default::default());
+        // (with nothing bound, the expression alone: not a block, whose end would drop a temporary it borrows)
+        let fin = |mut stmts: Vec<Stmt>| match &stmts[..] {
+            [Stmt::Expr(_, false)] => match stmts.pop() {
+                Some(Stmt::Expr(e, _)) => paren(e),
+                _ => unreachable!(),
+            },
+            _ => Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }),
+        };
         // (names no argument mentions: a later argument's own `__q` must not be the binding of the first)
         let text = format!("{first:?}{rest:?}");
         let fresh = |base: &str| (0..).map(|i| format!("{base}{i}")).find(|n| !text.contains(n.as_str())).unwrap_or_default();
         let (qn, on) = (fresh("__ufcs_q"), fresh("__ufcs_o"));
         let (qn, on) = (qn.as_str(), on.as_str());
-        let mut stmts = vec![bind(qn, ann, first)];
+        // (an argument that already is `&Q` needs no binding to coerce it: it is used in place, so a temporary it
+        // borrows lives to the end of the call's statement, `S::clone(&make_s())`, as in rustc's call)
+        let exact = |e: &Expr, t: &crate::parse::Ty| match (self.peek(e), self.parse_ty(t)) {
+            (Some(Ty::Ref(_, a)), Ok(b)) => *a == b,
+            _ => false,
+        };
+        let q_in_place = by_ref && exact(first, q);
+        let use_q = || if q_in_place { Expr::Paren(Box::new(first.clone())) } else { crate::acg::path_expr(qn) };
+        let deref_q = || Expr::Unary("*".to_string(), Box::new(use_q()), Default::default());
+        let mut stmts = if q_in_place { vec![] } else { vec![bind(qn, ann, first)] };
         let mut margs = rest.to_vec();
         // (a comparison's other operand as `&Rhs`, Rhs the trait's argument or Q: `&[u8; 2]` coerces to `&[u8]`)
         let cmp = matches!((tr.name.as_str(), m.name.as_str()), ("PartialEq", "eq" | "ne") | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge") | ("Ord", "cmp"));
@@ -6111,7 +6127,11 @@ impl Cx<'_> {
                 Some(crate::parse::GArg::Ty(t)) => t.clone(),
                 _ => q.clone(),
             };
-            stmts.push(bind(on, crate::parse::Ty::Ref(None, false, Box::new(rhs)), &rest[0]));
+            let o_in_place = exact(&rest[0], &rhs);
+            let use_o = if o_in_place { Expr::Paren(Box::new(rest[0].clone())) } else { crate::acg::path_expr(on) };
+            if !o_in_place {
+                stmts.push(bind(on, crate::parse::Ty::Ref(None, false, Box::new(rhs)), &rest[0]));
+            }
             // (`==` / `<` ..: a slice has no `eq` / `lt` method of its own)
             let op = match m.name.as_str() {
                 "eq" => Some("=="),
@@ -6123,11 +6143,11 @@ impl Cx<'_> {
                 _ => None,
             };
             if let Some(op) = op {
-                let b = Expr::Binary(op.to_string(), Box::new(deref(qn)), Box::new(deref(on)), span);
+                let b = Expr::Binary(op.to_string(), Box::new(deref_q()), Box::new(Expr::Unary("*".to_string(), Box::new(use_o), Default::default())), span);
                 stmts.push(Stmt::Expr(b, false));
-                return Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() });
+                return fin(stmts);
             }
-            margs = vec![crate::acg::path_expr(on)];
+            margs = vec![use_o];
         }
         // (`<str as fmt::Debug>::fmt(s, f)`: the trait the path names, whatever fmt trait the impl around it is, as
         // `fmt::Debug::fmt(s, f)` is: `{:?}` of s, written into f)
@@ -6137,15 +6157,15 @@ impl Cx<'_> {
             _ => "",
         };
         if m.name == "fmt" && rest.len() == 1 && !h.is_empty() && self.prog.index.contains_key(h) {
-            let arg = Expr::Ref(false, Box::new(Expr::Paren(Box::new(if by_ref { crate::acg::path_expr(qn) } else { Expr::Ref(false, Box::new(crate::acg::path_expr(qn))) }))));
+            let arg = Expr::Ref(false, Box::new(Expr::Paren(Box::new(if by_ref { use_q() } else { Expr::Ref(false, Box::new(crate::acg::path_expr(qn))) }))));
             stmts.push(Stmt::Expr(Expr::Call(Box::new(crate::acg::path_expr(h)), vec![arg, rest[0].clone()]), false));
-            return Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() });
+            return fin(stmts);
         }
         // (`(*__q).m(..)`: the receiver Q, so the method is Q's impl, not one for `&Q`)
-        let recv = if by_ref { Expr::Paren(Box::new(deref(qn))) } else { crate::acg::path_expr(qn) };
+        let recv = if by_ref { Expr::Paren(Box::new(deref_q())) } else { crate::acg::path_expr(qn) };
         let call = Expr::MethodCall(Box::new(recv), m.name.clone(), m.args.clone(), margs, span);
         stmts.push(Stmt::Expr(call, false));
-        Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
+        fin(stmts)
     }
 
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {

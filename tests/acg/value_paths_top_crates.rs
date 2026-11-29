@@ -110,6 +110,41 @@ struct Inner {
     b: u64,
 }
 
+// (a type parameter named as an alias of a primitive is the instance's type, not the primitive)
+#[allow(non_camel_case_types)]
+type Lane2 = u16;
+fn make<Lane2: Default + fmt::Debug>() -> Lane2 {
+    Lane2::default()
+}
+
+// (`fmt::Formatter::align(f)` by its path)
+struct Aligned;
+impl fmt::Display for Aligned {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let a = fmt::Formatter::align(f);
+        write!(f, "{}", a.is_some())
+    }
+}
+
+// (`S::clone(&make())`: the temporary lives to the end of the call's statement)
+#[derive(Clone)]
+struct Noisy(u8);
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+fn noisy() -> Noisy {
+    Noisy(7)
+}
+fn observe() -> u8 {
+    println!("observe");
+    2
+}
+fn consume(n: Noisy, k: u8) {
+    println!("consume {} {}", n.0, k);
+}
+
 fn main() {
     // qualified paths of builtin types' impls
     let b = Bytes(b"hello".to_vec());
@@ -163,4 +198,10 @@ fn main() {
     }
     let r = g.read().unwrap();
     println!("{:?}", Data::partial_cmp(&r, &Data { v: vec![1, 3] }));
+    println!("{:?} {:?}", make::<bool>(), Lane2::from_ne_bytes([1, 0]));
+    println!("{} [{:>3}]", Aligned, Aligned);
+    // (an overflow is the error at its digit, whatever follows)
+    println!("{:?} {:?}", u128::from_str_radix("340282366920938463463374607431768211456?", 10), u64::from_str_radix("99999999999999999999x", 10));
+    consume(Noisy::clone(&noisy()), observe());
+    println!("end");
 }

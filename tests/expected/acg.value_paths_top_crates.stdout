@@ -16,3 +16,11 @@ err: bad input
 1 256 9 Ok(255)
 Data { v: [1, 2] } true
 Some(Less)
+false 1
+false [true]
+Err(ParseIntError { kind: PosOverflow }) Err(ParseIntError { kind: PosOverflow })
+observe
+consume 7 2
+drop 7
+drop 7
+end

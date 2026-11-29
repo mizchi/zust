@@ -4742,7 +4742,7 @@ impl Cx<'_> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
         if let Expr::Path(None, p) = &**func {
-            if let Some(np) = self.prog.prim_alias_path(p) {
+            if let Some(np) = self.prog.prim_alias_path(p, &self.env) {
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
                 if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);

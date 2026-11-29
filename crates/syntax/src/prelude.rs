@@ -1691,8 +1691,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (a local variable `count` or `sum` does not add Iterator)
                 // (the last segment of a path such as `mem::take(..)` counts)
                 let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
-                // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing)
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "align") && !method_call_at(bytes, a as usize, b as usize) {
+                // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
+                // or as Formatter's path, `fmt::Formatter::align(f)`, not `Layout::align`)
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "align")
+                    && !method_call_at(bytes, a as usize, b as usize)
+                    && !(after_path && user_src[..a as usize - 2].ends_with("Formatter"))
+                {
                     continue;
                 }
                 if *n != "Iterator" && ITER_NAMES.contains(n) && !method_call_at(bytes, a as usize, b as usize) && !after_path {
@@ -1784,6 +1788,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
         .iter()
         .any(|n| need.contains(n))
+        // (`io::Error::new` / `other`, which format their payload's Display and Debug)
+        || user_io_new && (need.contains("IoError") || sc.has("io::Error"))
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         || sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args)
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)

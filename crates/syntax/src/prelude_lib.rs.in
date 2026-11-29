@@ -16922,6 +16922,9 @@ trait __Radix {
     fn from_str_radix(s: &str, radix: u32) -> Result<Self, ParseIntError>;
 }
 fn __exr_parse_radix<G>(s: &str, radix: u32, signed: bool, max: u64, neg_max: u64) -> Result<(bool, u64), ParseIntError> {
+    if radix < 2 || radix > 36 {
+        panic!("from_ascii_radix: radix must lie in the range `[2, 36]`");
+    }
     let b = s.as_bytes();
     if b.len() == 0 {
         return Err(ParseIntError { kind: IntErrorKind::Empty });
@@ -16938,7 +16941,6 @@ fn __exr_parse_radix<G>(s: &str, radix: u32, signed: bool, max: u64, neg_max: u6
     let lim = if neg { neg_max } else { max };
     let r = radix as u64;
     let mut v: u64 = 0;
-    let mut over = false;
     while i < b.len() {
         let c = b[i];
         let d = if c >= b'0' && c <= b'9' {
@@ -16953,19 +16955,14 @@ fn __exr_parse_radix<G>(s: &str, radix: u32, signed: bool, max: u64, neg_max: u6
         if d >= r {
             return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
         }
-        if !over {
-            if d > lim || v > (lim - d) / r {
-                over = true;
-            } else {
-                v = v * r + d;
-            }
+        // (std's: an overflow is the error at the digit that overflows, whatever follows it)
+        if d > lim || v > (lim - d) / r {
+            return Err(ParseIntError {
+                kind: if neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
+            });
         }
+        v = v * r + d;
         i += 1;
-    }
-    if over {
-        return Err(ParseIntError {
-            kind: if neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
-        });
     }
     Ok((neg, v))
 }
@@ -17052,6 +17049,9 @@ impl __Radix for usize {
 
 // (i128 / u128: the same reading, in u128)
 fn __exr_parse_radix128<G>(s: &str, radix: u32, signed: bool, max: u128, neg_max: u128) -> Result<(bool, u128), ParseIntError> {
+    if radix < 2 || radix > 36 {
+        panic!("from_ascii_radix: radix must lie in the range `[2, 36]`");
+    }
     let b = s.as_bytes();
     if b.len() == 0 {
         return Err(ParseIntError { kind: IntErrorKind::Empty });
@@ -17068,7 +17068,6 @@ fn __exr_parse_radix128<G>(s: &str, radix: u32, signed: bool, max: u128, neg_max
     let lim = if neg { neg_max } else { max };
     let r = radix as u128;
     let mut v: u128 = 0;
-    let mut over = false;
     while i < b.len() {
         let c = b[i];
         let d = if c >= b'0' && c <= b'9' {
@@ -17083,19 +17082,14 @@ fn __exr_parse_radix128<G>(s: &str, radix: u32, signed: bool, max: u128, neg_max
         if d >= r {
             return Err(ParseIntError { kind: IntErrorKind::InvalidDigit });
         }
-        if !over {
-            if d > lim || v > (lim - d) / r {
-                over = true;
-            } else {
-                v = v * r + d;
-            }
+        // (std's: an overflow is the error at the digit that overflows, whatever follows it)
+        if d > lim || v > (lim - d) / r {
+            return Err(ParseIntError {
+                kind: if neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
+            });
         }
+        v = v * r + d;
         i += 1;
-    }
-    if over {
-        return Err(ParseIntError {
-            kind: if neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow },
-        });
     }
     Ok((neg, v))
 }

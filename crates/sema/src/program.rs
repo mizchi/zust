@@ -6028,11 +6028,15 @@ impl Program {
     }
 
     /// `Word::from_ne_bytes(..)` with `type Word = u64;`: the path through the primitive, `u64::from_ne_bytes`, for a
-    /// call whose first segment is an alias of one (#265)
-    pub fn prim_alias_path(&self, p: &crate::parse::Path) -> Option<crate::parse::Path> {
+    /// call whose first segment is an alias of one (#265); not a type parameter of env's of that name
+    /// (`fn make<Word: Default>() -> Word { Word::default() }`), which is the instance's type
+    pub fn prim_alias_path(&self, p: &crate::parse::Path, env: &TyEnv) -> Option<crate::parse::Path> {
         let [ty, _] = &p.segs[..] else { return None };
         // (one lookup for a path that names no alias: this is asked of every two-segment call)
         if p.global || !ty.args.is_empty() || !self.aliases.contains_key(ty.name.as_str()) {
+            return None;
+        }
+        if env.params.iter().any(|(n, _)| *n == ty.name) {
             return None;
         }
         let prim = self.prim_of_name(&ty.name);

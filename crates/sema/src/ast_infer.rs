@@ -2233,7 +2233,7 @@ impl Inf<'_> {
         }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, #265)
         if let Expr::Path(None, p) = f {
-            if let Some(np) = self.prog.prim_alias_path(p) {
+            if let Some(np) = self.prog.prim_alias_path(p, self.env) {
                 let ki = self.keep.len();
                 self.keep.push(vec![Expr::Path(None, np)]);
                 let f: *const Expr = &self.keep[ki][0];

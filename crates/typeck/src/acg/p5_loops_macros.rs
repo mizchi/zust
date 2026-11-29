@@ -2856,6 +2856,11 @@ impl Cx<'_> {
                     let e: &Expr = self.keep_expr(Expr::Path(None, np));
                     return self.const_value(e, ci);
                 }
+                // (nor a local of the name, `let yield_now = ..; std::thread::yield_now`: what the path names is not
+                // one, and is reported as written)
+                if self.lookup(one.name.as_str()).is_some() {
+                    return unsupported_path(q.as_deref(), p);
+                }
             }
             let e: &Expr = self.keep_expr(Expr::Path(None, np));
             // (a path the shorter one does not answer either is reported as written)
