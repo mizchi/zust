@@ -2348,7 +2348,10 @@ impl Cx<'_> {
             (Expr::Path(_, p), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
                 // (a named constant: of the type expected (its declared one), and what its value builds)
                 Some(c) if c.stat.is_none() => {
-                    (c.ty != t && !has_hole(self.prog, c.ty))
+                    // (a struct or tuple constant where another struct is expected is written as that one, as a tuple
+                    // literal is above: probe promote_tuple_const_for_struct's `r.partial_cmp(&T)`)
+                    let as_struct = |t: Ty| matches!(t, Ty::Struct(s) if !self.prog.structs[s as usize].is_enum);
+                    (c.ty != t && !has_hole(self.prog, c.ty) && !(as_struct(t) && as_struct(c.ty)))
                         || match crate::parse::parse_expr(&c.expr) {
                             Ok(ce) => self.promote_blocked_val(&ce, t, depth + 1),
                             Err(_) => self.promote_blocked(t),
