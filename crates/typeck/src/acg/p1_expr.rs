@@ -2253,13 +2253,218 @@ impl Cx<'_> {
         match t {
             Ty::Struct(sid) if depth < 16 => {
                 let sd = &self.prog.structs[sid as usize];
-                let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
-                matches!(base.as_str(), "UnsafeCell" | "Cell" | "RefCell" | "Mutex" | "OnceLock" | "OnceCell")
-                    || base.starts_with("Atomic")
+                own_interior_mut(&self.prog.structs[self.prog.base_of(sid) as usize].name)
                     || sd.fields.iter().any(|f| self.interior_mut(f.1, depth + 1))
                     || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.interior_mut(f.1, depth + 1)))
             }
-            Ty::Array(e, _) => self.interior_mut(*e, depth + 1),
+            // (and what a reference in it points to, which is promoted with it: `&&CELL`)
+            Ty::Array(e, _) | Ty::Slice(e) | Ty::Ref(_, e) if depth < 16 => self.interior_mut(*e, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// a value of t is not promoted to static data: it, or what a reference in it points to (promoted with it:
+    /// `&&D(7)`, `&(1u8, &D(9))`), needs dropping or has a type parameter, or it can change behind a shared reference
+    fn promote_blocked(&self, t: Ty) -> bool {
+        self.interior_mut(t, 0) || self.drop_or_param_within(t, &mut vec![])
+    }
+
+    /// rexpr's value, of type t, is not promoted to static data. As rustc qualifies a value: by what it builds, not by
+    /// its type (`&None` of an `Option<&D>` is promoted, `&&D(7)` and `&(1u8, &D(9))` are not). A part blocks it when
+    /// its own struct or enum has a Drop impl or changes behind a shared reference (a Cell ..), or its type has a type
+    /// parameter; and a `[x; N]` the lowering rejects (a length that does not evaluate (E0435, E0080) or is not the
+    /// type's, an x copied that is not Copy (E0277)). A part it does not read is judged by its type (promote_blocked)
+    fn promote_blocked_val(&self, e: &Expr, t: Ty, depth: u32) -> bool {
+        if depth > 32 || self.prog.has_param(t) {
+            return true;
+        }
+        let e = strip_paren(e);
+        // (the struct or enum itself, not what its fields may hold)
+        let own = |sid: u32| {
+            let base = self.prog.base_of(sid);
+            (self.prog.has_drop && self.prog.drop_impls.contains(&base)) || own_interior_mut(&self.prog.structs[base as usize].name)
+        };
+        // (the fields a constructor fills, and its kind: of the variant its path names, for an enum; a struct's by the
+        // names of its fields. A union is not read)
+        let ctor_of = |sid: u32, p: &Path| -> Option<(&[(String, Ty, u32)], crate::types::VariantKind)> {
+            use crate::types::VariantKind as K;
+            let sd = &self.prog.structs[sid as usize];
+            if !sd.is_enum {
+                if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
+                    return None;
+                }
+                let kind = match sd.fields.first() {
+                    None => K::Unit,
+                    Some(f) if f.0 == "0" => K::Tuple,
+                    Some(_) => K::Struct,
+                };
+                return Some((&sd.fields, kind));
+            }
+            let n = &p.segs.last()?.name;
+            sd.variants.iter().find(|v| &v.name == n).map(|v| (v.fields.as_slice(), v.kind))
+        };
+        let fields_of = |sid: u32, p: &Path| ctor_of(sid, p).map(|c| c.0);
+        // (the path of a constructor or a unit value names t's struct or enum, or one of its variants)
+        let names_t = |sid: u32, p: &Path| {
+            let (pp, b) = (PPath::of(p), self.prog.base_of(sid));
+            match self.prog.variant_by_p(&pp, self.self_sid) {
+                Some((v, _)) => self.prog.base_of(v) == b,
+                None => self.prog.struct_by_p(&pp, self.self_sid).is_some_and(|s| self.prog.base_of(s) == b),
+            }
+        };
+        // (each part is checked against the type expected where it is, as the lowering checks it: a part of a type of
+        // its own other than that one (`&&1000u16` for a `&&u8`, `&(1u8, &300u16)` for a `&(u8, &u8)`) is the lowering's
+        // mismatch, not a value cut to the expected type)
+        match (e, t) {
+            (Expr::Lit(l, _), _) => self.lit_mismatch(l, false, t) || self.promote_blocked(t),
+            (Expr::Unary(op, x, _), _) if op == "-" => match strip_paren(x) {
+                Expr::Lit(l, _) => self.lit_mismatch(l, true, t) || self.promote_blocked(t),
+                x => self.promote_blocked_val(x, t, depth + 1),
+            },
+            (Expr::Array(xs), Ty::Array(et, n)) => xs.len() != n as usize || xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Array(xs), Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Array(_), _) => true,
+            (Expr::Repeat(x, n), Ty::Array(et, len)) => {
+                // (a named constant is evaluated for each element, `[C; 4]`: no Copy needed, nor for fewer than two)
+                let constant = matches!(strip_paren(x), c @ Expr::Path(..) if self.const_of(c).is_some());
+                let copy = super::borrowck::is_copy(self.prog, *et, 0) && !super::p3_ops::copy_mut_ref(self.prog, *et, 0);
+                // (an element whose own type is another than the expected element's, as inference saw it)
+                let other = self.own_ty(x).is_some_and(|o| o != *et && !has_hole(self.prog, o));
+                other || self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
+            }
+            (Expr::Repeat(..), _) => true,
+            (Expr::Ref(false, x), Ty::Ref(_, i)) => self.promote_blocked_val(x, *i, depth + 1),
+            (Expr::Ref(..), _) => true,
+            // (a tuple, or a struct of its fields where one is expected, as the evaluator writes it: probe ord_cross's
+            // `r.partial_cmp(&(1, 4))` of an `impl PartialOrd<(i32, i32)> for Ver`)
+            (Expr::Tuple(xs), Ty::Struct(sid)) if !self.prog.structs[sid as usize].is_enum => {
+                let fs = &self.prog.structs[sid as usize].fields;
+                own(sid) || fs.len() != xs.len() || xs.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1))
+            }
+            (Expr::Tuple(_), _) => true,
+            // (a struct literal of every field once and no other, as the lowering asks: a named constant's value is not
+            // lowered at each `&C`)
+            (Expr::Struct(p, xs, None), Ty::Struct(sid)) => {
+                own(sid)
+                    || !names_t(sid, p)
+                    || match fields_of(sid, p) {
+                        Some(fs) => {
+                            fs.iter().any(|f| xs.iter().filter(|(n, _)| *n == f.0).count() != 1)
+                                || xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_val(x, f.1, depth + 1)))
+                        }
+                        None => true,
+                    }
+            }
+            // (a tuple struct's or tuple variant's constructor, of as many arguments as it has fields)
+            (Expr::Call(f, args), Ty::Struct(sid)) if is_promotable(self, e) => {
+                let Expr::Path(_, p) = strip_paren(f) else { return true };
+                own(sid)
+                    || !names_t(sid, p)
+                    || match ctor_of(sid, p) {
+                        Some((fs, crate::types::VariantKind::Tuple)) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1)),
+                        _ => true,
+                    }
+            }
+            (Expr::Path(_, p), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
+                // (a named constant: of the type expected (its declared one), and what its value builds)
+                Some(c) if c.stat.is_none() => {
+                    // (a struct or tuple constant where another struct is expected is written as that one, as a tuple
+                    // literal is above: probe promote_tuple_const_for_struct's `r.partial_cmp(&T)`)
+                    let as_struct = |t: Ty| matches!(t, Ty::Struct(s) if !self.prog.structs[s as usize].is_enum);
+                    (c.ty != t && !has_hole(self.prog, c.ty) && !(as_struct(t) && as_struct(c.ty)))
+                        || match crate::parse::parse_expr(&c.expr) {
+                            Ok(ce) => self.promote_blocked_val(&ce, t, depth + 1),
+                            Err(_) => self.promote_blocked(t),
+                        }
+                }
+                Some(_) => self.promote_blocked(t),
+                // (a unit variant (`None`) or a unit struct of t: it holds nothing)
+                None => match t {
+                    Ty::Struct(sid) if self.prog.structs[sid as usize].is_enum || self.prog.structs[sid as usize].fields.is_empty() => {
+                        own(sid) || !names_t(sid, p) || !matches!(ctor_of(sid, p), Some((_, crate::types::VariantKind::Unit)))
+                    }
+                    _ => self.promote_blocked(t),
+                },
+            },
+            _ => self.promote_blocked(t),
+        }
+    }
+
+    /// The literal l (negated when neg) is not of type t, or is past it: the lowering's mismatch or its
+    /// overflowing_literals, which a value cut to t would hide (`1000u16` or `1000` for a `u8`). A literal without a
+    /// suffix takes an expected integer type it fits
+    fn lit_mismatch(&self, l: &str, neg: bool, t: Ty) -> bool {
+        let float = matches!(t, Ty::F32 | Ty::F64);
+        let past = |t: Ty, d: &str| (neg && !t.signed()) || (self.user_code && !self.prog.allow_overflowing_literals && !super::p2_call::lit_fits(t, d, neg));
+        match lit::lit(l) {
+            Some(Lit::Int(i)) => match i.suffix() {
+                "" if t.is_int() => past(t, i.base10_digits()),
+                "" => true,
+                "f32" => t != Ty::F32,
+                "f64" => t != Ty::F64,
+                s => match Ty::from_suffix(s) {
+                    Some(o) => o != t || past(o, i.base10_digits()),
+                    None => true,
+                },
+            },
+            Some(Lit::Float(f)) => match f.suffix() {
+                "f32" => t != Ty::F32,
+                "f64" => t != Ty::F64,
+                _ => !float,
+            },
+            _ if neg => true,
+            Some(Lit::Bool(_)) => t != Ty::Bool,
+            Some(Lit::Char(_)) => t != Ty::Char,
+            Some(Lit::Byte(_)) => t != Ty::U8,
+            Some(Lit::Str(_)) => !matches!(t, Ty::Ref(false, Ty::Str)),
+            Some(Lit::ByteStr(b)) => !matches!(t, Ty::Ref(false, Ty::Array(Ty::U8, n)) if *n as usize == b.len()) && !matches!(t, Ty::Ref(false, Ty::Slice(Ty::U8))),
+            _ => true,
+        }
+    }
+
+    /// The type e has whatever is expected of it: a suffixed literal's (`1000u16`), what inference gave another
+    /// expression; None for a literal without a suffix, which takes the expected type
+    fn own_ty(&self, e: &Expr) -> Option<Ty> {
+        match strip_paren(e) {
+            Expr::Lit(l, _) => match lit::lit(l) {
+                Some(Lit::Int(i)) => Ty::from_suffix(i.suffix()).or(match i.suffix() {
+                    "f32" => Some(Ty::F32),
+                    "f64" => Some(Ty::F64),
+                    _ => None,
+                }),
+                Some(Lit::Float(f)) => match f.suffix() {
+                    "f32" => Some(Ty::F32),
+                    "f64" => Some(Ty::F64),
+                    _ => None,
+                },
+                _ => self.peek(e),
+            },
+            Expr::Unary(op, x, _) if op == "-" => self.own_ty(x),
+            // (a named constant: its declared type)
+            c @ Expr::Path(..) if self.const_of(c).is_some() => self.const_of(c).map(|ci| self.prog.consts[ci as usize].ty).filter(|&t| !has_hole(self.prog, t)),
+            _ => self.peek(e),
+        }
+    }
+
+    /// t, or a type a field, an element or a reference of it reaches, needs dropping or has a type parameter (each type
+    /// once: a recursive type ends; one of very many parts counts as having one)
+    fn drop_or_param_within(&self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        if seen.len() >= 256 {
+            return true;
+        }
+        seen.push(t);
+        if self.needs_drop(t) || self.prog.has_param(t) {
+            return true;
+        }
+        match t {
+            Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) => self.drop_or_param_within(*i, seen),
+            Ty::Struct(sid) => {
+                let sd = &self.prog.structs[sid as usize];
+                sd.fields.iter().any(|f| self.drop_or_param_within(f.1, seen)) || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.drop_or_param_within(f.1, seen)))
+            }
             _ => false,
         }
     }
@@ -2276,8 +2481,15 @@ impl Cx<'_> {
             Expr::Unary(op, x, _) => op == "-" && self.const_pure(x, depth),
             Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| self.const_pure(&f.1, depth)),
             Expr::Tuple(t) | Expr::Array(t) => t.iter().all(|x| self.const_pure(x, depth)),
-            // (`[Tag::EMPTY; 16]`: hashbrown's `static_empty`, `&ALIGNED_TAGS.tags`, borrowed out of the constant)
-            Expr::Repeat(x, len) => super::const_len(self, len) && self.const_pure(x, depth),
+            // (`[Tag::EMPTY; 16]`, hashbrown's `static_empty` (`&ALIGNED_TAGS.tags`, borrowed out of the constant): a
+            // constant length that evaluates. An overflow in it (`[0; (i8::MAX + 1) as usize]`, E0080) is the lowering's
+            // error)
+            Expr::Repeat(x, n) => super::const_len(self, n) && self.array_len(n).is_ok() && self.const_pure(x, depth),
+            Expr::Ref(false, x) => self.const_pure(x, depth),
+            // (a field or an element of such a constant, `&O.s.tags`: borrowed out of the promoted constant, as
+            // reference rewrites it, one projection at a time)
+            Expr::Field(b, ..) => self.const_pure(b, depth),
+            Expr::Index(b, i, _) => !matches!(&**i, Expr::Range(..)) && self.const_pure(b, depth),
             Expr::Call(_, args) => is_promotable(self, e) && args.iter().all(|x| self.const_pure(x, depth)),
             Expr::Path(..) => match self.const_of(e) {
                 Some(ci) => {
@@ -2290,8 +2502,29 @@ impl Cx<'_> {
         }
     }
 
+    /// e is a named constant, or a field or an element of one (`C.tags`, `GRID[1]`)
+    fn const_rooted(&self, e: &Expr) -> bool {
+        let mut e = strip_paren(e);
+        for _ in 0..16 {
+            match e {
+                Expr::Field(x, ..) | Expr::Index(x, ..) => e = strip_paren(x),
+                Expr::Path(..) => return self.const_of(e).is_some(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// a constant expression's value as static data: a reference to it
     fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
+        let (dv, t) = self.promote_val(rexpr, inner_exp)?;
+        let a = self.data_addr_val(dv)?;
+        Some((Some(a), Ty::Ref(false, intern(t))))
+    }
+
+    /// promote's value and its type, nothing emitted yet: None when it is not promoted (a part blocks it, the
+    /// evaluator does not read it, it points to a static or a fn, or it has no bytes)
+    fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
             Expr::Lit(l, _) => match lit::lit(l) {
@@ -2302,13 +2535,74 @@ impl Cx<'_> {
             _ => None,
         };
         let t = own.or_else(|| inner_exp.filter(|t| !matches!(t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))).or_else(|| self.peek(rexpr));
-        let t = t.filter(|&t| !self.needs_drop(t) && !self.prog.has_param(t) && !self.interior_mut(t, 0))?;
+        // (an array literal where a slice is expected and inference saw no type for it: a const's value, `const NUMS:
+        // &[u32] = &[10, 20]`, lowered at each use. The array of the slice's elements)
+        let t = t.or_else(|| match (inner_exp, strip_paren(rexpr)) {
+            (Some(Ty::Slice(et)), Expr::Array(xs)) => Some(Ty::Array(et, xs.len() as u32)),
+            (Some(Ty::Slice(et)), Expr::Repeat(_, n)) => Some(Ty::Array(et, u32::try_from(self.prog.eval_const(n, 0).ok()?).ok()?)),
+            _ => None,
+        });
+        let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
-        if !dv.relocs.is_empty() || dv.bytes.is_empty() {
+        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too, but not a static
+        // or a fn, which a function's data cannot name)
+        if dv.bytes.is_empty() || !super::p5_loops_macros::anon_only(&dv) {
             return None;
         }
-        let a = self.data_addr(dv.bytes);
-        Some((Some(a), Ty::Ref(false, intern(t))))
+        Some((dv, t))
+    }
+
+    /// The point lowered up to now (lower_rollback)
+    fn lower_mark(&self) -> LowerMark {
+        LowerMark {
+            b: self.b.mark(),
+            lens: self.lower_lens(),
+            checked: (self.checked.0, self.checked.1.len()),
+            dst_hint: self.dst_hint,
+            pending_pair: self.pending_pair,
+            index_panic_block: self.index_panic_block,
+            last_scrut: self.last_scrut,
+        }
+    }
+
+    /// The lengths of what lowering adds to that a rollback does not take back: drops scheduled, drop flags, the
+    /// borrow check's locals, loans and events ..
+    fn lower_lens(&self) -> [usize; 14] {
+        [
+            self.owned.len(),
+            self.temps.len(),
+            self.late_flags.len(),
+            self.parts.len(),
+            self.hoisted.len(),
+            self.gen_lets.len(),
+            self.loop_bounds.len(),
+            self.pat_moved.len(),
+            self.pat_vars.len(),
+            self.known_var.len(),
+            self.bk.locals.len(),
+            self.bk.by_loc.len(),
+            self.bk.loans.len(),
+            self.bk.evs.len() + self.bk.edges.len(),
+        ]
+    }
+
+    /// Forgets what was lowered since the mark, the instructions and stack slots of a value that is promoted to
+    /// static data instead (a `[1u8; 10_000_000]` is not built in the frame), when nothing else lowering keeps
+    /// refers to it: none of lower_lens grew. Otherwise the lowered code stays, unused. Whether it was forgotten
+    fn lower_rollback(&mut self, mk: LowerMark) -> bool {
+        if self.lower_lens() != mk.lens || self.checked.0 != mk.checked.0 {
+            return false;
+        }
+        let (nv, nf) = (mk.b.n_values() as u32, mk.b.n_funcs() as u32);
+        self.b.rollback(mk.b);
+        self.fresh.retain(|&v, _| v < nv);
+        self.frefs.retain(|_, f| f.0 < nf);
+        self.checked.1.truncate(mk.checked.1);
+        self.dst_hint = mk.dst_hint;
+        self.pending_pair = mk.pending_pair;
+        self.index_panic_block = mk.index_panic_block;
+        self.last_scrut = mk.last_scrut;
+        true
     }
 
     /// A borrow guard (`Ref<T>` / `RefMut<T>` / `MutexGuard<T>` / RwLock's): (its struct, T, whether it derefs mutably)
@@ -2385,12 +2679,16 @@ impl Cx<'_> {
                 return Ok(r);
             }
         }
-        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.needs_drop(t) && !cx.prog.has_param(t) && !cx.interior_mut(t, 0));
+        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked_val(b, t, 0));
         if !m {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
             let re = match strip_paren(rexpr) {
                 Expr::Field(b, f, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => Some(Expr::Field(promoted(b), f.clone(), *sp)),
-                Expr::Index(b, i, sp) if !matches!(&**i, Expr::Range(..)) && !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => {
+                // (`&C.tags[2..]` too, of a named constant: the slice of the promoted constant's elements. Not of a
+                // literal, `&[][..]`, whose element type the slice expected gives below)
+                Expr::Index(b, i, sp)
+                    if !matches!(strip_paren(b), Expr::Unary(..)) && (!matches!(&**i, Expr::Range(..)) || self.const_rooted(b)) && self.const_pure(b, 0) && plain(self, b) =>
+                {
                     Some(Expr::Index(promoted(b), i.clone(), *sp))
                 }
                 _ => None,
@@ -2565,15 +2863,41 @@ impl Cx<'_> {
             Some(Ty::Ptr(_, i)) if !matches!(i, Ty::Ptr(..) | Ty::Ref(..)) => Some(*i),
             _ => None,
         };
-        // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`)
-        if !m && is_promotable(self, rexpr) {
-            if let Some(r) = self.promote(rexpr, inner_exp) {
-                return Ok(r);
+        // (a tuple of literals where zustc expects a struct of as many fields, `r.partial_cmp(&(1, 4))` of an `impl
+        // PartialOrd<(i32, i32)> for Ver`: written as that struct, each literal checked against its field's type, as
+        // main does (probes ord_cross, promote_tuple_const_for_struct); the lowering would reject it against that
+        // struct)
+        if !m {
+            if let (Expr::Tuple(xs), Some(Ty::Struct(s))) = (strip_paren(rexpr), inner_exp) {
+                let sd = &self.prog.structs[s as usize];
+                let lit = |x: &Expr| match strip_paren(x) {
+                    Expr::Lit(..) => true,
+                    Expr::Unary(op, y, _) => op == "-" && matches!(strip_paren(y), Expr::Lit(..)),
+                    _ => false,
+                };
+                if !sd.is_enum && !self.prog.is_tuple(s) && sd.fields.len() == xs.len() && xs.iter().all(lit) {
+                    if let Some(r) = self.promote(rexpr, inner_exp) {
+                        return Ok(r);
+                    }
+                }
             }
         }
+        let mark = (!m && is_promotable(self, rexpr)).then(|| self.lower_mark());
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
             return Ok((None, Ty::Never));
+        }
+        // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
+        // Only after the expression is lowered as any other: its errors are the lowering's (a part of another type
+        // than the one expected, a missing field, `&` where `&mut` is expected ..), and its value is written at the
+        // type the lowering gave it. What was lowered is then forgotten (lower_rollback)
+        if let Some(mark) = mark {
+            if let Some((dv, pt)) = self.promote_val(rexpr, Some(t)) {
+                self.lower_rollback(mark);
+                if let Some(a) = self.data_addr_val(dv) {
+                    return Ok((Some(a), Ty::Ref(false, intern(pt))));
+                }
+            }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
             self.rg_temp(rexpr, t);
@@ -5585,4 +5909,20 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
         "Sync" => (None, send, true),
         c => (Some(c), send, sync),
     }
+}
+
+/// A type of std whose value changes behind a shared reference (a Cell, an atomic ..), by its struct's name
+fn own_interior_mut(base: &str) -> bool {
+    matches!(base, "UnsafeCell" | "Cell" | "RefCell" | "Mutex" | "OnceLock" | "OnceCell") || base.starts_with("Atomic")
+}
+
+/// Cx::lower_mark: the builder's mark, and what else lowering changes
+struct LowerMark {
+    b: crate::acg::clif::BuilderMark,
+    lens: [usize; 14],
+    checked: (Option<crate::ir::Block>, usize),
+    dst_hint: Option<Value>,
+    pending_pair: Option<(Value, Option<Value>, Ty)>,
+    index_panic_block: Option<crate::ir::Block>,
+    last_scrut: Option<crate::ir::StackSlot>,
 }

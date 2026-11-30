@@ -1,0 +1,1 @@
+3:32: the trait bound `D: Copy` is not satisfied (E0277)
