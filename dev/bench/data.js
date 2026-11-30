@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796072434559,
+  "lastUpdate": 1796072438306,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -162579,6 +162579,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ea14d8a26774bd07a26ed3dbda02dd4e7a1c4c91"
         },
         "date": 1796070279445,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.556,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 68.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.564,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db33c106be55b6a2b29cbe09ddb3fddd85f8af7d",
+          "message": "Region check part 72: closures' and fn items' arguments against the prelude's and generic bounds (E0631) (higher-ranked bounds, 30) (#487)\n\nRegion check part 72: closures' and fn items' arguments against the prelude's and generic bounds (E0631) (higher-ranked bounds, 30)",
+          "timestamp": "2026-12-01T05:53:12+09:00",
+          "tree_id": "21440a64017ab2c63d38e4b84f7a725c710f4707",
+          "url": "https://github.com/mizchi/zust/commit/db33c106be55b6a2b29cbe09ddb3fddd85f8af7d"
+        },
+        "date": 1796072437762,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
