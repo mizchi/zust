@@ -14730,10 +14730,14 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if hname == tr.name.as_str() {
                 return same(crate::program::written_type_args(&inner).iter().map(|a| bare(a)).collect());
             }
-            // (through a supertrait that writes its arguments, the bound's in place of its trait's parameters: `T:
-            // Sub<u8>` with `trait Sub<A>: Get<A>` gives `Get<u8>`, not `Get<u16>`)
-            if let Some(sw) = prog.super_written(hname, &crate::program::written_type_args(&inner), &tr.name) {
-                return same(crate::program::written_type_args(&inner_of(&sw)).iter().map(|a| bare(a)).collect());
+            // (through supertraits, the arguments each is given in place of its trait's parameters: `T: Sub<u8>` with
+            // `trait Sub<A>: Get<A>` gives `Get<u8>`, not `Get<u16>`, and so does `T: Mid<u8>` with `trait Mid<B>:
+            // Sub<B>` (Program::super_args))
+            if prog.user_traits.contains(hname) {
+                let bargs: Vec<String> = crate::program::written_type_args(&inner).iter().map(|a| a.to_string()).collect();
+                if let Some(got) = prog.super_args(hname, &bargs, &tr.name, 0) {
+                    return same(got.iter().map(|a| bare(a)).collect());
+                }
             }
             // (through a supertrait, or a trait with a where clause, which may name one: `trait Sub where Self: Get`)
             prog.bound_implies(b, &[tr.name.as_str()], true, 0) || (!where_traits.is_empty() && prog.bound_implies(b, where_traits, false, 0))
