@@ -2571,6 +2571,9 @@ impl Session {
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
             return Err(e);
         }
@@ -14791,7 +14794,21 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         let t = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
         Some(format!("the trait bound `{}: {t}` is not satisfied (E0277)", s.name))
     }
-    if prog.user_traits.is_empty() {
+    fn has_fnptr(t: &crate::types::TySyn) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::FnPtr(_) => true,
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => has_fnptr(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(has_fnptr),
+            _ => false,
+        }
+    }
+    // (impls for fn pointer types, and for the program's types with fn pointer types among their arguments
+    // (`impl B<fn(&'static ())>`))
+    let fnptr_impls = sums[..user.min(sums.len())]
+        .iter()
+        .any(|sm| sm.impl_self.as_deref() == Some("__fnptr") || sm.impl_self_ty.as_ref().is_some_and(|t| matches!(t, crate::types::TySyn::App(..)) && has_fnptr(t)));
+    if prog.user_traits.is_empty() && !fnptr_impls {
         return None;
     }
     // (the program's traits whose header has a where clause, which may give supertraits (`where Self: Get`) the
@@ -14835,7 +14852,6 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         });
         m.get(n).cloned().flatten()
     };
-    let fnptr_impls = sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr"));
     for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
         let Some((_, sig)) = sm.fns.first() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
@@ -14866,9 +14882,21 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                         return;
                     }
                     if let Expr::Path(Some(q), p) = e {
-                        if matches!(&**q, PTy::Fn(..)) {
-                            if let Some(last) = p.segs.last() {
+                        if let Some(last) = p.segs.last() {
+                            if matches!(&**q, PTy::Fn(..)) {
                                 found = fnptr_item_error(prog, sums, user, q, &last.name, &lts).map(|m| (p.pos, m));
+                            } else if p.segs.len() == 1 && matches!(&**q, PTy::Path(None, _)) {
+                                found = adt_fnptr_item_error(prog, sums, src, items, user, q, &last.name, &lts).map(|m| (p.pos, m));
+                            }
+                        }
+                    }
+                    // (`B::<for<'a> fn(&'a ())>::method(y)`: the program's type with fn pointer types among its
+                    // arguments, whose impls bind their lifetimes as the written type does)
+                    if let Expr::Path(None, p) = e {
+                        if let [ty @ .., last] = p.segs.as_slice() {
+                            if !ty.is_empty() && ty.last().is_some_and(|s| !s.args.is_empty()) {
+                                let q = PTy::Path(None, crate::parse::Path { global: false, segs: ty.to_vec(), pos: p.pos });
+                                found = adt_fnptr_item_error(prog, sums, src, items, user, &q, &last.name, &lts).map(|m| (p.pos, m));
                             }
                         }
                     }
@@ -14890,6 +14918,294 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
     }
     None
+}
+
+/// `fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(` (spaces between too): a fn pointer type or an `Fn` bound's
+/// sugar, not a fn item's `fn name(`
+fn has_fn_type(text: &str) -> bool {
+    let b = text.as_bytes();
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for pat in ["fn", "Fn"] {
+        for (start, _) in text.match_indices(pat) {
+            let mut j = start + 2;
+            if pat == "Fn" {
+                for suffix in [&b"Mut"[..], &b"Once"[..]] {
+                    if b[j..].starts_with(suffix) {
+                        j += suffix.len();
+                        break;
+                    }
+                }
+            }
+            if (start > 0 && id(b[start - 1])) || b.get(j).is_some_and(|&c| id(c)) {
+                continue;
+            }
+            while b.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'(') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One of these names as a word in text
+fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if names.contains_key(&text[s..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where the inputs' elided lifetimes are not one,
+/// counting those a struct or an enum of the program's has and an input writes it without (`&X` of `struct X<'a>`
+/// is two: `dyn Fn(&X) -> &X`, suggestions/missing-lt-for-hrtb.rs). Those of plain references are the summaries'
+/// (fn_elision_err); only where an ADT's hidden lifetimes are among the inputs or the result
+fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, Ty as PTy};
+    let adts: crate::fxhash::FxMap<&str, usize> = sums[..user.min(sums.len())]
+        .iter()
+        .filter_map(|sm| {
+            let n = sm.adt_regions.as_ref().filter(|r| !r.lts.is_empty())?.lts.len();
+            let name = sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str()))?;
+            Some((name, n))
+        })
+        .collect();
+    if adts.is_empty() {
+        return None;
+    }
+    // (the lifetimes a type writes or hides: (named, elided, hidden ADT ones), a nested fn pointer or trait object
+    // binding its own. A name the item's type parameters take is theirs, not the struct's: `fn f<Frame>(..)`)
+    struct Lts {
+        named: Vec<String>,
+        elided: usize,
+        hidden: usize,
+    }
+    fn count(t: &PTy, adts: &crate::fxhash::FxMap<&str, usize>, tparams: &[String], c: &mut Lts) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                match l.as_deref() {
+                    None | Some("'_") => c.elided += 1,
+                    Some(l) if !c.named.iter().any(|x| x == l) => c.named.push(l.to_string()),
+                    _ => {}
+                }
+                count(i, adts, tparams, c);
+            }
+            PTy::Path(None, p) => {
+                let mut lts = 0;
+                for sg in &p.segs {
+                    for a in &sg.args {
+                        match a {
+                            GArg::Lifetime(l) => {
+                                lts += 1;
+                                if l == "'_" {
+                                    c.elided += 1;
+                                } else if !c.named.iter().any(|x| x == l) {
+                                    c.named.push(l.clone());
+                                }
+                            }
+                            GArg::Ty(t) => count(t, adts, tparams, c),
+                            _ => {}
+                        }
+                    }
+                }
+                if lts == 0 && p.segs.len() == 1 && !tparams.contains(&p.segs[0].name) {
+                    if let Some(&n) = adts.get(p.segs[0].name.as_str()) {
+                        c.hidden += n;
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => count(i, adts, tparams, c),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| count(t, adts, tparams, c)),
+            _ => {}
+        }
+    }
+    // (inputs and result of one fn type: an error where the result elides and the inputs' lifetimes are not one,
+    // and an ADT's hidden ones take part)
+    let bad = |ps: &[PTy], r: &PTy, tparams: &[String]| {
+        let mut rc = Lts { named: vec![], elided: 0, hidden: 0 };
+        count(r, &adts, tparams, &mut rc);
+        if rc.elided + rc.hidden == 0 {
+            return false;
+        }
+        let mut c = Lts { named: vec![], elided: 0, hidden: 0 };
+        ps.iter().for_each(|p| count(p, &adts, tparams, &mut c));
+        (c.hidden > 0 || rc.hidden > 0) && c.named.len() + c.elided + c.hidden != 1
+    };
+    type Bad<'b> = &'b dyn Fn(&[PTy], &PTy) -> bool;
+    // (every fn type in t, each signature on its own: a fn pointer type's, an `Fn(..) -> R`'s, in a trait object's
+    // or `impl Trait`'s bounds, and those nested in their parameters and results)
+    fn walk(t: &PTy, bad: Bad, found: &mut Option<crate::parse::Pos>, at: crate::parse::Pos) {
+        if found.is_some() {
+            return;
+        }
+        match t {
+            PTy::Fn(ps, r) => {
+                if bad(ps, r) {
+                    *found = Some(at);
+                    return;
+                }
+                ps.iter().for_each(|p| walk(p, bad, found, at));
+                walk(r, bad, found, at);
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, bad, found, at),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| walk(t, bad, found, at)),
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    walk(q, bad, found, at);
+                }
+                for sg in &p.segs {
+                    if let Some((ps, r)) = &sg.fn_args {
+                        if let Some(r) = r {
+                            if bad(ps, r) {
+                                *found = Some(p.pos);
+                                return;
+                            }
+                            walk(r, bad, found, p.pos);
+                        }
+                        ps.iter().for_each(|x| walk(x, bad, found, p.pos));
+                    }
+                    for a in &sg.args {
+                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                            walk(t, bad, found, p.pos);
+                        }
+                    }
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    if let crate::parse::Bound::Trait(_, p) = b {
+                        walk(&PTy::Path(None, p.clone()), bad, found, p.pos);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for it in &items[..user.min(items.len())] {
+        let text = src.get(it.start..it.end).unwrap_or("");
+        // (an item with a result type and a fn type, `fn (..)` spaced too, that names one of those structs and
+        // enums as a word: only it is parsed)
+        if !text.contains("->") || text.contains("#[cfg") || !has_fn_type(text) || !names_any_word(text, &adts) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let mut tys: Vec<&PTy> = vec![];
+        let mut bounds: Vec<PTy> = vec![];
+        let mut tparams: Vec<String> = vec![];
+        // (a generics' own type parameters, and their bounds and where clauses' as types to walk)
+        let mut generics = |g: &crate::parse::Generics, bounds: &mut Vec<PTy>| {
+            for p in &g.params {
+                if let crate::parse::GParam::Ty(n, bs, _) = p {
+                    tparams.push(n.clone());
+                    bounds.push(PTy::Impl(bs.clone()));
+                }
+            }
+            for (_, bs) in &g.preds {
+                bounds.push(PTy::Impl(bs.clone()));
+            }
+        };
+        for item in &file.items {
+            match &item.kind {
+                crate::parse::ItemKind::Fn(fs, _) => {
+                    generics(&fs.generics, &mut bounds);
+                    tys.extend(fs.params.iter().map(|p| &p.1));
+                    tys.extend(fs.ret.iter());
+                }
+                crate::parse::ItemKind::Struct(_, g, fields) => {
+                    generics(g, &mut bounds);
+                    match fields {
+                        crate::parse::Fields::Tuple(v) => tys.extend(v.iter()),
+                        crate::parse::Fields::Named(v) => tys.extend(v.iter().map(|x| &x.1)),
+                        crate::parse::Fields::Unit => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        tys.extend(bounds.iter());
+        let bad = |ps: &[PTy], r: &PTy| bad(ps, r, &tparams);
+        let mut found = None;
+        for t in tys {
+            walk(t, &bad, &mut found, crate::parse::Pos::default());
+            if let Some(pos) = found {
+                return Some(format!("{}:1: missing lifetime specifier (E0106)", it.line + (pos.line as usize).max(1) - 1));
+            }
+        }
+    }
+    None
+}
+
+/// E0599 of an item named on a type of the program's with fn pointer types among its arguments (`B::<for<'a>
+/// fn(&'a ())>::method(y)`) whose impls of the item are for that type with other binders (`impl B<fn(&'static ())>`):
+/// a path's type is matched invariantly, as for fn pointer types (methods/receiver-equality.rs). The impls' self
+/// types are read from their headers: a region bound in a fn pointer type where the written type's is, a parameter
+/// of the impl or 'static where it is not. None when an impl fits, or none gives the item
+#[allow(clippy::too_many_arguments)]
+fn adt_fnptr_item_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, q: &crate::parse::Ty, name: &str, fn_lts: &[String]) -> Option<String> {
+    let want_ty = crate::ast_types::tysyn(q, None).ok()?;
+    let crate::types::TySyn::App(adt, _) = &want_ty else { return None };
+    let marker = |c: &&u8| **c != crate::types::R_FN && **c != crate::types::R_DYN_ARGS;
+    let flags = |t: &crate::parse::Ty, lts: &[String]| -> (Vec<bool>, bool) {
+        let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        s.slots(t, false, &mut codes);
+        (codes.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect(), codes.contains(&crate::types::R_FN))
+    };
+    let (want, in_fn) = flags(q, fn_lts);
+    if !in_fn {
+        return None;
+    }
+    // (an impl that has the item: an inherent impl's own (the items after its header, `B::method`), or a trait's
+    // that declares it)
+    let has_item = |ii: usize, sm: &Summary| {
+        let own = sm.impl_trait.is_none()
+            && sums[ii + 1..user.min(sums.len())]
+                .iter()
+                .take_while(|m| m.impl_self.is_none() && m.fns.first().is_some_and(|f| f.0.strip_prefix(adt.as_str()).is_some_and(|r| r.starts_with("::"))))
+                .any(|m| m.fns.iter().any(|f| f.0.rsplit("::").next() == Some(name)));
+        own || sm.impl_trait.as_deref().and_then(|tr| prog.traits.get(tr)).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(name)))
+    };
+    // (an impl of the type with parameters (`impl<T> B<T>`) that has the item may be the path's: none is told)
+    if sums[..user.min(sums.len())].iter().enumerate().any(|(ii, sm)| sm.impl_self.as_deref() == Some(adt.as_str()) && sm.impl_self_ty.as_ref() != Some(&want_ty) && !sm.impl_generics.is_empty() && has_item(ii, sm)) {
+        return None;
+    }
+    let mut any = false;
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        if sm.impl_self.as_deref() != Some(adt.as_str()) || sm.impl_self_ty.as_ref() != Some(&want_ty) {
+            continue;
+        }
+        if !has_item(ii, sm) {
+            continue;
+        }
+        let text = src.get(items.get(ii)?.start..items.get(ii)?.end)?;
+        let head = text.split('{').next().unwrap_or(text);
+        let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+        let Some(crate::parse::ItemKind::Impl(g, _, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let lts: Vec<String> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+        any = true;
+        let (got, _) = flags(st, &lts);
+        if got.len() != want.len() || got == want {
+            return None;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(format!("no associated function or constant named `{name}` found for struct `{}` in the current scope (E0599)", crate::parse::ty_text(q)))
 }
 
 /// E0599 of an item named on a fn pointer type (`<fn(&())>::make_g()`) that the program's impls for fn pointer types
