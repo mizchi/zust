@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796009125174,
+  "lastUpdate": 1796009129152,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -158029,6 +158029,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 91.768,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b1069d69cc117a87d8bd087c370e035b1ef922ce",
+          "message": "Region check part 63: a trait's where clauses on its associated types held by each impl, std trait methods through a type's path (higher-ranked bounds, 21) (#472)\n\nRegion check part 63: a trait's where clauses on its associated types held by each impl, std trait methods through a type's path (higher-ranked bounds, 21)",
+          "timestamp": "2026-11-30T12:16:57+09:00",
+          "tree_id": "b44135eb42643d29598bffa604e7a6c60bbb7bdf",
+          "url": "https://github.com/mizchi/zust/commit/b1069d69cc117a87d8bd087c370e035b1ef922ce"
+        },
+        "date": 1796009128485,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.125,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.889,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.518,
             "unit": "%"
           }
         ]
