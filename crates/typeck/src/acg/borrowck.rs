@@ -525,6 +525,8 @@ fn made_temp(prog: &Program, x: &Expr) -> bool {
         // (a tuple / array / struct literal of a value only known when it runs (`(v,)` of a local v): not promoted to a
         // static as a constant one is (`&(1, 2)`), so a temporary)
         Expr::Tuple(xs) | Expr::Array(xs) => !xs.is_empty() && xs.iter().any(|x| runtime_value(prog, x)),
+        // (`[x; 2]` of a local x likewise: `&[x; 2]` returned is E0515; `&[7u8; N]` is promoted)
+        Expr::Repeat(x, _) => runtime_value(prog, x),
         Expr::Struct(_, fs, None) => fs.iter().any(|f| runtime_value(prog, &f.1)),
         // (`S { a: 3, ..s }`: the base's other fields are read too)
         Expr::Struct(_, fs, Some(b)) => runtime_value(prog, b) || fs.iter().any(|f| runtime_value(prog, &f.1)),
@@ -2698,9 +2700,14 @@ impl Cx<'_> {
                 }
             }
         }
-        // (matching a reference binds by reference (default binding modes): the bindings reborrow `*e`)
+        // (matching a reference binds by reference (default binding modes): the bindings reborrow `*e`. Not under a
+        // `&` / `&mut` pattern, which matches the reference itself: its `ref` bindings borrow the fields they name
+        // (`|&mut (ref k, ref mut v)|`, hashbrown's ExtractIf))
         if let Some((mut p, Some(Ty::Ref(m, _)))) = self.bk_place(e) {
             let binds = pats.iter().any(|p| {
+                if matches!(p, Pat::Ref(..)) {
+                    return false;
+                }
                 let mut v = vec![];
                 crate::ast_closure::pat_idents(p, &mut v);
                 !v.is_empty()
