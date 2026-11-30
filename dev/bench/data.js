@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796055990070,
+  "lastUpdate": 1796055993496,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -119176,6 +119176,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 177.039,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8c736c2d09441842e863ea82cf9be320d3a7eb05",
+          "message": "Region check part 65: the lifetimes a struct hides among a fn type's inputs (E0106), items of a type with fn pointer type arguments by their binders (E0599), associated types named without a trait (E0223) (higher-ranked bounds, 23) (#480)\n\nRegion check part 65: the lifetimes a struct hides among a fn type's inputs (E0106), items of a type with fn pointer type arguments by their binders (E0599), associated types named without a trait (E0223) (higher-ranked bounds, 23)",
+          "timestamp": "2026-12-01T01:20:04+09:00",
+          "tree_id": "db016125ed5a88a8a1d98f17de68f9c81556c28a",
+          "url": "https://github.com/mizchi/zust/commit/8c736c2d09441842e863ea82cf9be320d3a7eb05"
+        },
+        "date": 1796055993094,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.373,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.166,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.35,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 20.778,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.45,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.193,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 12.474,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 252.028,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 175.473,
             "unit": "MiB"
           }
         ]
