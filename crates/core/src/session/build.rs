@@ -401,8 +401,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     }
                     Target::Data(k) => {
                         key.push(2);
-                        key.extend_from_slice(&b.datas[k as usize]);
-                        key.push(0xFF);
+                        data_key(b, k, &mut key);
                     }
                     Target::Static(c) => {
                         key.push(3);
@@ -477,6 +476,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         (None, "__EXR_TRAP_TABLE") | (_, "__EXR_EXE_TABLE") => "_xT__exe".to_string(),
         _ => format!("_xS{}", prog.consts[ci as usize].name),
     };
+    // (anonymous data that points to more of it, by its bytes and the names of what it points to)
+    let mut anon_ptr: HashMap<(Vec<u8>, Vec<(u32, String)>), String> = HashMap::default();
     let mut todo: Vec<u32> = vec![];
     for u in &placed {
         for r in &blobs[u].relocs {
@@ -566,7 +567,21 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut text_end = 0u64;
     for &uid in &placed {
         let blob = &blobs[&uid];
-        let data_names: Vec<String> = blob.datas.iter().map(|d| anon_data(d, &mut datas)).collect();
+        let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
+        for (k, d) in blob.datas.iter().enumerate() {
+            // (data pointing to data: what it points to is before it, so it has its name)
+            let rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            if rs.is_empty() {
+                data_names.push(anon_data(d, &mut datas));
+                continue;
+            }
+            let n = anon_ptr.entry((d.clone(), rs)).or_insert_with_key(|(_, rs)| {
+                let n = format!(".Lxp{}", datas.len());
+                datas.push((n.clone(), d.clone(), rs.iter().map(|(o, t)| (*o, t.clone(), 0)).collect(), false));
+                n
+            });
+            data_names.push(n.clone());
+        }
         let mut vt_names = vec![];
         for vt in &blob.vtables {
             if let Some(n) = vts.get(vt) {
@@ -730,6 +745,60 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     match writer {
         Some(w) => w(&funcs, &datas),
         None => Ok(crate::minclif::write_object_full(&funcs, &datas)),
+    }
+}
+
+/// ICF's key of the anonymous data k of b: its bytes after their length, then the number of pointers in it and, for
+/// each, its offset and the key of the data it points to (which is before it: the recursion ends). Each part says
+/// how long it is, so no two contents share a key
+fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
+    let bytes = &b.datas[k as usize];
+    key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    key.extend_from_slice(bytes);
+    let n = b.data_relocs.iter().filter(|r| r.0 == k).count();
+    key.extend_from_slice(&(n as u32).to_le_bytes());
+    for &(_, o, t) in b.data_relocs.iter().filter(|r| r.0 == k) {
+        key.extend_from_slice(&o.to_le_bytes());
+        data_key(b, t, key);
+    }
+}
+
+#[cfg(test)]
+mod data_key_tests {
+    use super::*;
+
+    fn blob(datas: Vec<Vec<u8>>, data_relocs: Vec<(u32, u32, u32)>) -> Blob {
+        Blob { datas, data_relocs, ..acg::Compiled::empty_blob() }
+    }
+
+    fn key(b: &Blob, k: u32) -> Vec<u8> {
+        let mut v = vec![];
+        data_key(b, k, &mut v);
+        v
+    }
+
+    /// Plain data whose bytes spell another data's pointer record, and data that differ only in what they point to,
+    /// have keys of their own
+    #[test]
+    fn distinct_data_have_distinct_keys() {
+        // ("A" pointing at offset 0 to "B", against data of the bytes that key would have spelled without lengths)
+        let pointing = blob(vec![b"B".to_vec(), b"A".to_vec()], vec![(1, 0, 0)]);
+        let k1 = key(&pointing, 1);
+        let mut spelled = b"A".to_vec();
+        spelled.extend_from_slice(&[0xFD, 0, 0, 0, 0, b'B', 0xFF]);
+        let plain = blob(vec![spelled], vec![]);
+        assert_ne!(k1, key(&plain, 0));
+        // (the same bytes pointing to different data)
+        let other = blob(vec![b"C".to_vec(), b"A".to_vec()], vec![(1, 0, 0)]);
+        assert_ne!(k1, key(&other, 1));
+        // (the same bytes, pointing or not)
+        assert_ne!(k1, key(&blob(vec![b"A".to_vec()], vec![]), 0));
+        // (one pointer at another offset)
+        let moved = blob(vec![b"B".to_vec(), b"A".to_vec()], vec![(1, 8, 0)]);
+        assert_ne!(k1, key(&moved, 1));
+        // (the same contents in another order of the list: one key)
+        let reordered = blob(vec![b"x".to_vec(), b"B".to_vec(), b"A".to_vec()], vec![(2, 0, 1)]);
+        assert_eq!(k1, key(&reordered, 2));
     }
 }
 

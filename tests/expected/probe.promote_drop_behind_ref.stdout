@@ -1,0 +1,12 @@
+in 7
+drop 7
+in 8
+drop 8
+in 9
+drop 9
+in 10 11
+drop 11
+drop 10
+in 2 12
+drop 12
+end

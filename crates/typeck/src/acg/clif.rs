@@ -86,7 +86,60 @@ pub struct FunctionBuilder {
     pub falls: Vec<(Block, Block)>,
 }
 
+/// What a FunctionBuilder had built at a point (FunctionBuilder::mark), to come back to (FunctionBuilder::rollback)
+#[derive(Clone, Debug)]
+pub struct BuilderMark {
+    m: crate::ir::Mark,
+    funcs: usize,
+    sigs: usize,
+    results: usize,
+    gvs: usize,
+    edges: usize,
+    falls: Vec<(Block, Block)>,
+    dead: bool,
+}
+
+impl BuilderMark {
+    /// The number of values made before the mark
+    pub fn n_values(&self) -> usize {
+        self.m.n_values()
+    }
+    /// The number of fns imported before the mark
+    pub fn n_funcs(&self) -> usize {
+        self.funcs
+    }
+}
+
 impl FunctionBuilder {
+    /// The point built up to now
+    pub fn mark(&self) -> BuilderMark {
+        BuilderMark {
+            m: self.m.mark(),
+            funcs: self.funcs.len(),
+            sigs: self.sigs.len(),
+            results: self.results.len(),
+            gvs: self.gvs.len(),
+            edges: self.edges.len(),
+            falls: self.falls.clone(),
+            dead: self.dead,
+        }
+    }
+
+    /// Forgets what was built since the mark (Recorder::rollback), and the fns, symbols, constants and jumps recorded
+    /// with it
+    pub fn rollback(&mut self, mk: BuilderMark) {
+        let nv = mk.m.n_values() as u32;
+        self.m.rollback(mk.m);
+        self.funcs.truncate(mk.funcs);
+        self.sigs.truncate(mk.sigs);
+        self.results.truncate(mk.results);
+        self.gvs.truncate(mk.gvs);
+        self.edges.truncate(mk.edges);
+        self.falls = mk.falls;
+        self.dead = mk.dead;
+        self.consts.retain(|&v, _| v < nv);
+    }
+
     pub fn new(sig: &Signature) -> FunctionBuilder {
         let ps = sig.params.iter().map(|p| p.value_type).collect();
         let rs = sig.returns.iter().map(|p| p.value_type).collect();
