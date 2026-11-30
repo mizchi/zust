@@ -16417,7 +16417,7 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
 /// (coherence/coherence-free-vs-bound-region.rs). Only where the two differ in that alone: a `'static` against a
 /// parameter is another matter
 fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, deny_leak: bool) -> Option<String> {
-    use crate::parse::{GArg, Ty as PTy};
+    use crate::parse::GArg;
     use crate::types::TySyn;
     if !sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr") && sm.impl_trait.is_some()) {
         return None;

@@ -7337,3 +7337,19 @@ fn part72_closure_and_fn_item_arguments_against_bounds() {
     errors_at("fn accept<A, F: FnOnce(A, A)>(_: F) {}\nfn main() {\n    let c = |_: u32, _: i32| {};\n    accept(c);\n}\n", &[(4, "type mismatch in closure arguments")], "closure by name, one type parameter twice");
     errors_at("fn accept<A, F: FnOnce(A, A)>(_: F) {}\nfn main() {\n    let c = |_: u32, _| {};\n    accept(c);\n    let d = |_: u8, _: u8| {};\n    accept(d);\n}\n", &[], "closure by name, one type parameter once or alike");
 }
+
+#[test]
+fn part73_array_receivers_of_slice_methods_and_two_fn_bounds() {
+    // (an array's receiver of a slice method (`iter`, `first`, a prelude slice fn) is borrowed by the autoref, and a
+    // result that borrows from self holds the loan (E0506, E0597; before 2024 an `impl Trait` of a parameter's array's
+    // iterator is E0700); two closure-trait bounds of one parameter with other kinds of references (E0631). Each
+    // checked with rustc 1.97 (edition 2015 for E0700))
+    errors_at("fn main() {\n    let mut a = [1u32, 2, 3];\n    let it = a.iter();\n    a[0] = 5;\n    let _ = it.count();\n}\n", &[(4, "because it is borrowed")], "iter then assign");
+    errors_at("fn main() {\n    let mut a = [1u32, 2, 3];\n    let r = a.first();\n    a[0] = 5;\n    println!(\"{:?}\", r);\n}\n", &[(4, "because it is borrowed")], "first then assign");
+    errors_at("fn main() {\n    let r;\n    {\n        let a = [1u32, 2, 3];\n        r = a.first();\n    }\n    println!(\"{:?}\", r);\n}\n", &[(5, "`a` does not live long enough")], "first out of its block");
+    errors_at("struct A {\n    x: [u32; 3],\n}\nimpl A {\n    fn values(&self) -> impl Iterator<Item = u32> {\n        self.x.iter().map(|a| *a)\n    }\n}\nfn main() {}\n", &[(6, "captures lifetime that does not appear in bounds (E0700)")], "field's array iterator");
+    errors_at("fn head(a: &[u32; 3]) -> impl Iterator<Item = u32> {\n    a.iter().copied()\n}\nfn main() {}\n", &[(2, "captures lifetime that does not appear in bounds (E0700)")], "parameter's array iterator");
+    errors_at("fn foo<F: Fn(&char) -> bool + Fn(char) -> bool>(f: F) {}\nfn main() {\n    let v = true;\n    foo(move |x| v);\n}\n", &[(4, "type mismatch in closure arguments")], "two fn bounds");
+    errors_at("fn foo<F: Fn(&char) -> bool + FnMut(&char) -> bool>(f: F) -> bool { f(&'a') }\nfn main() {\n    let mut a = [1u32, 2, 3];\n    let n = a.iter().count();\n    a[0] = n as u32;\n    for x in a.iter() { let _ = x; }\n    a[1] = 2;\n    let s: u32 = a.iter().sum();\n    let f = a.first().copied();\n    a[2] = s;\n    let _ = (f, foo(|_| true));\n}\n", &[], "met");
+    errors_at("fn main() {\n    let mut lst: [([i32; 10], bool); 10] = [([0; 10], false); 10];\n    lst.sort_by_key(|&(v, _)| v.iter().sum::<i32>());\n    let a = [1u32, 2, 3];\n    let s: u32 = a.iter().sum();\n    let m = a.iter().max().copied();\n    let f = |x: [u8; 2]| x.iter().map(|b| *b as u32).sum::<u32>();\n    let g = |x: [u8; 2]| x.first().copied();\n    println!(\"{:?} {} {:?} {} {:?}\", lst, s, m, f([1, 2]), g([3, 4]));\n}\n", &[], "arrays in closures");
+}
