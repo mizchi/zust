@@ -2738,6 +2738,15 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             // (a call in statement position: the items it expands to are items of the enclosing block, not
             // of the `({ .. })` around the rest: `fn main() { m!(); S }` with `struct S;` from m)
             let stmt_pos = ps == 0 || sym(ps - 1, b';') || sym(ps - 1, b'{') || sym(ps - 1, b'}');
+            // (a braced call right after an expression's last token, a name, a literal or `)` / `]`, is a statement of
+            // its own (an expression cannot go on with `m! { .. }`): `cfg_if!`'s `g! { 1 + 2 } rest! {}` with rest
+            // giving nothing leaves nothing, not `1 + 2 ({ })`, a call of the `1 + 2`)
+            let after_expr = !top
+                && !stmt_pos
+                && sym(ge, b'}')
+                && body.trim().is_empty()
+                && ps > 0
+                && (toks[ps - 1].0 == 0 && !matches!(tk(ps - 1), b"return" | b"break" | b"in" | b"match" | b"if" | b"while" | b"else" | b"move" | b"mut") || toks[ps - 1].0 == 2 || tk(ps - 1).first().is_some_and(|c| c.is_ascii_digit()) || sym(ps - 1, b')') || sym(ps - 1, b']'));
             // (at the top, a call is an item only where an item starts: after an attribute too. Elsewhere it is
             // in an item's expression or type, `const N: u32 = 0 + m!(u8);`, and keeps the `;` after it; after
             // a binary operator its expansion is one operand, as rustc's is)
@@ -2759,7 +2768,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             let drop_semi = spliced && sym(ge + 1, b';') && body.trim_end().ends_with(';');
             let rep = if operand {
                 format!("({body})")
-            } else if top {
+            } else if top || after_expr {
                 body
             } else if spliced {
                 // (followed by `;` or the block's end: the statements go into the block as they are; the
@@ -3108,9 +3117,22 @@ fn find_calls(
                                 let operand = top
                                     && !item_start
                                     && matches!(&toks[ps - 1], TokenTree::Punct(q) if matches!(q.as_char(), '+' | '-' | '*' | '/' | '%' | '^' | '|' | '&' | '!'));
+                                // (a braced call right after an expression's last token that gives nothing: nothing, as
+                                // expand_cfg's after_expr (cfg_if!'s last, empty step after its branch's expression))
+                                let after_expr = !top
+                                    && !stmt_pos
+                                    && braced
+                                    && body.trim().is_empty()
+                                    && ps > 0
+                                    && match &toks[ps - 1] {
+                                        TokenTree::Ident(id) => !matches!(id.to_string().as_str(), "return" | "break" | "in" | "match" | "if" | "while" | "else" | "move" | "mut"),
+                                        TokenTree::Literal(_) => true,
+                                        TokenTree::Group(g) => matches!(g.delimiter(), proc_macro2::Delimiter::Parenthesis | proc_macro2::Delimiter::Bracket),
+                                        _ => false,
+                                    };
                                 let rep = if operand {
                                     format!("({body})")
-                                } else if top || spliced {
+                                } else if top || spliced || after_expr {
                                     body
                                 } else if stmt_pos {
                                     stmt_expansion(body, alone, more)

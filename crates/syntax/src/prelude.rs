@@ -1427,6 +1427,9 @@ struct PreludeScan<'a> {
     /// where each byte that is not white space is (built at the first `has` of a large source)
     /// (lowercase letters too: an all-lowercase pattern (`stdout`, `dyn`) would otherwise read the whole source)
     idx: Option<ByteIdx>,
+    /// Whether the source has a macro's expansion, whose paths are spaced (`std  ::  io  ::  Error`): asked once, at
+    /// the first `has` of a path that finds nothing
+    spaced: Option<bool>,
 }
 
 /// the positions of each indexed byte, in order (`start[b]..start[b + 1]` of `pos`)
@@ -1497,7 +1500,7 @@ impl<'a> PreludeScan<'a> {
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None }
     }
 
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
@@ -1544,6 +1547,18 @@ impl<'a> PreludeScan<'a> {
     /// (a large source is searched through its byte index: most patterns are not there, and each such search would
     /// read the whole source)
     fn has(&mut self, pat: &str) -> bool {
+        if self.has_text(pat) {
+            return true;
+        }
+        // (a path in a macro's expansion is spaced, `std  ::  io  ::  Error` for `std::io::Error` (getrandom's
+        // `cfg_if! { .. std::io::Error::from_raw_os_error(e) .. }`): looked for so too, where the source has one)
+        if pat.contains("::") && *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) {
+            return self.has_text(&pat.replace("::", "  ::  "));
+        }
+        false
+    }
+
+    fn has_text(&mut self, pat: &str) -> bool {
         if self.src.len() < 1 << 18 {
             return self.src.contains(pat);
         }
