@@ -10493,6 +10493,59 @@ impl Program {
         None
     }
 
+    /// The type arguments of the supertrait dn of trait tr given args (written as text, by place of tr's type
+    /// parameters), through supertraits of supertraits, each one's parameters replaced by the arguments it is given:
+    /// `Vec<u8>` of `Get` for `Top<u8>` with `trait Top<C>: Mid<Vec<C>>`, `trait Mid<B>: Sub<B>` and `trait Sub<A>:
+    /// Get<A>`; none of a supertrait written without arguments (`trait Sub: Get`). None where dn is not reached, or a
+    /// trait on the way names one trait twice (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`)
+    pub fn super_args(&self, tr: &str, args: &[String], dn: &str, depth: u32) -> Option<Vec<String>> {
+        if depth > 16 {
+            return None;
+        }
+        let name_of = |s: &str| s.split('<').next().unwrap_or(s).trim().rsplit("::").next().unwrap_or("").trim().to_string();
+        let (tps, sups): (&[String], &[String]) = self.trait_super_args.get(tr).map_or((&[], &[]), |(a, b)| (a.as_slice(), b.as_slice()));
+        let plain: Vec<&String> = self.trait_supers.get(tr).into_iter().flatten().filter(|x| !x.starts_with('#')).collect();
+        let mut names: Vec<String> = sups.iter().map(|s| name_of(s)).collect();
+        names.extend(plain.iter().map(|x| name_of(x)).filter(|n| !sups.iter().any(|s| name_of(s) == *n)));
+        let mut sorted = names.clone();
+        sorted.sort();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        for s in sups {
+            let mut out: Vec<&str> = vec![];
+            for tok in s.split(' ') {
+                match tps.iter().position(|p| p == tok) {
+                    Some(i) => out.push(args.get(i)?.as_str()),
+                    None => out.push(tok),
+                }
+            }
+            let text = out.join(" ");
+            let inner = text.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
+            let a: Vec<String> = written_type_args(inner).iter().map(|x| x.to_string()).collect();
+            let n = name_of(s);
+            if n == dn {
+                return Some(a);
+            }
+            if let Some(r) = self.super_args(&n, &a, dn, depth + 1) {
+                return Some(r);
+            }
+        }
+        for p in plain {
+            let n = name_of(p);
+            if sups.iter().any(|s| name_of(s) == n) {
+                continue;
+            }
+            if n == dn {
+                return Some(vec![]);
+            }
+            if let Some(r) = self.super_args(&n, &[], dn, depth + 1) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
     /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
