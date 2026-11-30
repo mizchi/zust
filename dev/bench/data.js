@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796064028981,
+  "lastUpdate": 1796064033635,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -119860,6 +119860,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 174.848,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4947a0b29d3ed2f84d933171ef73e8e027c7ff3c",
+          "message": "Region check part 68: a binder's lifetime named only in projections among the inputs (E0582, E0581), where clauses on the program's types (E0277) (higher-ranked bounds, 26) (#483)\n\nRegion check part 68: a binder's lifetime named only in projections among the inputs (E0582, E0581), where clauses on the program's types (E0277) (higher-ranked bounds, 26)",
+          "timestamp": "2026-12-01T03:34:03+09:00",
+          "tree_id": "bdc93b759bd47df9df2de8dc0fc23b2e52ce4143",
+          "url": "https://github.com/mizchi/zust/commit/4947a0b29d3ed2f84d933171ef73e8e027c7ff3c"
+        },
+        "date": 1796064032927,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.361,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.728,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 14.916,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.212,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.995,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 260.792,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 175.656,
             "unit": "MiB"
           }
         ]
