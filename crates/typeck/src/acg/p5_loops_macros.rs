@@ -3278,9 +3278,6 @@ impl Cx<'_> {
     /// array, and the strings' bytes), and returns its address. None when it points to a static or a fn, which a
     /// function's data cannot name
     pub(crate) fn data_addr_val(&mut self, dv: crate::ast_consteval::DataVal) -> Option<Value> {
-        fn anon_only(dv: &crate::ast_consteval::DataVal) -> bool {
-            dv.relocs.iter().all(|(_, r)| matches!(r, crate::ast_consteval::DRef::Anon(i) if anon_only(i)))
-        }
         if !anon_only(&dv) {
             return None;
         }
@@ -3310,4 +3307,9 @@ impl Cx<'_> {
         self.data_relocs.extend(to.into_iter().map(|(off, t)| (k, off, t)));
         k
     }
+}
+
+/// dv points only to anonymous data (no static, no fn), which a function's data can hold (Cx::data_addr_val)
+pub(crate) fn anon_only(dv: &crate::ast_consteval::DataVal) -> bool {
+    dv.relocs.iter().all(|(_, r)| matches!(r, crate::ast_consteval::DRef::Anon(i) if anon_only(i)))
 }

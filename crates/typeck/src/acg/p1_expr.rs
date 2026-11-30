@@ -2514,6 +2514,14 @@ impl Cx<'_> {
 
     /// a constant expression's value as static data: a reference to it
     fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
+        let (dv, t) = self.promote_val(rexpr, inner_exp)?;
+        let a = self.data_addr_val(dv)?;
+        Some((Some(a), Ty::Ref(false, intern(t))))
+    }
+
+    /// promote's value and its type, nothing emitted yet: None when it is not promoted (a part blocks it, the
+    /// evaluator does not read it, it points to a static or a fn, or it has no bytes)
+    fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
             Expr::Lit(l, _) => match lit::lit(l) {
@@ -2533,12 +2541,65 @@ impl Cx<'_> {
         });
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
-        if dv.bytes.is_empty() {
+        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too, but not a static
+        // or a fn, which a function's data cannot name)
+        if dv.bytes.is_empty() || !super::p5_loops_macros::anon_only(&dv) {
             return None;
         }
-        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too)
-        let a = self.data_addr_val(dv)?;
-        Some((Some(a), Ty::Ref(false, intern(t))))
+        Some((dv, t))
+    }
+
+    /// The point lowered up to now (lower_rollback)
+    fn lower_mark(&self) -> LowerMark {
+        LowerMark {
+            b: self.b.mark(),
+            lens: self.lower_lens(),
+            checked: (self.checked.0, self.checked.1.len()),
+            dst_hint: self.dst_hint,
+            pending_pair: self.pending_pair,
+            index_panic_block: self.index_panic_block,
+            last_scrut: self.last_scrut,
+        }
+    }
+
+    /// The lengths of what lowering adds to that a rollback does not take back: drops scheduled, drop flags, the
+    /// borrow check's locals, loans and events ..
+    fn lower_lens(&self) -> [usize; 14] {
+        [
+            self.owned.len(),
+            self.temps.len(),
+            self.late_flags.len(),
+            self.parts.len(),
+            self.hoisted.len(),
+            self.gen_lets.len(),
+            self.loop_bounds.len(),
+            self.pat_moved.len(),
+            self.pat_vars.len(),
+            self.known_var.len(),
+            self.bk.locals.len(),
+            self.bk.by_loc.len(),
+            self.bk.loans.len(),
+            self.bk.evs.len() + self.bk.edges.len(),
+        ]
+    }
+
+    /// Forgets what was lowered since the mark, the instructions and stack slots of a value that is promoted to
+    /// static data instead (a `[1u8; 10_000_000]` is not built in the frame), when nothing else lowering keeps
+    /// refers to it: none of lower_lens grew. Otherwise the lowered code stays, unused. Whether it was forgotten
+    fn lower_rollback(&mut self, mk: LowerMark) -> bool {
+        if self.lower_lens() != mk.lens || self.checked.0 != mk.checked.0 {
+            return false;
+        }
+        let (nv, nf) = (mk.b.n_values() as u32, mk.b.n_funcs() as u32);
+        self.b.rollback(mk.b);
+        self.fresh.retain(|&v, _| v < nv);
+        self.frefs.retain(|_, f| f.0 < nf);
+        self.checked.1.truncate(mk.checked.1);
+        self.dst_hint = mk.dst_hint;
+        self.pending_pair = mk.pending_pair;
+        self.index_panic_block = mk.index_panic_block;
+        self.last_scrut = mk.last_scrut;
+        true
     }
 
     /// A borrow guard (`Ref<T>` / `RefMut<T>` / `MutexGuard<T>` / RwLock's): (its struct, T, whether it derefs mutably)
@@ -2818,6 +2879,7 @@ impl Cx<'_> {
                 }
             }
         }
+        let mark = (!m && is_promotable(self, rexpr)).then(|| self.lower_mark());
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
             return Ok((None, Ty::Never));
@@ -2825,10 +2887,13 @@ impl Cx<'_> {
         // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
         // Only after the expression is lowered as any other: its errors are the lowering's (a part of another type
         // than the one expected, a missing field, `&` where `&mut` is expected ..), and its value is written at the
-        // type the lowering gave it. What was lowered is not used
-        if !m && is_promotable(self, rexpr) {
-            if let Some(r) = self.promote(rexpr, Some(t)) {
-                return Ok(r);
+        // type the lowering gave it. What was lowered is then forgotten (lower_rollback)
+        if let Some(mark) = mark {
+            if let Some((dv, pt)) = self.promote_val(rexpr, Some(t)) {
+                self.lower_rollback(mark);
+                if let Some(a) = self.data_addr_val(dv) {
+                    return Ok((Some(a), Ty::Ref(false, intern(pt))));
+                }
             }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
@@ -5834,4 +5899,15 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
 /// A type of std whose value changes behind a shared reference (a Cell, an atomic ..), by its struct's name
 fn own_interior_mut(base: &str) -> bool {
     matches!(base, "UnsafeCell" | "Cell" | "RefCell" | "Mutex" | "OnceLock" | "OnceCell") || base.starts_with("Atomic")
+}
+
+/// Cx::lower_mark: the builder's mark, and what else lowering changes
+struct LowerMark {
+    b: crate::acg::clif::BuilderMark,
+    lens: [usize; 14],
+    checked: (Option<crate::ir::Block>, usize),
+    dst_hint: Option<Value>,
+    pending_pair: Option<(Value, Option<Value>, Ty)>,
+    index_panic_block: Option<crate::ir::Block>,
+    last_scrut: Option<crate::ir::StackSlot>,
 }

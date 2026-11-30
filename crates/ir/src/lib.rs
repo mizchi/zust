@@ -561,7 +561,52 @@ pub struct Recorder {
     cur: Option<Block>,
 }
 
+/// What a Recorder had recorded at a point (Recorder::mark), to come back to (Recorder::rollback)
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    ops: usize,
+    vt: usize,
+    blocks: usize,
+    vars: usize,
+    nslots: u32,
+    nfuncs: u32,
+    cur: Option<Block>,
+}
+
+impl Mark {
+    /// The number of values made before the mark
+    pub fn n_values(&self) -> usize {
+        self.vt
+    }
+}
+
 impl Recorder {
+    /// The point recorded up to now
+    pub fn mark(&self) -> Mark {
+        Mark { ops: self.ops.len(), vt: self.vt.len(), blocks: self.blocks.len(), vars: self.vars.len(), nslots: self.nslots, nfuncs: self.nfuncs, cur: self.cur }
+    }
+
+    /// Forgets what was recorded since the mark: its instructions, values, blocks, variables, slots and fn references
+    /// (a value whose instructions turned out not to be needed). The numbers made since are made again after it
+    pub fn rollback(&mut self, m: Mark) {
+        // (a parameter appended to a block from before the mark)
+        for op in &self.ops[m.ops..] {
+            if let Op::AppendBlockParam(b, _) = op {
+                if (b.0 as usize) < m.blocks {
+                    self.blocks[b.0 as usize].pop();
+                }
+            }
+        }
+        self.ops.truncate(m.ops);
+        self.res.truncate(m.ops);
+        self.vt.truncate(m.vt);
+        self.blocks.truncate(m.blocks);
+        self.vars.truncate(m.vars);
+        self.nslots = m.nslots;
+        self.nfuncs = m.nfuncs;
+        self.cur = m.cur;
+    }
+
     pub fn new(params: Vec<Type>, rets: Vec<Type>) -> Recorder {
         let vt = params.clone();
         Recorder { params, rets, ops: vec![], res: vec![], zero: vec![], vt, blocks: vec![], vars: vec![], nslots: 0, nfuncs: 0, cur: None }
