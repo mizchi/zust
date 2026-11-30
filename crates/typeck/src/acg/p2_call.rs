@@ -4866,11 +4866,14 @@ impl Cx<'_> {
             // with the generic fn `Pound<S: IntoSpans<..>>` passed by name: X decides the fn's type arguments. Its result
             // is the blanket's to solve)
             // (also written as a block of the path alone, `({ syn__token__Pound })`: syn's `Token![#]`)
-            let a_path = tail_only(strip_paren(a));
-            if let (None, None, Expr::Path(..)) = (&fb, exp, a_path) {
-                if self.fn_item(a_path).is_some_and(|f| self.prog.sigs[f as usize].is_generic()) {
+            // (the parameter's bounds first: most arguments have no such bound, and fn_item looks the path up)
+            if fb.is_none() && exp.is_none() && matches!(pt, Ty::Param(_)) && !self.prog.blanket_bounds.is_empty() {
+                let a_path = tail_only(strip_paren(a));
+                if matches!(a_path, Expr::Path(..)) {
                     if let Some(ps) = self.blanket_fn_params(&sig0, pt) {
-                        exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: ps, ret: Ty::Param(0) })));
+                        if self.fn_item(a_path).is_some_and(|f| self.prog.sigs[f as usize].is_generic()) {
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: ps, ret: Ty::Param(0) })));
+                        }
                     }
                 }
             }
