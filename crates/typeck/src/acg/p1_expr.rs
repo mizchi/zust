@@ -2290,67 +2290,110 @@ impl Cx<'_> {
             let n = &p.segs.last()?.name;
             sd.variants.iter().find(|v| &v.name == n).map(|v| v.fields.as_slice())
         };
+        // (the path of a constructor or a unit value names t's struct or enum, or one of its variants)
+        let names_t = |sid: u32, p: &Path| {
+            let (pp, b) = (PPath::of(p), self.prog.base_of(sid));
+            match self.prog.variant_by_p(&pp, self.self_sid) {
+                Some((v, _)) => self.prog.base_of(v) == b,
+                None => self.prog.struct_by_p(&pp, self.self_sid).is_some_and(|s| self.prog.base_of(s) == b),
+            }
+        };
+        // (each part is checked against the type expected where it is, as the lowering checks it: a part of a type of
+        // its own other than that one (`&&1000u16` for a `&&u8`, `&(1u8, &300u16)` for a `&(u8, &u8)`) is the lowering's
+        // mismatch, not a value cut to the expected type)
         match (e, t) {
-            (Expr::Lit(..), _) => self.promote_blocked(t),
-            (Expr::Unary(op, x, _), _) if op == "-" => self.promote_blocked_val(x, t, depth + 1),
-            (Expr::Array(xs), Ty::Array(et, _) | Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Lit(l, _), _) => self.lit_mismatch(l, false, t) || self.promote_blocked(t),
+            (Expr::Unary(op, x, _), _) if op == "-" => match strip_paren(x) {
+                Expr::Lit(l, _) => self.lit_mismatch(l, true, t) || self.promote_blocked(t),
+                x => self.promote_blocked_val(x, t, depth + 1),
+            },
+            (Expr::Array(xs), Ty::Array(et, n)) => xs.len() != n as usize || xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Array(xs), Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Array(_), _) => true,
             (Expr::Repeat(x, n), Ty::Array(et, len)) => {
                 // (a named constant is evaluated for each element, `[C; 4]`: no Copy needed, nor for fewer than two)
                 let constant = matches!(strip_paren(x), c @ Expr::Path(..) if self.const_of(c).is_some());
                 let copy = super::borrowck::is_copy(self.prog, *et, 0) && !super::p3_ops::copy_mut_ref(self.prog, *et, 0);
-                // (an element of a type of its own other than the expected element's, `[1000u16; 2]` for a `[u8; 2]`:
-                // the lowering's mismatch, not a value cut to the expected type)
+                // (an element whose own type is another than the expected element's, as inference saw it)
                 let other = self.own_ty(x).is_some_and(|o| o != *et && !has_hole(self.prog, o));
-                // (a literal without a suffix past the expected integer type, `[1000; 2]` for a `[u8; 2]`:
-                // overflowing_literals, as the lowering denies it)
-                let fits = |l: &Expr, neg: bool| match strip_paren(l) {
-                    Expr::Lit(l, _) => !matches!(lit::lit(l), Some(Lit::Int(i)) if i.suffix().is_empty() && !super::p2_call::lit_fits(*et, i.base10_digits(), neg)),
-                    _ => true,
-                };
-                let unfit = et.is_int()
-                    && self.user_code
-                    && !self.prog.allow_overflowing_literals
-                    && match strip_paren(x) {
-                        Expr::Unary(op, y, _) if op == "-" => !fits(y, true),
-                        l => !fits(l, false),
-                    };
-                other || unfit || self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
+                other || self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
             }
             (Expr::Repeat(..), _) => true,
             (Expr::Ref(false, x), Ty::Ref(_, i)) => self.promote_blocked_val(x, *i, depth + 1),
-            (Expr::Tuple(xs), Ty::Struct(sid)) => {
+            (Expr::Ref(..), _) => true,
+            // (a tuple, or a struct of its fields where one is expected, as the evaluator writes it: probe ord_cross's
+            // `r.partial_cmp(&(1, 4))` of an `impl PartialOrd<(i32, i32)> for Ver`)
+            (Expr::Tuple(xs), Ty::Struct(sid)) if !self.prog.structs[sid as usize].is_enum => {
                 let fs = &self.prog.structs[sid as usize].fields;
                 own(sid) || fs.len() != xs.len() || xs.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1))
             }
+            (Expr::Tuple(_), _) => true,
             (Expr::Struct(p, xs, None), Ty::Struct(sid)) => {
                 own(sid)
+                    || !names_t(sid, p)
                     || match fields_of(sid, p) {
                         Some(fs) => xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_val(x, f.1, depth + 1))),
-                        None => self.promote_blocked(t),
+                        None => true,
                     }
             }
             (Expr::Call(f, args), Ty::Struct(sid)) if is_promotable(self, e) => {
-                let Expr::Path(_, p) = strip_paren(f) else { return self.promote_blocked(t) };
+                let Expr::Path(_, p) = strip_paren(f) else { return true };
                 own(sid)
+                    || !names_t(sid, p)
                     || match fields_of(sid, p) {
                         Some(fs) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1)),
-                        None => self.promote_blocked(t),
+                        None => true,
                     }
             }
-            (Expr::Path(..), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
-                // (a named constant: what its value builds)
-                Some(c) if c.stat.is_none() => match crate::parse::parse_expr(&c.expr) {
-                    Ok(ce) => self.promote_blocked_val(&ce, t, depth + 1),
-                    Err(_) => self.promote_blocked(t),
-                },
+            (Expr::Path(_, p), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
+                // (a named constant: of the type expected (its declared one), and what its value builds)
+                Some(c) if c.stat.is_none() => {
+                    (c.ty != t && !has_hole(self.prog, c.ty))
+                        || match crate::parse::parse_expr(&c.expr) {
+                            Ok(ce) => self.promote_blocked_val(&ce, t, depth + 1),
+                            Err(_) => self.promote_blocked(t),
+                        }
+                }
                 Some(_) => self.promote_blocked(t),
-                // (a unit variant (`None`) or a unit struct: it holds nothing)
+                // (a unit variant (`None`) or a unit struct of t: it holds nothing)
                 None => match t {
-                    Ty::Struct(sid) if self.prog.structs[sid as usize].is_enum || self.prog.structs[sid as usize].fields.is_empty() => own(sid),
+                    Ty::Struct(sid) if self.prog.structs[sid as usize].is_enum || self.prog.structs[sid as usize].fields.is_empty() => own(sid) || !names_t(sid, p),
                     _ => self.promote_blocked(t),
                 },
             },
             _ => self.promote_blocked(t),
+        }
+    }
+
+    /// The literal l (negated when neg) is not of type t, or is past it: the lowering's mismatch or its
+    /// overflowing_literals, which a value cut to t would hide (`1000u16` or `1000` for a `u8`). A literal without a
+    /// suffix takes an expected integer type it fits
+    fn lit_mismatch(&self, l: &str, neg: bool, t: Ty) -> bool {
+        let float = matches!(t, Ty::F32 | Ty::F64);
+        let past = |t: Ty, d: &str| (neg && !t.signed()) || (self.user_code && !self.prog.allow_overflowing_literals && !super::p2_call::lit_fits(t, d, neg));
+        match lit::lit(l) {
+            Some(Lit::Int(i)) => match i.suffix() {
+                "" if t.is_int() => past(t, i.base10_digits()),
+                "" => true,
+                "f32" => t != Ty::F32,
+                "f64" => t != Ty::F64,
+                s => match Ty::from_suffix(s) {
+                    Some(o) => o != t || past(o, i.base10_digits()),
+                    None => true,
+                },
+            },
+            Some(Lit::Float(f)) => match f.suffix() {
+                "f32" => t != Ty::F32,
+                "f64" => t != Ty::F64,
+                _ => !float,
+            },
+            _ if neg => true,
+            Some(Lit::Bool(_)) => t != Ty::Bool,
+            Some(Lit::Char(_)) => t != Ty::Char,
+            Some(Lit::Byte(_)) => t != Ty::U8,
+            Some(Lit::Str(_)) => !matches!(t, Ty::Ref(false, Ty::Str)),
+            Some(Lit::ByteStr(b)) => !matches!(t, Ty::Ref(false, Ty::Array(Ty::U8, n)) if *n as usize == b.len()) && !matches!(t, Ty::Ref(false, Ty::Slice(Ty::U8))),
+            _ => true,
         }
     }
 
