@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796007352111,
+  "lastUpdate": 1796007355628,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -189752,6 +189752,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5586,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "477ff601a7d2a3bcacca8bd74b26daf109a7ca2c",
+          "message": "syn: split-namespace imports, blanket-bound coherence, impls chosen by bounds (#469)\n\nsyn 3.0.10 (full, extra-traits) now gets past zago check's item-level\nstage; these are the blockers it hit on the way:\n\n- Module renamer (lexer.rs): a `use` of a name that is a fn in one\n  namespace and an imported struct in the other (syn's `mod ident {\n  pub use proc_macro2::Ident; pub fn Ident(..) }`) now records both:\n  the other namespace's import is resolved once the module's own `use`\n  is read. A where clause's bounded name (`where Ident: PartialEq<I>`)\n  is a type's place, and an unclassified place that is no value's (a\n  tuple's element, `Option<(Ident, Token![:])>`) takes the type.\n- Coherence (program.rs): a blanket impl's bounds are followed through\n  other blanket impls (`impl<T: CustomToken> Token for T` is no Token\n  for Label), and `impl Tr for Box<Pat>` overlaps `impl<T: Parse> Tr\n  for T` only if Box<Pat> can be Parse.\n- Generic Box impls (`impl<T: Parse> Parse for Box<T>`) are recorded\n  as self-type patterns, so `Box<Label>: Parse` holds.\n- Static trait calls with Self = Box<..> find `impl Tr for Box<S>`'s\n  method; among impls for one self type the one whose parameters'\n  bounds hold is chosen (`impl Parse for Option<Label>` over `impl<T:\n  Parse + Token> Parse for Option<T>`), for `Tr::m`, `T::m` and\n  `<Q as Tr>::m`.\n- `-> impl Trait` that is no `impl Fn` (syn's `-> impl Parser<Output =\n  ()>`) returns its tail closure opaquely instead of failing summary.\n- `a == b` of placeholders compares through a PartialEq bound of the\n  parameter or of the fn's where clause.\n\nTests: acg split_ns_import, blanket_bound_impls, impl_by_bounds (rustc\noutput), regionck placeholder_comparisons_and_opaque_trait_returns.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T11:45:26+09:00",
+          "tree_id": "e944548a5db1e2d0281db294e9f1f8af36aa3f31",
+          "url": "https://github.com/mizchi/zust/commit/477ff601a7d2a3bcacca8bd74b26daf109a7ca2c"
+        },
+        "date": 1796007355113,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2009,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1610,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5588,
             "unit": "tests"
           }
         ]
