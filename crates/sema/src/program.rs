@@ -853,9 +853,10 @@ pub struct Program {
     /// (and the codes of the lifetimes the impl's trait path writes, RImplSyn::trait_lts: `impl<'a, T> Foo<'a> for T`'s
     /// 'a is what `<() as Foo<'b>>::C` writes there)
     pub const_regions: FxMap<u32, (Vec<u8>, Vec<u8>, Vec<u8>)>,
-    /// The consts of the program's blanket impls (`impl<T> Tr for T { const C: u32 = 22; }`), by constant: the trait
-    /// and the impl's parameter, for a use through the trait (`<() as Tr>::C`, `T::C` with T: Tr)
-    pub blanket_consts: FxMap<u32, (String, String)>,
+    /// The consts of the program's blanket impls (`impl<T> Tr for T { const C: u32 = 22; }`), by constant: the trait,
+    /// the impl's parameter and the trait's arguments as the impl writes them, for a use through the trait (`<() as
+    /// Tr>::C`, `T::C` with T: Tr)
+    pub blanket_consts: FxMap<u32, (String, String, Vec<TySyn>)>,
     /// Summary::assoc_regions, by associated type (its index in assocs): the codes of its value against its impl's
     /// lifetimes, the impl's self type's codes, the `'d: 'a` its header declares of them, and the codes of the
     /// lifetimes its trait path writes (RImplSyn::trait_lts)
@@ -2136,8 +2137,9 @@ impl Program {
                     // (a blanket impl's: found through the trait)
                     let hs = &sums[h as usize];
                     if let (Some(tr), Some(st)) = (hs.impl_trait.as_ref(), hs.impl_self.as_ref().filter(|st| hs.impl_generics.iter().any(|g| &g.0 == *st))) {
-                        if !n.contains(" as ") && stat.is_none() {
-                            p.blanket_consts.insert(p.consts.len() as u32, (tr.clone(), st.clone()));
+                        // (also one named `T as B::C`, beside another trait's `T::C`)
+                        if stat.is_none() {
+                            p.blanket_consts.insert(p.consts.len() as u32, (tr.clone(), st.clone(), hs.impl_trait_args.clone()));
                         }
                     }
                 }

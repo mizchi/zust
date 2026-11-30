@@ -57,6 +57,36 @@ fn limit<T: Limit>() -> u32 {
     T::LIMIT + <T as Limit>::LIMIT
 }
 
+// (two blanket impls' constants of one name: of two traits, one with a default, and of one trait with other arguments;
+// a value whose string literal says `Self`)
+trait Alpha {
+    const K: u32;
+}
+trait Beta {
+    const K: u32 = 99;
+}
+impl<T> Alpha for T {
+    const K: u32 = 1;
+}
+impl<T> Beta for T {
+    const K: u32 = 2;
+}
+trait Pick<X> {
+    const P: u32;
+}
+impl<T> Pick<u8> for T {
+    const P: u32 = 8;
+}
+impl<T> Pick<u16> for T {
+    const P: u32 = 16;
+}
+trait Named {
+    const NAME: &'static str;
+}
+impl<T> Named for T {
+    const NAME: &'static str = "Self";
+}
+
 struct W {
     a: [i64; 3],
 }
@@ -80,4 +110,5 @@ fn main() {
     }
     println!("{n}");
     println!("{} {} {}", <() as Limit>::LIMIT, u8::LIMIT, limit::<i8>());
+    println!("{} {} {} {} {}", <u8 as Alpha>::K, <u8 as Beta>::K, <() as Pick<u16>>::P, <() as Pick<u8>>::P, <u8 as Named>::NAME);
 }

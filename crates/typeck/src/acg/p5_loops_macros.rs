@@ -2716,7 +2716,8 @@ impl Cx<'_> {
                 // (a blanket impl's own, `impl<T> Tr for T { const C: u32 = 22; }`: `<() as Tr>::C`, before the trait's
                 // default it replaces)
                 if p.segs.len() >= 2 {
-                    match self.blanket_const(t, Some(&p.segs[p.segs.len() - 2].name), &last.name) {
+                    let tseg = &p.segs[p.segs.len() - 2];
+                    match self.blanket_const(t, Some(&tseg.name), Some(&tseg.args), &last.name) {
                         Some(Ok(ci)) => return self.const_value(e, ci),
                         Some(Err(())) => return unsupported_path(Some(q), p),
                         None => {}
@@ -3004,22 +3005,52 @@ impl Cx<'_> {
 
     /// A blanket impl's const n (`impl<T> Tr for T { const N: u32 = 22; }`) of trait tr (of any, None) that t
     /// implements: Some(Ok) when its value names neither the impl's parameter nor Self (one that does would need an
-    /// instance of the const: Some(Err)), None when no blanket impl's is t's
-    pub(crate) fn blanket_const(&self, t: Ty, tr: Option<&str>, n: &str) -> Option<Result<u32, ()>> {
+    /// instance of the const: Some(Err)), None when no blanket impl's is t's. Of more than one (two traits' of one name,
+    /// `impl<T> A for T` and `impl<T> B for T`, or one trait's with other arguments, `impl<T> Pick<u8> for T` and `..
+    /// Pick<u16> ..`), the one whose trait arguments the path writes (args), else none: Some(Err) for a path that
+    /// names the trait, None for one that does not
+    pub(crate) fn blanket_const(&self, t: Ty, tr: Option<&str>, args: Option<&[crate::parse::GArg]>, n: &str) -> Option<Result<u32, ()>> {
         if self.prog.blanket_consts.is_empty() {
             return None;
         }
+        let mut found: Vec<u32> = vec![];
         for &ci in self.prog.const_by_last.get(n)? {
-            let Some((btr, g)) = self.prog.blanket_consts.get(&ci) else { continue };
+            let Some((btr, _, _)) = self.prog.blanket_consts.get(&ci) else { continue };
             if tr.is_some_and(|tr| tr != btr) || !self.prog.implements(t, btr) {
                 continue;
             }
-            let e = self.prog.consts[ci as usize].expr.as_bytes();
-            let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            let names = |w: &str| (0..e.len()).any(|i| e[i..].starts_with(w.as_bytes()) && (i == 0 || !word(e[i - 1])) && e.get(i + w.len()).is_none_or(|&c| !word(c)));
-            return Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) });
+            found.push(ci);
         }
-        None
+        // (the trait's arguments the path writes, as an impl's: `<() as Pick<u16>>::C`)
+        let want: Option<Vec<crate::types::TySyn>> = args.and_then(|a| {
+            a.iter()
+                .filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None })
+                .collect()
+        });
+        // (an impl's arguments that name its parameter tell nothing here)
+        let fits = |ci: &u32| {
+            let (_, g, bargs) = &self.prog.blanket_consts[ci];
+            want.as_ref().is_none_or(|w| bargs.is_empty() || w == bargs || format!("{bargs:?}").contains(&format!("Named({g:?})")))
+        };
+        if found.len() > 1 {
+            if tr.is_none() {
+                return None;
+            }
+            found.retain(|ci| want.as_ref().is_some_and(|w| &self.prog.blanket_consts[ci].2 == w));
+            if found.len() != 1 {
+                return Some(Err(()));
+            }
+        }
+        let ci = *found.first()?;
+        if !fits(&ci) {
+            return Some(Err(()));
+        }
+        // (the value's identifiers, not what its literals hold: `"Self"` names nothing)
+        let g = &self.prog.blanket_consts[&ci].1;
+        let e = self.prog.consts[ci as usize].expr.as_bytes();
+        let toks = crate::lexer::tokenize(e);
+        let names = |w: &str| toks.iter().any(|t| t.0 == 0 && &e[t.1..t.2] == w.as_bytes());
+        Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) })
     }
 
     pub(crate) fn const_of_inner(&self, e: &Expr) -> Option<u32> {
@@ -3105,7 +3136,7 @@ impl Cx<'_> {
                 }
                 // (a blanket impl's own, `impl<T> Tr for T { const N: u32 = 22; }`, when t implements Tr: not when its
                 // value names the impl's parameter or Self, which would need the const's instance)
-                if let Some(b) = self.blanket_const(t, None, &n) {
+                if let Some(b) = self.blanket_const(t, None, None, &n) {
                     return b.ok();
                 }
                 let mut found = None;
@@ -3133,7 +3164,7 @@ impl Cx<'_> {
             if ty.is_none() && !self.prog.blanket_consts.is_empty() {
                 let t = Ty::prim(&a).or_else(|| self.prog.struct_index.get(&a).map(|&sid| Ty::Struct(sid)));
                 if let Some(t) = t.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none()) {
-                    return self.blanket_const(t, None, &n).and_then(|b| b.ok());
+                    return self.blanket_const(t, None, None, &n).and_then(|b| b.ok());
                 }
             }
             return None;
