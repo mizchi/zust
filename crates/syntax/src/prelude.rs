@@ -2181,6 +2181,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("from_u32") {
         need.insert("__exr_char_from_u32_checked");
     }
+    // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
+    if need.contains("into") && (sc.has("Box<[") || sc.has("Box<str>")) {
+        need.extend(["into_boxed_slice", "into_boxed_str"]);
+    }
     // (`char::try_from(b)`: by a u8's or a u32's code point)
     if sc.has("char::try_from") || sc.has("char :: try_from") {
         need.extend(["__exr_char_try_from", "__exr_char_from_u32_checked", "__CharCode", "CharTryFromError", "Result"]);

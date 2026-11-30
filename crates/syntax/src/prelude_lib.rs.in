@@ -1113,6 +1113,29 @@ impl<T> Vec<T> {
         }
         self.len = w;
     }
+    // (`same_bucket(a, b)` with a the element and b the last one kept, as std's: a goes when it says so)
+    pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, same_bucket: F) {
+        let mut f = same_bucket;
+        if self.len < 2 {
+            return;
+        }
+        let mut w = 1;
+        let mut i = 1;
+        while i < self.len {
+            unsafe {
+                if f(&mut *self.ptr.add(i), &mut *self.ptr.add(w - 1)) {
+                    __exr_drop_in_place(self.ptr.add(i));
+                } else {
+                    if w != i {
+                        self.ptr.add(w).write(self.ptr.add(i).read());
+                    }
+                    w += 1;
+                }
+            }
+            i += 1;
+        }
+        self.len = w;
+    }
     pub fn dedup_by_key<K: PartialEq, F: FnMut(&mut T) -> K>(&mut self, f: F) {
         let mut f = f;
         if self.len < 2 {

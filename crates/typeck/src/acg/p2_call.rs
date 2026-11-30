@@ -1035,6 +1035,16 @@ impl Cx<'_> {
         // `let b: Box<_> = 22.into();` (`From<T> for Box<T>`): `Box::new(22)`
         if method == "into" && margs.is_empty() && matches!(expected, Some(Ty::Box(_))) {
             let rt = self.peek(recv);
+            // (a Vec into a `Box<[T]>`, a String into a `Box<str>`: std's From impls, the same allocation)
+            let boxed = match (expected, rt) {
+                (Some(Ty::Box(Ty::Slice(_))), Some(Ty::Struct(sid))) if self.vec_fields(sid).is_some() => Some("into_boxed_slice"),
+                (Some(Ty::Box(Ty::Str)), Some(Ty::Struct(sid))) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String" => Some("into_boxed_str"),
+                _ => None,
+            };
+            if let Some(m) = boxed {
+                let c = self.keep_expr(mcall((**recv).clone(), m, vec![]));
+                return self.expr(c, expected);
+            }
             if rt.is_none_or(|t| !matches!(t, Ty::Box(_) | Ty::Ref(..) | Ty::Str | Ty::Slice(_)) && !matches!(t, Ty::Struct(sid) if self.prog.method(sid, "into").is_some())) {
                 let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                 let bn = crate::parse::Path { global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };

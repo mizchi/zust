@@ -4452,6 +4452,27 @@ impl Program {
             if !self.has_param(t) && plain(x) == plain(&self.tn(t)) {
                 return true;
             }
+            // (std's `From<&str> / From<String> for Vec<u8>` and `From<&[T]> for Vec<T>` (regex-syntax's
+            // `B: Into<Vec<u8>>` given a `&str`))
+            if plain(x).starts_with("Vec<") {
+                let from = match t {
+                    Ty::Ref(_, Ty::Str) => Some("Vec<u8>".to_string()),
+                    Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => Some(format!("Vec<{}>", self.tn(**e))),
+                    Ty::Struct(sid) if self.structs[self.base_of(sid) as usize].name == "String" => Some("Vec<u8>".to_string()),
+                    _ => None,
+                };
+                if from.is_some_and(|f| plain(&f) == plain(x)) {
+                    return true;
+                }
+            }
+            // (std's `From<Vec<T>> for Box<[T]>` and `From<String> for Box<str>` (regex-syntax's `B: Into<Box<[u8]>>`))
+            if let Ty::Struct(sid) = t {
+                match self.structs[self.base_of(sid) as usize].name.as_str() {
+                    "Vec" if self.structs[sid as usize].args.first().is_some_and(|&e| plain(x) == plain(&format!("Box<[{}]>", self.tn(e)))) => return true,
+                    "String" if plain(x) == "Box<str>" => return true,
+                    _ => {}
+                }
+            }
             if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
                 let xt = Ty::Struct(xs);
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is

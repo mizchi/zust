@@ -798,13 +798,42 @@ impl Solver<'_> {
         for (g, (_, bounds)) in generics.iter().enumerate() {
             let Some(v) = pv.get(g).copied().flatten() else { continue };
             for b in bounds {
+                // (`B: Into<Vec<u8>>` given a Vec whose element is not known yet, `vec![]` (regex-syntax's
+                // `Literal::exact(vec![])`): std's `From<T> for T`, so that Vec)
+                let bn: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                if let Some(x) = bn.strip_prefix("Into<").and_then(|r| r.strip_suffix('>')) {
+                    if let Some(Ok(want @ Ty::Struct(ws))) = crate::ast_summary::ty_of_text(x, None).map(|ts| self.prog.resolve_g(&ts, &names)) {
+                        let r = self.find(v);
+                        if matches!(self.shape[r as usize], Some(Shape::Adt(bs, _, _)) if bs == self.prog.base_of(ws) && self.is_vec(bs)) {
+                            let w = self.known_g(want, pv);
+                            self.unify(v, w);
+                        }
+                    }
+                    continue;
+                }
                 if !b.contains("Item") || !b.contains('=') {
                     continue;
                 }
                 for (an, ts) in crate::ast_summary::assoc_bindings(b) {
                     let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
                     let w = self.known_g(want, pv);
-                    if let Some(actual) = self.assoc_var(v, &an) {
+                    // (std's `IntoIterator for Vec<T>` / `[T; N]` by value: its Item is T, `I: IntoIterator<Item = R>`
+                    // given `vec![]` (regex-syntax's `ClassUnicode::new(vec![])`); not a reference's, whose Item is &T)
+                    let actual = match self.assoc_var(v, &an) {
+                        Some(a) => Some(a),
+                        None if an == "Item" && b.trim_start().starts_with("IntoIterator") => {
+                            let r = self.find(v);
+                            let by_value = match self.shape[r as usize] {
+                                Some(Shape::Arr(..)) => true,
+                                Some(Shape::Adt(bs, _, 1)) => self.is_vec(bs),
+                                Some(Shape::Known(Ty::Struct(sid))) => self.is_vec(self.prog.base_of(sid)),
+                                _ => false,
+                            };
+                            if by_value { self.elem_of(v) } else { None }
+                        }
+                        None => None,
+                    };
+                    if let Some(actual) = actual {
                         self.unify(w, actual);
                     }
                 }
