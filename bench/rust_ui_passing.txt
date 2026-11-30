@@ -357,6 +357,7 @@ check-pass	associated-types/issue-48551.rs
 check-pass	associated-types/issue-50301.rs
 run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
+compile-fail	associated-types/issue-62200.rs
 compile-fail	associated-types/issue-64855.rs
 check-pass	associated-types/issue-69398.rs
 check-pass	associated-types/issue-71113.rs
@@ -3303,6 +3304,7 @@ compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
 check-pass	generic-associated-types/gat-bound-mismatch-106832.rs
 check-pass	generic-associated-types/gat-bounds-normalize-pred.rs
+compile-fail	generic-associated-types/gat-in-trait-path-undeclared-lifetime.rs
 compile-fail	generic-associated-types/gat-trait-path-generic-type-arg.rs
 compile-fail	generic-associated-types/gat-trait-path-missing-lifetime.rs
 compile-fail	generic-associated-types/gat-trait-path-parenthesised-args.rs
