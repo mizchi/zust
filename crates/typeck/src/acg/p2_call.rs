@@ -5169,7 +5169,17 @@ impl Cx<'_> {
                 // Fn(&char) -> bool + Fn(char) -> bool`): a closure has one signature, so it meets one of them at most
                 // (closures/multiple-fn-bounds.rs))
                 let is_closure = matches!(strip_paren(a), Expr::Closure(..)) || matches!(t, Ty::Struct(cs) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(cs)));
+                // (the bounds' text first: two closure-trait bounds are rare, and parsing each bound of every closure's
+                // parameter costs the traits KPI)
+                let fn_sugar = |b: &String| {
+                    let r = b.trim_start();
+                    ["FnOnce", "FnMut", "Fn"].iter().any(|k| r.strip_prefix(k).is_some_and(|x| x.trim_start().starts_with('(')))
+                };
+                let two = |g: u8| sig0.generics.get(g as usize).is_some_and(|(_, bs)| bs.iter().filter(|b| fn_sugar(b)).nth(1).is_some());
                 if let (true, Ty::Param(g)) = (is_closure, match pt { Ty::Ref(_, i) => *i, x => x }) {
+                    if !two(g) {
+                        // (one closure-trait bound at most: nothing to compare)
+                    } else {
                     let names: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
                     let sigs: Vec<Vec<Ty>> = sig0.generics.get(g as usize).map(|(_, bs)| bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).filter_map(|(_, ps, _)| ps.iter().map(|t| self.prog.resolve_g(t, &names).ok()).collect::<Option<Vec<Ty>>>()).collect()).unwrap_or_default();
                     fn shape(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
@@ -5183,6 +5193,7 @@ impl Cx<'_> {
                         if sigs[1..].iter().any(|ps| ps.len() != first.len() || ps.iter().zip(first).any(|(&x, &y)| shape(self.prog, x, y))) {
                             return Err(self.at(super::borrowck::pos(a), "type mismatch in closure arguments: the closure has one signature where the parameter's bounds give two (E0631)".to_string()));
                         }
+                    }
                     }
                 }
                 // (a closure made before and passed by name, whose parameter is annotated with another type than the
