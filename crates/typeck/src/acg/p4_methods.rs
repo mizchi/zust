@@ -68,6 +68,41 @@ impl Cx<'_> {
         Ok((Some(out), Ty::Struct(rs)))
     }
 
+    /// `v.try_into()` of a `Vec<T>` into a `[T; N]` (aho-corasick's `<[Vec<PatternID>; N]>::try_from(vec![..])`), rs
+    /// the Result: the elements moved into the array when the length is N (the buffer freed, as the Vec is left
+    /// empty), else Err with the Vec back
+    pub(crate) fn vec_try_into_array(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+        let (v, vt) = self.expr(recv, None)?;
+        let Some(v) = v else { return Ok((None, Ty::Never)) };
+        let Ty::Struct(vsid) = vt else { return err(SP, "internal: a Vec's try_into") };
+        let Some((po, lo, et)) = self.vec_fields(vsid) else { return err(SP, "internal: a Vec's try_into") };
+        let vs = &self.prog.structs[rs as usize].variants;
+        let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
+        let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
+        let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
+        let p = self.b.ins().load(PTR, mf(), v, po as i32);
+        let len = self.b.ins().load(types::I64, mf(), v, lo as i32);
+        let out = self.temp(Ty::Struct(rs));
+        let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
+        let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(c, yes, &[], no, &[]);
+        self.b.switch_to_block(yes);
+        self.store_tag(out, rs, okv);
+        let dst = self.addr_plus(out, ok_off as i32);
+        self.copy(dst, p, Ty::Array(intern(et), n));
+        let z = self.b.ins().iconst(types::I64, 0);
+        self.b.ins().store(mf(), z, v, lo as i32);
+        self.drop_in_place(v, vt);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(no);
+        self.store_tag(out, rs, errv);
+        let dst = self.addr_plus(out, err_off as i32);
+        self.copy(dst, v, vt);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok((Some(out), Ty::Struct(rs)))
+    }
+
     pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;

@@ -18150,6 +18150,63 @@ fn __exr_char_escape_default<G>(c: char) -> CharEscape {
     __exr_char_esc_of::<()>(s.as_str())
 }
 
+// `core::ascii::escape_default(b)`: the bytes of a byte's escape (`\t`, `\r`, `\n`, `\'`, `\"`, `\\`, `\xNN` past
+// the printable ASCII), an iterator of u8 and a Display of them
+pub struct AsciiEscape {
+    buf: [u8; 4],
+    n: usize,
+    i: usize,
+}
+
+impl Iterator for AsciiEscape {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        if self.i < self.n {
+            let b = self.buf[self.i];
+            self.i += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+}
+
+impl Display for AsciiEscape {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut s = String::new();
+        let mut k = self.i;
+        while k < self.n {
+            s.push(self.buf[k] as char);
+            k += 1;
+        }
+        f.write_str(s.as_str())
+    }
+}
+
+pub fn escape_default(c: u8) -> AsciiEscape {
+    let mut e = AsciiEscape { buf: [0; 4], n: 2, i: 0 };
+    e.buf[0] = b'\\';
+    if c == b'\t' {
+        e.buf[1] = b't';
+    } else if c == b'\r' {
+        e.buf[1] = b'r';
+    } else if c == b'\n' {
+        e.buf[1] = b'n';
+    } else if c == b'\'' || c == b'"' || c == b'\\' {
+        e.buf[1] = c;
+    } else if c >= 0x20 && c <= 0x7e {
+        e.buf[0] = c;
+        e.n = 1;
+    } else {
+        let hex = b"0123456789abcdef";
+        e.buf[1] = b'x';
+        e.buf[2] = hex[(c >> 4) as usize];
+        e.buf[3] = hex[(c & 15) as usize];
+        e.n = 4;
+    }
+    e
+}
+
 // `c.escape_debug()`: std's escapes of `{:?}` (`\0`, `\t`, `\r`, `\n`, `\\`, `\'`, `\"`), `\u{..}` for what std
 // does not print as itself, approximated by the runs of its tables in the common ranges (controls, the non-ASCII
 // spaces, the soft hyphen, the combining marks U+0300..U+036F, the zero-width and bidi marks and separators, the

@@ -5367,6 +5367,25 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's)
+        if let Expr::Call(f, args) = c {
+            if let (Expr::Path(Some(q), p), [x]) = (&**f, &args[..]) {
+                if matches!(&**q, crate::parse::Ty::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
+                    let rt = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+                    // (the argument itself, which inference recorded (a `vec![..]`'s elements))
+                    if let (Some(Ty::Struct(rs)), Some(Ty::Struct(vs))) = (rt, self.peek(x)) {
+                        if let (Some(&Ty::Array(_, n)), true) = (self.prog.structs[rs as usize].args.first(), self.vec_fields(vs).is_some()) {
+                            return self.vec_try_into_array(x, rs, n);
+                        }
+                    }
+                    let ne: &Expr = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
+                    if let Some(t) = rt {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.expr(ne, rt);
+                }
+            }
+        }
         // (`<S as Tr>::m(..)`: Tr's impl among the overloads of `S::m`, as a call that named its trait; any other call
         // names none, also inside the arguments of one that did)
         let forced = match c {

@@ -922,6 +922,18 @@ impl Cx<'_> {
             Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)).map(|x| x.1),
             _ => None,
         };
+        // (a Vec into an array, `[T; N]`: its elements)
+        if method == "try_into" && margs.is_empty() {
+            if let Some(Ty::Struct(vs)) = local_ty.or_else(|| self.peek(recv)) {
+                if self.vec_fields(vs).is_some() {
+                    if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
+                        if let Some(&Ty::Array(_, n)) = self.prog.structs[rs as usize].args.first() {
+                            return self.vec_try_into_array(recv, rs, n);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
             // (into a `Box<[T; N]>`: the box itself)
             if method == "try_into" && margs.is_empty() {
