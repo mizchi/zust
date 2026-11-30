@@ -7996,6 +7996,7 @@ compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs
 compile-fail	suggestions/js-style-comparison-op.rs
 compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
+compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs
 compile-fail	suggestions/lifetimes/suggest-using-tick-underscore-lifetime-in-return-trait-object.rs
@@ -8099,6 +8100,7 @@ compile-fail	suggestions/suggest-field-through-deref.rs
 compile-fail	suggestions/suggest-fn-ptr-for-fn-item-in-fn-ret.rs
 compile-fail	suggestions/suggest-full-enum-variant-for-local-module.rs
 compile-fail	suggestions/suggest-imm-mut-trait-implementations.rs
+compile-fail	suggestions/suggest-impl-trait-lifetime.rs
 compile-fail	suggestions/suggest-labels.rs
 compile-fail	suggestions/suggest-let-and-typo-issue-132483.rs
 compile-fail	suggestions/suggest-let-for-assignment.rs
