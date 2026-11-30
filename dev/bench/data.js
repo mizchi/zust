@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796065361941,
+  "lastUpdate": 1796065366359,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -120088,6 +120088,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 175.656,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c67f1e87473eea6e2f06e1c09de8bced5f744184",
+          "message": "Region check part 69: where clauses of traits and structs on concrete types that no impl can meet (E0277) (higher-ranked bounds, 27) (#484)\n\nRegion check part 69: where clauses of traits and structs on concrete types that no impl can meet (E0277) (higher-ranked bounds, 27)",
+          "timestamp": "2026-12-01T03:55:56+09:00",
+          "tree_id": "3c5e234936ca2ada3c231b8a2d3705c8b4a33b13",
+          "url": "https://github.com/mizchi/zust/commit/c67f1e87473eea6e2f06e1c09de8bced5f744184"
+        },
+        "date": 1796065365724,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.289,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.088,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.15,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 24.51,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.496,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.235,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 13.87,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 250.31,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 177.469,
             "unit": "MiB"
           }
         ]
