@@ -6926,3 +6926,18 @@ fn part60_constants_of_impls_through_their_traits_lifetimes() {
     errors_at("trait Bar<'a> { const D: &'a u32; }\nstruct S;\nimpl<'a> Bar<'a> for S { const D: &'a u32 = &7; }\nfn e<'a>(_: &'a u8) -> &'static u32 {\n    <S as Bar<'a>>::D\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "impl for a type");
     errors_at(&format!("{foo}fn a<T: Foo<'static>>() -> &'static u32 {{ T::C }}\nfn b<'a, T: Foo<'a>>(_: &'a u8) -> &'a u32 {{ T::C }}\nfn c() -> &'static u32 {{ <() as Foo<'static>>::C }}\nfn d<'a>(_: &'a u8) -> &'a u32 {{ <() as Foo<'a>>::C }}\nfn g<'a: 'b, 'b, T: Foo<'a>>() -> &'b u32 {{ <T as Foo<'a>>::C }}\nfn main() {{}}\n"), &[], "ok");
 }
+
+#[test]
+fn part61_qualified_projections_need_their_trait() {
+    // (each checked with rustc 1.97. A qualified projection whose self type is a type parameter, `<T as Tr<A>>::X`
+    // in the signature, a `let`'s annotation or a value path, needs `T: Tr<A>` of the fn's bounds, by the trait itself
+    // or through a supertrait: E0277 (associated-types/associated-types-no-suitable-bound.rs,
+    // associated-types-invalid-trait-ref-issue-18865.rs, suggestions/assoc-const-as-fn.rs))
+    errors_at("trait Get { type Value; }\nstruct S;\nimpl S {\n    fn uhoh<T>(foo: <T as Get>::Value) {}\n}\nfn main() {}\n", &[(4, "the trait bound `T: Get` is not satisfied (E0277)")], "signature");
+    errors_at("trait Foo<T> { type Bar; fn get_bar(&self) -> Self::Bar; }\nfn f<T: Foo<isize>>(t: &T) {\n    let u: <T as Foo<usize>>::Bar = t.get_bar();\n}\nfn main() {}\n", &[(3, "the trait bound `T: Foo<usize>` is not satisfied (E0277)")], "other arguments");
+    errors_at("trait U {}\ntrait G: U { const F: fn(Self); }\nfn foo<T: U>(v: T) {\n    <T as G>::F(v);\n}\nfn main() {}\n", &[(4, "the trait bound `T: G` is not satisfied (E0277)")], "a subtrait's bound");
+    errors_at("trait Trait1<T> {}\ntrait Trait2<'a, 'b> { type Foo; }\nfn callee<'x, 'y, T>(t: &'x dyn for<'z> Trait1<<T as Trait2<'y, 'z>>::Foo>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Trait2<'y, 'z>` is not satisfied (E0277)")], "in a trait object's arguments");
+    errors_at("trait Trait1<T> {}\ntrait Trait2<'a> { type Ty; }\nfn ice(_p: Box<dyn for<'a> Trait1<<() as Trait2<'a>>::Ty>>) {}\nfn main() {}\n", &[(3, "the trait bound `(): Trait2<'a>` is not satisfied (E0277)")], "a concrete type with no impl");
+    errors_at("trait Tr { type X; }\nenum E { A }\nimpl Tr for E { type X = u8; }\nstruct G<T>(T);\nimpl<T> Tr for G<T> { type X = T; }\nimpl Tr for [u8] { type X = u32; }\nfn f(_: <E as Tr>::X, _: <G<u8> as Tr>::X, _: <[u8] as Tr>::X) {}\nfn main() {}\n", &[], "concrete types with impls");
+    errors_at("trait Get { type V; const C: u8; fn g(&self) -> Self::V; }\ntrait Sub: Get {}\ntrait Pair<A> { type O; }\nstruct S<T>(T);\nimpl<T: Get> S<T> { fn f(_: Option<<T as Get>::V>) -> u8 { <T as Get>::C } }\nimpl<T> S<T> where T: Sub { fn h(x: &T) -> <T as Get>::V { x.g() } }\nfn p<T: Pair<u8>>(_: Option<<T as Pair<u8>>::O>) {}\nfn r<T: Iterator>(_: Option<<T as Iterator>::Item>) {}\nfn v<'a, T>(_: &'a T) where for<'x> T: Pair<&'x u8> { let _o: Option<<T as Pair<&'a u8>>::O> = None; }\nfn main() {}\n", &[], "ok");
+}

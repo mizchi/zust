@@ -3027,10 +3027,12 @@ impl Cx<'_> {
                 .filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None })
                 .collect()
         });
-        // (an impl's arguments that name its parameter tell nothing here)
+        // (argument by argument: one of the impl's that names its parameter tells nothing here (`impl<T> Pick<T, u8> for
+        // T`), the others are the path's (`<() as Pick<(), u16>>::C` is not that impl's))
         let fits = |ci: &u32| {
             let (_, g, bargs) = &self.prog.blanket_consts[ci];
-            want.as_ref().is_none_or(|w| bargs.is_empty() || w == bargs || format!("{bargs:?}").contains(&format!("Named({g:?})")))
+            let names_g = |b: &crate::types::TySyn| format!("{b:?}").contains(&format!("Named({g:?})"));
+            want.as_ref().is_none_or(|w| bargs.is_empty() || (w.len() == bargs.len() && w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b))))
         };
         if found.len() > 1 {
             if tr.is_none() {

@@ -2547,6 +2547,9 @@ impl Session {
         if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = deferred_unused {
             return Err(e);
         }
@@ -14498,6 +14501,188 @@ fn param_maybe_unsized(text: &str, n: &str) -> bool {
 /// writes a `for<..>` that declares it: none in scope may be (E0496). Bounds with a nested binder, `Fn(..)` sugar or a
 /// binding in them are left alone, as are those whose trait does not declare the type itself (a supertrait may,
 /// outside the binder)
+/// E0277 of a qualified projection the program writes whose self type is a type parameter of the fn (`<T as
+/// Tr<A>>::X`, a type of its signature, of a `let`'s annotation or of a cast, or a value path's qualified self, `<T as
+/// Tr>::C`): T must implement Tr<A>, which only the fn's bounds may give, by the trait itself or through its
+/// supertraits (Program::bound_implies, a trait zustc does not know taken to give it). Only of a trait of the program's
+/// with no blanket impl: std's have impls zustc does not see (`impl<I: Iterator> IntoIterator for I`). A bound of Tr
+/// with other type arguments does not give it (`T: Foo<isize>` for `<T as Foo<usize>>::Bar`). Read from the fns whose
+/// text writes one (` as ` and `>::`), whatever their bodies call (the placeholder instances leave out many)
+fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
+    type Found<'f> = &'f mut dyn FnMut(&PTy, &Seg, Pos);
+    fn in_ty(t: &PTy, f: Found) {
+        match t {
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    // (at the self type, as rustc's)
+                    if p.segs.len() >= 2 {
+                        f(q, &p.segs[p.segs.len() - 2], crate::wf::pos_of(q).unwrap_or(p.pos));
+                    }
+                    in_ty(q, f);
+                }
+                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                    if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                        in_ty(x, f);
+                    }
+                }
+            }
+            PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => in_ty(x, f),
+            PTy::Tuple(v) => v.iter().for_each(|x| in_ty(x, f)),
+            PTy::Fn(ps, r) => {
+                ps.iter().for_each(|x| in_ty(x, f));
+                in_ty(r, f);
+            }
+            // (the arguments of a trait object's or an `impl Trait`'s traits: `dyn for<'z> Tr<<T as Tr2<'z>>::Foo>`)
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    if let crate::parse::Bound::Trait(_, p) = b {
+                        in_ty(&PTy::Path(None, p.clone()), f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn in_block(b: &Block, f: Found) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let(_, ann, init, els, _) => {
+                    if let Some(t) = ann {
+                        in_ty(t, f);
+                    }
+                    if let Some(e) = init {
+                        in_expr(e, f);
+                    }
+                    if let Some(b) = els {
+                        in_block(b, f);
+                    }
+                }
+                Stmt::Expr(e, _) => in_expr(e, f),
+                Stmt::Item(_) => {}
+            }
+        }
+    }
+    fn in_expr(e: &Expr, f: Found) {
+        match e {
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return in_block(b, f),
+            Expr::Path(Some(q), p) if p.segs.len() >= 2 => f(q, &p.segs[p.segs.len() - 2], crate::wf::pos_of(q).unwrap_or(p.pos)),
+            Expr::Cast(_, t) => in_ty(t, f),
+            _ => {}
+        }
+        crate::ast_closure::each_child_pub(e, &mut |c| in_expr(c, f));
+    }
+    // (the bound of the trait seg for the type parameter q, or the error)
+    fn check(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
+        if !prog.user_traits.contains(&tr.name) || prog.blanket_traits.contains(&tr.name) {
+            return None;
+        }
+        let param = match q {
+            PTy::Path(None, qp) => match qp.segs.as_slice() {
+                [s] if s.args.is_empty() && generics.iter().any(|g| g.0 == s.name) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(s) = param else {
+            // (a type that names none of the fn's parameters, nor Self: one of the program's impls must give the
+            // trait, `<() as Trait2<'a>>::Ty` with no `impl Trait2<'_> for ()`)
+            let text = crate::parse::ty_text(q);
+            let word = |w: &str| text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|x| x == w);
+            if word("Self") || generics.iter().any(|g| word(&g.0)) {
+                return None;
+            }
+            let t = prog.resolve_g(&crate::ast_types::tysyn(q, None).ok()?, &[]).ok()?;
+            // (only of `()`, a number, bool, char, or a struct or an enum of the program's, of which no impl of the
+            // trait is: one there is may hold by where clauses the program does not prove (`T: Combine<'a, Ty = ..>`))
+            let same = |x: &String| x.split('<').next().unwrap_or(x).trim() == tr.name;
+            let has_impl = match t {
+                Ty::Struct(sid) => {
+                    let b = prog.base_of(sid);
+                    prog.impls.iter().any(|(s2, x)| *s2 == b && same(x))
+                }
+                Ty::Unit | Ty::Bool | Ty::Char => prog.prim_impls.iter().any(|(pt, x)| *pt == t && same(x)),
+                _ if t.is_int() || t.is_float() => prog.prim_impls.iter().any(|(pt, x)| *pt == t && same(x)),
+                _ => true,
+            };
+            if has_impl || prog.has_param(t) {
+                return None;
+            }
+            let tt = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
+            return Some(format!("the trait bound `{text}: {tt}` is not satisfied (E0277)"));
+        };
+        if s.name == "Self" {
+            return None;
+        }
+        let (_, bounds) = generics.iter().find(|g| g.0 == s.name)?;
+        // (a type argument's text without its lifetimes and spaces: `&'x u8` of a higher-ranked bound is the `&'a u8`
+        // a path writes, as far as the trait goes)
+        let bare = |t: &str| {
+            let mut out = String::new();
+            let mut it = t.chars().peekable();
+            while let Some(c) = it.next() {
+                if c == '\'' {
+                    while it.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                        it.next();
+                    }
+                } else if !c.is_whitespace() {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let want: Vec<String> = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(bare(&crate::parse::ty_text(t))) } else { None }).collect();
+        let gives = |b: &String| {
+            let b = b.trim();
+            // (a higher-ranked bound, `for<'a> Tr<'a>`: of its trait)
+            let b = match b.strip_prefix("for<") {
+                Some(r) => r.split_once('>').map_or(r, |x| x.1).trim(),
+                None => b,
+            };
+            let head = b.split('<').next().unwrap_or(b).trim();
+            if head.rsplit("::").next() == Some(tr.name.as_str()) {
+                let inner = b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
+                let got: Vec<String> = crate::program::written_type_args(inner).iter().map(|a| bare(a)).collect();
+                return want.is_empty() || got.is_empty() || want == got;
+            }
+            prog.bound_implies(b, &[tr.name.as_str()], true, 0)
+        };
+        if bounds.iter().any(gives) {
+            return None;
+        }
+        let t = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
+        Some(format!("the trait bound `{}: {t}` is not satisfied (E0277)", s.name))
+    }
+    if prog.user_traits.is_empty() {
+        return None;
+    }
+    for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
+        let Some((_, sig)) = sm.fns.first() else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains(" as ") || !text.contains(">::") || text.contains("#[cfg") {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let Some(crate::parse::ItemKind::Fn(fsig, body)) = file.items.first().map(|i| &i.kind) else { continue };
+        let mut found: Option<(Pos, String)> = None;
+        let mut f = |q: &PTy, tr: &Seg, pos: Pos| {
+            if found.is_none() {
+                found = check(prog, &sig.generics, q, tr).map(|m| (pos, m));
+            }
+        };
+        for t in fsig.params.iter().map(|p| &p.1).chain(fsig.ret.iter()) {
+            in_ty(t, &mut f);
+        }
+        if let Some(b) = body {
+            in_block(b, &mut f);
+        }
+        if let Some((pos, m)) = found {
+            return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+        }
+    }
+    None
+}
+
 fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::types::TySyn;
     fn shorthands<'a>(t: &'a TySyn, out: &mut Vec<(&'a str, &'a str)>) {

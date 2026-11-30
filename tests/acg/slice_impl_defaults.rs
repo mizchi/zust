@@ -80,6 +80,12 @@ impl<T> Pick<u8> for T {
 impl<T> Pick<u16> for T {
     const P: u32 = 16;
 }
+trait Pick2<A, B> {
+    const Q: u32;
+}
+impl<T> Pick2<T, u8> for T {
+    const Q: u32 = 28;
+}
 trait Named {
     const NAME: &'static str;
 }
@@ -111,4 +117,5 @@ fn main() {
     println!("{n}");
     println!("{} {} {}", <() as Limit>::LIMIT, u8::LIMIT, limit::<i8>());
     println!("{} {} {} {} {}", <u8 as Alpha>::K, <u8 as Beta>::K, <() as Pick<u16>>::P, <() as Pick<u8>>::P, <u8 as Named>::NAME);
+    println!("{}", <() as Pick2<(), u8>>::Q);
 }
