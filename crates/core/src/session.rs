@@ -2450,8 +2450,11 @@ impl Session {
         // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
         // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
         // comment, which the blanked copy keeps the positions of)
-        let code = crate::cfg::blank_comments(&src);
-        prog.deny_deprecated_safe = ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| {
+        // (the copy only for a source that names one: this runs on every check)
+        let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
+        let named = lints.iter().any(|l| src.contains(l));
+        let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
+        prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
             code.match_indices(lint).any(|(i, _)| {
                 let Some(open) = code[..i].rfind('(') else { return false };
                 if code[open..i].contains(')') {
