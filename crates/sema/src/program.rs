@@ -7026,16 +7026,23 @@ impl Program {
 
     /// [`Program::sized_wf_with`], binder: t is inside a fn pointer type. There rustc leaves the obligations that name
     /// the binder's regions (`fn(&[dyn Send])`, `fn(&[[&u8]])` are accepted): only an unsized type that can name no
-    /// region is one (`fn(&[str])`, `fn([[u8]])`)
+    /// region is one (`fn(&[str])`, `fn([[u8]])`, `fn(&[Tail])` with `struct Tail(str)`, `fn(&[W<str>])`)
     fn sized_wf_in(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, binder: bool, depth: u32) -> Option<Ty> {
-        fn plain(t: Ty, depth: u32) -> bool {
-            depth < 8 && match t {
-                Ty::Str | Ty::Bool | Ty::Char | Ty::Unit => true,
-                Ty::Slice(e) | Ty::Array(e, _) => plain(*e, depth + 1),
-                t => t.is_int() || t.is_float(),
-            }
+        // (a type that names no region: of the program's structs, one with no lifetime parameter whose arguments name
+        // none)
+        fn plain(p: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Str | Ty::Bool | Ty::Char | Ty::Unit => true,
+                    Ty::Slice(e) | Ty::Array(e, _) => plain(p, *e, depth + 1),
+                    Ty::Struct(sid) => {
+                        let b = p.base_of(sid);
+                        p.adt_regions.get(&b).is_none_or(|r| r.lts.is_empty()) && p.structs[sid as usize].args.iter().all(|&a| plain(p, a, depth + 1))
+                    }
+                    t => t.is_int() || t.is_float(),
+                }
         }
-        let bad = |a: Ty| may_unsized(a) && (!binder || plain(a, 0));
+        let bad = |a: Ty| may_unsized(a) && (!binder || plain(self, a, 0));
         if depth > 16 {
             return None;
         }

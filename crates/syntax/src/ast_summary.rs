@@ -1277,7 +1277,7 @@ fn unsized_elem_hidden(t: &PTy, binder: bool, hidden: bool, depth: u32) -> Optio
             q.as_deref().and_then(|q| go(q, binder, true)).or_else(|| {
                 p.segs.iter().find_map(|s| {
                     s.args.iter().find_map(|a| match a {
-                        crate::parse::GArg::Ty(t) => go(t, binder, in_q),
+                        crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => go(t, binder, in_q),
                         _ => None,
                     }).or_else(|| s.fn_args.as_ref().and_then(|(ps, r)| ps.iter().chain(r.as_deref()).find_map(|x| go(x, true, true))))
                 })

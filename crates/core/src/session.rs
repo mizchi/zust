@@ -16435,7 +16435,7 @@ fn fnptr_qself_error(sums: &[Summary], user: usize, t: &crate::parse::Ty, depth:
     match t {
         PTy::Path(q, p) => {
             if let (Some(q @ PTy::Fn(..)), Some(tr)) = (q.as_deref(), p.segs.len().checked_sub(2).map(|i| &p.segs[i])) {
-                if let Some(m) = fnptr_trait_error(sums, user, q, &tr.name) {
+                if let Some(m) = fnptr_trait_error(sums, user, q, tr) {
                     return Some((crate::wf::pos_of(t).unwrap_or(p.pos), m));
                 }
             }
@@ -16454,9 +16454,12 @@ fn fnptr_qself_error(sums: &[Summary], user: usize, t: &crate::parse::Ty, depth:
     }
 }
 
-/// fnptr_qself_error of one qualified path's self type q (a fn pointer type) and trait tr. As fnptr_item_error: only
-/// where an impl of the trait is for that type but for its lifetimes, and none binds them as the written type does
-fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &str) -> Option<String> {
+/// fnptr_qself_error of one qualified path's self type q (a fn pointer type) and trait tr, with its arguments. As
+/// fnptr_item_error: only where an impl of the trait is for that type but for its lifetimes, and none binds them as the
+/// written type does. Only the impls whose trait arguments are the path's count (`impl Tr<u8> for fn(&())` does not
+/// answer `<fn(&'a ()) as Tr<u16>>`), and one for a type parameter (`impl<T> Tr<u16> for T`) or for a fn pointer type
+/// with parameters may give it: then nothing is reported
+fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &crate::parse::Seg) -> Option<String> {
     use crate::parse::Ty as PTy;
     let crate::parse::Ty::Fn(ps, r) = q else { return None };
     // (the lifetimes q names, none of a fn pointer type inside it, whose binder is not known either)
@@ -16474,6 +16477,19 @@ fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &s
     if parts.iter().any(|t| nested_fn(t, 0)) {
         return None;
     }
+    // (an impl's trait argument that names one of its parameters: it may be any)
+    fn names_param(t: &crate::types::TySyn, gens: &[(String, Vec<String>)], depth: u32) -> bool {
+        use crate::types::TySyn;
+        depth > 8
+            || match t {
+                TySyn::Named(n) => gens.iter().any(|g| g.0 == *n),
+                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| names_param(x, gens, depth + 1)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => names_param(i, gens, depth + 1),
+                TySyn::Infer => true,
+                _ => false,
+            }
+    }
+    let want_args: Option<Vec<crate::types::TySyn>> = tr.args.iter().filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None }).collect();
     let mut named = vec![];
     for t in &parts {
         crate::regions::lifetimes_in(t, &mut named);
@@ -16486,7 +16502,22 @@ fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &s
     let want: Vec<bool> = codes.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect();
     let mut any = false;
     for sm in &sums[..user.min(sums.len())] {
-        if sm.impl_self.as_deref() != Some("__fnptr") || sm.impl_trait.as_deref().map(|x| x.split('<').next().unwrap_or(x).trim()) != Some(tr) {
+        let Some(it) = sm.impl_trait.as_deref() else { continue };
+        if it.split('<').next().unwrap_or(it).trim() != tr.name {
+            continue;
+        }
+        // (the impl's trait arguments against the path's, lifetimes left out: one that names the impl's parameters, or
+        // that either leaves to the trait's defaults, may be the path's)
+        if let Some(w) = &want_args {
+            if sm.impl_trait_args.len() == w.len() && sm.impl_trait_args.iter().zip(w).any(|(g, w)| g != w && !names_param(g, &sm.impl_generics, 0)) {
+                continue;
+            }
+        }
+        // (an impl for a type parameter may give the trait for q)
+        if sm.impl_self.as_deref().is_some_and(|n| sm.impl_generics.iter().any(|g| g.0 == n)) {
+            return None;
+        }
+        if sm.impl_self.as_deref() != Some("__fnptr") {
             continue;
         }
         // (an impl for another fn pointer type, or a generic one: it may give the trait)
@@ -16505,7 +16536,7 @@ fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &s
             return None;
         }
     }
-    any.then(|| format!("implementation of `{tr}` is not general enough"))
+    any.then(|| format!("implementation of `{}` is not general enough", tr.name))
 }
 
 /// coherence_leak_check, where it is denied: two impls of one trait for fn pointer types that are one type but for

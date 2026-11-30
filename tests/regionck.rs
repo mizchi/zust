@@ -7407,3 +7407,12 @@ fn part75_unsized_elements_under_binders_mut_self_loans_and_fn_pointer_projectio
     errors_at("trait Trait { type Assoc; }\nimpl<'x> Trait for fn(&'x u16, &'x u16) { type Assoc = (); }\nfn c(_: <fn(&u16, &u16) as Trait>::Assoc) {}\nfn main() {}\n", &[(3, "implementation of `Trait` is not general enough")], "an impl's parameter");
     errors_at("trait Trait { type Assoc; }\nimpl Trait for fn(&()) { type Assoc = (); }\nimpl Trait for fn(&'static u8) { type Assoc = (); }\nimpl<'x> Trait for fn(&'x u16, &'x u16) { type Assoc = (); }\nfn a(_: <fn(&()) as Trait>::Assoc) {}\nfn b(_: <fn(&'static u8) as Trait>::Assoc) {}\nfn c<'q>(_: <fn(&'q u16, &'q u16) as Trait>::Assoc) {}\nfn d(_: for<'q> fn(<fn(&'q u16, &'q u16) as Trait>::Assoc)) {}\nfn main() {}\n", &[], "impls that bind as the types do");
 }
+
+#[test]
+fn part75_review_cases() {
+    // (each checked with rustc 1.97)
+    errors_at("trait Tr<X> { type A; }\nimpl Tr<u8> for fn(&()) { type A = (); }\nimpl<T> Tr<u16> for T { type A = (); }\nfn take<'a>(_: <fn(&'a ()) as Tr<u16>>::A) {}\nfn main() {}\n", &[], "a blanket impl for the projection's trait arguments");
+    errors_at("trait Tr<X> { type A; }\nimpl Tr<u8> for fn(&()) { type A = (); }\nimpl<'x> Tr<u16> for fn(&'x ()) { type A = (); }\nfn take<'a>(_: <fn(&'a ()) as Tr<u16>>::A) {}\nfn take2<'a>(_: <fn(&'a ()) as Tr<u8>>::A) {}\nfn main() {}\n", &[(5, "implementation of `Tr` is not general enough")], "impls told apart by their trait arguments");
+    errors_at("struct W<T: ?Sized>(T);\nfn take(_: fn(&[W<str>])) {}\nfn main() {}\n", &[(2, "cannot be known at compilation time (E0277)")], "a generic struct of str under a binder");
+    errors_at("fn take(_: &dyn Iterator<Item = fn(&[str])>) {}\nfn main() {}\n", &[(1, "the size for values of type `str` cannot be known at compilation time (E0277)")], "an associated type binding of a trait object");
+}
