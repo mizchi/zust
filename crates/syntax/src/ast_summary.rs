@@ -3821,12 +3821,22 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     if tp.segs.len() != 1 {
         // (`impl foo::Point` / `impl Tr for std::result::Result<O, E>`: the type the path names, as in a
         // signature)
-        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn else {
+        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn.clone() else {
             return err("unsupported impl self type");
         };
+        // (`std::borrow::Cow<'a, str>`: __CowStr's, as above)
+        let n = if n == "Cow" && matches!(&self_syn, TySyn::App(_, a) if matches!(a.as_slice(), [TySyn::Str])) { "__CowStr".to_string() } else { n };
         sm.impl_self = Some(n);
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         sm.impl_self_path = true;
+        return Ok(());
+    }
+    // (`impl From<Enc> for Cow<'a, str>`: the methods of the prelude's __CowStr, the type `Cow<str>` is, not of
+    // `Cow<[T]>`'s Cow, which an `impl From<Dec> for Cow<'a, [u8]>` beside it has (#303))
+    let cow_str = |n: &str| n == "Cow" && matches!(self_syn, TySyn::App(_, a) if matches!(a.as_slice(), [TySyn::Str]));
+    if cow_str(&tp.segs[0].name) {
+        sm.impl_self = Some("__CowStr".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
     sm.impl_self = Some(tp.segs[0].name.clone());
