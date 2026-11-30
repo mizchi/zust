@@ -2327,7 +2327,18 @@ impl Inf<'_> {
                 && (n == 2 || matches!(p.segs[0].name.as_str(), "std" | "core"))
                 && !self.prog.user_traits.contains("From")
             {
-                self.expr(x);
+                let xv = self.expr(x);
+                // (an unsuffixed number's, `From::from(1.0)` with `let _: f32 = r` later: its own type, which the use
+                // decides for both, as the identity From of a number)
+                let unsuffixed = |t: &str| t.starts_with(|c: char| c.is_ascii_digit()) && !t.starts_with("0x") && !t.contains(['i', 'u', 'f']);
+                let num_lit = |e: &Expr| match e {
+                    Expr::Lit(l, _) => unsuffixed(l),
+                    Expr::Unary(op, y, _) => op == "-" && matches!(&**y, Expr::Lit(l, _) if unsuffixed(l)),
+                    _ => false,
+                };
+                if num_lit(x) {
+                    return xv;
+                }
                 return self.var();
             }
         }

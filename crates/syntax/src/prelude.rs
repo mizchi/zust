@@ -2217,7 +2217,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // IntoIter, whose name does not appear)
     // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
     if need.contains("Vec") && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|m| need.contains(*m)) {
-        need.extend(["__exr_slice_to_vec", "to_vec"]);
+        // (which clones each element: `__exr_clone` for a key that needs dropping)
+        need.extend(["__exr_slice_to_vec", "to_vec", "__exr_clone"]);
     }
     if need.contains("drain") {
         need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);

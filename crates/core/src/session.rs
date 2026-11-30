@@ -2447,9 +2447,17 @@ impl Session {
         });
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
-        prog.deny_deprecated_safe = src.match_indices("deprecated_safe_2024").any(|(i, _)| {
-            let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
-            ["deny", "forbid"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
+        // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list: the attribute's
+        // own parenthesis, not one that closed before the name)
+        prog.deny_deprecated_safe = ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| {
+            src.match_indices(lint).any(|(i, _)| {
+                let Some(open) = src[..i].rfind('(') else { return false };
+                if src[open..i].contains(')') {
+                    return false;
+                }
+                let head = &src[src[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open];
+                matches!(head.trim(), "deny" | "forbid") && !in_text(i)
+            })
         });
         // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
