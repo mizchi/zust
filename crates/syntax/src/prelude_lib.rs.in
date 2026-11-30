@@ -6514,6 +6514,14 @@ impl __FWr for String {
     }
 }
 
+// (std's `impl Write for Formatter`: a `&mut Formatter` given for `W: fmt::Write`, regex-syntax's printer)
+impl __FWr for Formatter {
+    fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
+        self.buf.push_str(s);
+        Ok(())
+    }
+}
+
 // std::io::Read / BufRead (バイト列 `&[u8]` の実装。Stdin などは固有のメソッドを持つ)
 pub trait Read {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
@@ -18289,6 +18297,44 @@ fn __exr_char_from_u32_checked<G>(u: u32) -> Option<char> {
     }
 }
 
+// `char::try_from(x)` of a u8 or a u32: the char of that code point, or std's CharTryFromError (a u8's never fails)
+pub struct CharTryFromError(());
+
+impl Debug for CharTryFromError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("CharTryFromError(())")
+    }
+}
+
+impl Display for CharTryFromError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("converted integer out of range for `char`")
+    }
+}
+
+pub trait __CharCode {
+    fn __code(self) -> u32;
+}
+
+impl __CharCode for u8 {
+    fn __code(self) -> u32 {
+        self as u32
+    }
+}
+
+impl __CharCode for u32 {
+    fn __code(self) -> u32 {
+        self
+    }
+}
+
+fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, CharTryFromError> {
+    match __exr_char_from_u32_checked::<()>(x.__code()) {
+        Some(c) => Ok(c),
+        None => Err(CharTryFromError(())),
+    }
+}
+
 fn __exr_is_space<G>(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
 }
@@ -18426,6 +18472,17 @@ fn __exr_str_starts_with<G>(s: &str, t: &str) -> bool {
 }
 
 // char の UTF-8 を p に書いて長さを返す (`s.contains('x')` の char を &str にする)
+// `c.encode_utf8(&mut buf)`: the char's UTF-8 written at the start of buf, as the str of those bytes (std's panic
+// when buf is too short)
+fn __exr_char_encode_utf8<G>(c: char, buf: &mut [u8]) -> &mut str {
+    let n = __exr_char_len_utf8::<()>(c);
+    if buf.len() < n {
+        panic!("encode_utf8: need {} bytes to encode U+{:X}, but the buffer has {}", n, c as u32, buf.len());
+    }
+    __exr_char_utf8::<()>(c, buf.as_mut_ptr());
+    unsafe { &mut *(&mut buf[..n] as *mut [u8] as *mut str) }
+}
+
 fn __exr_char_utf8<G>(c: char, p: *mut u8) -> usize {
     let c = c as u32;
     unsafe {

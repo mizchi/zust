@@ -4581,6 +4581,9 @@ impl Program {
                 None => matches!(tr, "Fn" | "FnMut" | "FnOnce" | "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
             Ty::Ref(false, Ty::Slice(_)) if self.ref_slice_traits.contains(tr) => true,
+            // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
+            // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
+            Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
             Ty::Box(_) => matches!(tr, "Sized" | "Drop"),

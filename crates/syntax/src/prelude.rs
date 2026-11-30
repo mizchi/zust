@@ -602,7 +602,7 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
                         "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
-                        | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
+                        | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock"
@@ -2180,6 +2180,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("from_u32") {
         need.insert("__exr_char_from_u32_checked");
+    }
+    // (`char::try_from(b)`: by a u8's or a u32's code point)
+    if sc.has("char::try_from") || sc.has("char :: try_from") {
+        need.extend(["__exr_char_try_from", "__exr_char_from_u32_checked", "__CharCode", "CharTryFromError", "Result"]);
     }
     if need.contains("from_u32_unchecked") {
         need.insert("__exr_char_from_u32_unchecked");

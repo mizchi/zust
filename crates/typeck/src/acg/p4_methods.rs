@@ -1099,7 +1099,8 @@ impl Cx<'_> {
         }
         // (a bool's or char's are `min` / `max` and the ASCII ones: another of the names is a trait's method the program
         // implements for it, `true.saturating_mul(3)` with `impl Sat for bool`)
-        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name.as_str(), "min" | "max") && !name.contains("ascii") {
+        // (a char's `try_into` an integer is std's `TryFrom<char>` for u8 / u16 (and the widening ones): its code point)
+        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name.as_str(), "min" | "max") && !name.contains("ascii") && !(t == Ty::Char && name == "try_into") {
             return Ok(None);
         }
         // (the names that exist only for signed or only for unsigned types: on the others they are no built-in
