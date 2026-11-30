@@ -5142,6 +5142,71 @@ impl Cx<'_> {
             self.closure_bound = None;
             self.closure_prelude = false;
             self.closure_fn_only = false;
+            // (E0631: a fn item passed where the bound's signature takes another kind of reference, as the earlier
+            // arguments solved it: `takes_mut` (`&mut isize`) for `F: FnOnce(T)` with T `&isize`
+            // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
+            // settled later)
+            if let (Some((bps, _)), true) = (&fb, self.user_code) {
+                if let Some(f) = self.fn_item(strip_paren(a)) {
+                    let fs = &self.prog.sigs[f as usize];
+                    if !fs.is_generic() && fs.params.len() == bps.len() {
+                        fn shape_differs(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
+                            match (a, b) {
+                                (Ty::Ref(m1, x), Ty::Ref(m2, y)) => m1 != m2 || shape_differs(p, *x, *y),
+                                (Ty::Ref(..), t) | (t, Ty::Ref(..)) => !p.has_param(t) && !matches!(t, Ty::Param(_)) && !p.names_placeholder(t, 0),
+                                _ => false,
+                            }
+                        }
+                        for (&b, &fp) in bps.iter().zip(&fs.params) {
+                            let bb = self.prog.partial_subst(b, &sol);
+                            if !self.prog.has_param(bb) && shape_differs(self.prog, bb, fp) {
+                                return Err(self.at(super::borrowck::pos(a), format!("type mismatch in function arguments: the function takes `{}` where the bound gives `{}` (E0631)", self.prog.tn(fp), self.prog.tn(bb))));
+                            }
+                        }
+                    }
+                }
+                // (a closure made before and passed by name, whose parameter is annotated with another type than the
+                // bound gives: `|trader: Trader|` for `impl Fn(&mut Trader)` (suggestions/late-bound-in-borrow-closure-
+                // sugg.rs). An annotated parameter is one the closure's generic signature does not leave to its own
+                // type parameters)
+                if !matches!(strip_paren(a), Expr::Closure(..)) {
+                    if let Ty::Struct(cs) = t {
+                        let base = self.prog.base_of(cs);
+                        if let Some(&cid) = self.prog.closure_of_struct.get(&base) {
+                            let (np, nc) = self.prog.closures.get(&cid).map_or((0, 0), |cd| (cd.n_parent, cd.captures.len()));
+                            let s0 = &self.prog.sigs[cid as usize];
+                            let args = &self.prog.structs[cs as usize].args;
+                            if s0.params.len() == bps.len() + 1 {
+                                // (and, as for a closure written there, two annotated parameters for one type parameter
+                                // of the bound's that it leaves unsolved (`F: FnOnce(A, A)`): of one type)
+                                let mut seen: Vec<(Ty, Ty)> = vec![];
+                                for (j, &b) in bps.iter().enumerate() {
+                                    let gp = s0.params[j + 1];
+                                    if matches!(gp, Ty::Param(k) if k as usize >= np + nc) || self.prog.has_param(self.prog.subst(gp, args)) {
+                                        continue;
+                                    }
+                                    let at = self.prog.subst(gp, args);
+                                    let bb = self.prog.partial_subst(b, &sol);
+                                    if let (Ty::Param(_), false) = (bb, self.prog.names_placeholder(at, 0)) {
+                                        match seen.iter().find(|x| x.0 == bb) {
+                                            Some(&(_, first)) if first != at => {
+                                                return Err(self.at(super::borrowck::pos(a), format!("type mismatch in closure arguments: the closure takes `{}` and `{}` where the bound gives one type (E0631)", self.prog.tn(first), self.prog.tn(at))));
+                                            }
+                                            Some(_) => {}
+                                            None => seen.push((bb, at)),
+                                        }
+                                        continue;
+                                    }
+                                    if self.prog.has_param(bb) || self.prog.names_placeholder(bb, 0) || self.prog.names_placeholder(at, 0) || at == bb {
+                                        continue;
+                                    }
+                                    return Err(self.at(super::borrowck::pos(a), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", self.prog.tn(at), self.prog.tn(bb))));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // クロージャの実際の引数・戻り値の型から境界の型パラメータを解く (`map<U, F: FnOnce(T) -> U>`)
             if let Some((bps, bret)) = &fb {
                 let mut ct = t;
