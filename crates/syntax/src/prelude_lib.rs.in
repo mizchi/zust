@@ -6506,6 +6506,21 @@ impl Read for &[u8] {
     }
 }
 
+// (a write into a byte slice fills its front and moves past what it wrote)
+impl Write for &mut [u8] {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        let n = if buf.len() < self.len() { buf.len() } else { self.len() };
+        let s = core::mem::replace(self, &mut []);
+        let mut i = 0;
+        while i < n {
+            s[i] = buf[i];
+            i += 1;
+        }
+        *self = &mut s[n..];
+        Ok(n)
+    }
+}
+
 impl BufRead for &[u8] {
     fn fill_buf(&mut self) -> Result<&[u8], IoError> {
         Ok(*self)
@@ -8711,6 +8726,35 @@ impl StdinLock {
     }
 }
 
+// (a read of stdin takes what one line gives, at most buf's length: a terminal's read stops at its line)
+fn __exr_stdin_read<G>(buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() {
+        let c = unsafe { __exr_getchar() };
+        if c < 0 {
+            break;
+        }
+        buf[n] = c as u8;
+        n += 1;
+        if c == 10 {
+            break;
+        }
+    }
+    n
+}
+
+impl Read for Stdin {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        Ok(__exr_stdin_read::<()>(buf))
+    }
+}
+
+impl Read for StdinLock {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        Ok(__exr_stdin_read::<()>(buf))
+    }
+}
+
 pub struct StdinLines {
     _x: u8,
 }
@@ -8843,6 +8887,47 @@ impl StdoutLock {
         Ok(())
     }
     pub fn flush(&mut self) -> Result<(), IoError> {
+        unsafe {
+            __exr_fflush(core::ptr::null_mut());
+        }
+        Ok(())
+    }
+}
+
+fn __exr_out_bytes<G>(buf: &[u8]) {
+    let h = unsafe { __EXR_THREAD_HOOK };
+    if let Some(f) = h {
+        f(2);
+    }
+    for &b in buf {
+        unsafe {
+            __exr_putchar(b as i32);
+        }
+    }
+    if let Some(f) = h {
+        f(3);
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_out_bytes::<()>(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        unsafe {
+            __exr_fflush(core::ptr::null_mut());
+        }
+        Ok(())
+    }
+}
+
+impl Write for StdoutLock {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_out_bytes::<()>(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
         unsafe {
             __exr_fflush(core::ptr::null_mut());
         }
@@ -13195,6 +13280,15 @@ pub trait Rem {
 // std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
 pub trait Error {
     fn __err_mark(&self) {}
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        None
+    }
+    fn description(&self) -> &str {
+        "description() is deprecated; use Display"
+    }
+    fn cause(&self) -> Option<&dyn Error> {
+        self.source()
+    }
     /// (the TypeId of the implementing type, for `dyn Error`'s `is`: each impl's instance of the default)
     fn __err_type_id(&self) -> TypeId {
         TypeId::of::<Self>()

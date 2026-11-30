@@ -370,10 +370,10 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 match, and CI keeps them so
 (`--check`). Tracking issue for the rest: #200.
 
-- either does not build under zago yet. The first error is its `read_write` test's `Left(io::stdin())` read as a
-  Read: `the trait bound \`Stdin: Read\` is not satisfied` (the prelude's Stdin / Stdout have no Read / Write impls; the
-  test writes to `Left(io::stdout())` too). Its `seek` test (the empty array `Left(io::Cursor::new([]))` typed by the
-  one Read impl of Cursor that fits, tests/probe/empty_array_by_impl.rs), its `deref` test
+- either does not build under zago yet. Its own code compiles; the first error is now in memchr, which serde_json (a
+  dev-dependency) brings in: a static holding a constant of type `*mut ()` is not supported (memchr's
+  function-pointer statics, `in static FN__h46`). Its `read_write` test (tests/probe/either_read_write.rs: Read / Write through `&[u8]`,
+  `&mut [u8]`, Stdin and Stdout), its `seek` test (tests/probe/empty_array_by_impl.rs), its `deref` test
   (tests/probe/deref_either.rs) and its `fmt_traits` test (tests/probe/fmt_radix_traits.rs) are right in a single
   file. Then serde_core, through the dev-dependency serde_json: #197, #198, and std types
   the prelude lacks (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`).

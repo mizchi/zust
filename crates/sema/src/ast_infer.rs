@@ -3192,7 +3192,35 @@ impl Inf<'_> {
             let rr = self.with(Shape::Ref(n == "get_mut", sl));
             return self.option_of(rr);
         }
-        if self.expr_peek_elem(recv).is_some() {
+        // (an impl for a reference to a slice, `impl Read for &[u8]` / `impl Write for &mut [u8]`, reached by a receiver
+        // of that type or one reference above it (`inner: &mut &[u8]`): the impl's method, or its trait's default where
+        // the impl leaves it out, Self the reference, as the code generation's lowering takes it. (Not a method the
+        // slice has itself; the receiver inferred here is kept for the lookup below, pre_recv)
+        let seq = self.expr_peek_elem(recv).is_some();
+        if seq && !crate::program::Program::std_inherent(Ty::Slice(crate::types::intern(Ty::U8)), n) && self.prog.ref_slice_method(n) {
+            let r = self.expr(recv);
+            if let Some(t) = self.resolve(r) {
+                let st = match t {
+                    Ty::Ref(_, Ty::Slice(_)) => Some(t),
+                    Ty::Ref(_, i @ Ty::Ref(_, Ty::Slice(_))) => Some(*i),
+                    _ => None,
+                };
+                if let Some(st) = st {
+                    let own = self.prog.prim_method(st, n).filter(|&id| matches!(self.prog.sigs[id as usize].self_ty, Some(Ty::Ref(..))));
+                    let pick = own.or_else(|| self.prog.ref_slice_default(st, n));
+                    if let Some(id) = pick {
+                        let mut avs = vec![];
+                        for a in args {
+                            avs.push(self.expr(a));
+                        }
+                        let k = self.known(st);
+                        return self.apply_recv(Some(id), avs, k);
+                    }
+                }
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, r));
+        }
+        if seq {
             return self.seq_method(recv, n, args);
         }
         let r = self.expr(recv);

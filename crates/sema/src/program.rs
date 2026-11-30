@@ -5062,6 +5062,42 @@ impl Program {
     /// The fn trait tr runs for `m` with Self = st, when st implements tr: the impl's for st itself (`impl Tr for u8`,
     /// `impl Tr for &str`), one for references to a type parameter (`impl<T: B> Tr for &T`), a blanket impl's
     /// (`impl<T> Tr for T`), or the trait's default the impl leaves out. None when st does not implement tr
+    /// Whether m may be a method of an impl for references to slices (`__slice::__ref_m`), or the default of a trait
+    /// with such an impl: the names worth a lookup of the receiver's type
+    pub fn ref_slice_method(&self, m: &str) -> bool {
+        if self.index.contains_key(&format!("__slice::__ref_{m}")) {
+            return true;
+        }
+        self.traits.iter().any(|(tr, ds)| {
+            ds.iter().any(|&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(m))
+                && ds.iter().any(|&d| {
+                    let dm = self.names[d as usize].rsplit("::").next().unwrap_or("");
+                    self.index.get(&format!("__slice::__ref_{dm}")).is_some_and(|&i| {
+                        let ids: Vec<u32> = self.overloads.get(&self.names[i as usize]).cloned().unwrap_or_else(|| vec![i]);
+                        ids.iter().any(|&i| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr))
+                    })
+                })
+        })
+    }
+
+    /// The default m of the one trait implemented for st (a reference to a slice, `&[u8]` / `&mut [u8]`) whose impl
+    /// leaves m out: `w.flush()` of `impl Write for &mut [u8]`, `r.read_exact(..)` of `impl Read for &[u8]`. None for
+    /// no such trait, or two
+    pub fn ref_slice_default(&self, st: Ty, m: &str) -> Option<u32> {
+        let mut found = None;
+        for (tr, ds) in self.traits.iter() {
+            let Some(&d) = ds.iter().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(m)) else { continue };
+            if !self.implements_concrete(st, tr) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(d);
+        }
+        found
+    }
+
     fn trait_fn_for(&self, tr: &str, m: &str, st: Ty) -> Option<u32> {
         let of_tr = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr);
         let fits = |i: u32| self.self_fits(i, st, 0);

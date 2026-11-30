@@ -3144,11 +3144,21 @@ impl Cx<'_> {
         // (not one of a name the slice has a `&self` method of its own: `s.iter()` is the slice's, as rustc picks it
         // first. One with `&mut self`, `s.reverse()`, is reached only by the `&mut` autoref, after the trait's method,
         // whose self is the receiver as it is)
-        if let Ty::Ref(false, Ty::Slice(_)) = t {
+        // (`impl Tr for &mut [T]` too, for a receiver of type `&mut [T]`: among the impls for references to slices, the
+        // one whose self type is the receiver's, so `w.write(..)` of `w: &mut [u8]` passes `&mut w`)
+        if let Ty::Ref(mt, Ty::Slice(_)) = t {
             let f = format!("__slice::__ref_{method}");
             let st = self.strip_refs(t);
             let inherent_first = crate::program::Program::std_inherent(st, method) && !crate::program::Program::mut_self_inherent(st, method);
-            if let Some(&id) = self.prog.index.get(&f).filter(|_| !inherent_first) {
+            let fit = |id: u32| match self.prog.sigs[id as usize].self_ty {
+                Some(sty @ Ty::Ref(..)) => self.prog.match_ty(sty, t, &mut vec![None; self.prog.sigs[id as usize].generics.len()]),
+                _ => false,
+            };
+            let pick = self.prog.index.get(&f).copied().and_then(|id| {
+                let ids: Vec<u32> = self.prog.overloads.get(&self.prog.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
+                ids.iter().copied().find(|&i| fit(i)).or(if mt { None } else { Some(id) })
+            });
+            if let Some(id) = pick.filter(|_| !inherent_first) {
                 let a0 = match self.prog.sigs[id as usize].params.first() {
                     Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),
                     _ => recv.clone(),
@@ -3157,6 +3167,55 @@ impl Cx<'_> {
                 args.extend(margs.iter().cloned());
                 let c = Expr::Call(Box::new(with_targs(&f, gargs)), args);
                 return self.expr(&c, expected).map(Some);
+            }
+            // (one the impl leaves out: its trait's default, Self the receiver's type, `w.flush()` of `w: &mut [u8]`)
+            if pick.is_none() && !crate::program::Program::std_inherent(st, method) {
+                if let Some(d) = self.prog.ref_slice_default(t, method) {
+                    let (a0, at) = match self.prog.sigs[d as usize].params.first() {
+                        Some(Ty::Ref(m, _)) => (Expr::Ref(*m, Box::new(recv.clone())), Ty::Ref(*m, intern(t))),
+                        _ => (recv.clone(), t),
+                    };
+                    return self.call_default_on(d, a0, at, gargs, margs, expected).map(Some);
+                }
+            }
+        }
+        // (a receiver one reference above such an impl's self type, `inner.read(buf)` of `inner: &mut &[u8]` (a
+        // `&mut self` method of `impl Read for &[u8]`, whose receiver type is that): the method of the impl the
+        // referent fits, with the receiver as it is (a `&mut` taken as `&` reborrowed), as rustc's probe takes it at
+        // its first step)
+        if let Ty::Ref(m0, inner @ Ty::Ref(_, Ty::Slice(_))) = t {
+            let inner = *inner;
+            let f = format!("__slice::__ref_{method}");
+            let fit = |id: u32| match self.prog.sigs[id as usize].self_ty {
+                Some(sty @ Ty::Ref(..)) => self.prog.match_ty(sty, inner, &mut vec![None; self.prog.sigs[id as usize].generics.len()]),
+                _ => false,
+            };
+            let pick = self.prog.index.get(&f).copied().and_then(|id| {
+                let ids: Vec<u32> = self.prog.overloads.get(&self.prog.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
+                ids.iter().copied().find(|&i| fit(i))
+            });
+            let adj = |id: u32| match self.prog.sigs[id as usize].params.first() {
+                Some(Ty::Ref(true, _)) if m0 => Some(recv.clone()),
+                Some(Ty::Ref(false, _)) => Some(Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(paren(recv.clone())), Default::default())))),
+                _ => None,
+            };
+            if let Some(a0) = pick.and_then(adj) {
+                let mut args = vec![a0];
+                args.extend(margs.iter().cloned());
+                let c = Expr::Call(Box::new(with_targs(&f, gargs)), args);
+                return self.expr(&c, expected).map(Some);
+            }
+            // (one the impl leaves out: its trait's default, Self the referent, `inner.flush()` of `inner: &mut &mut [u8]`)
+            if pick.is_none() {
+                if let Some(d) = self.prog.ref_slice_default(inner, method) {
+                    if let Some(a0) = adj(d) {
+                        let at = match self.prog.sigs[d as usize].params.first() {
+                            Some(Ty::Ref(m, _)) => Ty::Ref(*m, intern(inner)),
+                            _ => inner,
+                        };
+                        return self.call_default_on(d, a0, at, gargs, margs, expected).map(Some);
+                    }
+                }
             }
         }
         // (`impl Tr for &&str` / `for &&S`: `T::__ref___ref_m`, for a receiver of type &&T, as rustc probes: a method whose
@@ -5983,6 +6042,23 @@ impl Cx<'_> {
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
         self.call_fn(f, Some((v, vt)), &args, tf, expected, SP)
+    }
+
+    /// A trait's default method d called with a0 (of type at, recorded for what looks it up) as its self
+    #[cold]
+    #[inline(never)]
+    fn call_default_on(&mut self, d: u32, a0: Expr, at: Ty, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>) -> R<V> {
+        let r: &Expr = self.keep_expr(a0);
+        self.lets.insert(r as *const Expr as usize, at);
+        let (v, vt) = self.expr(r, None)?;
+        if vt == Ty::Never {
+            return Ok((None, Ty::Never));
+        }
+        let Some(v) = v else { return Ok((None, Ty::Never)) };
+        let args: Vec<&Expr> = margs.iter().collect();
+        let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
+        self.keep_overload.set(Some(d));
+        self.call_fn(d, Some((v, vt)), &args, tf, expected, SP)
     }
 
     /// #144: `Tr::m(x, ..)` (`crate::a::Tr::m` too) of a method a call on a reference dispatches to
