@@ -14610,7 +14610,8 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         crate::ast_closure::each_child_pub(e, &mut |c| in_expr(c, f));
     }
     // (the bound of the trait seg for the type parameter q, or the error)
-    fn check(prog: &Program, generics: &[(String, Vec<String>)], where_traits: &[&str], q: &PTy, tr: &Seg) -> Option<String> {
+    type Defaults<'d> = &'d dyn Fn(&str) -> Option<Vec<(String, Option<String>)>>;
+    fn check(prog: &Program, generics: &[(String, Vec<String>)], where_traits: &[&str], defaults: Defaults, q: &PTy, tr: &Seg) -> Option<String> {
         if !prog.user_traits.contains(&tr.name) || prog.blanket_traits.contains(&tr.name) {
             return None;
         }
@@ -14680,10 +14681,38 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if head.rsplit("::").next() == Some(tr.name.as_str()) {
                 let inner = b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
                 let got: Vec<String> = crate::program::written_type_args(inner).iter().map(|a| bare(a)).collect();
-                // (arguments one writes that the other leaves to the trait's defaults (`T: Pick<u16>` for `<T as
-                // Pick<u16, u8>>`), or a type alias's name (`Byte` for `u8`): taken to give it)
+                // (arguments one writes that the other leaves to the trait's defaults: those of its header, `Self` the
+                // self type (`T: Pick<u16>` gives `<T as Pick<u16, u8>>` with `trait Pick<A, B = u8>`, not `<T as
+                // Pick<u16, u32>>`); taken to give it where a default names the trait's parameters, or the trait has
+                // a const parameter or is not the program's)
+                let fill = |v: &[String], n: usize| -> Option<Vec<String>> {
+                    let ps = defaults(&tr.name)?;
+                    let mut v = v.to_vec();
+                    while v.len() < n {
+                        let d = ps.get(v.len())?.1.as_deref()?;
+                        if d == "Self" {
+                            v.push(s.name.clone());
+                            continue;
+                        }
+                        if d.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self" || ps.iter().any(|p| p.0 == w)) {
+                            return None;
+                        }
+                        v.push(bare(d));
+                    }
+                    Some(v)
+                };
+                let (want, got) = if want.len() == got.len() {
+                    (want.clone(), got)
+                } else {
+                    let n = want.len().max(got.len());
+                    match (fill(&want, n), fill(&got, n)) {
+                        (Some(w), Some(g)) => (w, g),
+                        _ => return true,
+                    }
+                };
+                // (or a type alias's name (`Byte` for `u8`): taken to give it)
                 let alias = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| prog.aliases.contains_key(w));
-                return want.len() != got.len() || want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g));
+                return want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g));
             }
             // (through a supertrait, or a trait with a where clause, which may name one: `trait Sub where Self: Get`)
             prog.bound_implies(b, &[tr.name.as_str()], true, 0) || (!where_traits.is_empty() && prog.bound_implies(b, where_traits, false, 0))
@@ -14709,6 +14738,35 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             head.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "where").then_some(n)
         })
         .collect();
+    // (the type parameters of a trait of the program's with their defaults, read from its header when asked: None
+    // for one with a const parameter)
+    let header_params: std::cell::OnceCell<crate::fxhash::FxMap<&str, Option<Vec<(String, Option<String>)>>>> = std::cell::OnceCell::new();
+    let defaults = |n: &str| -> Option<Vec<(String, Option<String>)>> {
+        let m = header_params.get_or_init(|| {
+            let mut m = crate::fxhash::FxMap::default();
+            for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
+                let Some(n) = sm.trait_decl.as_deref() else { continue };
+                let text = src.get(it.start..it.end).unwrap_or("");
+                let head = text.split('{').next().unwrap_or(text);
+                let ps = (|| {
+                    let file = crate::parse::parse_file(&format!("{head} {{}}")).ok()?;
+                    let crate::parse::ItemKind::Trait(_, g, _, _) = &file.items.first()?.kind else { return None };
+                    let mut ps = vec![];
+                    for p in &g.params {
+                        match p {
+                            crate::parse::GParam::Ty(n, _, d) => ps.push((n.clone(), d.as_ref().map(crate::parse::ty_text))),
+                            crate::parse::GParam::Const(..) => return None,
+                            _ => {}
+                        }
+                    }
+                    Some(ps)
+                })();
+                m.insert(n, ps);
+            }
+            m
+        });
+        m.get(n).cloned().flatten()
+    };
     for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
         let Some((_, sig)) = sm.fns.first() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
@@ -14720,7 +14778,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         let mut found: Option<(Pos, String)> = None;
         let mut f = |q: &PTy, tr: &Seg, pos: Pos| {
             if found.is_none() {
-                found = check(prog, &sig.generics, &where_traits, q, tr).map(|m| (pos, m));
+                found = check(prog, &sig.generics, &where_traits, &defaults, q, tr).map(|m| (pos, m));
             }
         };
         for t in fsig.params.iter().map(|p| &p.1).chain(fsig.ret.iter()) {

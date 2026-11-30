@@ -6972,4 +6972,12 @@ fn part61_qualified_projections_review_cases() {
     errors_at("trait Get { type Value; }\nfn f<T>() {\n    if true { let _x: Option<<T as Get>::Value> = None; }\n}\nfn main() {}\n", &[(3, "the trait bound `T: Get` is not satisfied (E0277)")], "in an if");
     errors_at("trait Pick<A, B = u8> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u8>>::Out>) {}\nfn main() {}\n", &[], "defaults");
     errors_at("trait Get { type Value; }\ntrait Sub where Self: Get {}\nfn f<T: Sub>(_: Option<<T as Get>::Value>) {}\nfn main() {}\n", &[], "where Self");
+    // (the defaults filled in before the arguments are compared: `T: Pick<u16>` is `Pick<u16, u8>`, not `Pick<u16,
+    // u32>`; `Rhs = Self` is the self type)
+    errors_at("trait Pick<A, B = u8> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u32>>::Out>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Pick<u16, u32>` is not satisfied (E0277)")], "defaults differ");
+    errors_at("trait Pick<A, B = u8> { type Out; }\nfn h<T: Pick<u16, u8>>(_: Option<<T as Pick<u16>>::Out>) {}\nfn main() {}\n", &[], "defaults on the path");
+    errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<T>>::Output>) {}\nfn main() {}\n", &[], "Self default");
+    errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<u8>>::Output>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Add2<u8>` is not satisfied (E0277)")], "Self default differs");
+    // (a blanket impl's constant by its const arguments too: `PickN<(), 4>` is not `impl<T> PickN<T, 3> for T`'s)
+    errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "cannot find value")], "const argument differs");
 }
