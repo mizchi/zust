@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795997776648,
+  "lastUpdate": 1795998222190,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -79976,6 +79976,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 64.289,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "62d7f5be74c472df170060f0ee189c2483cdf286",
+          "message": "hashbrown, part 5: a loop over a program's own `iter` that borrows nothing (#457)\n\n`for x in v.iter()` took a loan of v for the whole loop, as `&v`, whatever `iter` is: right for std's views, which\nborrow v, but not for a program's own `iter` whose result the signature says borrows nothing of its receiver\n(hashbrown's `fn iter(&self) -> RawIter<T>`, raw pointers): `for item in self.table.iter() { self.table.erase(item) }`\n(HashMap::retain, HashTable::retain) was E0502. Such a loop takes the loan only where bk_ret_from says the result\nborrows self.\n\nhashbrown 0.17.2's own crate: 9 borrow-check false positives to 7.\n\nTests: tests/acg/own_iter_without_borrow.rs (accepted), tests/security/borrow_own_iter_holds_receiver.rs (an `iter`\nreturning `std::slice::Iter<'_, u32>` is still E0502).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:05:42+09:00",
+          "tree_id": "c512b9f4a25c2c590cd19c9a25f48dee135546da",
+          "url": "https://github.com/mizchi/zust/commit/62d7f5be74c472df170060f0ee189c2483cdf286"
+        },
+        "date": 1795998221064,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 135.091,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.134,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 23.395,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 55.3,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.848,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.092,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.193,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 599.344,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.148,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 84.447,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 252.857,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 57.336,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.552,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.625,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3939.61,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.649,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 150.18,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.482,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 67.511,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 85.351,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 182.611,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 62.559,
             "unit": "ms"
           }
         ]
