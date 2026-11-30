@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796000517011,
+  "lastUpdate": 1796000521053,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -187857,6 +187857,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3ca84f9446ec596c76b7feade8013f35faf04e02"
         },
         "date": 1795999791543,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.4,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2004,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1609,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.53,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5579,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "191cf1c9d139d5e0a2ac4989d4d07b1468455fe2",
+          "message": "hashbrown, part 9: a repeat of constants is promoted to static data (#465)\n\n`&[Tag(8); 2]`, and `&CONST` of a constant written `[9; 4]`, were not promoted (const_pure / is_promotable had no\narm for a repeat expression): the value was built in the frame and the function returned a dangling reference.\nhashbrown's `Group::static_empty` (`&ALIGNED_TAGS.tags` of `[Tag::EMPTY; Group::WIDTH]`), the control bytes of\nevery empty table, read garbage, so the first probe of an empty map ran past its end (\"Went past end of probe\nsequence\"). A repeat of a promotable value with a constant length is now promoted, and the constant evaluator\nfollows an associated constant by its type's name (`Tag::EMPTY`).\n\nThe other side: `&[x; 2]` of a local x was not a temporary to the region check, so returning it was accepted (and\nread a dead frame). It is E0515 now, as `&[x, x]` is.\n\nhashbrown 0.17.2: the probe program's `zago run` prints what `cargo run` prints, debug and release, valgrind clean.\n\nTests: tests/acg/promoted_repeat_const.rs (== rustc, with and without -O); tests/security/\nborrow_repeat_of_local_returned.rs (E0515).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:54:36+09:00",
+          "tree_id": "4d357cb35cbfab6dbd54e182af296ef03b62a1dd",
+          "url": "https://github.com/mizchi/zust/commit/191cf1c9d139d5e0a2ac4989d4d07b1468455fe2"
+        },
+        "date": 1796000520307,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
