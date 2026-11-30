@@ -2633,7 +2633,27 @@ impl Session {
                     all = false;
                     continue;
                 };
-                let bs: Vec<&str> = bounds.iter().map(|b| b.as_str()).filter(|b| !b.starts_with('\'')).collect();
+                // (a bound under a binder, `(): for<'a> Array<'a, Element = ()>`: its body, the trait solver leaving
+                // lifetimes out (associated-types/assoc-type-element-mismatch-in-hrtb.rs))
+                let unbind = |b: &str| -> String {
+                    let Some(r) = b.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')) else { return b.to_string() };
+                    let mut depth = 0;
+                    for (i, c) in r.char_indices() {
+                        match c {
+                            '<' => depth += 1,
+                            '>' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return r[i + 1..].trim_start().to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    b.to_string()
+                };
+                let owned: Vec<String> = bounds.iter().filter(|b| !b.starts_with('\'')).map(|b| unbind(b)).collect();
+                let bs: Vec<&str> = owned.iter().map(|b| b.as_str()).collect();
                 let ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
                 if ps.len() != bs.iter().filter(|b| !b.starts_with('?')).count() {
                     all = false;

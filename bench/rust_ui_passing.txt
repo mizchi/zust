@@ -212,6 +212,7 @@ check-pass	associated-type-bounds/type-alias.rs
 run-pass	associated-type-bounds/union-bounds.rs
 compile-fail	associated-types/ambiguous-associated-type-error-78622.rs
 run-pass	associated-types/assoc-type-add-output-via-operator-syntax.rs
+compile-fail	associated-types/assoc-type-element-mismatch-in-hrtb.rs
 check-pass	associated-types/assoc-type-in-generic-struct-bound.rs
 run-pass	associated-types/assoc-type-in-struct-constructor.rs
 check-pass	associated-types/assoc-type-in-unused-where-clause.rs
@@ -2333,6 +2334,7 @@ compile-fail	derives/eq-ord/invalid-derive-comparison-34229.rs
 check-pass	derives/hash-on-compound-types.rs
 compile-fail	derives/imperfect-derive-advanced.rs
 compile-fail	derives/imperfect-derive-copy.rs
+compile-fail	derives/imperfect-derive-higher-ranked.rs
 compile-fail	derives/imperfect-derive-phantom.rs
 compile-fail	derives/issue-36617.rs
 compile-fail	derives/issue-43023.rs
@@ -3476,6 +3478,7 @@ compile-fail	higher-ranked/forall-implies-static.rs
 compile-fail	higher-ranked/higher-lifetime-bounds.rs
 run-pass	higher-ranked/higher-ranked-encoding.rs
 compile-fail	higher-ranked/higher-ranked-invalid-bounds.rs
+compile-fail	higher-ranked/higher-ranked-lifetime-equality.rs
 compile-fail	higher-ranked/higher-ranked-lifetime-error.rs
 compile-fail	higher-ranked/hr-fn-ptr-trait-impl-mismatch-29061.rs
 compile-fail	higher-ranked/hrtb-fn-ptr-impl-not-general-enough-57936.rs
@@ -5446,6 +5449,7 @@ compile-fail	nll/issue-55401.rs
 check-pass	nll/issue-55651.rs
 check-pass	nll/issue-55825-const-fn.rs
 compile-fail	nll/issue-57100.rs
+compile-fail	nll/issue-57265-return-type-wf-check.rs
 compile-fail	nll/issue-57280-1-flipped.rs
 compile-fail	nll/issue-57362-1.rs
 compile-fail	nll/issue-57362-2.rs
@@ -8401,6 +8405,7 @@ run-pass	traits/fnonce-repro-trait-impl-13434.rs
 compile-fail	traits/fully-qualified-syntax-cast.rs
 check-pass	traits/generic-trait-impl-aliased-array-58212.rs
 check-pass	traits/hrtb-related-type-params-30867.rs
+compile-fail	traits/ice-trait-with-default-method-but-no-impl-broken-mir-109869-2.rs
 compile-fail	traits/ignore-err-impls.rs
 compile-fail	traits/impl-1.rs
 run-pass	traits/impl-2.rs
@@ -8706,6 +8711,7 @@ check-pass	type-alias-impl-trait/multiple_definitions.rs
 check-pass	type-alias-impl-trait/nested-rpit-with-lifetimes.rs
 check-pass	type-alias-impl-trait/split-paths-may-dangle.rs
 check-pass	type-alias-impl-trait/wf-check-rpit-lifetimes.rs
+compile-fail	type-alias/dummy-binder-102964.rs
 check-pass	type-alias/issue-14933.rs
 check-pass	type-alias/issue-37515.rs
 compile-fail	type-alias/issue-62364-self-ty-arg.rs

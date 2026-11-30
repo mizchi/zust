@@ -7262,3 +7262,59 @@ fn part70_review_cases() {
     errors_at("fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n    let x = y;\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[], "shadowed by a let");
     errors_at("fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n    let z = match 1 {\n        0 => { let x = y; x }\n        _ => y,\n    };\n    let v = match Some(y) { Some(x) => x, None => y };\n}\nfn main() {}\n", &[], "shadowed in a block and an arm");
 }
+
+#[test]
+fn part71_result_types_well_formed_at_the_caller() {
+    // (a callee's result type with a struct that bounds a type parameter by 'static: what it requires of the result's
+    // regions is the caller's to prove; a fn whose own result type gives the bound is accepted. Each checked with
+    // rustc 1.97)
+    let s = "struct S<T: 'static>(T);\nfn foo<'a, T>(x: &'a T) -> S<&'a T> { S(x) }\nfn bar<T>(x: T) -> S<T> { S(x) }\n";
+    errors_at(&format!("{s}fn main() {{\n    let s = String::new();\n    let _y = foo(&s);\n}}\n"), &[(6, "`s` does not live long enough")], "local");
+    errors_at(&format!("{s}fn main() {{\n    let s = String::new();\n    let _y = bar(&s);\n}}\n"), &[(6, "`s` does not live long enough")], "type parameter");
+    errors_at(&format!("{s}fn main() {{\n    let _y = foo(&\"hello\".to_string());\n}}\n"), &[(5, "temporary value dropped while borrowed")], "temporary");
+    errors_at(
+        &format!("{s}static X: u8 = 1;\nfn g1<T: 'static>(x: T) -> S<T> {{ bar(x) }}\nfn g2<T>(x: T) -> S<T> {{ bar(x) }}\nfn g3<'a, T>(x: &'a T) -> S<&'a T> {{ foo(x) }}\nfn main() {{\n    let _a = foo(&X);\n    let _b = foo(&5);\n    let _c = bar(3u8);\n    let _d = bar(\"str\");\n    let _e = g2(1u8);\n    let _f = g1(2u8);\n    let _g = g3(&X);\n}}\n"),
+        &[],
+        "static and implied",
+    );
+}
+
+#[test]
+fn part71_fn_pointer_binders_through_lets_and_written_type_arguments() {
+    // (a local with no type binds the regions its initializer's fn pointer types bind; the type arguments written on a
+    // path's type give the impl's parameters their binders. Each checked with rustc 1.97)
+    let h = "type One = for<'a> fn(&'a (), &'a ());\ntype Two = for<'a, 'b> fn(&'a (), &'b ());\nstruct Foo<T: 'static> { _p: std::marker::PhantomData<*mut T> }\nimpl<T: 'static> Foo<T> {\n    fn mk() -> Foo<T> { Foo { _p: std::marker::PhantomData } }\n}\n";
+    let e = "mismatched types: one type is more general than the other (E0308)";
+    errors_at(&format!("{h}fn a(p: Foo<One>) {{\n    let x = p;\n    let _y: Foo<Two> = x;\n}}\nfn main() {{}}\n"), &[(9, e)], "let");
+    errors_at(&format!("{h}fn b() {{\n    let x = Foo::<One>::mk();\n    let _y: Foo<Two> = x;\n}}\nfn main() {{}}\n"), &[(9, e)], "written type argument");
+    errors_at(
+        &format!("{h}fn a(p: Foo<One>, q: Foo<fn(&(), &())>) {{\n    let x = p;\n    let _y: Foo<for<'c> fn(&'c (), &'c ())> = x;\n    let w = q;\n    let _z: Foo<Two> = w;\n    let v = Foo::<Two>::mk();\n    let _u: Foo<fn(&(), &())> = v;\n    let f: One = |_, _| ();\n    let g = f;\n    let _h: Two = g;\n}}\nfn main() {{}}\n"),
+        &[],
+        "alike",
+    );
+}
+
+#[test]
+fn part71_dyn_any_downcasts_and_unit_for_trait_objects() {
+    // (`dyn Any`'s downcast_ref / downcast_mut, the result borrowing the receiver; a `()` where a type with a trait
+    // object is expected in a generic fn nothing calls. Each checked with rustc 1.97)
+    errors_at("use std::any::Any;\nfn f(a: &dyn Any) -> Option<&u8> { a.downcast_ref::<u8>() }\nfn g(a: &mut (dyn Any + Send)) -> Option<&mut u32> { a.downcast_mut::<u32>() }\nfn h(b: &Box<dyn Any + Send + Sync>) -> bool { b.downcast_ref::<String>().is_some() }\nfn main() {\n    let mut x: Box<dyn Any + Send> = Box::new(3u32);\n    if let Some(v) = g(&mut *x) { *v += 1; }\n    println!(\"{:?} {:?} {}\", f(&7u8), x.downcast_ref::<u32>(), h(&(Box::new(1u8) as Box<dyn Any + Send + Sync>)));\n}\n", &[], "downcasts");
+    errors_at("use std::any::Any;\nfn f(a: &dyn Any) -> Option<&'static u8> { a.downcast_ref::<u8>() }\nfn main() {}\n", &[(2, "lifetime may not live long enough")], "result borrows");
+    errors_at("use std::any::Any;\nfn main() {\n    let r;\n    {\n        let b: Box<dyn Any> = Box::new(1u8);\n        r = b.downcast_ref::<u8>();\n    }\n    println!(\"{:?}\", r);\n}\n", &[(6, "does not live long enough")], "box dropped");
+    errors_at("use std::rc::Rc;\nfn f<T>(x: &dyn Fn(&T)) -> Rc<&dyn Fn(&T)> {\n    let _r = Rc::new(x);\n}\nfn main() {}\n", &[(2, "mismatched types")], "unit for dyn");
+    errors_at("trait Empty<T> {}\nfn g<T>() -> Box<dyn Empty<T>> {\n}\nfn main() {}\n", &[(2, "mismatched types")], "unit for dyn trait");
+    errors_at("use std::rc::Rc;\nfn a<T>() -> Box<dyn Fn(T)> { Box::new(|_| ()) }\nfn b<T>() -> Box<dyn Fn(T)> { unimplemented!() }\nfn c<T>() -> Box<dyn Fn(T)> { loop {} }\nfn d<T>(x: bool) -> Box<dyn Fn(T)> { if x { return Box::new(|_| ()); } panic!() }\nfn e<T>(x: &dyn Fn(&T)) -> Rc<&dyn Fn(&T)> { Rc::new(x) }\nfn g<T: 'static>(x: Box<dyn Fn(T)>) -> Box<dyn Fn(T)> { let y = x; return y; }\nfn main() { let _ = (a::<u8>, b::<u8>, c::<u8>, d::<u8>, e::<u8>, g::<u8>); }\n", &[], "diverging and coerced");
+}
+
+#[test]
+fn part71_where_clauses_of_derived_traits_and_binders_of_impl_clauses() {
+    // (a fn's where clause of a std trait that the program's struct derives (`where for<'a> S<'a, T>: Clone`): the
+    // derived impl asks it of each type argument, surely unmet by a `&mut` or a type of the program's without it; an
+    // impl's where clause under a binder (`(): for<'a> Array<'a, Element = ()>`) is read by its body. Each checked
+    // with rustc 1.97)
+    errors_at("#[derive(Clone, Debug, PartialEq)]\nstruct S<'a, T>(&'a T);\nfn require<T>() where for<'a> S<'a, T>: Clone {}\nfn main() {\n    require::<&'static mut u8>();\n}\n", &[(5, "the trait bound `&mut u8: Clone` is not satisfied")], "derived under a binder");
+    errors_at("#[derive(Clone)]\nstruct C<T>(T);\nstruct NoClone;\nfn rc<T>() where C<T>: Clone {}\nfn main() {\n    rc::<NoClone>();\n}\n", &[(6, "the trait bound `NoClone: Clone` is not satisfied")], "a type of the program's");
+    errors_at("use std::rc::Rc;\nuse std::collections::HashMap;\n#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]\nstruct S<'a, T>(&'a T);\n#[derive(Clone, Copy, Debug)]\nstruct C<T>(T);\nfn rc<T>() where for<'a> S<'a, T>: Clone {}\nfn rd<T>() where for<'a> S<'a, T>: std::fmt::Debug {}\nfn re<T>() where for<'a> S<'a, T>: PartialEq + Eq + std::hash::Hash {}\nfn rcopy<T>() where C<T>: Copy {}\nfn ro<T>() where for<'a> S<'a, T>: Ord {}\nfn main() {\n    rc::<u8>(); rc::<String>(); rc::<Vec<u8>>(); rc::<&'static u8>(); rc::<(u8, String)>(); rc::<fn(u8)>(); rc::<[u8; 3]>();\n    rc::<Box<u8>>(); rc::<Rc<u8>>(); rc::<Option<String>>(); rc::<HashMap<u8, u8>>(); rc::<&'static str>(); rc::<()>(); rc::<char>();\n    rd::<u8>(); rd::<&'static str>(); rd::<Vec<String>>(); rd::<Option<Box<u8>>>(); rd::<fn(u8) -> u8>();\n    re::<u8>(); re::<String>(); re::<&'static [u8]>(); re::<(u8, bool)>();\n    rcopy::<u8>(); rcopy::<&'static String>(); rcopy::<(u8, char)>(); rcopy::<fn()>();\n    ro::<u8>(); ro::<String>(); ro::<Vec<u8>>();\n}\n", &[], "derived and met");
+    errors_at("trait Array<'a> { type Element: 'a; }\ntrait Visit { fn visit() {} }\nimpl<'a> Array<'a> for () { type Element = &'a (); }\nimpl Visit for () where (): for<'a> Array<'a, Element = ()> {}\nfn main() { <() as Visit>::visit(); }\n", &[(5, "is not satisfied")], "impl clause under a binder");
+    errors_at("trait Array<'a> { type Element: 'a; }\ntrait Visit { fn visit() {} }\nimpl<'a> Array<'a> for () { type Element = &'a (); }\nimpl Visit for () where (): for<'a> Array<'a, Element = &'a ()> {}\ntrait Tr<'a> {}\nimpl<'a> Tr<'a> for u8 {}\ntrait V2 { fn v() {} }\nimpl V2 for () where u8: for<'a> Tr<'a> {}\nstruct W<T>(T);\nimpl<T> V2 for W<T> where for<'b> &'b T: Clone {}\nfn main() { <() as Visit>::visit(); <() as V2>::v(); <W<u8> as V2>::v(); }\n", &[], "impl clauses under binders met");
+}
