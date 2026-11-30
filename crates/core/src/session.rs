@@ -2583,6 +2583,9 @@ impl Session {
         if let Some(e) = global_pred_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = global_clause_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -15075,6 +15078,149 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     None
 }
 
+/// E0277 of a trait's or a struct's where clause on a concrete type (`trait StackContext where Ctx<()>: for<'a>
+/// BufferUdpStateContext<&'a ()>`) that the trait solver finds does not hold (the blanket impl's `B: BufferMut` of
+/// `&'a ()`): rustc proves it where the trait bounds a type parameter (`C: StackContext`), or where an impl is of the
+/// struct (higher-ranked/trait-bounds/normalize-under-binder/issue-89118.rs). Of the program's traits as the clause's
+/// bound, at the first such use
+fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    // (the trait's impls are none, or each asks of a type parameter one of the program's traits that no impl gives
+    // (`impl<B: BufferMut, C> BufferUdpStateContext<B> for C` with no impl of BufferMut): no type meets the clause)
+    let impl_heads = |tr: &str| -> Vec<String> {
+        user_items
+            .iter()
+            .zip(sums)
+            .filter(|(_, sm)| sm.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr))
+            .map(|(it, _)| src.get(it.start..it.end).unwrap_or("").split('{').next().unwrap_or("").to_string())
+            .collect()
+    };
+    let unmet = |tr: &str| -> bool {
+        impl_heads(tr).iter().all(|head| {
+            let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { return false };
+            let Some(ItemKind::Impl(g, _, _, _)) = file.items.first().map(|i| &i.kind) else { return false };
+            let params: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+            let param_bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(
+                g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, x) if x.segs.len() == 1 && x.segs[0].args.is_empty() && params.contains(&x.segs[0].name.as_str()))).map(|(_, bs)| bs.as_slice()),
+            );
+            param_bounds.flatten().any(|b| matches!(b, Bound::Trait(false, bp) if bp.segs.last().is_some_and(|u| prog.user_traits.contains(&u.name) && u.name != tr && impl_heads(&u.name).is_empty())))
+        })
+    };
+    // (the owners with such a clause: (name, a trait's, the clause's text), by the headers that write `where`)
+    let mut owners: Vec<(String, bool, String)> = vec![];
+    for (it, sm) in user_items.iter().zip(sums) {
+        let is_trait = sm.trait_decl.is_some();
+        let adt = sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone()));
+        if !is_trait && adt.is_none() {
+            continue;
+        }
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains("where") {
+            continue;
+        }
+        let head = if is_trait { text.split('{').next().unwrap_or(text) } else { text };
+        let src_text = if is_trait { format!("{head} {{}}") } else { text.to_string() };
+        let Ok(file) = crate::parse::parse_file(&src_text) else { continue };
+        let (name, g) = match file.items.first().map(|i| &i.kind) {
+            Some(ItemKind::Trait(n, g, _, _)) => (n.clone(), g),
+            Some(ItemKind::Struct(n, g, _)) | Some(ItemKind::Enum(n, g, _)) => (n.clone(), g),
+            _ => continue,
+        };
+        let params: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        for (t, bs) in &g.preds {
+            let text = crate::parse::ty_text(t);
+            let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+            if words.contains(&"Self") || params.iter().any(|p| words.contains(p)) || matches!(t, PTy::Path(Some(_), _)) {
+                continue;
+            }
+            let Ok(syn) = crate::ast_types::tysyn(t, None) else { continue };
+            let Ok(ty) = prog.resolve_g(&syn, &[]) else { continue };
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                if !prog.user_traits.contains(&last.name) {
+                    continue;
+                }
+                // (the bound's text with its lifetimes left out, as the solver's goals are)
+                let bound = crate::parse::path_text(bp);
+                let mut goal = String::new();
+                let mut chars = bound.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\'' {
+                        while chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                            chars.next();
+                        }
+                        while chars.peek() == Some(&' ') {
+                            chars.next();
+                        }
+                    } else {
+                        goal.push(c);
+                    }
+                }
+                let _ = (ty, &goal);
+                if !prog.blanket_traits.contains(&last.name) && impl_heads(&last.name).is_empty() || unmet(&last.name) {
+                    let lts: Vec<String> = {
+                        let mut v: Vec<String> = vec![];
+                        for (i, _) in bound.match_indices('\'') {
+                            let l = &bound[i..i + 1 + bound[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(bound.len() - i - 1)];
+                            if l != "'static" && !v.iter().any(|x| x == l) {
+                                v.push(l.to_string());
+                            }
+                        }
+                        v
+                    };
+                    let binder = if lts.is_empty() { String::new() } else { format!("for<{}> ", lts.join(", ")) };
+                    owners.push((name.clone(), is_trait, format!("{binder}{text}: {bound}")));
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    // (the first use: a bound of a fn's or an impl's type parameter by the trait, or an impl of the struct)
+    for (it, sm) in user_items.iter().zip(sums) {
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        for (name, is_trait, clause) in &owners {
+            if !names_word(head, name) {
+                continue;
+            }
+            if !*is_trait {
+                if sm.impl_self.as_deref() == Some(name.as_str()) {
+                    let at = head.match_indices(name.as_str()).map(|(i, _)| i).find(|&i| head[..i].contains("impl")).unwrap_or(0);
+                    let line = it.line + head[..at].matches('\n').count();
+                    let col = at - head[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
+                    return Some(format!("{line}:{col}: the trait bound `{clause}` is not satisfied (E0277)"));
+                }
+                continue;
+            }
+            if sm.trait_decl.is_some() || !(sm.fns.first().is_some() || sm.impl_self.is_some() || sm.impl_trait.is_some()) {
+                continue;
+            }
+            let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end().trim_end_matches(';'))) else { continue };
+            let g = match file.items.first().map(|i| &i.kind) {
+                Some(ItemKind::Fn(fs, _)) => &fs.generics,
+                Some(ItemKind::Impl(g, ..)) => g,
+                _ => continue,
+            };
+            let bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(g.preds.iter().map(|(_, bs)| bs.as_slice()));
+            for bs in bounds {
+                for b in bs {
+                    if let Bound::Trait(_, bp) = b {
+                        if bp.segs.last().is_some_and(|s| s.name == *name) {
+                            let line = it.line + (bp.pos.line as usize).max(1) - 1;
+                            return Some(format!("{line}:{}: the trait bound `{clause}` is not satisfied (E0277)", bp.pos.col + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// E0277 of a free fn's where clause on a type of the program's (no type parameter of its own) whose trait has no impl
 /// for the type at all: `fn f() where for<'a> Foo: From<&'a String>` with no `impl From<..> for Foo`
 /// (traits/explicit-reference-cast-hrtb.rs). rustc proves a higher-ranked one at each call (at the first call's
@@ -15091,7 +15237,7 @@ fn global_pred_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         let Some(it) = user_items.get(ii) else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
         let head = text.split('{').next().unwrap_or(text);
-        let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end())) else { continue };
+        let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end())) else { continue };
         let Some(ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) else { continue };
         let own: Vec<&str> = fs.generics.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
         for (t, bs) in &fs.generics.preds {
@@ -15695,7 +15841,7 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if !clauses.iter().any(|c| head.contains(c.0.as_str())) {
             continue;
         }
-        let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))) else { continue };
+        let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end().trim_end_matches(';'))) else { continue };
         let g = match file.items.first().map(|i| &i.kind) {
             Some(ItemKind::Fn(fs, _)) => &fs.generics,
             Some(ItemKind::Impl(g, ..)) => g,

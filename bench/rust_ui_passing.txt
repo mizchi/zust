@@ -3544,6 +3544,7 @@ check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-74261.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-76956.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-80956.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-81809.rs
+compile-fail	higher-ranked/trait-bounds/normalize-under-binder/issue-89118.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-90612.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-90875.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-90950.rs
