@@ -975,7 +975,7 @@ impl Cx<'_> {
             && t.bits() == 128
             && matches!(
                 name.as_str(),
-                "checked_div_euclid" | "checked_rem_euclid" | "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
+                "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
         if matches!((name.as_str(), t.signed()), ("saturating_abs" | "saturating_neg", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
@@ -1467,7 +1467,7 @@ impl Cx<'_> {
             }
             // (None when b is 0, or for a signed MIN / -1, as checked_div; the euclidean quotient or remainder with a safe
             // divisor)
-            "checked_div_euclid" | "checked_rem_euclid" if t.bits() < 128 => {
+            "checked_div_euclid" | "checked_rem_euclid" => {
                 let b = arg(self, 0, t)?;
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 let bad = if s {

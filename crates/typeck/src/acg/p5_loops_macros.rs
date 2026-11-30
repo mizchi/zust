@@ -2064,6 +2064,21 @@ impl Cx<'_> {
                 return Ok(Some((Some(x), t)));
             }
         }
+        // (`f64::from_ne_bytes(b)`: the integer of its width's, as bits)
+        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
+            if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_float()) {
+                let f32 = t == Ty::F32;
+                let n = if f32 { 4 } else { 8 };
+                let (v, _) = self.expr(&cargs[0], Some(Ty::Array(intern(Ty::U8), n)))?;
+                let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
+                let mut fl = MemFlagsData::new();
+                fl.set_notrap();
+                let x = self.b.ins().load(if f32 { types::I32 } else { types::I64 }, fl, a, 0);
+                let x = if name == "from_be_bytes" { self.b.ins().bswap(x) } else { x };
+                let ft = if f32 { types::F32 } else { types::F64 };
+                return Ok(Some((Some(self.b.ins().bitcast(ft, MemFlagsData::new(), x)), t)));
+            }
+        }
         // `u32::from_be(x)` / `from_le` (x86-64 is little-endian)
         if matches!(name.as_str(), "from_be" | "from_le") && p.segs.len() == 2 && cargs.len() == 1 {
             if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_int()) {

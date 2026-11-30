@@ -2462,9 +2462,14 @@ impl Inf<'_> {
             if q.is_none() {
                 let segs = &p.segs;
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
-                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int()) {
+                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int() || t.is_float()) {
                         let a = self.expr(&args[0]);
-                        let k = self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+                        let n = match t {
+                            Ty::F32 => 4,
+                            Ty::F64 => 8,
+                            _ => t.bits() / 8,
+                        };
+                        let k = self.known(Ty::Array(intern(Ty::U8), n));
                         self.unify(a, k);
                         return self.known(t);
                     }
@@ -4061,6 +4066,15 @@ impl Inf<'_> {
             return match name {
                 "is_nan" | "is_finite" | "is_infinite" | "is_sign_negative" | "is_sign_positive" | "is_normal" | "is_subnormal" => self.known(Ty::Bool),
                 "to_bits" => self.known(if t == Ty::F32 { Ty::U32 } else { Ty::U64 }),
+                "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => self.known(Ty::Array(intern(Ty::U8), if t == Ty::F32 { 4 } else { 8 })),
+                // (`x.to_int_unchecked::<i32>()`: the turbofish's integer, else what the use asks)
+                "to_int_unchecked" => match tf.first() {
+                    Some(GArg::Ty(pt)) => match self.parse_ty(pt) {
+                        Some(it) => self.known(it),
+                        None => self.var(),
+                    },
+                    _ => self.var(),
+                },
                 "total_cmp" => match self.prog.struct_index.get("Ordering") {
                     Some(&o) => self.known(Ty::Struct(o)),
                     None => self.var(),

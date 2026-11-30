@@ -2563,10 +2563,16 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
         let no_item = macro_ns_toks(&toks, s);
+        // (nor a path's later segment or a method / field: `$i::MIN` beside a nested `const MIN` (num-traits' cast.rs)
+        // is i32's; `v.len()` beside a nested `fn len` is the method. A range's `..MIN` is the item)
+        let after_path = |k: usize| {
+            let b = s[..toks[k].1].trim_ascii_end();
+            b.ends_with(b"::") || (b.ends_with(b".") && !b.ends_with(b".."))
+        };
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) {
+                if toks[k].0 == 0 && !no_item[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
                     at.push((k, ri));
                 }
                 k += 1;

@@ -2755,8 +2755,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if !wrap_ops && (need.contains("Wrapping") || need.contains("Saturating")) {
             wrap_ops = true;
             changed = true;
-            op_impls.extend(["Add", "Sub", "Mul", "AddAssign", "SubAssign", "MulAssign"]);
-            need.extend(["add", "sub", "mul", "add_assign", "sub_assign", "mul_assign"]);
+            op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
+            need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
         }
         if !dur_ops && need.contains("Duration") {
             dur_ops = true;

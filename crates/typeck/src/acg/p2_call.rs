@@ -23,7 +23,7 @@ fn full_range() -> Expr {
 }
 
 /// `e as T` の T (名前だけの型)
-fn ty_named(n: &str) -> Box<crate::parse::Ty> {
+pub(crate) fn ty_named(n: &str) -> Box<crate::parse::Ty> {
     Box::new(crate::parse::Ty::Path(None, path_of(n)))
 }
 

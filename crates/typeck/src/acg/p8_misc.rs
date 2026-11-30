@@ -1057,6 +1057,15 @@ impl Cx<'_> {
         if !(FLOAT_BUILTINS.contains(&name.as_str()) || lib1.contains(&name.as_str()) || lib2.contains(&name.as_str())) {
             return Ok(None);
         }
+        // (`x.to_int_unchecked::<I>()`: `x as I`; the caller promises x is in I's range, where the two agree)
+        if name == "to_int_unchecked" {
+            let Some(to) = self.peek(mc).filter(|t| t.is_int()) else {
+                return err(SP, "`to_int_unchecked` needs an integer type to convert to");
+            };
+            let tn = self.prog.tn(to);
+            let e = self.keep_expr(Expr::Cast(Box::new(Expr::Paren(receiver.clone())), crate::acg::p2_call::ty_named(&tn)));
+            return self.expr(e, Some(to)).map(Some);
+        }
         // The receiver (its pointee if a reference)
         let (a, at) = if matches!(self.peek(receiver), Some(Ty::Ref(..))) {
             self.expr(receiver, None)?
@@ -1192,6 +1201,40 @@ impl Cx<'_> {
                 let it = if f32 { types::I32 } else { types::I64 };
                 (Some(self.b.ins().bitcast(it, MemFlagsData::new(), a)), if f32 { Ty::U32 } else { Ty::U64 })
             }
+            // (the bits' bytes, as the integer's: x86-64 is little-endian, be reverses them first)
+            "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => {
+                let it = if f32 { types::I32 } else { types::I64 };
+                let bits = self.b.ins().bitcast(it, MemFlagsData::new(), a);
+                let n = if f32 { 4 } else { 8 };
+                let at = Ty::Array(intern(Ty::U8), n);
+                let out = self.temp(at);
+                let v = if name == "to_be_bytes" { self.b.ins().bswap(bits) } else { bits };
+                let mut fl = MemFlagsData::new();
+                fl.set_notrap();
+                self.b.ins().store(fl, v, out, 0);
+                (Some(out), at)
+            }
+            // (std's: r = a % b, r + |b| when r < 0; the quotient is trunc(a / b), one less (b > 0) or more when r < 0)
+            "rem_euclid" | "div_euclid" => {
+                let b = arg(self, 0, t)?;
+                let r = libm(self, "fmod", vec![a, b])?;
+                let z = fc(self, 0.0);
+                let neg = self.b.ins().fcmp(FloatCC::LessThan, r, z);
+                if name == "rem_euclid" {
+                    let ab = self.b.ins().fabs(b);
+                    let fixed = self.b.ins().fadd(r, ab);
+                    (Some(self.b.ins().select(neg, fixed, r)), t)
+                } else {
+                    let d = self.b.ins().fdiv(a, b);
+                    let q = self.b.ins().trunc(d);
+                    let one = fc(self, 1.0);
+                    let qm = self.b.ins().fsub(q, one);
+                    let qp = self.b.ins().fadd(q, one);
+                    let bpos = self.b.ins().fcmp(FloatCC::GreaterThan, b, z);
+                    let adj = self.b.ins().select(bpos, qm, qp);
+                    (Some(self.b.ins().select(neg, adj, q)), t)
+                }
+            }
             // NaN for NaN, otherwise a signed 1
             "signum" => {
                 let one = fc(self, 1.0);
@@ -1297,7 +1340,8 @@ pub(crate) const FLOAT_LIB2: &[&str] = &["powf", "atan2", "hypot"];
 pub(crate) const FLOAT_BUILTINS: &[&str] = &[
     "sqrt", "abs", "floor", "ceil", "trunc", "fract", "mul_add", "copysign", "min", "max", "is_nan", "is_finite", "is_infinite",
     "is_sign_negative", "is_sign_positive", "signum", "to_bits", "recip", "to_degrees", "to_radians", "clamp", "powi", "log",
-    "total_cmp", "abs_sub", "is_normal", "is_subnormal", "classify",
+    "total_cmp", "abs_sub", "is_normal", "is_subnormal", "classify", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "rem_euclid",
+    "div_euclid", "to_int_unchecked",
 ];
 
 /// Whether `t.m(..)` of a number type t is a method codegen builds in (std's inherent method)

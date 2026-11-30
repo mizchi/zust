@@ -244,7 +244,18 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                 // (not the argument of a fn pointer's type or an `Fn(..)` bound: `fn(Foo)`, `dyn Fn(Foo)` name the type)
                 .filter(|_| (is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>'))))
-                .map(|a| a.2),
+                .map(|a| a.2)
+                // (std's tuple structs, `.map(Wrapping)` (num-traits): one field, where the program has none of the name
+                // and the name is a call's argument)
+                .or_else(|| {
+                    (matches!(name, "Wrapping" | "Saturating" | "Reverse")
+                        && !ar.iter().any(|a| a.1 == *name)
+                        && is_sym(p, b'(')
+                        && p >= 1
+                        && toks[p - 1].0 == 0
+                        && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
+                    .then_some(1)
+                }),
             (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2),
         };
         // (Self::V is not rewritten, since its type is not known on the spot)
