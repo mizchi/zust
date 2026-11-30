@@ -11180,7 +11180,9 @@ fn hoisted_err_holds(msg: &str) -> bool {
         // (an item's written types: an unsized type where a Sized one is needed, sized_error)
         "the size for values of type `",
         // (an impl's method against its trait's: an impl in a fn body is hoisted)
-        "impl has stricter requirements than trait"];
+        "impl has stricter requirements than trait",
+        // (a fn pointer type's binder in a local item's type: `type Bad = for<'a> fn() -> &'a u8;` in a fn body)
+        "return type references lifetime `"];
     let unused = msg.starts_with("function `") && msg.contains("is never used") || msg.starts_with("type parameter `") && msg.ends_with("is never used (E0091)")
         // (two variants or foreign items of one name, in the item itself)
         || msg.starts_with("the name `") && msg.ends_with("is defined multiple times (E0428)");
@@ -14935,6 +14937,7 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
 /// (coherence/coherence-free-vs-bound-region.rs). Only where the two differ in that alone: a `'static` against a
 /// parameter is another matter
 fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, deny_leak: bool) -> Option<String> {
+    use crate::parse::{GArg, Ty as PTy};
     use crate::types::TySyn;
     if !sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr") && sm.impl_trait.is_some()) {
         return None;
@@ -14942,15 +14945,155 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
     // (each region of the impl's self type, as written, the markers of fn pointer types left out: a region the fn
     // pointer type binds by its class (renumbered by its first place: `for<'a, 'b> fn(&'a u8, &'b u8)` and `fn(&u8,
     // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart)
-    let pattern = |ii: usize| -> Option<Vec<i32>> {
+    // (a fn pointer type whose inputs have one lifetime gives it to its result's elided ones: `fn(&u8) -> &u8` is
+    // `for<'a> fn(&'a u8) -> &'a u8`. Nested fn pointer types bind their own; an input with a trait object or
+    // `impl Trait` is left as written)
+    fn link_elided(t: &mut PTy, n: &mut usize) {
+        fn input_lts(t: &PTy, out: &mut Vec<Option<String>>) -> bool {
+            match t {
+                PTy::Ref(l, _, i) => {
+                    out.push(l.clone().filter(|l| l != "'_"));
+                    input_lts(i, out)
+                }
+                PTy::Path(q, p) => {
+                    let mut ok = q.as_deref().is_none_or(|q| input_lts(q, out));
+                    for sg in &p.segs {
+                        ok &= sg.fn_args.is_none();
+                        for a in &sg.args {
+                            match a {
+                                GArg::Lifetime(l) => out.push(Some(l.clone()).filter(|l| l != "'_")),
+                                GArg::Ty(t) | GArg::Bind(_, t) => ok &= input_lts(t, out),
+                                GArg::Const(_) => {}
+                            }
+                        }
+                    }
+                    ok
+                }
+                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => input_lts(i, out),
+                PTy::Tuple(ts) => ts.iter().fold(true, |ok, t| input_lts(t, out) && ok),
+                PTy::Fn(..) | PTy::Never => true,
+                _ => false,
+            }
+        }
+        fn fill(t: &mut PTy, name: &str) {
+            match t {
+                PTy::Ref(l, _, i) => {
+                    if l.as_deref().is_none_or(|l| l == "'_") {
+                        *l = Some(name.to_string());
+                    }
+                    fill(i, name);
+                }
+                PTy::Path(q, p) => {
+                    if let Some(q) = q {
+                        fill(q, name);
+                    }
+                    for sg in &mut p.segs {
+                        for a in &mut sg.args {
+                            match a {
+                                GArg::Lifetime(l) if l == "'_" => *l = name.to_string(),
+                                GArg::Ty(t) | GArg::Bind(_, t) => fill(t, name),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fill(i, name),
+                PTy::Tuple(ts) => ts.iter_mut().for_each(|t| fill(t, name)),
+                _ => {}
+            }
+        }
+        match t {
+            PTy::Fn(ps, r) => {
+                ps.iter_mut().for_each(|p| link_elided(p, n));
+                link_elided(r, n);
+                let mut lts = vec![];
+                if ps.iter().fold(true, |ok, p| input_lts(p, &mut lts) && ok) && lts.len() == 1 {
+                    let name = match lts.pop().flatten() {
+                        Some(l) => l,
+                        None => {
+                            *n += 1;
+                            let name = format!("'__elided{n}");
+                            ps.iter_mut().for_each(|p| fill(p, &name));
+                            name
+                        }
+                    };
+                    fill(r, &name);
+                }
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => link_elided(i, n),
+            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| link_elided(t, n)),
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    link_elided(q, n);
+                }
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                            link_elided(t, n);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // (the qualifiers of the fn pointer types an impl's header writes, which its parsed type does not keep:
+    // `unsafe fn(&u8)` and `extern "C" fn(&u8)` are not `fn(&u8)`. `extern` alone is `extern "C"`)
+    fn qualifiers(head: &str) -> String {
+        let head = head.trim_start();
+        let head = head.strip_prefix("unsafe").map(str::trim_start).unwrap_or(head);
+        let mut out = String::new();
+        let mut rest = head;
+        while let Some(i) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '"' || c == '_') {
+            rest = &rest[i..];
+            if let Some(r) = rest.strip_prefix('"') {
+                let end = r.find('"').unwrap_or(r.len());
+                out.push_str(&r[..end]);
+                out.push(' ');
+                rest = r.get(end + 1..).unwrap_or("");
+                continue;
+            }
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let w = &rest[..end];
+            rest = &rest[end..];
+            match w {
+                "unsafe" => out.push_str("unsafe "),
+                "extern" => {
+                    out.push_str("extern ");
+                    if !rest.trim_start().starts_with('"') {
+                        out.push_str("C ");
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    // (an impl's trait arguments as types, lifetimes left out as coherence leaves them out, where none has a fn
+    // pointer type or a trait object, whose binders the types do not keep; and all of them read)
+    fn plain(t: &TySyn) -> bool {
+        match t {
+            TySyn::FnPtr(_) | TySyn::Dyn(_) | TySyn::Infer => false,
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => plain(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().all(plain),
+            _ => true,
+        }
+    }
+    let pattern = |ii: usize| -> Option<(Vec<i32>, String)> {
         let text = src.get(items.get(ii)?.start..items.get(ii)?.end)?;
         let head = text.split('{').next().unwrap_or(text);
         let file = crate::parse::parse_file(&format!("{head} {{}}")).ok()?;
-        let crate::parse::ItemKind::Impl(g, _, st, _) = &file.items.first()?.kind else { return None };
+        let crate::parse::ItemKind::Impl(g, tr, st, _) = &file.items.first()?.kind else { return None };
+        let targs = tr.as_ref()?.1.segs.last()?.args.iter().filter(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))).count();
+        if targs != sums.get(ii)?.impl_trait_args.len() || !sums.get(ii)?.impl_trait_args.iter().all(plain) {
+            return None;
+        }
         let lts: Vec<String> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+        let mut st = st.clone();
+        link_elided(&mut st, &mut 0);
         let mut s = crate::regions::Slots { lts: lts.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut codes = vec![];
-        s.slots(st, false, &mut codes);
+        s.slots(&st, false, &mut codes);
         let mut classes: Vec<u8> = vec![];
         let mut out = vec![];
         for c in codes.into_iter().filter(|&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS) {
@@ -14974,22 +15117,22 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
                 -2
             });
         }
-        Some(out)
+        Some((out, qualifiers(head)))
     };
-    let mut seen: Vec<(&str, &TySyn, Vec<i32>)> = vec![];
+    let mut seen: Vec<(&str, &[TySyn], &TySyn, Vec<i32>, String)> = vec![];
     for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
         if sm.impl_self.as_deref() != Some("__fnptr") {
             continue;
         }
         let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
-        let Some(pat) = pattern(ii) else { continue };
+        let Some((pat, quals)) = pattern(ii) else { continue };
         // (two impls of one trait for fn pointer types of one shape whose regions differ where one of them is bound
         // by the type: rustc's leak check tells them apart, which the lint denies (`for<'a, 'b> fn(&'a u8, &'b u8)`
         // and `for<'a> fn(&'a u8, &'a u8)`, `for<'a> fn(&'a u8)` and `fn(&'static u8)`, `impl<'a> .. for fn(&'a u8)`
         // and `fn(&u8)`). Ones with no region bound are not of the lint: equal, or overlapping, or not)
-        for (tr2, st2, p2) in &seen {
+        for (tr2, a2, st2, p2, q2) in &seen {
             let bound = |p: &Vec<i32>| p.iter().any(|&x| x >= 0);
-            if *tr2 != tr || *st2 != st || p2.len() != pat.len() {
+            if *tr2 != tr || *a2 != sm.impl_trait_args.as_slice() || *st2 != st || p2.len() != pat.len() || *q2 != quals {
                 continue;
             }
             // (one type, its lifetimes named or bound alike (`for<'a> fn(&'a u8)` and `for<'b> fn(&'b u8)`): E0119,
@@ -15001,7 +15144,7 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
                 return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type that binds a lifetime the other impl does not (coherence_leak_check)", items.get(ii)?.line));
             }
         }
-        seen.push((tr, st, pat));
+        seen.push((tr, &sm.impl_trait_args, st, pat, quals));
     }
     None
 }

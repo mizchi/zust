@@ -7048,3 +7048,22 @@ fn part64_fn_pointer_binders_e0581_and_coherence() {
     errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "bound against 'static");
     errors_at("trait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nimpl Tr for fn(&u16) {}\nfn main() {}\n", &[], "lint not denied");
 }
+
+#[test]
+fn part64_review_cases() {
+    // (from the review of #473, each checked with rustc 1.97: an elided result takes the inputs' one lifetime, so
+    // `fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`, nested fn pointer types binding their own)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> &'a u8 {}\nfn main() {}\n", &[(3, "(E0119)")], "elided result");
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> for<'b> fn(&'b u8) -> &'b u8 {}\nfn main() {}\n", &[(3, "(E0119)")], "nested");
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> &'static u8 {}\nfn main() {}\n", &[], "a 'static result");
+    // (the trait's arguments: impls of other arguments are not one, lifetimes in them left out as coherence does)
+    errors_at("trait Tr<X> {}\nimpl Tr<u8> for fn(&u8) {}\nimpl Tr<u16> for fn(&u8) {}\nfn main() {}\n", &[], "trait args differ");
+    errors_at("trait Tr<X> {}\nimpl<'a> Tr<&'a u8> for fn(&u8) {}\nimpl<'b> Tr<&'b u8> for fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "trait args renamed");
+    errors_at("trait Tr<X> {}\nimpl<'a> Tr<&'a u8> for fn(&u8) {}\nimpl Tr<&'static u8> for fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "trait args overlap");
+    // (`unsafe` and the ABI are the type's: `extern` alone is `extern "C"`)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) {}\nimpl Tr for unsafe fn(&u8) {}\nimpl Tr for extern \"C\" fn(&u8) {}\nunsafe trait U {}\nunsafe impl U for unsafe fn(&u8) {}\nunsafe impl U for fn(&u8) {}\nfn main() {}\n", &[], "qualifiers differ");
+    errors_at("trait Tr {}\nimpl Tr for extern fn(&u8) {}\nimpl Tr for extern \"C\" fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "extern is C");
+    errors_at("trait Tr {}\nimpl Tr for unsafe fn(&u8) {}\nimpl Tr for for<'a> unsafe fn(&'a u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "unsafe alike");
+    // (E0581 in an item of a fn body, at its line)
+    errors_at("fn main() {\n    type Bad = for<'a> fn() -> &'a u8;\n}\n", &[(2, "(E0581)")], "local alias");
+}
