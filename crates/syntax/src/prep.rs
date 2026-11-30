@@ -84,6 +84,9 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
     let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods(s2) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
+    // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)
+    let qualified = lexer::qualify_glob_variants(s2, fix);
+    let s2: &str = qualified.as_deref().unwrap_or(s2);
     let flat = lexer::flatten_modules_fix(s2, crates, fix);
     let s3: &str = match &flat {
         Some(t) => t.as_str(),

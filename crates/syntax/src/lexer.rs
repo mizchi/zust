@@ -1132,6 +1132,21 @@ mod tests {
         assert!(out.contains("let _ = cc__make();"), "{out}");
     }
 
+    /// A field's shorthand named like a renamed item (convert_case's `Custom { len, .. } => len` beside its module's
+    /// `fn len`, which a crate's prefix renames): the field keeps its name and the binding is renamed as its uses are.
+    /// A block of that one name, after a condition or a fn's return type, stays a block
+    #[test]
+    fn a_field_shorthand_keeps_the_field() {
+        let src = "mod d {\n    pub mod sep {\n        pub enum Sep { Custom { len: usize, at: usize }, Comma }\n        pub struct P { pub len: usize }\n        pub fn len(b: Sep) -> usize {\n            match b {\n                Sep::Comma => 1,\n                Sep::Custom { len, .. } => len,\n            }\n        }\n        pub fn at(b: Sep) -> usize { if let Sep::Custom { ref mut at, len } = b { *at + len } else { 0 } }\n        pub fn mk(len: usize) -> P { let p = P { len }; P { len: p.len } }\n        pub fn blk(b: usize, X: usize) -> usize { let g = if b == X { len } else { len }; g(Sep::Comma) }\n        pub fn ret() -> usize { let _ = |len: usize| -> P { P { len } }; 0 }\n    }\n}\nfn main() {}\n";
+        let out = ren(src);
+        assert!(out.contains("d__sep__Sep::Custom { len: d__sep__len, .. } => d__sep__len,"), "{out}");
+        assert!(out.contains("d__sep__Sep::Custom { at: ref mut d__sep__at, len: d__sep__len } = b { *d__sep__at + d__sep__len }"), "{out}");
+        // (a parameter of the name is a local, not renamed)
+        assert!(out.contains("let p = d__sep__P { len }; d__sep__P { len: p.len }"), "{out}");
+        assert!(out.contains("let g = if b == X { d__sep__len } else { d__sep__len };"), "{out}");
+        assert!(out.contains("-> d__sep__P { d__sep__P { len } }"), "{out}");
+    }
+
     fn ren(src: &str) -> String {
         rename_module_collisions_in(src, &["d".to_string()]).unwrap_or_else(|| src.to_string())
     }
@@ -1585,6 +1600,139 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
     let line = b[..a].iter().filter(|&&c| c == b'\n').count() + 1;
     let col = a - b[..a].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1) + 1;
     format!("{line}:{col}: prefix `{w}` is unknown")
+}
+
+/// A block's glob of an enum, `fn len(self) { use Boundary::*; match self { Custom { len, .. } => len, .. } }`, beside
+/// another block's glob of an enum with a variant of the same name (convert_case's `Boundary::Custom` and
+/// `Pattern::Custom`): hoisting moves both `use`s to the crate's top, where the name is ambiguous. In the block, the
+/// bare name of such a variant is written as its path, `Boundary::Custom`. None if nothing changes. fix: as
+/// rename_module_collisions_fix's (the columns after a change, on its line)
+pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    if !src.contains("::*") || src.matches("enum").nth(1).is_none() {
+        return None;
+    }
+    let s = src.as_bytes();
+    let toks = tokenize(s);
+    let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
+    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
+    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
+    let colons = |k: usize| k + 1 < toks.len() && is_sym(k, b':') && is_sym(k + 1, b':') && toks[k].2 == toks[k + 1].1;
+    // (each bracket's match, and the innermost `{` around each token)
+    let mut close = vec![usize::MAX; toks.len()];
+    let mut brace_of = vec![usize::MAX; toks.len()];
+    let mut st: Vec<usize> = vec![];
+    for k in 0..toks.len() {
+        brace_of[k] = st.iter().rev().find(|&&o| is_sym(o, b'{')).copied().unwrap_or(usize::MAX);
+        if toks[k].0 != 1 {
+            continue;
+        }
+        match s[toks[k].1] {
+            b'(' | b'[' | b'{' => st.push(k),
+            b')' | b']' | b'}' => {
+                if let Some(o) = st.pop() {
+                    close[o] = k;
+                }
+            }
+            _ => {}
+        }
+    }
+    // (the enums' variants: a name at the body's top after `{`, `,` or an attribute's `]`)
+    let mut variants: Vec<(&[u8], &[u8])> = vec![];
+    let mut enum_bodies: Vec<(usize, usize)> = vec![];
+    for k in 0..toks.len().saturating_sub(2) {
+        if !(is_id(k, b"enum") && toks[k + 1].0 == 0) {
+            continue;
+        }
+        let Some(o) = (k + 2..toks.len()).find(|&q| is_sym(q, b'{') || is_sym(q, b';')).filter(|&q| is_sym(q, b'{')) else { continue };
+        let c = close[o];
+        if c == usize::MAX {
+            continue;
+        }
+        enum_bodies.push((o, c));
+        let mut q = o + 1;
+        while q < c {
+            if toks[q].0 == 0 && (is_sym(q - 1, b'{') || is_sym(q - 1, b',') || is_sym(q - 1, b']')) && !is_id(q, b"pub") {
+                variants.push((tok(k + 1), tok(q)));
+            }
+            q = if toks[q].0 == 1 && matches!(s[toks[q].1], b'(' | b'[' | b'{') && close[q] != usize::MAX { close[q] + 1 } else { q + 1 };
+        }
+    }
+    let shared = |v: &[u8], e: &[u8]| variants.iter().any(|&(e2, v2)| v2 == v && e2 != e) && variants.iter().any(|&(e2, v2)| v2 == v && e2 == e);
+    // (a block's `use path::E::*;`: (its `{`, the path as written up to the `*`, E))
+    let mut globs: Vec<(usize, &[u8], &[u8])> = vec![];
+    for k in 0..toks.len() {
+        if !is_id(k, b"use") || (k >= 1 && is_sym(k - 1, b'.')) {
+            continue;
+        }
+        let o = brace_of[k];
+        if o == usize::MAX || (o >= 2 && is_id(o - 2, b"mod")) || close[o] == usize::MAX {
+            continue;
+        }
+        // (`seg::seg::*;`, with a leading `::` or not)
+        let mut q = k + 1;
+        if colons(q) {
+            q += 2;
+        }
+        let start = q;
+        let mut last: Option<usize> = None;
+        while q + 2 < toks.len() && toks[q].0 == 0 && colons(q + 1) {
+            last = Some(q);
+            q += 3;
+        }
+        let Some(e) = last else { continue };
+        if !(is_sym(q, b'*') && q + 1 < toks.len() && is_sym(q + 1, b';')) {
+            continue;
+        }
+        globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e)));
+    }
+    if globs.is_empty() {
+        return None;
+    }
+    // (outer blocks first: an inner block's glob of the name wins)
+    globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
+    let mut path_of: LMap<usize, &[u8]> = LMap::default();
+    for &(o, path, e) in &globs {
+        for k in o + 1..close[o] {
+            if toks[k].0 != 0 || !s[toks[k].1].is_ascii_uppercase() || !shared(tok(k), e) {
+                continue;
+            }
+            // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
+            let after_path = k >= 2 && colons(k - 2);
+            let def = k >= 1 && [&b"enum"[..], b"struct", b"fn", b"const", b"static", b"type", b"trait", b"mod", b"union"].iter().any(|w| is_id(k - 1, w));
+            let next_colon = k + 1 < toks.len() && (is_sym(k + 1, b':') || is_sym(k + 1, b'!'));
+            if after_path || def || next_colon || (k >= 1 && is_sym(k - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
+                continue;
+            }
+            path_of.insert(k, path);
+        }
+    }
+    if path_of.is_empty() {
+        return None;
+    }
+    let mut at: Vec<(usize, &[u8])> = path_of.into_iter().collect();
+    at.sort_by_key(|x| x.0);
+    let mut out = Vec::with_capacity(s.len() + at.len() * 16);
+    let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
+    for (k, path) in at {
+        let p = toks[k].1;
+        out.extend_from_slice(&s[last..p]);
+        while scanned < out.len() {
+            if out[scanned] == b'\n' {
+                line += 1;
+                line_start = scanned + 1;
+                cum = 0;
+            }
+            scanned += 1;
+        }
+        out.extend_from_slice(path);
+        scanned = out.len();
+        cum += path.len() as i32;
+        let col = out[line_start..].iter().filter(|&&x| (x & 0xC0) != 0x80).count() as u32;
+        fix.push((line, col, cum));
+        last = p;
+    }
+    out.extend_from_slice(&s[last..]);
+    String::from_utf8(out).ok()
 }
 
 /// `mod r#ref { .. }` / `crate::r#ref::Ref`: a module's raw name (a keyword's) as the plain name `__rmod_ref`, in each
@@ -3452,6 +3600,52 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
+    // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
+    // `ref` / `mut`, from token f) between `{` / `,` and `,` / `}`, in braces after a capitalized path where a literal or a
+    // pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`). Not a
+    // block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`
+    let shorthand_field = |f: usize, k: usize| -> bool {
+        if f == 0 || k + 1 >= toks.len() || !(is_sym(f - 1, b'{') || is_sym(f - 1, b',')) || !(is_sym(k + 1, b',') || is_sym(k + 1, b'}')) {
+            return false;
+        }
+        let (mut q, mut d) = (f, 0i32);
+        let open = loop {
+            if q == 0 {
+                return false;
+            }
+            q -= 1;
+            if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
+                d += 1;
+            } else if is_sym(q, b'(') || is_sym(q, b'[') || (is_sym(q, b';') && d == 0) {
+                if d == 0 {
+                    return false;
+                }
+                d -= 1;
+            } else if is_sym(q, b'{') {
+                if d == 0 {
+                    break q;
+                }
+                d -= 1;
+            }
+        };
+        if open == 0 || toks[open - 1].0 != 0 || !s[toks[open - 1].1].is_ascii_uppercase() {
+            return false;
+        }
+        let mut h = open - 1;
+        while h >= 3 && is_sym(h - 1, b':') && is_sym(h - 2, b':') && toks[h - 2].2 == toks[h - 1].1 && toks[h - 3].0 == 0 {
+            h -= 3;
+        }
+        if h == 0 {
+            return false;
+        }
+        let b = h - 1;
+        let joined = |c: u8| b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && s[toks[b - 1].1] == c;
+        let op_eq = b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && b"=!<>+-*/%&|^".contains(&s[toks[b - 1].1]);
+        (is_sym(b, b'=') && !op_eq)
+            || (is_sym(b, b'>') && joined(b'='))
+            || [b'(', b'[', b',', b'{', b';', b'|', b'&'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
+            || [&b"let"[..], b"return", b"break"].iter().any(|w| is_id(b, w))
+    };
     // モジュール: (名前の列 (パス), 開き `{`, 閉じ `}`)
     let mut mods: Vec<(Vec<Vec<u8>>, usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![]; // (mods の番号, 開いたときの深さ)
@@ -5053,7 +5247,24 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // (a name before a `:` only when it is no field: the walk back to a `where` is for a name that is renamed)
             if let Some(nn) = nn.filter(|nn| !(std_path(nn) && k + 1 < toks.len() && is_sym(k + 1, b'!'))) {
                 if !next_colon || is_def || in_where() {
-                    repl.push((k, k, nn));
+                    // (a struct literal's or pattern's shorthand, `Custom { len, .. } => len` beside a renamed `fn len`:
+                    //  the field keeps its name, the binding is renamed as its uses are, `Custom { len: d__len, .. }`)
+                    let mut f = k;
+                    while f >= 1 && (is_id(f - 1, b"mut") || is_id(f - 1, b"ref")) {
+                        f -= 1;
+                    }
+                    if !is_def && shorthand_field(f, k) {
+                        let mut t = n.to_vec();
+                        t.extend_from_slice(b": ");
+                        for q in f..k {
+                            t.extend_from_slice(tok(q));
+                            t.push(b' ');
+                        }
+                        t.extend_from_slice(&nn);
+                        repl.push((f, k, t));
+                    } else {
+                        repl.push((k, k, nn));
+                    }
                 }
             }
         }
