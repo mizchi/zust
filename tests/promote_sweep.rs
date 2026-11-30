@@ -1,7 +1,9 @@
-//! Expressions shaped like a constant a `&` promotes to static data, which rustc rejects (#433): each is lowered
-//! as any other expression before it is promoted, so it gives the lowering's error. `main` says what main gives:
-//! the same error, or none (main promoted the value without lowering it, cutting a part to the type expected
-//! there or filling a missing field with zeros)
+//! Expressions shaped like a constant a `&` promotes to static data, and named constants of such values, which rustc
+//! rejects (#433). An rvalue is lowered as any other expression before it is promoted, and a named constant whose
+//! value the promotion's walk does not accept (a part of another type than expected, a field missing or twice, a
+//! constructor of other arguments) is lowered at the use: either way the error is the lowering's. The last column
+//! says what main gives: the same error, or none ("accepted": main promoted the value without lowering it, cutting a
+//! part to the type expected there or filling a missing field with zeros)
 
 #[test]
 fn invalid_promotable_shapes_give_the_lowering_s_error() {
@@ -35,6 +37,13 @@ fn invalid_promotable_shapes_give_the_lowering_s_error() {
         ("float_for_int", "\nfn main() { let r: &u32 = &1.5; println!(\"{:?}\", r); }\n", "2:28: mismatched types: expected `&u32`, found `&f64`", "same"),
         ("nested_struct_missing", "#[derive(Debug)] struct I { a: u8, b: u8 } #[derive(Debug)] struct O { i: I }\nfn main() { let r = &O { i: I { a: 1 } }; println!(\"{:?}\", r); }\n", "2:29: missing fields in initializer of `I`", "accepted"),
         ("variant_arity", "\nfn main() { let r: &Option<u8> = &Some(1, 2); println!(\"{:?}\", r); }\n", "2:35: variant `Some` takes 1 fields", "accepted"),
+        ("const_missing_field", "#[derive(Debug)] struct S { a: u8, b: u8 } const C: S = S { a: 1 };\nfn main() { let r = &C; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:1: missing fields in initializer of `S`", "accepted"),
+        ("const_field_of_missing", "#[derive(Debug)] struct S { a: u8, b: u8 } const C: S = S { a: 1 };\nfn main() { let r = &C.b; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:1: missing fields in initializer of `S`", "accepted"),
+        ("const_duplicate_field", "#[derive(Debug)] struct S { a: u8 } const C: S = S { a: 1, a: 2 };\nfn main() { let r = &C; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:17: field `a` specified more than once", "accepted"),
+        ("const_tuple_elem", "const C: (u8, u8) = (1, 300u16);\nfn main() { let r = &C; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:6: mismatched types: expected `u8`, found `u16`", "accepted"),
+        ("const_repeat_range", "const C: [u8; 2] = [1000; 2];\nfn main() { let r = &C; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:2: literal out of range for `u8`", "same"),
+        ("const_ctor_arity", "#[derive(Debug)] struct T(u8, u8); const C: T = T(1);\nfn main() { let r = &C; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:1: this struct takes 2 fields", "accepted"),
+        ("const_nested_missing", "#[derive(Debug)] struct I { a: u8, b: u8 } #[derive(Debug)] struct O { i: I } const C: O = O { i: I { a: 1 } };\nfn main() { let r = &C; println!(\"{:?}\", r); }\n", "0:1: in constant `C`: 2:9: missing fields in initializer of `I`", "accepted"),
     ];
     let dir = std::env::temp_dir().join(format!("promote_sweep_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

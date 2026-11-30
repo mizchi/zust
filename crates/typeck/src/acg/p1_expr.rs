@@ -2281,15 +2281,26 @@ impl Cx<'_> {
             let base = self.prog.base_of(sid);
             (self.prog.has_drop && self.prog.drop_impls.contains(&base)) || own_interior_mut(&self.prog.structs[base as usize].name)
         };
-        // (the fields a constructor fills: of the variant its path names, for an enum)
-        let fields_of = |sid: u32, p: &Path| -> Option<&[(String, Ty, u32)]> {
+        // (the fields a constructor fills, and its kind: of the variant its path names, for an enum; a struct's by the
+        // names of its fields. A union is not read)
+        let ctor_of = |sid: u32, p: &Path| -> Option<(&[(String, Ty, u32)], crate::types::VariantKind)> {
+            use crate::types::VariantKind as K;
             let sd = &self.prog.structs[sid as usize];
             if !sd.is_enum {
-                return Some(&sd.fields);
+                if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
+                    return None;
+                }
+                let kind = match sd.fields.first() {
+                    None => K::Unit,
+                    Some(f) if f.0 == "0" => K::Tuple,
+                    Some(_) => K::Struct,
+                };
+                return Some((&sd.fields, kind));
             }
             let n = &p.segs.last()?.name;
-            sd.variants.iter().find(|v| &v.name == n).map(|v| v.fields.as_slice())
+            sd.variants.iter().find(|v| &v.name == n).map(|v| (v.fields.as_slice(), v.kind))
         };
+        let fields_of = |sid: u32, p: &Path| ctor_of(sid, p).map(|c| c.0);
         // (the path of a constructor or a unit value names t's struct or enum, or one of its variants)
         let names_t = |sid: u32, p: &Path| {
             let (pp, b) = (PPath::of(p), self.prog.base_of(sid));
@@ -2328,21 +2339,27 @@ impl Cx<'_> {
                 own(sid) || fs.len() != xs.len() || xs.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1))
             }
             (Expr::Tuple(_), _) => true,
+            // (a struct literal of every field once and no other, as the lowering asks: a named constant's value is not
+            // lowered at each `&C`)
             (Expr::Struct(p, xs, None), Ty::Struct(sid)) => {
                 own(sid)
                     || !names_t(sid, p)
                     || match fields_of(sid, p) {
-                        Some(fs) => xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_val(x, f.1, depth + 1))),
+                        Some(fs) => {
+                            fs.iter().any(|f| xs.iter().filter(|(n, _)| *n == f.0).count() != 1)
+                                || xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_val(x, f.1, depth + 1)))
+                        }
                         None => true,
                     }
             }
+            // (a tuple struct's or tuple variant's constructor, of as many arguments as it has fields)
             (Expr::Call(f, args), Ty::Struct(sid)) if is_promotable(self, e) => {
                 let Expr::Path(_, p) = strip_paren(f) else { return true };
                 own(sid)
                     || !names_t(sid, p)
-                    || match fields_of(sid, p) {
-                        Some(fs) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1)),
-                        None => true,
+                    || match ctor_of(sid, p) {
+                        Some((fs, crate::types::VariantKind::Tuple)) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1)),
+                        _ => true,
                     }
             }
             (Expr::Path(_, p), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
@@ -2360,7 +2377,9 @@ impl Cx<'_> {
                 Some(_) => self.promote_blocked(t),
                 // (a unit variant (`None`) or a unit struct of t: it holds nothing)
                 None => match t {
-                    Ty::Struct(sid) if self.prog.structs[sid as usize].is_enum || self.prog.structs[sid as usize].fields.is_empty() => own(sid) || !names_t(sid, p),
+                    Ty::Struct(sid) if self.prog.structs[sid as usize].is_enum || self.prog.structs[sid as usize].fields.is_empty() => {
+                        own(sid) || !names_t(sid, p) || !matches!(ctor_of(sid, p), Some((_, crate::types::VariantKind::Unit)))
+                    }
                     _ => self.promote_blocked(t),
                 },
             },
