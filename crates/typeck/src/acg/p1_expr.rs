@@ -5868,6 +5868,7 @@ impl Cx<'_> {
         }
         // (the lifetimes written on the type: `A::<'a>::new`, `<A<'a>>::new`, `<A<'a> as Tr>::f`)
         let mut written = None;
+        let mut written_tys = None;
         if let Expr::Path(q, p) = &**func {
             let seg = match q.as_deref() {
                 Some(crate::parse::Ty::Path(None, qp)) => qp.segs.last(),
@@ -5876,6 +5877,11 @@ impl Cx<'_> {
             };
             let ls: Vec<String> = seg.map(|s| s.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect()).unwrap_or_default();
             written = (!ls.is_empty()).then(|| (self.rg.depth + 1, id, ls));
+            // (and the type arguments, where one has a fn pointer type: `Foo::<One>::new(..)`)
+            let ts: Vec<crate::parse::Ty> = seg.map(|s| s.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t.clone()) } else { None }).collect()).unwrap_or_default();
+            if (self.rg_on() || self.rg.eligible) && ts.iter().any(|t| self.parse_ty(t).is_ok_and(|t| super::regionck::has_fn_ty(t, 0))) {
+                written_tys = Some((self.rg.depth + 1, id, ts));
+            }
         }
         // (and those it writes for the fn's own, of a fn with no late-bound lifetime: `lt::<'a>()`)
         let mut fn_written = None;
@@ -5890,6 +5896,7 @@ impl Cx<'_> {
         }
         // (a call of this kind in the arguments keeps the outer one's for after it)
         let outer = std::mem::replace(&mut self.rg.call_self, written);
+        let outer_tys = std::mem::replace(&mut self.rg.call_self_tys, written_tys);
         let outer_fn = std::mem::replace(&mut self.rg.call_fn_lts, fn_written);
         self.bk_arg_flows_before(id, &args);
         // (`<&[u8] as Tr>::m(&v)`: the impl the qualified type names, whose self type it is; not another overload
@@ -5944,6 +5951,7 @@ impl Cx<'_> {
             self.keep_overload.set(None);
         }
         self.rg.call_self = outer;
+        self.rg.call_self_tys = outer_tys;
         self.rg.call_fn_lts = outer_fn;
         if r.is_ok() {
             self.bk_arg_flows(id, &args);

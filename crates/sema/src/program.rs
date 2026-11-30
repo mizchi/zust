@@ -7998,6 +7998,12 @@ impl Program {
                 }
                 let tname = tr.split('<').next().unwrap_or(tr).trim();
                 if !self.user_traits.contains(tname) {
+                    // (a std trait the program's struct or enum derives (`where for<'a> S<'a, T>: Clone` with
+                    // `#[derive(Clone)] struct S<'a, T>(&'a T)`): the derived impl asks it of each type argument, as
+                    // rustc's derive does (derives/imperfect-derive-higher-ranked.rs))
+                    if let Some(e) = self.derived_pred_error(st, tname) {
+                        return Some(e);
+                    }
                     continue;
                 }
                 match self.evaluate(st, tr) {
@@ -8010,6 +8016,25 @@ impl Program {
             }
         }
         None
+    }
+
+    /// fn_pred_error of a std trait `tr` that the program's struct or enum `t` is of derives: the first of its type
+    /// arguments that surely does not implement it, as the derived impl's bounds ask. Surely: a `&mut` for Clone and
+    /// Copy, or a struct or enum of the program's, whose impls are all known (the trait solver does not know all of
+    /// std's for std's types: `fn(u8) -> u8: Debug`)
+    fn derived_pred_error(&self, t: Ty, tr: &str) -> Option<String> {
+        if !matches!(tr, "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+            return None;
+        }
+        let Ty::Struct(s) = t else { return None };
+        let b = self.base_of(s);
+        if !self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from) || !self.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr)) {
+            return None;
+        }
+        let own = |a: Ty| matches!(a, Ty::Struct(x) if !self.is_placeholder(x) && !self.is_tuple(x) && self.struct_item.get(self.base_of(x) as usize).is_some_and(|&i| i < self.prelude_from));
+        let fails = |a: Ty| (matches!(a, Ty::Ref(true, _)) && matches!(tr, "Clone" | "Copy")) || (own(a) && matches!(self.evaluate(a, tr), Certainty::No));
+        let a = self.structs[s as usize].args.iter().copied().find(|&a| fails(a))?;
+        Some(format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.tn(a)))
     }
 
     /// The type a where clause on other than a parameter names for the arguments `args` of a fn's parameters

@@ -4602,7 +4602,10 @@ impl Cx<'_> {
         // (`f(&g())`: the temporary))
         // (or whose bounds are of traits an impl of which has regions to relate: the trait obligations they make)
         let lt_bound = || !self.prog.tdb.lt_traits.is_empty() && sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| self.prog.tdb.lt_traits.contains(super::regionck::bound_trait(b))));
-        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(Self::callee_needs_static) || sig0.params.iter().any(|&p| Self::static_object(p)) || lt_bound()) {
+        // (or whose result's type has a struct or an enum that bounds a type parameter by 'static: what it requires of
+        // the result's regions is the caller's to prove, rg_call)
+        let ret_static = || self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) && super::regionck::has_static_bound_adt(self.prog, sig0.ret, 0);
+        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(Self::callee_needs_static) || sig0.params.iter().any(|&p| Self::static_object(p)) || lt_bound() || ret_static()) {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;

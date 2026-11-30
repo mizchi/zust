@@ -86,6 +86,10 @@ pub struct Rg {
     /// The lifetimes a path call writes on its type (`A::<'a>::new(..)`, `<A<'a> as Tr>::f(..)`): (the call's depth
     /// in call_fn, the callee, the lifetimes in the type's order). rg_call gives them to the impl's lifetimes
     pub call_self: Option<(u32, u32, Vec<String>)>,
+    /// The type arguments such a path writes on its type, when one of them has a fn pointer type (`Foo::<One>::new(..)`
+    /// with `type One = for<'a> fn(&'a (), &'a ())`): rg_call gives the impl's type parameters their trees, with what
+    /// the fn pointer types bind
+    pub call_self_tys: Option<(u32, u32, Vec<PTy>)>,
     /// The lifetimes a path call writes for the fn's own (`lt::<'a>()`, of a fn with no late-bound lifetime), the same
     /// way: rg_call gives them to the callee's own lifetimes, in order
     pub call_fn_lts: Option<(u32, u32, Vec<String>)>,
@@ -741,7 +745,7 @@ fn refs_placeholder(prog: &Program, t: Ty, under: bool, depth: u32) -> bool {
     }
 }
 
-fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
+pub(crate) fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
     if depth > 16 {
         return false;
     }
@@ -3196,7 +3200,33 @@ impl Cx<'_> {
                 Some((it, itr)) if *it == t => Some(itr.clone()),
                 _ => self.rg.fresh(prog, t),
             },
-            None => self.rg.fresh(prog, t),
+            // (a value whose fn pointer types bind regions: the local's type binds them alike, with regions of its own
+            // in the same places, as an annotation of that type would (`let x = p;` of `p: Foo<for<'a> fn(&'a (), &'a
+            // ())>` is no `Foo<for<'a, 'b> fn(&'a (), &'b ())>` after, higher-ranked/higher-ranked-lifetime-equality.rs))
+            None => match &init_tree {
+                Some((it, itr)) if *it == t && !self.rg.late_bound.is_empty() && itr.iter().any(|v| self.rg.late_bound.contains(v)) => {
+                    let mut map: Vec<(u32, u32)> = vec![];
+                    let mut out = Vec::with_capacity(itr.len());
+                    for &v in itr {
+                        if !self.rg.late_bound.contains(&v) {
+                            out.push(self.rg.var());
+                            continue;
+                        }
+                        let n = match map.iter().find(|m| m.0 == v) {
+                            Some(m) => m.1,
+                            None => {
+                                let n = self.rg.var();
+                                self.rg.late_bound.push(n);
+                                map.push((v, n));
+                                n
+                            }
+                        };
+                        out.push(n);
+                    }
+                    Some(out)
+                }
+                _ => self.rg.fresh(prog, t),
+            },
         };
         let Some(tree) = tree else { return };
         if let Some(a) = ann {
@@ -4584,6 +4614,23 @@ impl Cx<'_> {
                 }
             }
         }
+        // (the type arguments written on the impl's self type (`Foo::<One>::new(..)`): the impl's type parameters they
+        // fill have their trees, with the regions their fn pointer types bind (an alias's too): the result is a
+        // `Foo<One>`, not `Foo<Two>` (higher-ranked/higher-ranked-lifetime-equality.rs))
+        let wt = if self.rg.call_self_tys.as_ref().is_some_and(|x| x.0 == self.rg.depth && x.1 == id) { self.rg.call_self_tys.take() } else { None };
+        if let (Some((_, _, ts)), Some(Ty::Struct(ss))) = (wt, sig0.self_ty) {
+            let sargs = prog.structs[ss as usize].args.clone();
+            for (j, pt) in ts.iter().enumerate() {
+                let Some(&Ty::Param(g)) = sargs.get(j) else { continue };
+                let Some(Some(t)) = sol.get(g as usize).copied() else { continue };
+                let codes = self.rg_ann_codes(pt);
+                let flts = self.rg.lts.clone();
+                let tr = self.rg.instantiate(prog, t, Some(&codes), &flts, &[], &mut |me| me.var());
+                if let (Some(tr), Some(slot)) = (tr.filter(|tr| count(prog, t, 0) == Some(tr.len())), targs.get_mut(g as usize)) {
+                    *slot = Some(tr);
+                }
+            }
+        }
         // (the trait obligations of the callee's bounds: the impls they select, with their regions. A fn pointer type
         // written as a type argument (`indirect::<fn(&())>()`) gives its regions there, which it binds)
         // (a type argument inference gives from an argument of a fn pointer type (`not_hr(hr_func)` with `hr_func:
@@ -4837,6 +4884,12 @@ impl Cx<'_> {
         });
         if let Some(rtr) = rtr {
             if count(prog, ret, 0) == Some(rtr.len()) {
+                // (the result's type is well formed, which the callee assumes of it: the caller proves what a struct
+                // or an enum in it that bounds a type parameter by 'static requires (`-> S<&'a T>` with `struct
+                // S<T: 'static>`: 'a: 'static of the call, nll/issue-57265-return-type-wf-check.rs))
+                if !prelude && has_static_bound_adt(prog, ret, 0) {
+                    rg.wf(prog, ret, &rtr, sp);
+                }
                 rg.last_call = Some((rg.depth, ret, rtr));
             }
         }
@@ -6116,7 +6169,7 @@ fn dyn_arg_tokens(s: &str) -> Vec<(String, bool)> {
     out
 }
 
-fn has_fn_ty(t: Ty, depth: u32) -> bool {
+pub(crate) fn has_fn_ty(t: Ty, depth: u32) -> bool {
     if depth > 8 {
         return false;
     }

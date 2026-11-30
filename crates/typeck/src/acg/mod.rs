@@ -180,7 +180,15 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
             w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
         })
     };
-    tys.len() == 2 && tys.iter().all(|t| !t.contains("::") && !t.contains(" as ") && !t.contains("impl ") && !t.contains("dyn ") && !t.contains('\'') && !unknown(t))
+    // (a `()` where a type with a trait object is expected (a body with no tail, `-> Rc<&dyn Fn(&T)>`): no coercion
+    // gives a trait object from it, whatever the parameters are. A trait object's arguments are written spaced
+    // (`dyn Fn(& T #)`): its placeholders joined to their mark first)
+    let unit_for_dyn = |a: &str, b: &str| {
+        let a = a.replace(" #", "#");
+        b == "()" && a != "()" && a.contains("dyn ") && !a.contains("::") && !a.contains(" as ") && !a.contains("impl ") && !unknown(&a)
+    };
+    tys.len() == 2
+        && (tys.iter().all(|t| !t.contains("::") && !t.contains(" as ") && !t.contains("impl ") && !t.contains("dyn ") && !t.contains('\'') && !unknown(t)) || unit_for_dyn(tys[0], tys[1]))
 }
 
 pub fn borrow_check_error(e: &str) -> bool {
@@ -822,7 +830,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
-    let r = if placeholder { r.map_err(|e| e.replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
+    // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
+    let r = if placeholder { r.map_err(|e| e.replace(" #)", ")").replace(" #>", ">").replace(" #,", ",").replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
     let r = r.map_err(|e| if solved(&e) { e.replace(crate::traits::SOLVED_NO, "(E0277)").replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)") } else { e });
     r?;
     cx.bk_check()?;
