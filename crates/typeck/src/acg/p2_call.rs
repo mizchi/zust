@@ -3557,7 +3557,28 @@ impl Cx<'_> {
         if matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, _))) && !lit_int && (is_place_expr(recv) || matches!(self.peek(recv), Some(Ty::Ref(..)))) {
             // (the receiver's tree for the region check: the reference passed, through shared references only)
             let mut recv_tree: Option<(&Expr, usize)> = None;
-            let (r, rt) = if matches!(self.peek(recv), Some(Ty::Ref(..))) {
+            // (a place reached through a `&mut` (`x: &mut u8`, `&mut &mut u8`, `&&mut u8`): the reborrow `&*x` (`&**x`),
+            // as rustc's autoref takes it, which the borrow check holds the loan of while the result needs it (`let p =
+            // x.m(); *x = 1; p` is E0506), and whose region the references it goes through bound)
+            let (mut through, mut any_mut) = (0, false);
+            let mut it = self.peek(recv);
+            while let Some(Ty::Ref(m, i)) = it {
+                through += 1;
+                any_mut |= m;
+                it = Some(*i);
+            }
+            let reborrow = any_mut && through <= 4 && it == Some(t) && is_place_expr(recv);
+            let (r, rt) = if reborrow {
+                let sp = crate::parse::Span { start: expr_start(recv), at: expr_start(recv) };
+                let mut x = recv.clone();
+                for _ in 0..through {
+                    x = Expr::Unary("*".into(), Box::new(x), sp);
+                }
+                let re = self.keep_expr(Expr::Ref(false, Box::new(x)));
+                let (v, vt) = self.expr(re, None)?;
+                recv_tree = Some((re, 0));
+                (v.ok_or("internal: receiver without an address")?, vt)
+            } else if matches!(self.peek(recv), Some(Ty::Ref(..))) {
                 let (v, mut vt) = self.expr(recv, None)?;
                 let mut v = v.ok_or("internal: receiver without a value")?;
                 let mut n = 0;
