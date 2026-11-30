@@ -2698,9 +2698,14 @@ impl Cx<'_> {
                 }
             }
         }
-        // (matching a reference binds by reference (default binding modes): the bindings reborrow `*e`)
+        // (matching a reference binds by reference (default binding modes): the bindings reborrow `*e`. Not under a
+        // `&` / `&mut` pattern, which matches the reference itself: its `ref` bindings borrow the fields they name
+        // (`|&mut (ref k, ref mut v)|`, hashbrown's ExtractIf))
         if let Some((mut p, Some(Ty::Ref(m, _)))) = self.bk_place(e) {
             let binds = pats.iter().any(|p| {
+                if matches!(p, Pat::Ref(..)) {
+                    return false;
+                }
                 let mut v = vec![];
                 crate::ast_closure::pat_idents(p, &mut v);
                 !v.is_empty()
