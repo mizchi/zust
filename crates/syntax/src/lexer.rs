@@ -4830,7 +4830,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         // (nor a method's `fn find(&self ..)` in an impl / trait beside a module's `fn find`: only the item is renamed.
         // A fn nested in a body is renamed with its calls, as before)
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
-        if prev_dot || prev_path || assoc_def || method_def {
+        // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
+        // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
+        let binding = k >= 1
+            && (is_sym(k - 1, b'<') || is_sym(k - 1, b','))
+            && k + 1 < toks.len()
+            && is_sym(k + 1, b'=')
+            && !(k + 2 < toks.len() && (is_sym(k + 2, b'=') || is_sym(k + 2, b'>')) && toks[k + 2].1 == toks[k + 1].2);
+        if prev_dot || prev_path || assoc_def || method_def || binding {
             k += 1;
             continue;
         }
