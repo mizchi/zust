@@ -6596,7 +6596,7 @@ impl Cx<'_> {
                 && self.peek(&cargs[0]).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 && self.trait_candidate(&format!("{ty}::from"), "From").is_some()
         };
-        if ms == "from" && cargs.len() == 1 && (self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg()) {
+        if ms == "from" && cargs.len() == 1 && (self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || !self_prim && self.prog.prim_from_is_std(ty)) {
             let a0 = &cargs[0];
             return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(ty))));
         }

@@ -1615,7 +1615,7 @@ impl Inf<'_> {
         if t == Ty::Char || t == Ty::Bool {
             return None;
         }
-        if m == "from" && args.len() == 1 && self.fn_by(p).is_none() {
+        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || self.prog.prim_from_is_std(ty)) {
             return Some(Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(args[0].clone()))), Box::new(PTy::Path(None, path1(ty)))))));
         }
         if m.starts_with("from") || m.starts_with("try_from") || m == "default" || m == "new" {

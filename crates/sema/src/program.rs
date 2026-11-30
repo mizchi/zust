@@ -10636,6 +10636,16 @@ impl Program {
         out
     }
 
+    /// Whether `ty::from(x)` of a number type is std's `From::from` though the program has a `from` for ty: none of the
+    /// program's `ty::from` is a `From` impl's (num-traits' `impl NumCast for u32 { fn from(n: T) }`). rustc reports
+    /// E0034 for `u32::from(..)` wherever such a trait is in scope, beside the prelude's From, so a path that compiles
+    /// is From's (#318)
+    pub fn prim_from_is_std(&self, ty: &str) -> bool {
+        let key = format!("{ty}::from");
+        let of_from = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == "From");
+        !(self.index.get(key.as_str()).is_some_and(|&i| of_from(i)) || self.overloads.get(key.as_str()).is_some_and(|cs| cs.iter().any(|&c| of_from(c))))
+    }
+
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         if let Some(r) = self.fn_by_p_inner(p, self_sid) {
             return Some(r);
