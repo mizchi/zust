@@ -4,3 +4,6 @@ run-pass	2011
 check-pass	1611
 build-pass	106
 compile-fail	5532
+check-pass	1610
+build-pass	105
+compile-fail	5535

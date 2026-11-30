@@ -1679,6 +1679,7 @@ compile-fail	coherence/coherence-blanket-conflicts-with-specific-trait.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-specific.rs
 compile-fail	coherence/coherence-error-suppression.rs
 check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs
+compile-fail	coherence/coherence-fn-implied-bounds.rs
 check-pass	coherence/coherence-fn-inputs.rs
 compile-fail	coherence/coherence-free-vs-bound-region.rs
 compile-fail	coherence/coherence-impl-trait-for-trait-dyn-compatible.rs
@@ -5065,6 +5066,7 @@ compile-fail	methods/option-cloned-copied-non-ref.rs
 check-pass	methods/overflow-if-subtyping.rs
 compile-fail	methods/probe-for-diagnostic-doesnt-do-extra-work.rs
 check-pass	methods/probe-overflow-due-to-sized-predicate-ordering.rs
+compile-fail	methods/receiver-equality.rs
 check-pass	methods/self-type-is-sup-no-eq.rs
 compile-fail	methods/suggest-convert-ptr-to-ref.rs
 compile-fail	methods/suggest-method-on-call-for-ambig-receiver.rs
@@ -7529,6 +7531,7 @@ compile-fail	share-trait/share-trait-no-feature.rs
 build-pass	simd/wasm-simd-indirect.rs
 compile-fail	single-use-lifetime/dedup.rs
 check-pass	single-use-lifetime/derive-eq.rs
+compile-fail	single-use-lifetime/fn-types.rs
 compile-fail	single-use-lifetime/issue-107998.rs
 compile-fail	single-use-lifetime/lifetime-bounds.rs
 compile-fail	single-use-lifetime/one-use-in-fn-argument.rs
@@ -8032,6 +8035,7 @@ compile-fail	suggestions/missing-assoc-fn.rs
 check-pass	suggestions/missing-assoc-type-bound-restriction.rs
 compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
+compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_discontinuous_arities.rs
@@ -8142,6 +8146,7 @@ compile-fail	suggestions/suggest-split-at-mut.rs
 compile-fail	suggestions/suggest-swap.rs
 compile-fail	suggestions/suggest-swapping-self-ty-and-trait-edition-2021.rs
 compile-fail	suggestions/suggest-swapping-self-ty-and-trait.rs
+compile-fail	suggestions/suggest-trait-in-ufcs-in-hrtb.rs
 compile-fail	suggestions/suggest-trait-items.rs
 compile-fail	suggestions/suggest-tryinto-edition-change.rs
 compile-fail	suggestions/suggest-using-chars.rs

@@ -7032,5 +7032,88 @@ fn part63_trait_where_clauses_on_associated_types() {
     errors_at("trait X<'a> where for<'b> <Self as X<'b>>::U: Clone { type U: ?Sized; }\nimpl X<'_> for i32 { type U = str; }\nimpl X<'_> for u8 { type U = u8; }\nfn main() {}\n", &[(2, "the trait bound `str: Clone` is not satisfied (E0277)")], "higher-ranked");
     // (one that holds, a supertrait's associated type (`Self::Item` of `Iterator`, not the trait's own: not taken),
     // a default method that uses the bound, and a trait object binding the type)
-    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");
+    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");}
+
+#[test]
+fn part64_fn_pointer_binders_e0581_and_coherence() {
+    // (E0581: a lifetime a fn pointer type's binder declares that its result names but none of its parameters, in
+    // a signature or a field. Each checked with rustc 1.97)
+    errors_at("fn f(_x: for<'a> fn() -> &'a u32) {}\nfn main() {}\n", &[(1, "return type references lifetime `'a`, which is not constrained by the fn input types (E0581)")], "E0581 param");
+    errors_at("struct S {\n    a: for<'a> fn(&'a u32) -> &'a u32,\n    d: for<'a> fn() -> &'a u32,\n}\nfn main() {}\n", &[(3, "(E0581)")], "E0581 field");
+    errors_at("struct S {\n    a: for<'a> fn(&'a u32) -> &'a u32,\n    b: for<'a, 'b> fn(&'a u32, &'b u32) -> &'b u32,\n}\nfn main() {}\n", &[], "E0581 none");
+    // (impls of one trait for fn pointer types of one shape: E0119 where they are one type, and where the lint is
+    // denied, a conflict where they differ by what their types bind)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8, &u8) {}\nimpl Tr for for<'a, 'b> fn(&'a u8, &'b u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "one type");
+    errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a, 'b> fn(&'a u8, &'b u8) {}\nimpl Tr for for<'a> fn(&'a u8, &'a u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "binders differ");
+    errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "bound against 'static");
+    errors_at("trait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nimpl Tr for fn(&u16) {}\nfn main() {}\n", &[], "lint not denied");
+}
+
+#[test]
+fn part64_review_cases() {
+    // (from the review of #473, each checked with rustc 1.97: an elided result takes the inputs' one lifetime, so
+    // `fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`, nested fn pointer types binding their own)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> &'a u8 {}\nfn main() {}\n", &[(3, "(E0119)")], "elided result");
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> for<'b> fn(&'b u8) -> &'b u8 {}\nfn main() {}\n", &[(3, "(E0119)")], "nested");
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> &'static u8 {}\nfn main() {}\n", &[], "a 'static result");
+    // (the trait's arguments: impls of other arguments are not one, lifetimes in them left out as coherence does)
+    errors_at("trait Tr<X> {}\nimpl Tr<u8> for fn(&u8) {}\nimpl Tr<u16> for fn(&u8) {}\nfn main() {}\n", &[], "trait args differ");
+    errors_at("trait Tr<X> {}\nimpl<'a> Tr<&'a u8> for fn(&u8) {}\nimpl<'b> Tr<&'b u8> for fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "trait args renamed");
+    errors_at("trait Tr<X> {}\nimpl<'a> Tr<&'a u8> for fn(&u8) {}\nimpl Tr<&'static u8> for fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "trait args overlap");
+    // (`unsafe` and the ABI are the type's: `extern` alone is `extern "C"`)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) {}\nimpl Tr for unsafe fn(&u8) {}\nimpl Tr for extern \"C\" fn(&u8) {}\nunsafe trait U {}\nunsafe impl U for unsafe fn(&u8) {}\nunsafe impl U for fn(&u8) {}\nfn main() {}\n", &[], "qualifiers differ");
+    errors_at("trait Tr {}\nimpl Tr for extern fn(&u8) {}\nimpl Tr for extern \"C\" fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "extern is C");
+    errors_at("trait Tr {}\nimpl Tr for unsafe fn(&u8) {}\nimpl Tr for for<'a> unsafe fn(&'a u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "unsafe alike");
+    // (E0581 in an item of a fn body, at its line)
+    errors_at("fn main() {\n    type Bad = for<'a> fn() -> &'a u8;\n}\n", &[(2, "(E0581)")], "local alias");
+}
+
+#[test]
+fn part65_hidden_adt_lifetimes_in_fn_elision() {
+    // (E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where an input writes a struct with a
+    // lifetime parameter without it: `&X` of `struct X<'a>` has two elided lifetimes. Each checked with rustc 1.97)
+    errors_at("struct X<'a>(&'a ());\nfn c(_f: fn(&X) -> &u8) {}\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "fn pointer");
+    errors_at("struct X<'a>(&'a ());\nstruct S<'a>(&'a dyn Fn(&X) -> &X);\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "Fn sugar in a field");
+    errors_at("struct X<'a>(&'a ());\nfn ok1(_f: fn(&X<'_>) -> &u8) {}\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "written '_");
+    errors_at("struct X<'a>(&'a ());\nfn ok(_f: for<'b> fn(&'b X<'b>) -> &'b u8, _g: &dyn Fn(&u8) -> &u8) {}\nfn main() {}\n", &[], "named");
+    errors_at("struct Ref<'a>(&'a ());\nfn ok(_f: fn(Ref) -> &u8) {}\nfn main() {}\n", &[], "one hidden");
+}
+
+#[test]
+fn part65_adt_fn_pointer_items_and_ambiguous_qpaths() {
+    // (E0599 of an item named on a type of the program's with a fn pointer type among its arguments whose impls are
+    // for that type with other binders: a path's type is matched invariantly. Each checked with rustc 1.97)
+    let b = "struct B<T>(T);\nimpl B<fn(&'static ())> {\n    fn method(self) {}\n}\n";
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    B::<for<'a> fn(&'a ())>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "no associated function or constant named `method` found for struct")], "bound against 'static");
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    <B<for<'a> fn(&'a ())>>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "(E0599)")], "qualified");
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    B::<fn(&'static ())>::method(y);\n}}\nfn main() {{}}\n"), &[], "the impl's type");
+    let hb = "struct B<T>(T);\nimpl B<for<'a> fn(&'a ())> {\n    fn method(self) {}\n}\n";
+    errors_at(&format!("{hb}fn foo(y: B<fn(&())>) {{\n    B::<fn(&())>::method(y);\n}}\nfn main() {{}}\n"), &[], "bound alike");
+    errors_at(&format!("{hb}fn foo<'x>(y: B<fn(&'x ())>) {{\n    B::<fn(&'x ())>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "(E0599)")], "the fn's lifetime against bound");
+    errors_at("struct B<T>(T);\nimpl<T> B<T> {\n    fn method(self) {}\n}\nimpl B<fn(&'static ())> {\n    fn other(self) {}\n}\nfn foo(y: B<fn(&())>) {\n    B::<fn(&())>::method(y);\n}\nfn main() {}\n", &[], "a generic impl's");
+    errors_at("struct B<T>(T);\ntrait Tr { fn m(self); }\nimpl Tr for B<fn(&'static ())> {\n    fn m(self) {}\n}\nfn foo(y: B<fn(&'static ())>) {\n    B::<for<'a> fn(&'a ())>::m(y);\n}\nfn main() {}\n", &[(7, "(E0599)")], "a trait's");
+    // (E0223: an associated type of a reference, a tuple or a generic type's named without a trait)
+    errors_at("pub struct Bar<S>(S);\npub trait Foo {}\nimpl<S> Foo for Bar<S> where for<'a> <&'a S>::Item: Foo {}\nfn main() {}\n", &[(3, "ambiguous associated type `Item`")], "a reference's in a where clause");
+    errors_at("pub struct Bar<S>(S);\npub trait Foo {}\nimpl<S> Foo for Bar<S> where <Vec<S>>::Item: Foo {}\nfn main() {}\n", &[(3, "(E0223)")], "a generic type's in a where clause");
+    errors_at("fn f<S>(_: <Vec<S>>::Item) {}\nfn main() {}\n", &[(1, "(E0223)")], "in a signature");
+    errors_at("pub trait Foo {}\nfn f<S: Iterator>(_: <S>::Item) where S::Item: Foo {}\nfn g<S>() where for<'a> &'a S: IntoIterator, for<'a> <&'a S as IntoIterator>::Item: Foo {}\nfn main() {}\n", &[], "a type parameter's, and with the trait");
+}
+
+#[test]
+fn part65_review_cases() {
+    // (from the review of #480, each checked with rustc 1.97)
+    let fr = "struct Frame<'a>(&'a ());\n";
+    // (a type parameter that takes a struct's name is the parameter's)
+    errors_at(&format!("{fr}fn f<Frame>(_: fn(&Frame) -> &u8) {{}}\nfn main() {{}}\n"), &[], "a type parameter of the struct's name");
+    // (fn types nested in an `Fn(..)`'s parameters, a `fn (..)` spaced, and the bounds of a fn's parameters)
+    errors_at(&format!("{fr}struct Holder<'a>(&'a dyn Fn(fn(&Frame) -> &u8));\nfn main() {{}}\n"), &[(2, "(E0106)")], "nested in Fn sugar");
+    errors_at(&format!("{fr}fn f(_: fn (&Frame) -> &u8) {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "spaced");
+    errors_at(&format!("{fr}fn f<F: Fn(&Frame) -> &u8>(_: F) {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "a parameter's bound");
+    errors_at(&format!("{fr}fn f<F>(_: F) where F: Fn(&Frame) -> &u8 {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "a where clause's bound");
+    // (an impl with parameters that has the item may be the path's)
+    errors_at("struct B<T>(T);\ntrait Tr { fn method(self); }\nimpl<T> B<T> { fn method(self) {} }\nimpl Tr for B<fn(&'static ())> { fn method(self) {} }\nfn foo(y: B<fn(&())>) {\n    B::<fn(&())>::method(y);\n}\nfn main() {}\n", &[], "a generic inherent impl");
+    // (E0223 in a trait object's bound and in a where clause's bounds)
+    errors_at("struct S;\nfn f() where Box<dyn Fn(<&'static S>::Item)>: Sized {}\nfn main() {}\n", &[(2, "(E0223)")], "in a trait object");
+    errors_at("struct S;\ntrait Marker<X> {}\nfn f<T>() where T: Marker<<&'static S>::Item> {}\nfn main() {}\n", &[(3, "(E0223)")], "in a bound");
+    errors_at("struct S;\ntrait Marker<X> {}\ntrait Tr { type Item; }\nimpl Tr for S { type Item = u8; }\nfn f<T>() where T: Marker<<S as Tr>::Item> {}\nfn g<T: Marker<<S as Tr>::Item>>() {}\nfn main() {}\n", &[], "with the trait");
 }

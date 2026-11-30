@@ -1551,10 +1551,12 @@ impl Parser {
         // (a higher-ranked type `for<'a> fn(&'a u8)` / `for<'a> Fn(&'a T)`: the binder is dropped)
         if self.is_ident("for") && self.punct_at(1, "<") {
             self.i += 2;
+            let mut binder: Vec<String> = vec![];
             // (what rustc's parser takes there: `'a`, `'a:`, `'a: 'b + 'c`, a type parameter (rejected later); `,` alone
             // is a parse error)
             while !self.eat_close_angle() {
-                if self.lifetime().is_some() {
+                if let Some(l) = self.lifetime() {
+                    binder.push(l);
                     if self.eat_punct(":") {
                         let at = self.i;
                         while self.lifetime().is_some() {
@@ -1579,7 +1581,19 @@ impl Parser {
             if self.is_ident("dyn") || self.is_ident("impl") {
                 return Err(self.err("`for<...>` expected after `dyn` / `impl`, not before"));
             }
-            return self.ty_inner(plus);
+            let at = self.i;
+            let t = self.ty_inner(plus)?;
+            // (E0581: a lifetime the fn pointer type's binder declares that its result names but none of its
+            // parameters: no call can choose it (`for<'a> fn() -> &'a u32`). At the result's first use of it)
+            if let Ty::Fn(ps, r) = &t {
+                if let Some(l) = binder.iter().find(|l| crate::regions::mentions_lt(r, l) && !ps.iter().any(|p| crate::regions::mentions_lt(p, l))) {
+                    let arrow = (at..self.i).find(|&k| self.toks[k].text == "-" && self.toks.get(k + 1).is_some_and(|t| t.text == ">"));
+                    let pos = arrow.and_then(|a| (a..self.i).find(|&k| self.toks[k].kind == TokKind::Lifetime && self.toks[k].text == *l)).and_then(|k| self.toks.get(k));
+                    let (line, col) = pos.map_or((0, 0), |t| (t.line, t.col + 1));
+                    return Err(format!("{line}:{col}: return type references lifetime `{l}`, which is not constrained by the fn input types (E0581)"));
+                }
+            }
+            return Ok(t);
         }
         if self.is_punct("&") {
             // `&&T` is two &s
