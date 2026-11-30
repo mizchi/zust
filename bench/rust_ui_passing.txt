@@ -3958,6 +3958,7 @@ check-pass	inference/closure-arg-lifetime-by-ref.rs
 run-pass	inference/collection-type-copy-behavior-12909.rs
 compile-fail	inference/deref-suggestion.rs
 compile-fail	inference/dont-collect-stmts-from-parent-body.rs
+compile-fail	inference/downcast-fn-ptr-placeholder.rs
 compile-fail	inference/erase-type-params-in-label.rs
 run-pass	inference/fnonce-closure-call.rs
 run-pass	inference/generic-type-inference-10436.rs
@@ -5087,6 +5088,7 @@ compile-fail	mir/issue-106062.rs
 check-pass	mir/issue-109004-drop-large-array.rs
 compile-fail	mir/issue-121103.rs
 run-pass	mir/issue-29227.rs
+build-pass	mir/issue-75419-validation-impl-trait.rs
 run-pass	mir/issue-76803-branches-not-same.rs
 run-pass	mir/issue-77359-simplify-arm-identity.rs
 compile-fail	mir/issue-83499-input-output-iteration-ice.rs

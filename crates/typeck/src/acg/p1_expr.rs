@@ -2107,6 +2107,8 @@ impl Cx<'_> {
                             _ => to,
                         },
                     },
+                    // (`strip_pos as fn(_) -> _`: the fn's own pointer type, when it fits the holes)
+                    Ty::Fn(_) if has_hole(self.prog, to) && crate::acg::hole_fits(self.prog, to, from) => from,
                     t => t,
                 };
                 if matches!(to, Ty::Ptr(..)) && has_hole(self.prog, to) {

@@ -1595,6 +1595,25 @@ pub fn has_hole(prog: &Program, t: Ty) -> bool {
     }
 }
 
+/// Whether t is pat with each `_` of pat filled in: `fn((usize, &str)) -> &str` fits `fn(_) -> _`
+pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
+    if pat == t {
+        return true;
+    }
+    match (pat, t) {
+        (Ty::Param(i), _) => i == crate::program::HOLE,
+        (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) => m == n && hole_fits(prog, *a, *b),
+        (Ty::Array(a, n), Ty::Array(b, k)) => n == k && hole_fits(prog, *a, *b),
+        (Ty::Slice(a), Ty::Slice(b)) | (Ty::Box(a), Ty::Box(b)) => hole_fits(prog, *a, *b),
+        (Ty::Fn(f), Ty::Fn(g)) => f.params.len() == g.params.len() && f.params.iter().zip(&g.params).all(|(&a, &b)| hole_fits(prog, a, b)) && hole_fits(prog, f.ret, g.ret),
+        (Ty::Struct(a), Ty::Struct(b)) => {
+            let (sa, sb) = (&prog.structs[a as usize], &prog.structs[b as usize]);
+            prog.base_of(a) == prog.base_of(b) && sa.args.len() == sb.args.len() && sa.args.iter().zip(&sb.args).all(|(&x, &y)| hole_fits(prog, x, y))
+        }
+        _ => false,
+    }
+}
+
 /// `Iterator<Item = T>` の (Item, T)
 pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
     if !b.contains('=') || crate::ast_summary::parse_fn_bound(b).is_some() {

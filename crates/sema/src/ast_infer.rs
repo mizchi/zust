@@ -1788,6 +1788,12 @@ impl Inf<'_> {
                         }
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
+                            // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
+                            Some(Ty::Char) if segs.len() == 2 && segs[1] == "UNICODE_VERSION" => {
+                                let base = self.prog.tuple_base(3);
+                                let u = self.known(Ty::U8);
+                                self.adt_ctor(base, None, (0..3).map(|i| (i.to_string(), u)).collect())
+                            }
                             Some(t) if segs.len() == 2 => self.known(t),
                             // (`f32::consts::PI`: the float)
                             None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
