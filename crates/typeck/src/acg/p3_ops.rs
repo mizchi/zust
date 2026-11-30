@@ -870,6 +870,15 @@ impl Cx<'_> {
                     return Ok((Some(e), Ty::Bool));
                 }
             }
+            // (`&Box<T>` == / !=, syn's gen/eq.rs `self1 == other1` of `ReturnType::Type(_, self1)`: through the
+            // reference to the Box, to the values it points to)
+            if let (Ty::Ref(_, b @ Ty::Box(_)), "==" | "!=") = (lt, op) {
+                if !lt.is_fat() && !b.is_fat() {
+                    let e = self.eq_at(l, r, lt, SP)?;
+                    let e = if op == "!=" { self.b.ins().bxor_imm_u(e, 1) } else { e };
+                    return Ok((Some(e), Ty::Bool));
+                }
+            }
             // (pointers cannot be compared in a `const fn`: their addresses are not known during const eval)
             if matches!(lt, Ty::Ptr(..) | Ty::Fn(_)) && self.user_code && self.prog.names.get(self.root as usize).is_some_and(|n| self.prog.const_fns.contains_key(n)) {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
@@ -1626,7 +1635,13 @@ impl Cx<'_> {
                     if self.prog.base_of(e) == self.prog.base_of(base)
                         && (self.prog.structs[e as usize].base.is_some() || fields_of(self, e).iter().all(|f| !self.prog.has_param(f.1)))
                         && !self.prog.has_param(Ty::Struct(e))
-                        && !Ty::Struct(e).is_dst_struct() =>
+                        && !Ty::Struct(e).is_dst_struct()
+                        // (nor one with an unsized argument deeper in its last field, `NoDrop<dyn Tr>` of `struct
+                        // NoDrop<T: ?Sized>(ManuallyDrop<T>)` (syn): the fields decide, and the value is coerced. Not
+                        // behind a pointer, `Foo<[Bar]>` of `struct Foo<'a, B: ?Sized>(&'a B)`, which is sized)
+                        && !(vi.is_none()
+                            && self.prog.structs[e as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))
+                            && fields_of(self, e).last().is_some_and(|f| matches!(f.1, Ty::Struct(_) | Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))) =>
                 {
                     Some(e)
                 }

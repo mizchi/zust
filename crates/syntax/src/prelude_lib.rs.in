@@ -12275,7 +12275,9 @@ impl<T> Iterator for __RecvIter<T> {
 
 
 /// `std::mem::ManuallyDrop` (the value is not dropped: Program::needs_drop knows the name)
-pub struct ManuallyDrop<T> {
+// (T may be unsized, as std's: a struct whose last field is a `ManuallyDrop<T>` unsizes through it, syn's
+// `NoDrop<dyn IterTrait>`)
+pub struct ManuallyDrop<T: ?Sized> {
     // (not `value`: a field of the type it derefs to may have that name, and std's field is private)
     __md_value: T,
 }
@@ -12293,6 +12295,9 @@ impl<T> ManuallyDrop<T> {
     pub unsafe fn take(slot: &mut ManuallyDrop<T>) -> T {
         (&slot.__md_value as *const T).read()
     }
+}
+
+impl<T: ?Sized> ManuallyDrop<T> {
     pub fn deref(&self) -> &T {
         &self.__md_value
     }
@@ -12444,12 +12449,12 @@ impl<T> NonNull<T> {
 }
 
 // (`NonNull::from(&x)` / `NonNull::from(&mut x)`) (#265)
-impl<T> From<&T> for NonNull<T> {
+impl<T: ?Sized> From<&T> for NonNull<T> {
     fn from(r: &T) -> NonNull<T> {
         NonNull { p: r as *const T as *mut T }
     }
 }
-impl<T> From<&mut T> for NonNull<T> {
+impl<T: ?Sized> From<&mut T> for NonNull<T> {
     fn from(r: &mut T) -> NonNull<T> {
         NonNull { p: r as *mut T }
     }
