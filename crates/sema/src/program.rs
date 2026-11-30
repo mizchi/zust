@@ -1906,6 +1906,7 @@ impl Program {
             .flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())))
             .collect();
         p.unit_structs.extend(sums[..user.min(sums.len())].iter().filter(|sm| sm.unit).filter_map(|sm| sm.structs.first().map(|x| x.0.clone())));
+        let mut where_assoc: Vec<(String, String, Vec<String>)> = vec![];
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
@@ -1915,6 +1916,12 @@ impl Program {
                 p.const_fn_tys.insert(n.clone(), (ps.clone(), r.clone()));
             }
             for (tr, n, bs) in &sm.assoc_bounds {
+                // (a trait's where clause on an associated type (`where <Self as X>::U: Clone`): with the member's
+                // own bounds, below)
+                if bs.first().is_some_and(|b| b == "#where") {
+                    where_assoc.push((tr.clone(), n.clone(), bs[1..].to_vec()));
+                    continue;
+                }
                 p.assoc_bounds.insert((tr.clone(), n.clone()), bs.clone());
             }
             for (n, t) in &sm.reprs {
@@ -1946,6 +1953,15 @@ impl Program {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
                     if !sm.adt_defaults.is_empty() {
                         p.add_alias_defaults(n, &sm.adt_defaults);
+                    }
+                }
+            }
+        }
+        for (tr, n, bs) in where_assoc {
+            if let Some(e) = p.assoc_bounds.get_mut(&(tr, n)) {
+                for b in bs {
+                    if !e.contains(&b) {
+                        e.push(b);
                     }
                 }
             }

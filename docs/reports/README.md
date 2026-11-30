@@ -160,3 +160,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-30 | [Region (lifetime) checking, part 60: methods of slice impls on arrays, constants of impls through their traits' lifetimes (higher-ranked bounds, 18)](2026-11-30-01-region-check-60.md) |
 | 2026-11-30 | [Region (lifetime) checking, part 61: the trait a qualified projection of a type parameter needs, generic fns with instances checked for 'static (higher-ranked bounds, 19)](2026-11-30-02-region-check-61.md) |
 | 2026-11-30 | [Region (lifetime) checking, part 62: impls for fn pointer types and the lifetimes their types bind, a callee's where clause no caller proves (higher-ranked bounds, 20)](2026-11-30-03-region-check-62.md) |
+| 2026-11-30 | [Region (lifetime) checking, part 63: a trait's where clauses on its associated types, higher-ranked ones too, held by each impl; std trait methods through a type's path (higher-ranked bounds, 21)](2026-11-30-04-region-check-63.md) |
