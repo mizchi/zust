@@ -4224,6 +4224,35 @@ impl Program {
                 }
             }
         }
+        // (`t: PartialEq<X>` / `PartialOrd<X>`: t's own comparison when X is t, or a program's `impl PartialEq<X> for
+        // t` by its argument's text (`impl PartialEq<u16> for A`, `T: PartialEq<U>` with U = u16), one whose argument
+        // has the impl's parameters taken to fit by its head (`impl<T, U> PartialEq<V<U>> for V<T>`): the prelude's
+        // traits take no argument, so `impls` has them by name alone, and `peq` / `pord` the impls with one)
+        if let Some((n, x)) = ["PartialEq", "PartialOrd"].into_iter().find_map(|n| {
+            tr.strip_prefix(n).map(str::trim).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|x| (n, x))
+        }) {
+            let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let x2 = squeeze(x);
+            if x2 == squeeze(&self.tn(t)) {
+                return self.implements(t, n);
+            }
+            let head = |s: &str| s.split('<').next().unwrap_or(s).to_string();
+            // (the impls' `eq` / `partial_cmp`, `fn eq(&self, other: &Rhs)`: Self matched by t, Rhs by X)
+            let fits = if n == "PartialEq" { &self.peq } else { &self.pord }.iter().any(|&id| {
+                let sg = &self.sigs[id as usize];
+                let (Some(&Ty::Ref(_, st)), Some(&Ty::Ref(_, rt))) = (sg.params.first(), sg.params.get(1)) else { return false };
+                let mut sol = vec![None; sg.generics.len()];
+                self.match_ty(*st, t, &mut sol)
+                    && match self.partial_subst(*rt, &sol) {
+                        Ty::Param(_) => true,
+                        at if self.has_param(at) => head(&squeeze(&self.tn(at))) == head(&x2),
+                        at => squeeze(&self.tn(at)) == x2,
+                    }
+            });
+            if fits {
+                return true;
+            }
+        }
         // The targets of collect (built-in): String / Vec / HashMap and so on
         if tr.starts_with("FromIterator") {
             if let Ty::Struct(sid) = t {
