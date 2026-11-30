@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-30 00:14 UTC on `dd9eda9`: 60 of 273 crates build (22.4% of their downloads); 1279 errors in 173 packages.
+Survey of 2026-11-30 00:33 UTC on `1e5d936`: 60 of 273 crates build (22.4% of their downloads); 1277 errors in 173 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -29,8 +29,8 @@ Survey of 2026-11-30 00:14 UTC on `dd9eda9`: 60 of 273 crates build (22.4% of th
 | 6 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
 | 7 | `…` return types must be `…` | none yet | 1.6% | 0 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.6% | 1 |
-| 9 | cannot find constant `…` | none yet | 1.3% | 1 |
-| 10 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 1.3% | 0 |
+| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 1.4% | 0 |
+| 10 | cannot find constant `…` | none yet | 1.3% | 1 |
 | 11 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.3% | 0 |
 | 12 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.2% | 1 |
 
@@ -59,7 +59,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.1% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: conflicting implementations of trait `…` for `…` (3.8%); inherent impls cannot be unsafe (E0197) (1.7%); `…` return types must be `…` (1.6%); cannot find constant `…` (1.3%); closure may outlive the current function, but it borrows `…`… (1.3%).
+No issue yet, the next to file: conflicting implementations of trait `…` for `…` (3.8%); inherent impls cannot be unsafe (E0197) (1.7%); `…` return types must be `…` (1.6%); closure may outlive the current function, but it borrows `…`… (1.4%); cannot find constant `…` (1.3%).
 
 <!-- /crate-priorities -->
 
