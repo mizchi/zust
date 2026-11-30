@@ -1719,6 +1719,10 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
         if (is_id(k, b"stringify") || is_id(k, b"concat")) && is_sym(k + 1, b'!') && matches!(s[toks[k + 2].1], b'(' | b'[' | b'{') && close[k + 2] != usize::MAX {
             kept.push((k + 2, close[k + 2], None));
         }
+        // (a module's body inside the block, `mod inner { .. }`: it sees none of the block's imports)
+        if is_id(k, b"mod") && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') && close[k + 2] != usize::MAX {
+            kept.push((k + 2, close[k + 2], None));
+        }
         if [&b"fn"[..], b"struct", b"enum", b"impl", b"trait", b"type"].iter().any(|w| is_id(k, w)) {
             let lt = if is_sym(k + 1, b'<') { k + 1 } else if toks[k + 1].0 == 0 && k + 2 < toks.len() && is_sym(k + 2, b'<') { k + 2 } else { continue };
             // (the generics' `>`, and the item's end: its body's `}` or its `;`)
