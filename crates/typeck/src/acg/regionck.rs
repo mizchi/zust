@@ -2961,6 +2961,8 @@ impl Cx<'_> {
             Expr::Field(x, _, _) => self.not_const(x),
             Expr::Block(None, _, b) if b.stmts.len() == 1 => matches!(&b.stmts[0], Stmt::Expr(t, false) if self.not_const(t)),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(|x| self.not_const(x)),
+            // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515)
+            Expr::Repeat(x, _) => self.not_const(x),
             Expr::Struct(_, fs, _) => fs.iter().any(|f| self.not_const(&f.1)),
             _ => false,
         }
