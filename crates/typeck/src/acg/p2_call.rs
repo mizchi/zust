@@ -4576,6 +4576,10 @@ impl Cx<'_> {
             };
             let mut by_ret = false;
             for (i, (a, &pt)) in args.iter().zip(&sig0.params[skip.min(sig0.params.len())..]).enumerate() {
+                // (the parameter's shape first: most are not a reference to a type parameter or an array)
+                if !matches!(pt, Ty::Ref(_, Ty::Param(_) | Ty::Array(..) | Ty::Slice(_))) || !(self.prog.has_param(pt) || matches!(pt, Ty::Ref(_, Ty::Array(..)))) {
+                    continue;
+                }
                 // (a written `&b`: by b's own type, which inference may have recorded as the parameter's)
                 let bt = match strip_paren(a) {
                     Expr::Ref(_, e) => match self.peek(e) {
