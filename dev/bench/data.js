@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796074980683,
+  "lastUpdate": 1796074984469,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -121000,6 +121000,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 176.039,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d94f0d75cffcaa0c5844b418a966eb5f7c4e0231",
+          "message": "Region check part 73: an array's receiver of a slice method borrowed (E0506, E0597, E0700), two closure-trait bounds of other signatures (E0631) (higher-ranked bounds, 31) (#488)\n\nRegion check part 73: an array's receiver of a slice method borrowed (E0506, E0597, E0700), two closure-trait bounds of other signatures (E0631) (higher-ranked bounds, 31)",
+          "timestamp": "2026-12-01T06:36:56+09:00",
+          "tree_id": "4598c1e394a5d9fa285f08c46733e265c2f562ea",
+          "url": "https://github.com/mizchi/zust/commit/d94f0d75cffcaa0c5844b418a966eb5f7c4e0231"
+        },
+        "date": 1796074983951,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.475,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.202,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.335,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 13.788,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.397,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.66,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.179,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 252.501,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 116.852,
             "unit": "MiB"
           }
         ]
