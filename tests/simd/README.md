@@ -27,7 +27,7 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 
 | kind | intrinsics |
 |---|---|
-| memory | `loadu` / `load` / `storeu` / `store` (`ps`, `pd`, `si128`, `si256`), `broadcast_ss` / `_sd` |
+| memory | `loadu` / `load` / `storeu` / `store` (`ps`, `pd`, `si128`, `si256`), `loadl_epi64` / `storel_epi64` (the low 64 bits), `broadcast_ss` / `_sd` |
 | constructors | `setzero`, `set1`, `set` / `setr` (every lane type), `set_m128` / `setr_m128` (and `i` / `d`) |
 | float | `add`, `sub`, `mul`, `div`, `sqrt`, `min`, `max`, `and`, `or`, `xor`, `andnot`, `cmpeq` .. `cmpge`, `cmp::<_CMP_*>` (all 32 predicates), `blendv`, `fmadd` / `fmsub` / `fnmadd` / `fnmsub`, `movemask`, `cvtss_f32` / `cvtsd_f64` |
 | integer | `add`, `sub`, `mullo`, `adds` / `subs` (`epi` / `epu`), `avg_epu8` / `16`, `min` / `max` (`epi` / `epu`), `abs`, `and` / `or` / `xor` / `andnot`, `cmpeq`, `cmpgt`, `cmplt`, `slli` / `srli` / `srai::<N>`, `blendv_epi8`, `packs` / `packus`, `madd_epi16`, `movemask_epi8`, `testz`, `extract::<N>`, `cvtsi128_si32` / `si64` |
