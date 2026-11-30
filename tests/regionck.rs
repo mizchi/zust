@@ -6978,6 +6978,11 @@ fn part61_qualified_projections_review_cases() {
     errors_at("trait Pick<A, B = u8> { type Out; }\nfn h<T: Pick<u16, u8>>(_: Option<<T as Pick<u16>>::Out>) {}\nfn main() {}\n", &[], "defaults on the path");
     errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<T>>::Output>) {}\nfn main() {}\n", &[], "Self default");
     errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<u8>>::Output>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Add2<u8>` is not satisfied (E0277)")], "Self default differs");
+    // (a supertrait's arguments with the bound's in place of its trait's parameters: `T: Sub<u8>` with `trait Sub<A>:
+    // Get<A>` gives `Get<u8>`, not `Get<u16>`)
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\nfn f<T: Sub<u8>>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "supertrait args differ");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub2: Get<u8> {}\nfn g<T: Sub2>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "supertrait writes args");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Sub2: Get<u8> {}\ntrait Mid<B>: Sub<B> {}\nfn f<T: Sub<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn g<T: Sub2>(_: Option<<T as Get<u8>>::Out>) {}\nfn h<T: Mid<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn main() {}\n", &[], "supertrait args match");
     // (a blanket impl's constant by its const arguments too: `PickN<(), 4>` is not `impl<T> PickN<T, 3> for T`'s)
     errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "cannot find value")], "const argument differs");
 }

@@ -14670,6 +14670,42 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             out
         };
         let want: Vec<String> = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(bare(&crate::parse::ty_text(t))) } else { None }).collect();
+        // (the arguments a bound gives against the path's)
+        let same = |got: Vec<String>| -> bool {
+            // (arguments one writes that the other leaves to the trait's defaults: those of its header, `Self` the self
+            // type (`T: Pick<u16>` gives `<T as Pick<u16, u8>>` with `trait Pick<A, B = u8>`, not `<T as Pick<u16,
+            // u32>>`); taken to give it where a default names the trait's parameters, or the trait has a const
+            // parameter or is not the program's)
+            let fill = |v: &[String], n: usize| -> Option<Vec<String>> {
+                let ps = defaults(&tr.name)?;
+                let mut v = v.to_vec();
+                while v.len() < n {
+                    let d = ps.get(v.len())?.1.as_deref()?;
+                    if d == "Self" {
+                        v.push(s.name.clone());
+                        continue;
+                    }
+                    if d.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self" || ps.iter().any(|p| p.0 == w)) {
+                        return None;
+                    }
+                    v.push(bare(d));
+                }
+                Some(v)
+            };
+            let (want, got) = if want.len() == got.len() {
+                (want.clone(), got)
+            } else {
+                let n = want.len().max(got.len());
+                match (fill(&want, n), fill(&got, n)) {
+                    (Some(w), Some(g)) => (w, g),
+                    _ => return true,
+                }
+            };
+            // (or a type alias's name (`Byte` for `u8`): taken to give it)
+            let alias = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| prog.aliases.contains_key(w));
+            want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g))
+        };
+        let inner_of = |b: &str| -> String { b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or("")).to_string() };
         let gives = |b: &String| {
             let b = b.trim();
             // (a higher-ranked bound, `for<'a> Tr<'a>`: of its trait)
@@ -14678,41 +14714,15 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 None => b,
             };
             let head = b.split('<').next().unwrap_or(b).trim();
-            if head.rsplit("::").next() == Some(tr.name.as_str()) {
-                let inner = b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
-                let got: Vec<String> = crate::program::written_type_args(inner).iter().map(|a| bare(a)).collect();
-                // (arguments one writes that the other leaves to the trait's defaults: those of its header, `Self` the
-                // self type (`T: Pick<u16>` gives `<T as Pick<u16, u8>>` with `trait Pick<A, B = u8>`, not `<T as
-                // Pick<u16, u32>>`); taken to give it where a default names the trait's parameters, or the trait has
-                // a const parameter or is not the program's)
-                let fill = |v: &[String], n: usize| -> Option<Vec<String>> {
-                    let ps = defaults(&tr.name)?;
-                    let mut v = v.to_vec();
-                    while v.len() < n {
-                        let d = ps.get(v.len())?.1.as_deref()?;
-                        if d == "Self" {
-                            v.push(s.name.clone());
-                            continue;
-                        }
-                        if d.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self" || ps.iter().any(|p| p.0 == w)) {
-                            return None;
-                        }
-                        v.push(bare(d));
-                    }
-                    Some(v)
-                };
-                let (want, got) = if want.len() == got.len() {
-                    (want.clone(), got)
-                } else {
-                    let n = want.len().max(got.len());
-                    match (fill(&want, n), fill(&got, n)) {
-                        (Some(w), Some(g)) => (w, g),
-                        _ => return true,
-                    }
-                };
-                // (or a type alias's name (`Byte` for `u8`): taken to give it)
-                let alias = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| prog.aliases.contains_key(w));
-                return want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g));
+            let hname = head.rsplit("::").next().unwrap_or(head);
+            let inner = inner_of(b);
+            if hname == tr.name.as_str() {
+                return same(crate::program::written_type_args(&inner).iter().map(|a| bare(a)).collect());
+            }
+            // (through a supertrait that writes its arguments, the bound's in place of its trait's parameters: `T:
+            // Sub<u8>` with `trait Sub<A>: Get<A>` gives `Get<u8>`, not `Get<u16>`)
+            if let Some(sw) = prog.super_written(hname, &crate::program::written_type_args(&inner), &tr.name) {
+                return same(crate::program::written_type_args(&inner_of(&sw)).iter().map(|a| bare(a)).collect());
             }
             // (through a supertrait, or a trait with a where clause, which may name one: `trait Sub where Self: Get`)
             prog.bound_implies(b, &[tr.name.as_str()], true, 0) || (!where_traits.is_empty() && prog.bound_implies(b, where_traits, false, 0))
