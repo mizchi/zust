@@ -4564,6 +4564,57 @@ impl Cx<'_> {
                 self.prog.match_ty(pt, ft, &mut sol);
             }
         }
+        let mut deref_args: Vec<(usize, Expr)> = vec![];
+        // (an argument `&Box<X>` / `&mut Box<X>` for a `&T`-shaped parameter (regex-syntax's `mem::replace(&mut x.ast,
+        // ..)` with `x.ast: Box<Ast>`, `slice::from_ref(sub)` with `sub: &Box<Hir>`, miniz_oxide's `read_u16_le(&dict,
+        // ..)` with `dict: Box<[u8; N]>`, #302): as rustc, the parameter is solved from the expected result (a bare `&T`)
+        // or from X (`&[u8; N]`), and the argument is then deref-coerced to it)
+        {
+            let boxed = |t: Option<Ty>| match t {
+                Some(Ty::Ref(_, Ty::Box(x))) => Some(*x),
+                _ => None,
+            };
+            let mut by_ret = false;
+            for (i, (a, &pt)) in args.iter().zip(&sig0.params[skip.min(sig0.params.len())..]).enumerate() {
+                // (a written `&b`: by b's own type, which inference may have recorded as the parameter's)
+                let bt = match strip_paren(a) {
+                    Expr::Ref(_, e) => match self.peek(e) {
+                        Some(Ty::Box(x)) => Some(*x),
+                        _ => None,
+                    },
+                    _ => boxed(self.peek(a)).copied(),
+                };
+                let (Ty::Ref(m, inner), Some(x)) = (pt, bt) else { continue };
+                // (not `&Box<T>` itself; an array's length parameter is no type parameter has_param sees)
+                if matches!(inner, Ty::Box(_)) || !(self.prog.has_param(pt) || matches!(inner, Ty::Array(..))) {
+                    continue;
+                }
+                if matches!(inner, Ty::Param(_)) {
+                    by_ret = true;
+                    continue;
+                }
+                // (the shape of the box's content: the argument written as its deref, `&*b`, which the parameter
+                // then solves from as it does for any reference)
+                let mut s2 = sol.clone();
+                if !self.prog.match_ty(*inner, x, &mut s2) {
+                    continue;
+                }
+                let unary = |e: Expr| Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(e))), Default::default());
+                let ne = match strip_paren(a) {
+                    Expr::Ref(rm, inner_e) => Expr::Ref(*rm, Box::new(unary((**inner_e).clone()))),
+                    other => Expr::Ref(m, Box::new(unary(unary(other.clone())))),
+                };
+                deref_args.push((i, ne));
+            }
+            if by_ret {
+                if let Some(et) = expected.filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) {
+                    let mut s2 = sol.clone();
+                    if self.prog.match_ty(sig0.ret, et, &mut s2) {
+                        sol = s2;
+                    }
+                }
+            }
+        }
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
         if let Some((r, rt)) = recv {
             self.prog.match_ty(sig0.params[0], rt, &mut sol);
@@ -4573,6 +4624,13 @@ impl Cx<'_> {
         // `Iterator` を受ける引数に Vec / &Vec / スライス / 配列を渡したら (IntoIterator 相当) イテレータにする
         // (a prelude fn's only, whose `I: Iterator` stands for std's `I: IntoIterator` (`zip`, `extend`, `entries`): a
         // program's own `fn f<I: Iterator>` given a Vec is rustc's E0277, "`Vec<u8>` is not an iterator")
+        let deref_refs: Vec<&Expr> = if deref_args.is_empty() {
+            vec![]
+        } else {
+            let kept: Vec<(usize, &Expr)> = deref_args.into_iter().map(|(i, e)| (i, &*self.keep_expr(e))).collect();
+            args.iter().enumerate().map(|(i, a)| kept.iter().find(|k| k.0 == i).map(|k| k.1).unwrap_or(*a)).collect()
+        };
+        let args: &[&Expr] = if deref_refs.is_empty() { args } else { &deref_refs };
         let prelude_callee = self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from);
         let conv: Vec<Option<Expr>> = args
             .iter()
