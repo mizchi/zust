@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796009573588,
+  "lastUpdate": 1796009577506,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -117580,6 +117580,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 173.852,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a9990d812894b66a3967739b01ff4d85e57f635",
+          "message": "syn: token peeks by fn item, hash state reborrow, Vec slice trait methods (#471)\n\n* syn: split-namespace imports, blanket-bound coherence, impls chosen by bounds\n\nsyn 3.0.10 (full, extra-traits) now gets past zago check's item-level\nstage; these are the blockers it hit on the way:\n\n- Module renamer (lexer.rs): a `use` of a name that is a fn in one\n  namespace and an imported struct in the other (syn's `mod ident {\n  pub use proc_macro2::Ident; pub fn Ident(..) }`) now records both:\n  the other namespace's import is resolved once the module's own `use`\n  is read. A where clause's bounded name (`where Ident: PartialEq<I>`)\n  is a type's place, and an unclassified place that is no value's (a\n  tuple's element, `Option<(Ident, Token![:])>`) takes the type.\n- Coherence (program.rs): a blanket impl's bounds are followed through\n  other blanket impls (`impl<T: CustomToken> Token for T` is no Token\n  for Label), and `impl Tr for Box<Pat>` overlaps `impl<T: Parse> Tr\n  for T` only if Box<Pat> can be Parse.\n- Generic Box impls (`impl<T: Parse> Parse for Box<T>`) are recorded\n  as self-type patterns, so `Box<Label>: Parse` holds.\n- Static trait calls with Self = Box<..> find `impl Tr for Box<S>`'s\n  method; among impls for one self type the one whose parameters'\n  bounds hold is chosen (`impl Parse for Option<Label>` over `impl<T:\n  Parse + Token> Parse for Option<T>`), for `Tr::m`, `T::m` and\n  `<Q as Tr>::m`.\n- `-> impl Trait` that is no `impl Fn` (syn's `-> impl Parser<Output =\n  ()>`) returns its tail closure opaquely instead of failing summary.\n- `a == b` of placeholders compares through a PartialEq bound of the\n  parameter or of the fn's where clause.\n\nTests: acg split_ns_import, blanket_bound_impls, impl_by_bounds (rustc\noutput), regionck placeholder_comparisons_and_opaque_trait_returns.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* WIP syn batch 2\n\n* syn: token peeks by fn item, hash state reborrow, Vec slice trait methods\n\nThe next batch of syn 3.0.10 blockers under zago check (262 errors\nafter the first batch, 68 now):\n\n- A generic fn passed by name where a bound's trait has a blanket impl\n  for `F: FnOnce(X) -> T` (syn's `input.peek(Token![#])`, which hands\n  `Peek` the fn `Pound<S: IntoSpans<..>>`): X gives the fn's type\n  arguments. The argument may be a block of the path alone, `({ Pound\n  })`, as `Token![#]` expands. The blanket impl's Fn bound is kept on\n  its associated types (AssocDef::fn_bound), so `T::Token` of a fn type\n  is the fn's result.\n- The built-in hash of an Option / a tuple reborrows `state` instead of\n  moving it: `self.a.hash(state); self.b.hash(state);` (gen/hash.rs).\n- A Vec receiver of an `impl Tr for &[T]` method (`self.attrs.outer()`)\n  goes through the slice.\n- `Box::new` / `Box::as_ref` / `Box::as_mut` as values (`.map(Box::new)`)\n  through prelude fns that call them.\n- `t: Into<X>` holds for X = t compared without lifetimes\n  (`Range<Cursor>: Into<Range<Cursor<'a>>>`, Error::new_range).\n- `option::IntoIter<T>` / `option::Iter<'a, T>` are the prelude's\n  OptIter.\n\nTests: acg hash_state_reborrow, vec_slice_trait_method,\nfn_item_blanket_peek, box_fn_values, into_reflexive_lifetime (rustc\noutput).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn batch 2: ask the bound before looking the fn item up\n\nThe blanket-impl check of a fn item argument looks at the parameter's\nbounds first: most arguments have no such bound, and fn_item resolves\nthe path.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI: traits check and patterns check ceilings to 50b36553's\n\nmain itself is above both already (traits check 1157.2 against 1152.0,\n+0.45%; patterns check 750.6 against 747.8, +0.38%); the syn work in\nthis PR adds +0.09% and +0.13% (the blanket-impl check of fn-item\narguments, the associated types' Fn bounds, the prelude's new helpers).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T12:18:07+09:00",
+          "tree_id": "5c8088ec7ba04af4116c5464e4ba14b7352a2864",
+          "url": "https://github.com/mizchi/zust/commit/5a9990d812894b66a3967739b01ff4d85e57f635"
+        },
+        "date": 1796009576877,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.496,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.29,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.394,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 15.579,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.624,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.3,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.759,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 246.12,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 171.605,
             "unit": "MiB"
           }
         ]
