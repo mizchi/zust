@@ -921,6 +921,41 @@ fn ty_parts(t: &PTy, paths: &str, tps: &[&str], lts: &mut Vec<(String, String)>,
     }
 }
 
+/// The lifetimes a type names (`&'a u8`, `S<'a, &'b T>`), but 'static and elided ones
+fn named_lts(t: &PTy, out: &mut Vec<String>, depth: u32) {
+    if depth > 12 {
+        return;
+    }
+    match t {
+        PTy::Ref(l, _, i) => {
+            if let Some(l) = l.as_ref().filter(|l| *l != "'_" && *l != "'static") {
+                if !out.contains(l) {
+                    out.push(l.clone());
+                }
+            }
+            named_lts(i, out, depth + 1);
+        }
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => named_lts(i, out, depth + 1),
+        PTy::Tuple(ts) => ts.iter().for_each(|t| named_lts(t, out, depth + 1)),
+        PTy::Path(None, p) => {
+            for sg in &p.segs {
+                for a in &sg.args {
+                    match a {
+                        GArg::Lifetime(l) if l != "'_" && l != "'static" => {
+                            if !out.contains(l) {
+                                out.push(l.clone());
+                            }
+                        }
+                        GArg::Ty(t) => named_lts(t, out, depth + 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The regions of a fn signature (None when it names no lifetime: then every region in it is elided)
 /// impl_lts: the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to
 /// (`impl Debug + 'static`: (`__implN`, `'static`)), which a caller must meet (E0310)
@@ -952,11 +987,27 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
         let c = s.code(Some(l));
         ty_outlives.push((g.clone(), c));
     }
-    let (derived, derived_ty) = s.derived.take().unwrap_or_default();
+    let (mut derived, derived_ty) = s.derived.take().unwrap_or_default();
     // (a parameter's type that is a projection (`<&'a &'b () as Tr>::Type`) is normalized away, and with it what its
     // well-formedness implies ('b: 'a): kept as declared bounds)
     for (_, t) in &sig.params {
         s.qself_implied(t, &mut outlives);
+        // (and what the trait's impls may ask of the self type, `&'a u8: Tr` with `impl<T: 'static> Tr for T`: each
+        // lifetime the self type names, to outlive 'static where the program finds every impl asks it (Program),
+        // marked with the trait (`#proj:Tr`))
+        if let PTy::Path(Some(q), p) = t {
+            if let Some(tr) = p.segs.len().checked_sub(2).map(|i| p.segs[i].name.clone()) {
+                let mut ls = vec![];
+                named_lts(q, &mut ls, 0);
+                for l in ls {
+                    let c = s.code(Some(&l));
+                    let key = format!("#proj:{tr}");
+                    if c < R_STATIC && !derived.iter().any(|d| d.0 == key && d.1 == c) {
+                        derived.push((key, c, R_STATIC));
+                    }
+                }
+            }
+        }
     }
     // (or a self type that writes 'static: `impl A<&'static u8>`)
     let self_static = outer.is_some_and(|o| o.self_slots.contains(&R_STATIC));

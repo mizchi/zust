@@ -5323,9 +5323,12 @@ impl Cx<'_> {
                 }
             }
         }
+        let took0 = self.rg.last_took.take();
         let r = self.call_inner(c, expected);
         self.caller_locs.truncate(n);
         self.explicit_trait = prev;
+        // (lowered as another call or a method call (`X::m(x)` as `(x).m()`): its tree is this one's)
+        self.rg_alias_lowered(c, took0, r.as_ref().ok().map(|v| v.1));
         r
     }
 
@@ -5720,7 +5723,10 @@ impl Cx<'_> {
                 if user {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
-                return self.expr(m, expected);
+                let r = self.expr(m, expected);
+                // (the call's tree is the method call's: `X::m(x)` of an `impl X for u8` borrows x as `x.m()` does)
+                self.rg_alias_call(m, c);
+                return r;
             }
         }
         if let Expr::Path(_, p) = &**func {

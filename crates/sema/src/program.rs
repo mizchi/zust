@@ -601,6 +601,10 @@ pub struct Program {
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
     pub fn_preds: FxMap<u32, Vec<(crate::types::TySyn, String, Vec<String>)>>,
+    /// The program's traits whose impls are all blanket impls that bound their parameter by 'static (`impl<T:
+    /// 'static> Tr for T`), with a flag of whether one did not: a projection `<&'a u8 as Tr>::Ty` asks 'a: 'static
+    /// of its uses then (regionck's rg_call)
+    pub static_blankets: FxMap<String, bool>,
     /// SigSyn::hr_outlives, by the fn's item: where clauses no call proves (but those marked `?`), nor a closure of
     /// the fn's
     pub hr_outlives: FxMap<u32, Vec<String>>,
@@ -1803,6 +1807,7 @@ impl Program {
             prelude_from: u32::MAX,
             std_items_from: user as u32,
             fn_preds: FxMap::default(),
+            static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
             normalized: Default::default(),
@@ -2814,11 +2819,17 @@ impl Program {
                             // (a path names only types with lifetime arguments, so never a type parameter, even one
                             // that shadows a type alias's name)
                             let alias = |paths: &str| paths.split(',').any(|n| p.aliases.contains_key(n));
+                            // (what a projection's trait may ask of its self type, `#proj:Tr`: kept, for the calls
+                            // to decide by the trait's impls (regionck's rg_call))
+                            let mut proj = vec![];
                             for (paths, a, c) in std::mem::take(&mut r.derived) {
-                                if !alias(&paths) && !r.outlives.contains(&(a, c)) {
+                                if paths.starts_with("#proj:") {
+                                    proj.push((paths, a, c));
+                                } else if !alias(&paths) && !r.outlives.contains(&(a, c)) {
                                     r.outlives.push((a, c));
                                 }
                             }
+                            r.derived = proj;
                             for (paths, t, c) in std::mem::take(&mut r.derived_ty) {
                                 if !alias(&paths) && !r.ty_outlives.contains(&(t.clone(), c)) {
                                     r.ty_outlives.push((t, c));
@@ -3203,6 +3214,10 @@ impl Program {
                 blanket_bounds.entry(tr.clone()).or_default().push(if sm.where_types.is_empty() { bs } else { vec![] });
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
+                // (whether it bounds its parameter by 'static, which its header's regions say)
+                let st = sm.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == sn && *c == crate::types::R_STATIC));
+                let e = p.static_blankets.entry(tr.clone()).or_insert(true);
+                *e = *e && st;
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
                 let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
                 p.blanket_bounds.entry(tr.clone()).or_default().push(bs);

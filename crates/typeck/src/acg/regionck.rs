@@ -86,6 +86,9 @@ pub struct Rg {
     /// The lifetimes a path call writes on its type (`A::<'a>::new(..)`, `<A<'a> as Tr>::f(..)`): (the call's depth
     /// in call_fn, the callee, the lifetimes in the type's order). rg_call gives them to the impl's lifetimes
     pub call_self: Option<(u32, u32, Vec<String>)>,
+    /// The expression whose call's tree was taken last (rg_took_call), and the depth it was taken at: a method call
+    /// lowered as another expression (`x.m()` of an `x: &()` through `(&*x).m()`) gives the original that tree too
+    pub last_took: Option<(usize, u32)>,
     /// The type arguments such a path writes on its type, when one of them has a fn pointer type (`Foo::<One>::new(..)`
     /// with `type One = for<'a> fn(&'a (), &'a ())`): rg_call gives the impl's type parameters their trees, with what
     /// the fn pointer types bind
@@ -743,6 +746,12 @@ fn refs_placeholder(prog: &Program, t: Ty, under: bool, depth: u32) -> bool {
         Ty::Struct(s) => prog.structs[s as usize].args.iter().any(|&a| refs_placeholder(prog, a, under, depth + 1)),
         _ => false,
     }
+}
+
+/// Every impl of the program's trait `tr` asks 'static of its self type: blanket impls only, each bounding its
+/// parameter by 'static (`impl<T: 'static> Tr for T`), and no impl for a type
+fn proj_needs_static(prog: &Program, tr: &str) -> bool {
+    prog.static_blankets.get(tr).copied().unwrap_or(false) && !prog.impls.iter().any(|(_, t)| t == tr)
 }
 
 pub(crate) fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
@@ -3055,6 +3064,7 @@ impl Cx<'_> {
     pub(crate) fn callee_needs_static(r: &RSigSyn) -> bool {
         let n = r.slots.len().saturating_sub(1);
         r.slots[..n].iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
+            || r.derived.iter().any(|d| d.2 == R_STATIC && d.0.starts_with("#proj:"))
     }
 
     pub(crate) fn needs_static(r: &RSigSyn) -> bool {
@@ -4789,6 +4799,17 @@ impl Cx<'_> {
                     rg.edge(x, y, sp);
                 }
             }
+            // (a parameter's projection whose trait's impls all ask 'static of their self type (`<&'a u8 as Tr>::Ty`
+            // with `impl<T: 'static> Tr for T`): the call proves its self type's regions outlive it, as rustc proves
+            // the projection well formed (implied-bounds/assoc-ty-wf-used-to-get-assoc-ty.rs))
+            for (paths, a, b) in &r.derived {
+                let Some(tr) = paths.strip_prefix("#proj:") else { continue };
+                if proj_needs_static(prog, tr) {
+                    if let (Some(x), Some(y)) = (m(*a), m(*b)) {
+                        rg.edge(x, y, sp);
+                    }
+                }
+            }
             for (tp, b) in &r.ty_outlives {
                 let (Some(g), Some(y)) = (sig0.generics.iter().position(|x| x.0 == *tp), m(*b)) else { continue };
                 if let Some(Some(at)) = targs.get(g) {
@@ -4868,6 +4889,8 @@ impl Cx<'_> {
         // through `impl Ext for dyn Tr {}`)
         let self_ref = sig0.has_self
             && (matches!((sig0.params.first(), sig0.impl_of), (Some(Ty::Ref(_, Ty::Struct(s))), Some(i)) if prog.base_of(*s) == prog.base_of(i))
+                // (of an impl for a primitive or `()`: `impl X for u8 { fn m(&self) -> &u8 }`)
+                || matches!((sig0.params.first(), sig0.self_ty), (Some(Ty::Ref(_, i)), Some(st)) if **i == st && !matches!(st, Ty::Struct(_) | Ty::Param(_) | Ty::Dyn(_)))
                 || matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Dyn(_)))) && prog.names[id as usize].starts_with("__dyn_")
                 || sig0.trait_of.is_some() && sig0.impl_of.is_none() && matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) && sig0.generics.first().is_some_and(|g| g.0 == "Self"));
         let self_r = if self_ref { ptrees.first().and_then(|t| t.as_ref()).and_then(|t| t.first().copied()).filter(|v| !substituted.contains(v)) } else { None };
@@ -4897,6 +4920,25 @@ impl Cx<'_> {
 
     /// The tree of a method call's receiver as passed: recv's place, through `derefs` references, then borrowed again
     /// when the method takes `&self` / `&mut self` (passed as recv_ty)
+    /// The tree of the `&self` / `&mut self` receiver of a method of an impl for a primitive or another non-ADT type,
+    /// as passed (rg.recv): a reborrow of x below its `n` outer shared references (`x.m()` of `x: &&u8`), or of `&x`
+    /// for a place. The reborrow's region is a fresh one that x's outlives, as rg_recv's
+    pub(crate) fn rg_prim_recv(&mut self, x: &Expr, recv: &Expr, n: usize) {
+        self.rg.recv = None;
+        if !self.rg_on() {
+            return;
+        }
+        let Some((_, tr)) = self.rt_expr(x) else { return };
+        if tr.len() > n {
+            let sp = super::borrowck::pos(recv);
+            let r = self.rg.var();
+            self.rg.edge(tr[n], r, sp);
+            let mut tree = vec![r];
+            tree.extend_from_slice(&tr[n + 1..]);
+            self.rg.recv = Some((tree, sp));
+        }
+    }
+
     pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>) {
         self.rg.recv = None;
         if !self.rg_on() {
@@ -5960,6 +6002,32 @@ impl Cx<'_> {
         self.rg.calls.insert(key, (t, w));
     }
 
+    /// After `e` was lowered as another expression (`(&*x).m()`, `<u8 as X>::m(x)`), evaluated at this depth: the
+    /// tree of the call that was taken last, of the type of e's value, is e's too. took0: rg.last_took before e (taken)
+    pub(crate) fn rg_alias_lowered(&mut self, e: &Expr, took0: Option<(usize, u32)>, ty: Option<Ty>) {
+        let ek = e as *const Expr as usize;
+        match self.rg.last_took {
+            Some((k, d)) if k != ek && d == self.rg.depth && self.rg.on => {
+                if let Some(x) = self.rg.calls.get(&k).cloned().filter(|x| ty == Some(x.0)) {
+                    self.rg.calls.entry(ek).or_insert(x);
+                    self.rg.last_took = Some((ek, d));
+                }
+            }
+            None => self.rg.last_took = took0,
+            _ => {}
+        }
+    }
+
+    /// The tree of the call `from` is also `to`'s, an expression lowered as it (rt_expr reads either)
+    pub(crate) fn rg_alias_call(&mut self, from: &Expr, to: &Expr) {
+        if !self.rg.on {
+            return;
+        }
+        if let Some(x) = self.rg.calls.get(&(from as *const Expr as usize)).cloned() {
+            self.rg.calls.entry(to as *const Expr as usize).or_insert(x);
+        }
+    }
+
     pub(crate) fn rg_took_call(&mut self, e: &Expr) {
         // (only the call made by this expression's own call_fn: one level below)
         // (read first: taking it would make the state of a check that wrote none)
@@ -5969,6 +6037,7 @@ impl Cx<'_> {
         if let Some((d, t, tr)) = self.rg.last_call.take() {
             if d == self.rg.depth + 1 {
                 self.rg.calls.insert(e as *const Expr as usize, (t, tr));
+                self.rg.last_took = Some((e as *const Expr as usize, self.rg.depth));
             }
         }
     }
