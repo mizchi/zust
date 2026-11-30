@@ -2802,9 +2802,9 @@ impl Cx<'_> {
             return self.prim_module_path(p, _expected);
         }
         let segs: Vec<String> = p.segs.iter().map(|s| s.name.clone()).collect();
-        // (`char::UNICODE_VERSION` / `core::char::UNICODE_VERSION`: the Unicode version of rustc's std, (17, 0, 0))
+        // (`char::UNICODE_VERSION` / `core::char::UNICODE_VERSION`: the Unicode version of the stable std, (18, 0, 0))
         if q.is_none() && segs.len() >= 2 && segs[segs.len() - 1] == "UNICODE_VERSION" && segs[segs.len() - 2] == "char" {
-            let ne: &Expr = self.keep_expr(crate::parse::parse_expr("(17u8, 0u8, 0u8)").map_err(|e| self.at(p.pos, e))?);
+            let ne: &Expr = self.keep_expr(crate::parse::parse_expr("(18u8, 0u8, 0u8)").map_err(|e| self.at(p.pos, e))?);
             return self.expr(ne, _expected);
         }
         // `f64::MAX` / `f64::consts::PI` / `std::f64::consts::E` and so on
