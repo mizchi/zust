@@ -1395,7 +1395,11 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String]) -> 
                         && !(k > 1 && matches!(&body[k - 2], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.')))
                     // (nor a path's segment, `ptr::read(ptr)` beside `let ptr` (yoke): a module's or a type's name)
                     && !(matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == ':' && q.spacing() == Spacing::Joint)
-                        && punct(k + 2, ':')) =>
+                        && punct(k + 2, ':'))
+                    // (nor an item's name, `fn hash(&self)` of an impl beside `let mut hash` (simd-adler32): items are
+                    // not hygienic)
+                    && !(k > 0
+                        && matches!(&body[k - 1], Pt::Tok(TokenTree::Ident(kw)) if matches!(kw.to_string().as_str(), "fn" | "struct" | "enum" | "union" | "trait" | "type" | "const" | "static" | "mod"))) =>
             {
                 out.push_str(&i.to_string());
                 out.push_str("__mh ");

@@ -4048,7 +4048,15 @@ impl Inf<'_> {
                 let sl = self.with(Shape::Slc(el));
                 self.with(Shape::Ref(n == "as_mut", sl))
             }
-            _ => self.var(),
+            // (a trait's method the program implements for the array or slice type, `[1u8, 2, 3].hash()` of
+            // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
+            _ => {
+                let d = self.deref_expr(r);
+                match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
+                    Some(id) => self.apply_recv(Some(id), avs, d),
+                    None => self.var(),
+                }
+            }
         }
     }
 
