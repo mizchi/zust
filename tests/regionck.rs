@@ -7251,3 +7251,14 @@ fn part70_fn_pointer_branches_without_a_common_type() {
     errors_at(&format!("{f}    let z: fn(&u8, &u8) = y;\n    let w: for<'a> fn(&'a u8, &'a u8) = x;\n}}\nfn main() {{}}\n"), &[], "subtypes both ways");
     errors_at("fn foo(x: fn(&u8, &u8), y: for<'a, 'b> fn(&'a u8, &'b u8), w: for<'a> fn(&'a u8, &'a u8)) {\n    let z = match 22 {\n        0 => x,\n        _ => y,\n    };\n    let v = match 22 {\n        0 => x as for<'a> fn(&'a u8, &'a u8),\n        _ => w,\n    };\n    let u: fn(&u8, &u8) = if true { x } else { w };\n}\nfn main() {}\n", &[], "one pattern, a cast, a type");
 }
+
+#[test]
+fn part70_review_cases() {
+    // (#485's review: a fn pointer type's elided result is its one input's lifetime (`fn(&u8) -> &u8` is `for<'a>
+    // fn(&'a u8) -> &'a u8`); a parameter's name bound again in the body is not the parameter. Each checked with
+    // rustc 1.97)
+    errors_at("fn foo(x: fn(&u8) -> &u8, y: for<'a> fn(&'a u8) -> &'a u8) {\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[], "elided result");
+    errors_at("fn foo(x: fn(&u8, &u8) -> &'static u8, y: for<'a> fn(&'a u8, &'a u8) -> &'static u8) {\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[(2, "`if` and `else` have incompatible types (E0308)")], "two inputs");
+    errors_at("fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n    let x = y;\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[], "shadowed by a let");
+    errors_at("fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n    let z = match 1 {\n        0 => { let x = y; x }\n        _ => y,\n    };\n    let v = match Some(y) { Some(x) => x, None => y };\n}\nfn main() {}\n", &[], "shadowed in a block and an arm");
+}

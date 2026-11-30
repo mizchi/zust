@@ -15128,13 +15128,40 @@ fn fnptr_lub_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) 
         }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         let Some(ItemKind::Fn(fs, Some(body))) = file.items.first().map(|i| &i.kind) else { continue };
-        let names: Vec<Option<&str>> = fs.params.iter().map(|p| if let Pat::Ident(_, _, n, None) = &p.0 { Some(n.as_str()) } else { None }).collect();
-        let offset = usize::from(fs.recv.is_some());
+        if fs.recv.is_some() {
+            continue;
+        }
+        // (a parameter's name, unless a pattern of the body binds it again: `let x = y;` shadows `x`)
+        let rebound = |n: &str| {
+            body.stmts.iter().any(|s| match s {
+                Stmt::Let(p, _, init, els, ..) => crate::ast_closure::pat_binds_name_pub(p, n) || els.is_some() || init.as_ref().is_some_and(|x| crate::ast_closure::binds_name(x, n, 0)),
+                Stmt::Expr(x, _) => crate::ast_closure::binds_name(x, n, 0),
+                _ => true,
+            })
+        };
+        let names: Vec<Option<&str>> = fs.params.iter().map(|p| if let Pat::Ident(_, _, n, None) = &p.0 { Some(n.as_str()).filter(|n| !rebound(n)) } else { None }).collect();
+        // (the patterns of the parameters' types as written, their elided regions linked as elision links them:
+        // `fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`)
+        let lts: Vec<String> = fs.generics.params.iter().filter_map(|g| if let crate::parse::GParam::Lifetime(l) = g { Some(l.clone()) } else { None }).collect();
+        let pats: Vec<Option<Vec<i32>>> = fs
+            .params
+            .iter()
+            .enumerate()
+            .map(|(k, (_, t))| {
+                pats.get(k)?.as_ref()?;
+                let mut t = t.clone();
+                link_elided(&mut t, &mut 0);
+                let mut s = crate::regions::Slots { lts: lts.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                let mut codes = vec![];
+                s.slots(&t, false, &mut codes);
+                pattern(&codes)
+            })
+            .collect();
         let pat_of = |e: &Expr| -> Option<&Vec<i32>> {
             let Expr::Path(None, p) = e else { return None };
             let [seg] = p.segs.as_slice() else { return None };
             let k = names.iter().position(|n| *n == Some(seg.name.as_str()))?;
-            pats.get(k + offset)?.as_ref()
+            pats.get(k)?.as_ref()
         };
         // (the branches' values: a block's tail)
         fn tail(e: &Expr) -> Option<&Expr> {
@@ -15172,6 +15199,100 @@ fn fnptr_lub_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) 
         }
     }
     None
+}
+
+/// A fn pointer type whose inputs have exactly one lifetime gives it to its result's elided ones, as elision does
+/// (`fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`); one elided there too is a fresh name (`'__elidedN`) in both.
+/// Nested fn pointer types on their own; inputs with a trait object or `impl Trait` are left as written
+fn link_elided(t: &mut crate::parse::Ty, n: &mut usize) {
+    use crate::parse::{GArg, Ty as PTy};
+    fn input_lts(t: &PTy, out: &mut Vec<Option<String>>) -> bool {
+        match t {
+            PTy::Ref(l, _, i) => {
+                out.push(l.clone().filter(|l| l != "'_"));
+                input_lts(i, out)
+            }
+            PTy::Path(q, p) => {
+                let mut ok = q.as_deref().is_none_or(|q| input_lts(q, out));
+                for sg in &p.segs {
+                    ok &= sg.fn_args.is_none();
+                    for a in &sg.args {
+                        match a {
+                            GArg::Lifetime(l) => out.push(Some(l.clone()).filter(|l| l != "'_")),
+                            GArg::Ty(t) | GArg::Bind(_, t) => ok &= input_lts(t, out),
+                            GArg::Const(_) => {}
+                        }
+                    }
+                }
+                ok
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => input_lts(i, out),
+            PTy::Tuple(ts) => ts.iter().fold(true, |ok, t| input_lts(t, out) && ok),
+            PTy::Fn(..) | PTy::Never => true,
+            _ => false,
+        }
+    }
+    fn fill(t: &mut PTy, name: &str) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                if l.as_deref().is_none_or(|l| l == "'_") {
+                    *l = Some(name.to_string());
+                }
+                fill(i, name);
+            }
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    fill(q, name);
+                }
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        match a {
+                            GArg::Lifetime(l) if l == "'_" => *l = name.to_string(),
+                            GArg::Ty(t) | GArg::Bind(_, t) => fill(t, name),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fill(i, name),
+            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| fill(t, name)),
+            _ => {}
+        }
+    }
+    match t {
+        PTy::Fn(ps, r) => {
+            ps.iter_mut().for_each(|p| link_elided(p, n));
+            link_elided(r, n);
+            let mut lts = vec![];
+            if ps.iter().fold(true, |ok, p| input_lts(p, &mut lts) && ok) && lts.len() == 1 {
+                let name = match lts.pop().flatten() {
+                    Some(l) => l,
+                    None => {
+                        *n += 1;
+                        let name = format!("'__elided{n}");
+                        ps.iter_mut().for_each(|p| fill(p, &name));
+                        name
+                    }
+                };
+                fill(r, &name);
+            }
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => link_elided(i, n),
+        PTy::Tuple(ts) => ts.iter_mut().for_each(|t| link_elided(t, n)),
+        PTy::Path(q, p) => {
+            if let Some(q) = q {
+                link_elided(q, n);
+            }
+            for sg in &mut p.segs {
+                for a in &mut sg.args {
+                    if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                        link_elided(t, n);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// E0277 of a trait's or a struct's where clause on a concrete type (`trait StackContext where Ctx<()>: for<'a>
@@ -16283,99 +16404,8 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
     }
     // (each region of the impl's self type, as written, the markers of fn pointer types left out: a region the fn
     // pointer type binds by its class (renumbered by its first place: `for<'a, 'b> fn(&'a u8, &'b u8)` and `fn(&u8,
-    // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart)
-    // (a fn pointer type whose inputs have one lifetime gives it to its result's elided ones: `fn(&u8) -> &u8` is
-    // `for<'a> fn(&'a u8) -> &'a u8`. Nested fn pointer types bind their own; an input with a trait object or
-    // `impl Trait` is left as written)
-    fn link_elided(t: &mut PTy, n: &mut usize) {
-        fn input_lts(t: &PTy, out: &mut Vec<Option<String>>) -> bool {
-            match t {
-                PTy::Ref(l, _, i) => {
-                    out.push(l.clone().filter(|l| l != "'_"));
-                    input_lts(i, out)
-                }
-                PTy::Path(q, p) => {
-                    let mut ok = q.as_deref().is_none_or(|q| input_lts(q, out));
-                    for sg in &p.segs {
-                        ok &= sg.fn_args.is_none();
-                        for a in &sg.args {
-                            match a {
-                                GArg::Lifetime(l) => out.push(Some(l.clone()).filter(|l| l != "'_")),
-                                GArg::Ty(t) | GArg::Bind(_, t) => ok &= input_lts(t, out),
-                                GArg::Const(_) => {}
-                            }
-                        }
-                    }
-                    ok
-                }
-                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => input_lts(i, out),
-                PTy::Tuple(ts) => ts.iter().fold(true, |ok, t| input_lts(t, out) && ok),
-                PTy::Fn(..) | PTy::Never => true,
-                _ => false,
-            }
-        }
-        fn fill(t: &mut PTy, name: &str) {
-            match t {
-                PTy::Ref(l, _, i) => {
-                    if l.as_deref().is_none_or(|l| l == "'_") {
-                        *l = Some(name.to_string());
-                    }
-                    fill(i, name);
-                }
-                PTy::Path(q, p) => {
-                    if let Some(q) = q {
-                        fill(q, name);
-                    }
-                    for sg in &mut p.segs {
-                        for a in &mut sg.args {
-                            match a {
-                                GArg::Lifetime(l) if l == "'_" => *l = name.to_string(),
-                                GArg::Ty(t) | GArg::Bind(_, t) => fill(t, name),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fill(i, name),
-                PTy::Tuple(ts) => ts.iter_mut().for_each(|t| fill(t, name)),
-                _ => {}
-            }
-        }
-        match t {
-            PTy::Fn(ps, r) => {
-                ps.iter_mut().for_each(|p| link_elided(p, n));
-                link_elided(r, n);
-                let mut lts = vec![];
-                if ps.iter().fold(true, |ok, p| input_lts(p, &mut lts) && ok) && lts.len() == 1 {
-                    let name = match lts.pop().flatten() {
-                        Some(l) => l,
-                        None => {
-                            *n += 1;
-                            let name = format!("'__elided{n}");
-                            ps.iter_mut().for_each(|p| fill(p, &name));
-                            name
-                        }
-                    };
-                    fill(r, &name);
-                }
-            }
-            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => link_elided(i, n),
-            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| link_elided(t, n)),
-            PTy::Path(q, p) => {
-                if let Some(q) = q {
-                    link_elided(q, n);
-                }
-                for sg in &mut p.segs {
-                    for a in &mut sg.args {
-                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
-                            link_elided(t, n);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart; elided regions
+    // linked first, link_elided)
     // (the qualifiers of the fn pointer types an impl's header writes, which its parsed type does not keep:
     // `unsafe fn(&u8)` and `extern "C" fn(&u8)` are not `fn(&u8)`. `extern` alone is `extern "C"`)
     fn qualifiers(head: &str) -> String {
