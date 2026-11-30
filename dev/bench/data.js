@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795999263175,
+  "lastUpdate": 1795999266985,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -155211,6 +155211,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1e5d936fe498f5cd72e516f9913af676640e3059"
         },
         "date": 1795998785148,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.774,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.992,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc8561e5a9dbe154a3391fc5098d5a140ce4de7a",
+          "message": "hashbrown, part 6: a closure argument apart from the result; `ref` bindings under `&mut` patterns (#462)\n\nA closure passed by value always flowed what it borrows into the call's result, so a result bound to a local and\nreturned held the closure's capture: `let r = t.get(0, |k| is_match(k)); r` with `fn get(&self, _: u64, eq: impl\nFnMut(&T) -> bool) -> Option<&T>` was E0373 (hashbrown raw_entry.rs `search`, `insert_with_hasher`). An argument\nwhose parameter is a type parameter the result does not name, bound by an `Fn..` given only shared references or\nvalues and returning a value with no reference (`-> bool`, `-> u64`), is now apart from the result: what it borrows\nis held until the call only (bk_call_temp_all), so conflicts with it there are still reported.\n\n`let &mut (ref mut k, ref mut v) = table.insert_entry(..); (k, v)` borrowed the temporary that holds the returned\n`&mut`, not what it points to: E0515. A `ref` binding under a `&` / `&mut` pattern no longer takes a loan of the\nscrutinee's temporary, unless the scrutinee is `&e` of a temporary itself (`let &mut (ref mut k, _) = &mut (1, 2);`\nreturning k is still E0515).\n\nhashbrown 0.17.2's own crate: 7 borrow-check false positives to 2 (the two E0373 and three E0515 in raw_entry.rs).\n\nTests: tests/acg/closure_arg_apart_from_result.rs (== rustc, with and without -O); tests/security/\nborrow_closure_arg_held_until_call.rs (E0502), borrow_closure_arg_result_outlives_table.rs (E0597),\nborrow_ref_pat_of_temporary.rs (E0515).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:34:38+09:00",
+          "tree_id": "f3e45b3bccf2e4df045cd854a453198065368204",
+          "url": "https://github.com/mizchi/zust/commit/cc8561e5a9dbe154a3391fc5098d5a140ce4de7a"
+        },
+        "date": 1795999266370,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
