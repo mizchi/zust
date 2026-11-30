@@ -2231,6 +2231,16 @@ impl Inf<'_> {
                 return self.call(unsafe { &*f }, args);
             }
         }
+        // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, #265)
+        if let Expr::Path(None, p) = f {
+            if let Some(np) = self.prog.prim_alias_path(p, self.env) {
+                let ki = self.keep.len();
+                self.keep.push(vec![Expr::Path(None, np)]);
+                let f: *const Expr = &self.keep[ki][0];
+                // SAFETY: as above
+                return self.call(unsafe { &*f }, args);
+            }
+        }
         // `HashMap::from([(1, 2), ..])`: 配列を Vec<要素> として `from(Vec)` を呼ぶ (syn 版は `vec![..]` に書き換える)
         if let (Expr::Path(None, p), [Expr::Array(es)]) = (f, args) {
             if p.segs.len() == 2
@@ -3256,7 +3266,7 @@ impl Inf<'_> {
             let Some(s0) = sid else { break };
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
-            let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "PeekMut");
+            let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
             if guard || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq") {
                 let r = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(r);
