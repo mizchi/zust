@@ -2315,6 +2315,22 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+        // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
+        // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
+        // x's own type)
+        if let (Expr::Path(None, p), [x]) = (f, args) {
+            let n = p.segs.len();
+            if n >= 2
+                && p.segs.iter().all(|s| s.args.is_empty())
+                && p.segs[n - 2].name == "From"
+                && p.segs[n - 1].name == "from"
+                && (n == 2 || matches!(p.segs[0].name.as_str(), "std" | "core"))
+                && !self.prog.user_traits.contains("From")
+            {
+                self.expr(x);
+                return self.var();
+            }
+        }
         // (`(u64::pow)(x, n)`: the call of the path, as the acg reads it)
         if let Expr::Paren(_) = f {
             let mut inner: &Expr = f;
