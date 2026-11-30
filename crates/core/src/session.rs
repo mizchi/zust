@@ -2328,6 +2328,7 @@ impl Session {
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
+        prog.note_num_trait_methods();
         if !prog.variant_shadowed.is_empty() {
             imported_prelude_variants(&mut prog, &src, &items[..user]);
         }
@@ -2446,6 +2447,23 @@ impl Session {
         });
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
+        // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
+        // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
+        // comment, which the blanked copy keeps the positions of)
+        // (the copy only for a source that names one: this runs on every check)
+        let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
+        let named = lints.iter().any(|l| src.contains(l));
+        let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
+        prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
+            code.match_indices(lint).any(|(i, _)| {
+                let Some(open) = code[..i].rfind('(') else { return false };
+                if code[open..i].contains(')') {
+                    return false;
+                }
+                let head = code[code[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open].trim();
+                (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
+            })
+        });
         // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
@@ -12370,7 +12388,24 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
             }
         } else if let Some(rest) = t.strip_prefix("unsafe").and_then(|r| r.trim_start().strip_prefix("impl")) {
             // (E0197: `unsafe impl S {}`, an inherent impl)
-            let head_end = it.end - rest.len() + rest.find('{').unwrap_or(rest.len());
+            // (the body's `{`, outside `<..>`: a const argument's block, `HasField<C, f, { ID }> for S` (zerocopy's
+            // derive, #374), is in the header)
+            let body = {
+                let (rb, mut depth, mut at) = (rest.as_bytes(), 0i32, rest.len());
+                for (i, &c) in rb.iter().enumerate() {
+                    match c {
+                        b'<' => depth += 1,
+                        b'>' if i == 0 || !matches!(rb[i - 1], b'-' | b'=') => depth -= 1,
+                        b'{' if depth <= 0 => {
+                            at = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                at
+            };
+            let head_end = it.end - rest.len() + body;
             if !it.idents.iter().take_while(|&&(a, _)| (a as usize) < head_end).any(|&(a, b)| src.get(a as usize..b as usize) == Some("for")) {
                 let line = it.line + text[..text.len() - t.len()].matches('\n').count();
                 return Some(format!("{line}:1: inherent impls cannot be unsafe (E0197)"));
@@ -15880,6 +15915,7 @@ fn lint_bits(p: &Program) -> u16 {
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
+        | (p.deny_deprecated_safe as u16) << 11
 }
 
 /// The attributes behind a feature gate, and the feature

@@ -14,7 +14,12 @@ impl Cx<'_> {
     /// Whether type t is an iterator (a struct with next)
     pub(crate) fn is_iterator_ty(&self, t: Ty) -> bool {
         match t {
-            Ty::Struct(sid) => self.prog.method(sid, "next").is_some() || self.prog.default_method(sid, "next").is_some(),
+            // (a trait's default `next` only with `&mut self`, as Iterator's: not quote's `RepToTokensExt::next(&self)`,
+            // which its blanket impl gives every ToTokens, a Vec too)
+            Ty::Struct(sid) => {
+                self.prog.method(sid, "next").is_some()
+                    || self.prog.default_method(sid, "next").is_some_and(|d| matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(true, _))))
+            }
             _ => false,
         }
     }
@@ -89,10 +94,20 @@ impl Cx<'_> {
             None => self.expr(arg, None),
         };
         let srcs = self.bk_frame_end();
-        let (v, t) = r?;
+        let (mut v, mut t) = r?;
         if t == Ty::Never {
             self.scopes.pop();
             return Ok(Some((None, Ty::Never)));
+        }
+        // (an argument whose type the inference did not know, syn's `self.messages.extend(another.messages)`: once
+        // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
+        if at.is_none() && iter_e.is_none() && !self.is_iterator_ty(t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
+            self.bind("__exr_ext0".into(), t, v);
+            let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
+            let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
+            let (v2, t2) = self.expr(e, None)?;
+            v = v2;
+            t = t2;
         }
         let item = self.prog.assoc_of(t, "Item");
         let by_ref = is_vec && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
@@ -330,6 +345,56 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// A Range / RangeFrom / RangeTo / RangeInclusive / RangeToInclusive value written as a path or a field (`b.get(r)` with `r: Range<usize>`, #304): the
+    /// range expression of its fields, `r.start..r.end`, which `get` / `get_mut` read as a written range
+    pub(crate) fn range_of_value(&self, e0: &Expr) -> Option<Expr> {
+        let e = e0;
+        // (a place read again for each field: a path, a field, a deref of one (`(*r).clone()` with `r: &Range<usize>`))
+        fn plain(e: &Expr) -> bool {
+            match strip_paren(e) {
+                Expr::Path(..) => true,
+                Expr::Field(x, ..) => plain(x),
+                Expr::Unary(op, x, _) => op == "*" && plain(x),
+                _ => false,
+            }
+        }
+        // (`r.clone()` of a place reads as the place: its fields are Copy indices)
+        let e = match strip_paren(e) {
+            Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() && plain(x) => x,
+            x if plain(x) => x,
+            _ => return None,
+        };
+        // (none where type inference met none)
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // (`r.clone()` of `r: &Range<usize>`: the Range behind the reference, which the clone copies; a bare `&Range` is
+        // no index)
+        let cloned = !std::ptr::eq(e, strip_paren(e0));
+        let Some(Ty::Struct(sid)) = self.peek(e).map(|t| if cloned { self.strip_refs(t) } else { t }) else { return None };
+        let b = self.prog.base_of(sid) as usize;
+        if !self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        let f = |x: &str| Some(Box::new(Expr::Field(Box::new(Expr::Paren(Box::new(e.clone()))), x.to_string(), Default::default())));
+        match self.prog.structs[b].name.as_str() {
+            "Range" => Some(Expr::Range(f("start"), f("end"), false)),
+            "RangeFrom" => Some(Expr::Range(f("start"), None, false)),
+            "RangeTo" => Some(Expr::Range(None, f("end"), false)),
+            // (an exhausted one (`done`, which next() sets with its ends equal) starts past its end, as std's
+            // into_slice_range: `[start, end + 1][done as usize]`, an empty range at end + 1)
+            "RangeInclusive" => {
+                let past = Expr::MethodCall(f("end")?, "wrapping_add".into(), vec![], vec![Expr::Lit("1usize".to_string(), crate::parse::Pos::default())], Default::default());
+                let done = Expr::Cast(f("done")?, Box::new(crate::parse::Ty::Path(None, crate::acg::path_of("usize"))));
+                let start = Expr::Index(Box::new(Expr::Array(vec![*f("start")?, past])), Box::new(done), Default::default());
+                Some(Expr::Range(Some(Box::new(start)), f("end"), true))
+            }
+            "RangeToInclusive" => Some(Expr::Range(None, f("end"), true)),
+            "RangeFull" => Some(Expr::Range(None, None, false)),
+            _ => None,
+        }
+    }
+
     /// The (lo, hi) of a range `a..b` / `a..=b` / `..b` / `a..`
     pub(crate) fn range_bounds(&mut self, rg: &Expr, len: Value) -> R<(Value, Value)> {
         let Expr::Range(start, end, inclusive) = rg else {
@@ -1007,6 +1072,26 @@ impl Cx<'_> {
         if !(FLOAT_BUILTINS.contains(&name.as_str()) || lib1.contains(&name.as_str()) || lib2.contains(&name.as_str())) {
             return Ok(None);
         }
+        // (`x.to_int_unchecked::<I>()`: `x as I`; the caller promises x is in I's range, where the two agree)
+        if name == "to_int_unchecked" {
+            // (an `unsafe fn` in std: E0133 outside unsafe)
+            if let Expr::MethodCall(_, _, _, _, msp) = mc {
+                self.check_unsafe_op("to_int_unchecked", msp.at)?;
+            }
+            let Some(to) = self.peek(mc).filter(|t| t.is_int()) else {
+                return err(SP, "`to_int_unchecked` needs an integer type to convert to");
+            };
+            let tn = self.prog.tn(to);
+            // (of the float behind a reference too, `r.to_int_unchecked::<i32>()` with `r: &f64`, as autoderef reads it)
+            let mut x = Expr::Paren(receiver.clone());
+            let mut rt = self.peek(receiver);
+            while let Some(Ty::Ref(_, i)) = rt {
+                x = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(x), Default::default())));
+                rt = Some(*i);
+            }
+            let e = self.keep_expr(Expr::Cast(Box::new(x), crate::acg::p2_call::ty_named(&tn)));
+            return self.expr(e, Some(to)).map(Some);
+        }
         // The receiver (its pointee if a reference)
         let (a, at) = if matches!(self.peek(receiver), Some(Ty::Ref(..))) {
             self.expr(receiver, None)?
@@ -1142,6 +1227,40 @@ impl Cx<'_> {
                 let it = if f32 { types::I32 } else { types::I64 };
                 (Some(self.b.ins().bitcast(it, MemFlagsData::new(), a)), if f32 { Ty::U32 } else { Ty::U64 })
             }
+            // (the bits' bytes, as the integer's: x86-64 is little-endian, be reverses them first)
+            "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => {
+                let it = if f32 { types::I32 } else { types::I64 };
+                let bits = self.b.ins().bitcast(it, MemFlagsData::new(), a);
+                let n = if f32 { 4 } else { 8 };
+                let at = Ty::Array(intern(Ty::U8), n);
+                let out = self.temp(at);
+                let v = if name == "to_be_bytes" { self.b.ins().bswap(bits) } else { bits };
+                let mut fl = MemFlagsData::new();
+                fl.set_notrap();
+                self.b.ins().store(fl, v, out, 0);
+                (Some(out), at)
+            }
+            // (std's: r = a % b, r + |b| when r < 0; the quotient is trunc(a / b), one less (b > 0) or more when r < 0)
+            "rem_euclid" | "div_euclid" => {
+                let b = arg(self, 0, t)?;
+                let r = libm(self, "fmod", vec![a, b])?;
+                let z = fc(self, 0.0);
+                let neg = self.b.ins().fcmp(FloatCC::LessThan, r, z);
+                if name == "rem_euclid" {
+                    let ab = self.b.ins().fabs(b);
+                    let fixed = self.b.ins().fadd(r, ab);
+                    (Some(self.b.ins().select(neg, fixed, r)), t)
+                } else {
+                    let d = self.b.ins().fdiv(a, b);
+                    let q = self.b.ins().trunc(d);
+                    let one = fc(self, 1.0);
+                    let qm = self.b.ins().fsub(q, one);
+                    let qp = self.b.ins().fadd(q, one);
+                    let bpos = self.b.ins().fcmp(FloatCC::GreaterThan, b, z);
+                    let adj = self.b.ins().select(bpos, qm, qp);
+                    (Some(self.b.ins().select(neg, adj, q)), t)
+                }
+            }
             // NaN for NaN, otherwise a signed 1
             "signum" => {
                 let one = fc(self, 1.0);
@@ -1247,7 +1366,8 @@ pub(crate) const FLOAT_LIB2: &[&str] = &["powf", "atan2", "hypot"];
 pub(crate) const FLOAT_BUILTINS: &[&str] = &[
     "sqrt", "abs", "floor", "ceil", "trunc", "fract", "mul_add", "copysign", "min", "max", "is_nan", "is_finite", "is_infinite",
     "is_sign_negative", "is_sign_positive", "signum", "to_bits", "recip", "to_degrees", "to_radians", "clamp", "powi", "log",
-    "total_cmp", "abs_sub", "is_normal", "is_subnormal", "classify",
+    "total_cmp", "abs_sub", "is_normal", "is_subnormal", "classify", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "rem_euclid",
+    "div_euclid", "to_int_unchecked",
 ];
 
 /// Whether `t.m(..)` of a number type t is a method codegen builds in (std's inherent method)

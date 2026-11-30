@@ -176,6 +176,7 @@ crate::enc_struct!(Summary {
     ref_impl_bad,
     ref_impl_unit_args,
     alias_lts,
+    self_consts,
 });
 crate::enc_struct!(RAdtSyn { lts, fields, outlives, ty_outlives });
 crate::enc_struct!(AssocSyn {

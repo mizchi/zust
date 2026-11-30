@@ -1,0 +1,7 @@
+Some([1, 2]) None Some([3, 4])
+Some([2, 3]) Some([2, 3])
+Some([1, 2]) Some([1, 2])
+[9, 6, 7] true
+Some([2, 3]) Some([1, 2]) Some([1]) None
+Some("h") None Some("é") Some("llo")
+Some("ab") Some("cd") Some("abcdef") None

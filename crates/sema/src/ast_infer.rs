@@ -396,7 +396,11 @@ pub fn infer_ctx_margs(
     }
     // (#144: the bindings whose types the generic body writes with root's type parameters, the code generator's
     // gen_params_of)
-    let gen_root = root.filter(|_| !gen_params.is_empty()).map(|r| r.0);
+    // (or, for the program's number-named trait methods (#306), a generic fn's lets of its type parameters, `let r =
+    // T::ZERO;`, with no parameter of them)
+    let gen_root = root
+        .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
+        .map(|r| r.0);
     let mut s = Inf {
         s: Solver::new(prog, env),
         pending: vec![],
@@ -1466,7 +1470,46 @@ impl Inf<'_> {
                 }
             }
             "<<=" | ">>=" => self.known(Ty::Unit),
-            "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" => {
+            // (a struct's with impls for two right operands, `AddAssign<Saturating<u8>>` and `AddAssign<u8>` (std's
+            // Saturating, #304): the one the right operand's type picks, an integer literal the one for a number; the
+            // operands are not unified)
+            "+=" | "-=" | "*=" => {
+                let m = match op {
+                    "+=" => "add_assign",
+                    "-=" => "sub_assign",
+                    _ => "mul_assign",
+                };
+                let found = match self.resolve(l) {
+                    Some(Ty::Struct(sid)) if adt => self.prog.method(sid, m),
+                    _ => None,
+                };
+                let group = found.and_then(|id| self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")));
+                if let (Some(_), Some(g)) = (found, group) {
+                    if g.len() > 1 {
+                        let g = g.clone();
+                        let rt = self.resolve(r);
+                        let pick: Vec<u32> = g
+                            .iter()
+                            .copied()
+                            .filter(|&c| {
+                                let sig = &self.prog.sigs[c as usize];
+                                let Some(&pt) = sig.params.get(1) else { return false };
+                                match rt {
+                                    Some(t) => self.prog.match_ty(pt, t, &mut vec![None; sig.generics.len()]),
+                                    None => !matches!(pt, Ty::Struct(_)),
+                                }
+                            })
+                            .collect();
+                        if let [c] = pick.as_slice() {
+                            self.apply_recv(Some(*c), vec![r], l);
+                            return self.known(Ty::Unit);
+                        }
+                    }
+                }
+                self.unify(l, r);
+                self.known(Ty::Unit)
+            }
+            "/=" | "%=" | "^=" | "&=" | "|=" => {
                 self.unify(l, r);
                 self.known(Ty::Unit)
             }
@@ -1576,7 +1619,7 @@ impl Inf<'_> {
         if t == Ty::Char || t == Ty::Bool {
             return None;
         }
-        if m == "from" && args.len() == 1 && self.fn_by(p).is_none() {
+        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || self.prog.prim_from_is_std(ty)) {
             return Some(Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(args[0].clone()))), Box::new(PTy::Path(None, path1(ty)))))));
         }
         if m.starts_with("from") || m.starts_with("try_from") || m == "default" || m == "new" {
@@ -1602,12 +1645,21 @@ impl Inf<'_> {
                 } else {
                     "Range"
                 };
+                // (`..b` / `..=b` / `..`: RangeTo / RangeToInclusive / RangeFull, as the lowering makes them, when the
+                // prelude has them)
+                let name = match (a, b, *incl) {
+                    (None, Some(_), false) if self.prog.struct_index.contains_key("RangeTo") => "RangeTo",
+                    (None, Some(_), true) if self.prog.struct_index.contains_key("RangeToInclusive") => "RangeToInclusive",
+                    (None, None, _) if self.prog.struct_index.contains_key("RangeFull") => "RangeFull",
+                    _ => name,
+                };
                 let el = self.var();
                 for x in a.iter().chain(b.iter()) {
                     let xv = self.expr(x);
                     self.unify(el, xv);
                 }
                 match self.prog.struct_index.get(name) {
+                    Some(&b) if name == "RangeFull" => self.known(Ty::Struct(b)),
                     Some(&b) => self.adt(b, vec![el]),
                     None => self.var(),
                 }
@@ -1681,7 +1733,9 @@ impl Inf<'_> {
                         let digits: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|&c| c != '_').collect();
                         digits.parse::<u32>().ok()
                     }
-                    _ => None,
+                    // (a constant, `[0; SIZE]` with `const SIZE: usize = 2;` or `size_of::<u16>()`: its value, so the element
+                    // keeps its type's link (bytes' `let mut buf = [0; SIZE]; self.copy_to_slice(&mut buf)`, #259))
+                    x => self.prog.eval_const(x, 0).ok().and_then(|v| u32::try_from(v).ok()),
                 };
                 match n {
                     Some(n) => self.with(Shape::Arr(el, n)),
@@ -1697,6 +1751,15 @@ impl Inf<'_> {
                     && self.variant_by(p).is_none() =>
             {
                 let cs = &self.prog.const_by_last[&p.segs[1].name];
+                // (the instance's own: `T::ZERO` with T = u8, of `impl Helper for u8 { const ZERO: Self = 0; }`, beside
+                // the other impls' (#306))
+                let inst = if p.segs[0].name == "Self" { self.env.self_ty } else { self.env.params.iter().find(|(g, _)| *g == p.segs[0].name).map(|g| g.1) };
+                if let Some(&ci) = inst.filter(|t| !self.prog.has_param(*t)).and_then(|it| self.prog.const_index.get(format!("{}::{}", self.prog.tn(it), p.segs[1].name).as_str())) {
+                    let t = self.prog.consts[ci as usize].ty;
+                    if !self.prog.has_param(t) {
+                        return self.known(t);
+                    }
+                }
                 let t = self.prog.consts[cs[0] as usize].ty;
                 if t.is_int() && cs.iter().all(|&c| self.prog.consts[c as usize].ty == t) {
                     self.known(t)
@@ -1717,10 +1780,19 @@ impl Inf<'_> {
                         v
                     }
                     None => {
-                        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+                        let mut segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+                        // (`core::f32::NAN` / `::core::f32::NAN` / `std::f64::consts::PI`: the primitive's constant past
+                        // std's root (num-traits, #320))
+                        if segs.len() > 2 && matches!(segs[0], "std" | "core") && Ty::prim(segs[1]).is_some() {
+                            segs.remove(0);
+                        }
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
                             Some(t) if segs.len() == 2 => self.known(t),
+                            // (`f32::consts::PI`: the float)
+                            None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
+                                self.known(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 })
+                            }
                             // (a float's constants: `x == f32::NAN` makes `let x = 42.0;` an f32. std's only: a trait's
                             // `const TAG: f64` for f32 is read as declared)
                             None if segs.len() == 2
@@ -2032,17 +2104,16 @@ impl Inf<'_> {
         }
         // (`assert!(a == e)`: the condition constrains its locals, `let e = 5;` is the type of `a`)
         if name == "assert" || name == "debug_assert" {
-            let Some(xs) = ast_closure::macro_args_at(g, self.mbase) else { return self.known(Ty::Unit) };
-            let Some(x) = xs.into_iter().next() else { return self.known(Ty::Unit) };
-            self.no_record += 1;
-            let ki = self.keep.len();
-            self.keep.push(vec![x]);
-            let x: *const Expr = &self.keep[ki][0];
+            // (recorded by position for the code generator, as assert_eq!'s arguments: `debug_assert!((1..=4).contains(&n))`
+            // with `n: usize` has its range's parameter solved (base64, #305))
+            let Some(ki) = self.macro_args_kept(g) else { return self.known(Ty::Unit) };
+            let Some(x) = self.keep[ki].first().map(|x| x as *const Expr) else { return self.known(Ty::Unit) };
+            self.pos_record += 1;
             // SAFETY: keep の要素は推論の終わりまで動かさない
             let v = self.expr(unsafe { &*x });
+            self.pos_record -= 1;
             let b = self.known(Ty::Bool);
             self.unify(v, b);
-            self.no_record -= 1;
             return self.known(Ty::Unit);
         }
         if name == "vec" && self.prog.struct_index.contains_key("Vec") {
@@ -2070,11 +2141,30 @@ impl Inf<'_> {
 
     fn index(&mut self, base: &Expr, ix: &Expr) -> u32 {
         let b = self.expr(base);
-        if let Expr::Range(lo, hi, _) = ix {
-            for x in lo.iter().chain(hi.iter()) {
-                let v = self.expr(x);
-                let k = self.known(Ty::Usize);
-                self.unify(v, k);
+        // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
+        // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
+        let range_val = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+            && {
+                let d = self.deref_expr(b);
+                let r = self.find(d);
+                self.elem_of(b).is_some()
+                    || match self.shape[r as usize] {
+                        Some(Shape::Known(Ty::Str)) => true,
+                        Some(Shape::Known(Ty::Struct(sid))) => self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String",
+                        _ => false,
+                    }
+            }
+            && {
+                let v = self.expr(ix);
+                self.is_range_value(v)
+            };
+        if matches!(ix, Expr::Range(..)) || range_val {
+            if let Expr::Range(lo, hi, _) = ix {
+                for x in lo.iter().chain(hi.iter()) {
+                    let v = self.expr(x);
+                    let k = self.known(Ty::Usize);
+                    self.unify(v, k);
+                }
             }
             let d = self.deref_expr(b);
             let r = self.find(d);
@@ -2112,6 +2202,17 @@ impl Inf<'_> {
             }
         }
         let i = self.expr(ix);
+        // (an index of a struct of the program's into a Vec / slice / array, its own `impl<T> Index<StateID> for
+        // Vec<T>` (aho-corasick, #259): the element, as the impl's `Output = T`; not a usize)
+        if let Some(Ty::Struct(ks)) = self.resolve(i) {
+            let ks0 = self.prog.base_of(ks);
+            let own = self.prog.struct_item.get(ks0 as usize).is_some_and(|&x| x < self.prog.prelude_from);
+            if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks)))) {
+                if let Some(e) = self.elem_of(b) {
+                    return e;
+                }
+            }
+        }
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
@@ -2214,6 +2315,43 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+        // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
+        // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
+        // x's own type)
+        if let (Expr::Path(None, p), [x]) = (f, args) {
+            let n = p.segs.len();
+            if n >= 2
+                && p.segs.iter().all(|s| s.args.is_empty())
+                && p.segs[n - 2].name == "From"
+                && p.segs[n - 1].name == "from"
+                && (n == 2 || matches!(p.segs[0].name.as_str(), "std" | "core"))
+                && !self.prog.user_traits.contains("From")
+            {
+                let xv = self.expr(x);
+                // (an unsuffixed number's, `From::from(1.0)` with `let _: f32 = r` later: its own type, which the use
+                // decides for both, as the identity From of a number)
+                let unsuffixed = |t: &str| t.starts_with(|c: char| c.is_ascii_digit()) && !t.starts_with("0x") && !t.contains(['i', 'u', 'f']);
+                let num_lit = |e: &Expr| match e {
+                    Expr::Lit(l, _) => unsuffixed(l),
+                    Expr::Unary(op, y, _) => op == "-" && matches!(&**y, Expr::Lit(l, _) if unsuffixed(l)),
+                    _ => false,
+                };
+                if num_lit(x) {
+                    return xv;
+                }
+                return self.var();
+            }
+        }
+        // (`(u64::pow)(x, n)`: the call of the path, as the acg reads it)
+        if let Expr::Paren(_) = f {
+            let mut inner: &Expr = f;
+            while let Expr::Paren(x) = inner {
+                inner = x;
+            }
+            if matches!(inner, Expr::Path(..)) {
+                return self.call(inner, args);
+            }
+        }
         // (`u32::max_value()`: the integer type's `MAX`, #265)
         if let Some((t, _)) = crate::parse::int_bound_call(f, args) {
             return self.known(t);
@@ -2364,9 +2502,14 @@ impl Inf<'_> {
             if q.is_none() {
                 let segs = &p.segs;
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
-                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int()) {
+                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int() || t.is_float()) {
                         let a = self.expr(&args[0]);
-                        let k = self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+                        let n = match t {
+                            Ty::F32 => 4,
+                            Ty::F64 => 8,
+                            _ => t.bits() / 8,
+                        };
+                        let k = self.known(Ty::Array(intern(Ty::U8), n));
                         self.unify(a, k);
                         return self.known(t);
                     }
@@ -3018,6 +3161,14 @@ impl Inf<'_> {
         }
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
+            // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the code generator's gen_ty)
+            Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                let gens = &self.prog.sigs.get(self.gen_root? as usize)?.generics;
+                let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
+                // (only a constant a trait of T's bounds declares of Self's type, `const ZERO: Self`; not `const N:
+                // u32`, nor another trait's)
+                self.prog.bound_const_is_self(&gens[i].1, &p.segs[1].name).then_some(Ty::Param(i as u8))
+            }
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let v = self.lookup(&p.segs[0].name)?;
                 self.gen_vars.iter().rev().find(|g| g.0 == v).map(|g| g.1)
@@ -3175,10 +3326,17 @@ impl Inf<'_> {
             }
         }
         // `v.get(a..b)`: Option<&[T]>
-        if (n == "get" || n == "get_mut") && matches!(args.first(), Some(Expr::Range(..))) && {
-            let r = self.expr(recv);
-            self.elem_of(r).is_some()
-        } {
+        if (n == "get" || n == "get_mut")
+            && (matches!(args.first(), Some(Expr::Range(..)))
+                || matches!(args, [a] if matches!(a, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..)) && {
+                    let v = self.expr(a);
+                    self.is_range_value(v)
+                }))
+            && {
+                let r = self.expr(recv);
+                self.elem_of(r).is_some()
+            }
+        {
             let r = self.expr(recv);
             let el = self.elem_of(r).unwrap();
             if let Some(Expr::Range(lo, hi, _)) = args.first() {
@@ -3236,7 +3394,27 @@ impl Inf<'_> {
             Some(Shape::Known(Ty::Char)) => !n.contains("ascii"),
             _ => false,
         };
-        if is_builtin_scalar_method(n) && !not_scalar {
+        // (a value of a type parameter whose bound's trait has the method (`r.checked_mul(radix)` of `T: Helper`, #306):
+        // the trait's, as the code generator's bound_method_call, not the number's own)
+        let bound_trait = || {
+            if !self.prog.num_trait_methods.contains(n) || self.clo_depth != 0 {
+                return false;
+            }
+            let mut g = self.gen_ty(recv, 0);
+            while let Some(Ty::Ref(_, i)) = g {
+                g = Some(*i);
+            }
+            let Some(Ty::Param(i)) = g else { return false };
+            let Some(gens) = self.gen_root.and_then(|r| self.prog.sigs.get(r as usize)).map(|s| &s.generics) else { return false };
+            gens.get(i as usize).is_some_and(|(_, bs)| {
+                bs.iter().any(|b| {
+                    let tr = b.split('<').next().unwrap_or(b).trim();
+                    // (its supertraits' too: `T: Child` with `trait Child: Base` and Base's `checked_mul`)
+                    self.prog.dyn_methods(tr).iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n))
+                })
+            })
+        };
+        if is_builtin_scalar_method(n) && !not_scalar && !bound_trait() {
             let mut avs = vec![];
             for a in args {
                 avs.push(self.expr(a));
@@ -3659,7 +3837,9 @@ impl Inf<'_> {
         if callee.is_none() {
             if let Some(b) = sid {
                 if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
-                    let fn_pat = self.fn_pattern(args, &avs);
+                    // (splitn's pattern is its second argument)
+                    let k = (n == "splitn") as usize;
+                    let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
                     let h = if n == "split" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                         "split_str".to_string()
                     } else if n == "split_whitespace" {
@@ -3670,6 +3850,25 @@ impl Inf<'_> {
                         n.to_string()
                     };
                     if let Some(&id) = self.prog.index.get(&format!("__exr_str_{h}")) {
+                        // (`s.get(r)`: the range's bounds are usize, as str's SliceIndex impls are)
+                        // (`s.get(range)`: Option<&str>, the range's bounds usize, as str's SliceIndex impls are; the helper takes the
+                        // bounds the lowering computes)
+                        if h == "get" && avs.len() == 1 {
+                            if let Some(&a) = avs.first() {
+                                if let Expr::Range(lo, hi, _) = &args[0] {
+                                    for x in lo.iter().chain(hi.iter()) {
+                                        let v = self.expr(x);
+                                        let k = self.known(Ty::Usize);
+                                        self.unify(v, k);
+                                    }
+                                } else {
+                                    self.is_range_value(a);
+                                }
+                            }
+                            let s = self.known(Ty::Str);
+                            let rr = self.with(Shape::Ref(false, s));
+                            return self.option_of(rr);
+                        }
                         return self.apply_helper(id, tf, avs);
                     }
                     // (else a trait's method implemented for `str` (`impl Tr for str`, the prelude's `as_os_str` of
@@ -3708,6 +3907,38 @@ impl Inf<'_> {
             self.collects.push((rv, r));
         }
         r
+    }
+
+    /// a Range / RangeFrom / RangeTo value (`b.get(r)` with `r: Range<usize>`, #304), read as a written range
+    fn is_range_value(&mut self, v: u32) -> bool {
+        let r = self.is_range_value_in(v);
+        if r {
+            RANGE_VALUES.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn is_range_value_in(&mut self, v: u32) -> bool {
+        let root = self.find(v);
+        let sid = match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(sid))) => sid,
+            Some(Shape::Adt(b, _, _)) => b,
+            _ => return false,
+        };
+        let b = self.prog.base_of(sid) as usize;
+        if !(self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.prog.structs[b].name.as_str(), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive" | "RangeFull"))
+        {
+            return false;
+        }
+        // (its bounds index the sequence: `let r = 0..2; v.get(r)` is a Range<usize>)
+        if let Some(Shape::Adt(_, st, l)) = self.shape[root as usize] {
+            for x in self.adt_vars_of(st, l) {
+                let k = self.known(Ty::Usize);
+                self.unify(x, k);
+            }
+        }
+        true
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
@@ -3754,7 +3985,7 @@ impl Inf<'_> {
                 let e = self.known(Ty::Struct(eb));
                 self.adt(rb, vec![t, e])
             }
-            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) => {
+            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) || avs.first().is_some_and(|&a| self.is_range_value(a)) => {
                 let sl = self.with(Shape::Slc(el));
                 let rr = self.with(Shape::Ref(n == "get_mut", sl));
                 self.option_of(rr)
@@ -3848,7 +4079,8 @@ impl Inf<'_> {
             _ => None,
         };
         if let Some(pre) = pre {
-            let fn_pat = self.fn_pattern(args, &avs);
+            let k = (name == "splitn") as usize;
+            let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
             let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
                 "split_str".to_string()
             } else if name == "split_whitespace" {
@@ -3861,6 +4093,24 @@ impl Inf<'_> {
             if let Some(&id) = self.prog.index.get(&format!("{pre}{h}")) {
                 let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_ptr");
                 if !builtin {
+                    // (`s.get(range)`: Option<&str>, the range's bounds usize, as str's SliceIndex impls are; the helper takes the
+                    // bounds the lowering computes)
+                    if h == "get" && avs.len() == 1 {
+                        if let Some(&a) = avs.first() {
+                            if let Expr::Range(lo, hi, _) = &args[0] {
+                                for x in lo.iter().chain(hi.iter()) {
+                                    let v = self.expr(x);
+                                    let k = self.known(Ty::Usize);
+                                    self.unify(v, k);
+                                }
+                            } else {
+                                self.is_range_value(a);
+                            }
+                        }
+                        let s = self.known(Ty::Str);
+                        let rr = self.with(Shape::Ref(false, s));
+                        return self.option_of(rr);
+                    }
                     return self.apply_helper(id, tf, avs);
                 }
             }
@@ -3884,6 +4134,15 @@ impl Inf<'_> {
             return match name {
                 "is_nan" | "is_finite" | "is_infinite" | "is_sign_negative" | "is_sign_positive" | "is_normal" | "is_subnormal" => self.known(Ty::Bool),
                 "to_bits" => self.known(if t == Ty::F32 { Ty::U32 } else { Ty::U64 }),
+                "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => self.known(Ty::Array(intern(Ty::U8), if t == Ty::F32 { 4 } else { 8 })),
+                // (`x.to_int_unchecked::<i32>()`: the turbofish's integer, else what the use asks)
+                "to_int_unchecked" => match tf.first() {
+                    Some(GArg::Ty(pt)) => match self.parse_ty(pt) {
+                        Some(it) => self.known(it),
+                        None => self.var(),
+                    },
+                    _ => self.var(),
+                },
                 "total_cmp" => match self.prog.struct_index.get("Ordering") {
                     Some(&o) => self.known(Ty::Struct(o)),
                     None => self.var(),
@@ -3903,6 +4162,11 @@ impl Inf<'_> {
                 "as_ptr" => self.known(Ty::Ptr(false, intern(Ty::U8))),
                 "trim" | "trim_start" | "trim_end" => self.known(Ty::Ref(false, intern(Ty::Str))),
                 "starts_with" | "ends_with" | "contains" => self.known(Ty::Bool),
+                // (`s.get(a..b)`: a str's sub-slice, if it is one (acg lowers it to `__exr_str_get_sub`))
+                "get" if matches!(args.first(), Some(Expr::Range(..))) => {
+                    let sub = self.known(Ty::Ref(false, intern(Ty::Str)));
+                    self.option_of(sub)
+                }
                 "to_string" | "to_owned" => match self.prog.struct_index.get("String") {
                     Some(&s) => self.known(Ty::Struct(s)),
                     None => self.var(),
@@ -4186,3 +4450,7 @@ fn named_fmt_arg<'a>(g: &'a str, name: &str) -> Option<&'a str> {
     }
     None
 }
+
+/// Whether type inference has met a range value where a range is read (`s[r]`, `b.get(r)`, #304): the lowering looks
+/// for one only then (set before the lowering of the fn that has it; it stays set)
+pub static RANGE_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

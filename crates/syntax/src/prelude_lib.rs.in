@@ -889,6 +889,14 @@ impl<T> Vec<T> {
     pub fn capacity(&self) -> usize {
         self.cap
     }
+    // (std's leaves the capacity at least the length; here it stays as it is, which std allows: aho-corasick,
+    // regex-automata, #256)
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    // (`v.set_len(n)`: the length as given; the caller promises the first n are initialized, n <= capacity: semver)
+    pub unsafe fn set_len(&mut self, n: usize) {
+        self.len = n;
+    }
     pub fn truncate(&mut self, n: usize) {
         // (the elements past n, first to last, as std's `drop_in_place` of the slice: a Vec's drop and clear too. With
         // elements that need no drop (`Vec<u8>`), only the length changes)
@@ -1145,6 +1153,13 @@ impl<T> Vec<T> {
         r
     }
     // `v.drain(a..b)` (codegen が範囲を (lo, hi) にして呼ぶ)。取り出した要素を持つ IntoIter を返す
+    // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_incl(&mut self, lo: usize, e: usize) -> IntoIter<T> {
+        if e == usize::MAX {
+            panic!("range end index {} out of range for slice of length {}", e, self.len);
+        }
+        self.__drain(lo, e + 1)
+    }
     pub fn __drain(&mut self, lo: usize, hi: usize) -> IntoIter<T> {
         if lo > hi || hi > self.len {
             panic!("range end index out of range");
@@ -2407,6 +2422,17 @@ impl<T> Drop for Vec<T> {
     }
 }
 
+// (`Box::new` / `Box::as_ref` / `Box::as_mut` as values, `.map(Box::new)`: Box's own fns are the compiler's)
+pub fn __exr_box_new<T>(x: T) -> Box<T> {
+    Box::new(x)
+}
+pub fn __exr_box_as_ref<T: ?Sized>(b: &Box<T>) -> &T {
+    &**b
+}
+pub fn __exr_box_as_mut<T: ?Sized>(b: &mut Box<T>) -> &mut T {
+    &mut **b
+}
+
 // (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
 pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
     let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };
@@ -2541,10 +2567,20 @@ impl String {
         r.push_str(s);
         r
     }
-    // UTF-8 として正しければ、そのバイト列を持つ String
-    // (std は Cow<str> を返す。ここでは String: 読むだけなら同じように使える)
+    // (the bytes from `at` on, as a String of their own: `at` a char boundary, as std asks)
+    pub fn split_off(&mut self, at: usize) -> String {
+        String { vec: self.vec.split_off(at) }
+    }
+    // (std's `Cow<str>`, the prelude's __CowStr: the bytes borrowed when they are UTF-8, a String with U+FFFD in place
+    // of each broken sequence otherwise, #303)
+    pub fn from_utf8_lossy(v: &[u8]) -> __CowStr {
+        if __exr_utf8_check::<()>(v).is_ok() {
+            return __CowStr::Borrowed(unsafe { core::str::from_utf8_unchecked(v) });
+        }
+        __CowStr::Owned(String::__from_utf8_lossy_owned(v))
+    }
     // 不正な部分は std と同じく、壊れた列ごとに U+FFFD 1 つにする (末尾の途中で切れた列も 1 つ)
-    pub fn from_utf8_lossy(v: &[u8]) -> String {
+    pub fn __from_utf8_lossy_owned(v: &[u8]) -> String {
         let mut out = String::new();
         let mut rest = v;
         loop {
@@ -2601,6 +2637,14 @@ impl String {
     pub fn capacity(&self) -> usize {
         self.vec.capacity()
     }
+    // (`s.reserve(n)` / `s.reserve_exact(n)` / `s.shrink_to_fit()`: the bytes' Vec's, regex-syntax, #256)
+    pub fn reserve(&mut self, extra: usize) {
+        self.vec.reserve(extra);
+    }
+    pub fn reserve_exact(&mut self, extra: usize) {
+        self.vec.reserve(extra);
+    }
+    pub fn shrink_to_fit(&mut self) {}
     pub fn clear(&mut self) {
         self.vec.clear();
     }
@@ -2705,7 +2749,7 @@ impl String {
     pub fn add_assign<G>(&mut self, t: &str) {
         self.push_str(t);
     }
-    // (`String::from_utf8_lossy(..)` は String を返すので、Cow の into_owned / to_mut はそのまま)
+    // (a String's own into_owned: itself)
     pub fn into_owned(self) -> String {
         self
     }
@@ -2732,6 +2776,58 @@ impl String {
         v.extend_from_slice(with.as_bytes());
         v.extend_from_slice(&b[r.end..]);
         self.vec = v;
+    }
+    // (`s.drain(a..b)`: the range's chars, taken out of the string now; the string is borrowed while the Drain
+    // lives, so no one sees it before std would have taken them out)
+    pub fn drain<R: RangeBounds<usize>>(&mut self, r: R) -> StrDrain {
+        let n = self.vec.len;
+        // (a bound past usize::MAX is out of range, as std's slice::range reports it: not wrapped to 0)
+        let lo = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, n),
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let hi = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => n,
+        };
+        self.__drain(lo, hi)
+    }
+    // (`s.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_incl(&mut self, lo: usize, e: usize) -> StrDrain {
+        if e == usize::MAX {
+            panic!("range end index {} out of range for slice of length {}", e, self.vec.len);
+        }
+        self.__drain(lo, e + 1)
+    }
+    // (`s.drain(a..b)` of a range as written: the call codegen makes, with the range's (lo, hi), as Vec's)
+    pub fn __drain(&mut self, lo: usize, hi: usize) -> StrDrain {
+        let n = self.vec.len;
+        if lo > hi {
+            panic!("slice index starts at {} but ends at {}", lo, hi);
+        }
+        if hi > n {
+            panic!("range end index {} out of range for slice of length {}", hi, n);
+        }
+        let b = self.as_bytes();
+        if lo < n && (b[lo] & 0xC0) == 0x80 {
+            panic!("assertion failed: self.is_char_boundary(start)");
+        }
+        if hi < n && (b[hi] & 0xC0) == 0x80 {
+            panic!("assertion failed: self.is_char_boundary(end)");
+        }
+        // (the range's bytes out, the rest moved down in the string's own buffer, as std's: no copy of what stays)
+        let mut out: Vec<u8> = Vec::with_capacity(hi - lo);
+        out.extend_from_slice(&b[lo..hi]);
+        unsafe {
+            let p = self.vec.ptr;
+            core::ptr::copy(p.add(hi), p.add(lo), n - hi);
+        }
+        self.vec.len = n - (hi - lo);
+        StrDrain { s: String { vec: out }, front: 0, back: hi - lo }
     }
     pub fn as_str(&self) -> &str {
         unsafe { core::str::from_utf8_unchecked(self.vec.as_slice()) }
@@ -4305,6 +4401,47 @@ impl String {
     }
 }
 
+// `std::string::Drain`, what `String::drain` gives: the chars taken out, front to back
+pub struct StrDrain {
+    s: String,
+    front: usize,
+    back: usize,
+}
+
+impl StrDrain {
+    pub fn as_str(&self) -> &str {
+        &self.s.as_str()[self.front..self.back]
+    }
+}
+
+impl Iterator for StrDrain {
+    type Item = char;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        ((self.back - self.front + 3) / 4, Some(self.back - self.front))
+    }
+    fn next(&mut self) -> Option<char> {
+        let c = self.s.as_str()[self.front..self.back].chars().next()?;
+        self.front += c.len_utf8();
+        Some(c)
+    }
+}
+
+impl DoubleEndedIterator for StrDrain {
+    fn next_back(&mut self) -> Option<char> {
+        if self.back <= self.front {
+            return None;
+        }
+        let b = self.s.as_bytes();
+        let mut i = self.back - 1;
+        while i > self.front && (b[i] & 0xC0) == 0x80 {
+            i -= 1;
+        }
+        let c = self.s.as_str()[i..self.back].chars().next()?;
+        self.back = i;
+        Some(c)
+    }
+}
+
 // UTF-8 を char に復号しながら回す
 pub struct Chars {
     ptr: *const u8,
@@ -5843,11 +5980,11 @@ fn __exr_fmt_float<G>(f: &mut Formatter, x: f64, is32: bool, debug: bool) {
 // `s.parse::<f64>()` (Rust の文法を確かめてから strtod で読む)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseFloatError {
-    kind: FloatErrorKind,
+    kind: __FloatErrorKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FloatErrorKind {
+enum __FloatErrorKind {
     Empty,
     Invalid,
 }
@@ -5855,8 +5992,8 @@ enum FloatErrorKind {
 impl Display for ParseFloatError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.pad(match self.kind {
-            FloatErrorKind::Empty => "cannot parse float from empty string",
-            FloatErrorKind::Invalid => "invalid float literal",
+            __FloatErrorKind::Empty => "cannot parse float from empty string",
+            __FloatErrorKind::Invalid => "invalid float literal",
         })
     }
 }
@@ -5864,7 +6001,7 @@ impl Display for ParseFloatError {
 fn __exr_parse_float<G>(s: &str, is32: bool) -> Result<f64, ParseFloatError> {
     let b = s.as_bytes();
     if b.len() == 0 {
-        return Err(ParseFloatError { kind: FloatErrorKind::Empty });
+        return Err(ParseFloatError { kind: __FloatErrorKind::Empty });
     }
     let mut i = 0;
     if b[0] == b'+' || b[0] == b'-' {
@@ -5886,7 +6023,7 @@ fn __exr_parse_float<G>(s: &str, is32: bool) -> Result<f64, ParseFloatError> {
             }
         }
         if digits == 0 {
-            return Err(ParseFloatError { kind: FloatErrorKind::Invalid });
+            return Err(ParseFloatError { kind: __FloatErrorKind::Invalid });
         }
         if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
             i += 1;
@@ -5898,11 +6035,11 @@ fn __exr_parse_float<G>(s: &str, is32: bool) -> Result<f64, ParseFloatError> {
                 i += 1;
             }
             if i == st {
-                return Err(ParseFloatError { kind: FloatErrorKind::Invalid });
+                return Err(ParseFloatError { kind: __FloatErrorKind::Invalid });
             }
         }
         if i != b.len() {
-            return Err(ParseFloatError { kind: FloatErrorKind::Invalid });
+            return Err(ParseFloatError { kind: __FloatErrorKind::Invalid });
         }
     }
     let mut t = Vec::with_capacity(b.len() + 1);
@@ -5931,6 +6068,37 @@ fn __exr_ieq<G>(a: &str, b: &str) -> bool {
         i += 1;
     }
     true
+}
+
+// `"true".parse::<bool>()` (std::str::ParseBoolError) (#250)
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParseBoolError {
+    _p: (),
+}
+
+impl Debug for ParseBoolError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("ParseBoolError")
+    }
+}
+
+impl Display for ParseBoolError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.pad("provided string was not `true` or `false`")
+    }
+}
+
+impl FromStr for bool {
+    type Err = ParseBoolError;
+    fn from_str(s: &str) -> Result<bool, ParseBoolError> {
+        if s == "true" {
+            Ok(true)
+        } else if s == "false" {
+            Ok(false)
+        } else {
+            Err(ParseBoolError { _p: () })
+        }
+    }
 }
 
 impl FromStr for f64 {
@@ -7046,7 +7214,7 @@ pub fn __exr_env_args() -> Args {
         let mut i = 0;
         while i < b.len() {
             if b[i] == 0 {
-                v.push(String::from_utf8_lossy(&b[st..i]));
+                v.push(String::__from_utf8_lossy_owned(&b[st..i]));
                 st = i + 1;
             }
             i += 1;
@@ -7078,6 +7246,47 @@ impl Display for VarError {
     }
 }
 
+unsafe extern "C" {
+    #[link_name = "setenv"]
+    fn __exr_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+}
+
+unsafe extern "C" {
+    #[link_name = "unsetenv"]
+    fn __exr_unsetenv(name: *const u8) -> i32;
+}
+
+// (`env::set_var(k, v)` / `env::remove_var(k)`: libc's setenv / unsetenv, as std's on unix. A NUL in the key or the
+// value, and a key libc refuses (empty, or with a `=`), panic as std's do, not a prefix set or removed)
+pub fn __exr_env_set_var<K, V>(key: K, value: V) {
+    let (kb, vb) = (key.__as_bytes(), value.__as_bytes());
+    let (ks, vs) = unsafe { (core::str::from_utf8_unchecked(kb), core::str::from_utf8_unchecked(vb)) };
+    if __exr_has_nul::<()>(kb) || __exr_has_nul::<()>(vb) {
+        let m = format!("failed to set environment variable `{:?}` to `{:?}`: file name contained an unexpected NUL byte", ks, vs);
+        panic!("{}", m);
+    }
+    let k = __exr_c_path::<()>(kb);
+    let v = __exr_c_path::<()>(vb);
+    if unsafe { __exr_setenv(k.as_ptr(), v.as_ptr(), 1) } != 0 {
+        let m = format!("failed to set environment variable `{:?}` to `{:?}`: Invalid argument (os error 22)", ks, vs);
+        panic!("{}", m);
+    }
+}
+
+pub fn __exr_env_remove_var<K>(key: K) {
+    let kb = key.__as_bytes();
+    let ks = unsafe { core::str::from_utf8_unchecked(kb) };
+    if __exr_has_nul::<()>(kb) {
+        let m = format!("failed to remove environment variable `{:?}`: file name contained an unexpected NUL byte", ks);
+        panic!("{}", m);
+    }
+    let k = __exr_c_path::<()>(kb);
+    if unsafe { __exr_unsetenv(k.as_ptr()) } != 0 {
+        let m = format!("failed to remove environment variable `{:?}`: Invalid argument (os error 22)", ks);
+        panic!("{}", m);
+    }
+}
+
 pub fn __exr_env_var<K>(key: K) -> Result<String, VarError> {
     let c = __exr_c_path::<()>(key.__as_bytes());
     let p = unsafe { __exr_getenv(c.as_ptr()) };
@@ -7092,6 +7301,32 @@ pub fn __exr_env_var<K>(key: K) -> Result<String, VarError> {
 pub enum Cow<T> {
     Borrowed(&[T]),
     Owned(Vec<T>),
+}
+
+// (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
+impl<T> Debug for Cow<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let s: &[T] = match self {
+            Cow::Borrowed(s) => *s,
+            Cow::Owned(v) => v.as_slice(),
+        };
+        __exr_dbg_begin::<()>(f, "", 2);
+        let mut i = 0;
+        while i < s.len() {
+            __exr_dbg_item::<()>(f, i, "");
+            __exr_debug(&s[i], f);
+            __exr_dbg_item_end::<()>(f);
+            i += 1;
+        }
+        if s.len() == 0 && f.alt {
+            f.indent -= 1;
+            f.buf.pop_byte();
+            f.buf.push(']');
+            return Ok(());
+        }
+        __exr_dbg_end::<()>(f, s.len(), 2, false);
+        Ok(())
+    }
 }
 
 impl<T: Clone> Cow<T> {
@@ -7160,6 +7395,46 @@ impl __CowStr {
             __CowStr::Owned(v) => v,
         }
     }
+}
+
+// (`Cow<str>`s equal by their text, Owned or Borrowed: two from_utf8_lossy results of one text; `==` calls it, as a
+// String's inherent `eq`)
+impl __CowStr {
+    pub fn eq(&self, other: &__CowStr) -> bool {
+        let a: &str = match self {
+            __CowStr::Borrowed(s) => *s,
+            __CowStr::Owned(v) => v.as_str(),
+        };
+        let b: &str = match other {
+            __CowStr::Borrowed(s) => *s,
+            __CowStr::Owned(v) => v.as_str(),
+        };
+        a.as_bytes() == b.as_bytes()
+    }
+}
+
+// (and hash by it, as a String hashes its bytes: a map's Owned key is found by a Borrowed one of the same text;
+// hash_at calls it for a __CowStr)
+fn __cow_str_hash(c: &__CowStr) -> u64 {
+    let s: &str = match c {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    __exr_hash_bytes::<()>(s.as_bytes())
+}
+
+// (and order by it, as a String does: a BTreeMap's Owned key is found by a Borrowed one of the same text; cmp_at
+// calls it for a __CowStr)
+fn __cow_str_cmp(a: &__CowStr, b: &__CowStr) -> i32 {
+    let x: &str = match a {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    let y: &str = match b {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    __exr_str_cmp::<()>(x, y)
 }
 
 impl Deref for __CowStr {
@@ -8177,7 +8452,7 @@ impl CStr {
         str::from_utf8(__exr_cstr_body(&self.b))
     }
     pub fn to_string_lossy(&self) -> String {
-        String::from_utf8_lossy(__exr_cstr_body(&self.b)).to_string()
+        String::__from_utf8_lossy_owned(__exr_cstr_body(&self.b))
     }
     pub fn to_owned(&self) -> CString {
         CString { b: self.b.clone() }
@@ -8525,10 +8800,12 @@ impl Debug for __ExitStatus {
 }
 
 impl Command {
-    pub fn new<S: __AsPathStr>(prog: &S) -> Command {
+    // (by value, as std's `S: AsRef<OsStr>`: `Command::new(prog)` with a String (version_check, #304); a `&str` /
+    // `&String` is one through the impl for references)
+    pub fn new<S: __AsPathStr>(prog: S) -> Command {
         Command { prog: String::from(prog.__as_path_str()), args: Vec::new() }
     }
-    pub fn arg<S: __AsPathStr>(&mut self, a: &S) -> &mut Command {
+    pub fn arg<S: __AsPathStr>(&mut self, a: S) -> &mut Command {
         self.args.push(String::from(a.__as_path_str()));
         self
     }
@@ -8984,6 +9261,149 @@ fn __exr_panic_head<G>(line: u64, col: u64) {
     }
     let (f, n, l, c) = __exr_tab_file(t, line, col);
     __exr_panic_head_at::<()>(f, n, l, c);
+}
+
+// (a place in the source as the panic message gives it: file, line in the file, column; line 0: where the caller
+// is. __exr_panic_head's reading, apart from it: Location's only, so a program without one has one fn less)
+fn __exr_caller_file<G>(line: u64, col: u64) -> (*const u8, usize, u64, u64) {
+    let mut t = __EXR_TRAP_TABLE.as_ptr();
+    // (line 0: where the caller is; a `#[track_caller]` call's (bit 63) in the table of its crate)
+    let (line, col) = if line == 0 {
+        let c = unsafe { __EXR_CALLER };
+        if c >> 63 != 0 {
+            t = unsafe { __EXR_CALLER_TAB } as *const u64;
+        }
+        ((c >> 16) & 0x7FFF_FFFF_FFFF, c & 0xFFFF)
+    } else {
+        (line, col)
+    };
+    let mut line = line;
+    if line >> 20 != 0 {
+        let tag = line >> 20;
+        line &= 0xFFFFF;
+        let ext = unsafe { *__EXR_EXE_TABLE.as_ptr().add(1) } as *const u64;
+        if !ext.is_null() {
+            let n = unsafe { *ext };
+            let mut k = 0;
+            while k < n {
+                let x = unsafe { *ext.add(1 + k as usize) } as *const u64;
+                if unsafe { *x.add(1) } == tag {
+                    t = x;
+                }
+                k += 1;
+            }
+        }
+    }
+    __exr_tab_file(t, line, col)
+}
+
+/// `core::panic::Location`: `Location::caller()` in a `#[track_caller]` fn is where it was called, elsewhere where
+/// `caller()` is. Each place is made once and kept (a list never freed, added to with a compare-and-swap), so the
+/// `&'static Location` it gives stays as std's does and a call in a loop allocates nothing (#250)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Location<'a> {
+    file: &'a str,
+    line: u32,
+    column: u32,
+}
+
+struct __LocNode {
+    loc: Location<'static>,
+    next: usize,
+}
+
+static mut __EXR_LOCS: usize = 0;
+
+impl<'a> Location<'a> {
+    #[track_caller]
+    pub fn caller() -> &'static Location<'static> {
+        let (f, n, l, c) = __exr_caller_file::<()>(0, 0);
+        let file = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(f, n)) };
+        let loc = Location { file: file, line: l as u32, column: c as u32 };
+        let head = unsafe { &mut __EXR_LOCS as *mut usize };
+        loop {
+            let first = __exr_atomic_load(head);
+            let mut p = first;
+            while p != 0 {
+                let node = unsafe { &*(p as *const __LocNode) };
+                if node.loc == loc {
+                    return &node.loc;
+                }
+                p = node.next;
+            }
+            let q = unsafe { __exr_malloc(core::mem::size_of::<__LocNode>()) } as *mut __LocNode;
+            unsafe {
+                q.write(__LocNode { loc: loc, next: first });
+            }
+            if __exr_atomic_cas(head, first, q as usize) == first {
+                return unsafe { &(*q).loc };
+            }
+            // (another thread added one meanwhile: look again, it may be this place)
+            unsafe {
+                __exr_free(q as *mut u8);
+            }
+        }
+    }
+    pub fn file(&self) -> &'a str {
+        self.file
+    }
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+    pub fn column(&self) -> u32 {
+        self.column
+    }
+}
+
+impl<'a> Display for Location<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_fmt_str::<()>(f, self.file);
+        __exr_fmt_str::<()>(f, ":");
+        __exr_fmt_int::<()>(f, self.line as u64, false);
+        __exr_fmt_str::<()>(f, ":");
+        __exr_fmt_int::<()>(f, self.column as u64, false);
+        Ok(())
+    }
+}
+
+/// `std::backtrace::Backtrace`: zustc captures no stack, so `capture()` is std's without RUST_BACKTRACE, Disabled, and
+/// `force_capture()` is Unsupported (anyhow's `backtrace!()`, #254)
+pub struct Backtrace {
+    status: BacktraceStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BacktraceStatus {
+    Unsupported,
+    Disabled,
+    Captured,
+}
+
+impl Backtrace {
+    pub fn capture() -> Backtrace {
+        Backtrace { status: BacktraceStatus::Disabled }
+    }
+    pub fn force_capture() -> Backtrace {
+        Backtrace { status: BacktraceStatus::Unsupported }
+    }
+    pub const fn disabled() -> Backtrace {
+        Backtrace { status: BacktraceStatus::Disabled }
+    }
+    pub fn status(&self) -> BacktraceStatus {
+        self.status
+    }
+}
+
+impl Display for Backtrace {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(if self.status == BacktraceStatus::Unsupported { "unsupported backtrace" } else { "disabled backtrace" })
+    }
+}
+
+impl Debug for Backtrace {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(if self.status == BacktraceStatus::Unsupported { "<unsupported>" } else { "<disabled>" })
+    }
 }
 
 fn __exr_panic_head_at<G>(f: *const u8, n: usize, line: u64, col: u64) {
@@ -11253,6 +11673,11 @@ impl<'a> Arguments<'a> {
     }
 }
 
+// (`std::fmt::format(args)`: the text, anyhow's `format_err`, #254)
+pub fn __core_format(args: Arguments) -> String {
+    args.__args_s
+}
+
 // (`format_args!(..)`: an Arguments of the formatted text)
 fn __exr_fmt_arguments<G>(s: String) -> Arguments<'static> {
     Arguments { __args_s: s, __args_p: PhantomData }
@@ -12079,7 +12504,9 @@ impl<T> Iterator for __RecvIter<T> {
 
 
 /// `std::mem::ManuallyDrop` (the value is not dropped: Program::needs_drop knows the name)
-pub struct ManuallyDrop<T> {
+// (T may be unsized, as std's: a struct whose last field is a `ManuallyDrop<T>` unsizes through it, syn's
+// `NoDrop<dyn IterTrait>`)
+pub struct ManuallyDrop<T: ?Sized> {
     // (not `value`: a field of the type it derefs to may have that name, and std's field is private)
     __md_value: T,
 }
@@ -12097,6 +12524,9 @@ impl<T> ManuallyDrop<T> {
     pub unsafe fn take(slot: &mut ManuallyDrop<T>) -> T {
         (&slot.__md_value as *const T).read()
     }
+}
+
+impl<T: ?Sized> ManuallyDrop<T> {
     pub fn deref(&self) -> &T {
         &self.__md_value
     }
@@ -12248,12 +12678,12 @@ impl<T> NonNull<T> {
 }
 
 // (`NonNull::from(&x)` / `NonNull::from(&mut x)`) (#265)
-impl<T> From<&T> for NonNull<T> {
+impl<T: ?Sized> From<&T> for NonNull<T> {
     fn from(r: &T) -> NonNull<T> {
         NonNull { p: r as *const T as *mut T }
     }
 }
-impl<T> From<&mut T> for NonNull<T> {
+impl<T: ?Sized> From<&mut T> for NonNull<T> {
     fn from(r: &mut T) -> NonNull<T> {
         NonNull { p: r as *mut T }
     }
@@ -12510,9 +12940,9 @@ pub struct Cell<T> {
     val: T,
 }
 
-// `std::ptr::eq(a, b)`: 同じアドレスか
-pub fn __exr_ptr_eq<T>(a: &T, b: &T) -> bool {
-    a as *const T == b as *const T
+// `std::ptr::eq(a, b)`: whether they are one address (raw pointers, or references coerced to them)
+pub fn __exr_ptr_eq<T>(a: *const T, b: *const T) -> bool {
+    a == b
 }
 
 // `std::sync::Mutex`: std's futex mutex. The state is 0 unlocked, 1 locked, 2 locked with waiters: `lock` takes it
@@ -13195,6 +13625,10 @@ pub trait Rem {
 // std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
 pub trait Error {
     fn __err_mark(&self) {}
+    /// (the lower-level error, none unless the impl says: std's default)
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        None
+    }
     /// (the TypeId of the implementing type, for `dyn Error`'s `is`: each impl's instance of the default)
     fn __err_type_id(&self) -> TypeId {
         TypeId::of::<Self>()
@@ -13220,6 +13654,9 @@ impl Error for ParseIntError {
     fn __err_mark(&self) {}
 }
 impl Error for ParseFloatError {
+    fn __err_mark(&self) {}
+}
+impl Error for ParseBoolError {
     fn __err_mark(&self) {}
 }
 impl Error for TryFromIntError {
@@ -13311,6 +13748,14 @@ pub trait BorrowMut {
 }
 pub trait FromIterator {
     fn from_iter<I>(iter: I) -> Self;
+}
+// (`impl Sum<LengthHint> for LengthHint`: a program's own, which `it.sum::<LengthHint>()` calls; a number's sum is
+// Iterator::sum's) (#250)
+pub trait Sum {
+    fn sum<I>(iter: I) -> Self;
+}
+pub trait Product {
+    fn product<I>(iter: I) -> Self;
 }
 // (`impl Extend<bool> for BitVec`: a program's own; Vec's, String's and the collections' `extend` are their own methods)
 pub trait Extend {
@@ -13487,6 +13932,226 @@ pub struct Reverse<T>(pub T);
 pub struct Wrapping<T>(pub T);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Saturating<T>(pub T);
+// (their Debug is the value's, as std's: `Ok(Wrapping(200))` prints `Ok(200)`)
+impl<T: Debug> Debug for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.0, f);
+        Ok(())
+    }
+}
+impl<T: Debug> Debug for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.0, f);
+        Ok(())
+    }
+}
+
+// (their arithmetic: wrapping / saturating, through the integers' own methods; `q += 1` too, std's
+// `AddAssign<u8> for Saturating<u8>` (toml_writer, #304))
+trait __WrapSat {
+    fn __w_add(self, o: Self) -> Self;
+    fn __w_sub(self, o: Self) -> Self;
+    fn __w_mul(self, o: Self) -> Self;
+    fn __s_add(self, o: Self) -> Self;
+    fn __s_sub(self, o: Self) -> Self;
+    fn __s_mul(self, o: Self) -> Self;
+    fn __w_shl(self, n: u32) -> Self;
+    fn __w_shr(self, n: u32) -> Self;
+}
+impl __WrapSat for u8 {
+    fn __w_shl(self, n: u32) -> u8 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> u8 { self.wrapping_shr(n) }
+    fn __w_add(self, o: u8) -> u8 { self.wrapping_add(o) }
+    fn __w_sub(self, o: u8) -> u8 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: u8) -> u8 { self.wrapping_mul(o) }
+    fn __s_add(self, o: u8) -> u8 { self.saturating_add(o) }
+    fn __s_sub(self, o: u8) -> u8 { self.saturating_sub(o) }
+    fn __s_mul(self, o: u8) -> u8 { self.saturating_mul(o) }
+}
+impl __WrapSat for u16 {
+    fn __w_shl(self, n: u32) -> u16 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> u16 { self.wrapping_shr(n) }
+    fn __w_add(self, o: u16) -> u16 { self.wrapping_add(o) }
+    fn __w_sub(self, o: u16) -> u16 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: u16) -> u16 { self.wrapping_mul(o) }
+    fn __s_add(self, o: u16) -> u16 { self.saturating_add(o) }
+    fn __s_sub(self, o: u16) -> u16 { self.saturating_sub(o) }
+    fn __s_mul(self, o: u16) -> u16 { self.saturating_mul(o) }
+}
+impl __WrapSat for u32 {
+    fn __w_shl(self, n: u32) -> u32 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> u32 { self.wrapping_shr(n) }
+    fn __w_add(self, o: u32) -> u32 { self.wrapping_add(o) }
+    fn __w_sub(self, o: u32) -> u32 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: u32) -> u32 { self.wrapping_mul(o) }
+    fn __s_add(self, o: u32) -> u32 { self.saturating_add(o) }
+    fn __s_sub(self, o: u32) -> u32 { self.saturating_sub(o) }
+    fn __s_mul(self, o: u32) -> u32 { self.saturating_mul(o) }
+}
+impl __WrapSat for u64 {
+    fn __w_shl(self, n: u32) -> u64 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> u64 { self.wrapping_shr(n) }
+    fn __w_add(self, o: u64) -> u64 { self.wrapping_add(o) }
+    fn __w_sub(self, o: u64) -> u64 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: u64) -> u64 { self.wrapping_mul(o) }
+    fn __s_add(self, o: u64) -> u64 { self.saturating_add(o) }
+    fn __s_sub(self, o: u64) -> u64 { self.saturating_sub(o) }
+    fn __s_mul(self, o: u64) -> u64 { self.saturating_mul(o) }
+}
+impl __WrapSat for u128 {
+    fn __w_shl(self, n: u32) -> u128 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> u128 { self.wrapping_shr(n) }
+    fn __w_add(self, o: u128) -> u128 { self.wrapping_add(o) }
+    fn __w_sub(self, o: u128) -> u128 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: u128) -> u128 { self.wrapping_mul(o) }
+    fn __s_add(self, o: u128) -> u128 { self.saturating_add(o) }
+    fn __s_sub(self, o: u128) -> u128 { self.saturating_sub(o) }
+    fn __s_mul(self, o: u128) -> u128 { self.saturating_mul(o) }
+}
+impl __WrapSat for usize {
+    fn __w_shl(self, n: u32) -> usize { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> usize { self.wrapping_shr(n) }
+    fn __w_add(self, o: usize) -> usize { self.wrapping_add(o) }
+    fn __w_sub(self, o: usize) -> usize { self.wrapping_sub(o) }
+    fn __w_mul(self, o: usize) -> usize { self.wrapping_mul(o) }
+    fn __s_add(self, o: usize) -> usize { self.saturating_add(o) }
+    fn __s_sub(self, o: usize) -> usize { self.saturating_sub(o) }
+    fn __s_mul(self, o: usize) -> usize { self.saturating_mul(o) }
+}
+impl __WrapSat for i8 {
+    fn __w_shl(self, n: u32) -> i8 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> i8 { self.wrapping_shr(n) }
+    fn __w_add(self, o: i8) -> i8 { self.wrapping_add(o) }
+    fn __w_sub(self, o: i8) -> i8 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: i8) -> i8 { self.wrapping_mul(o) }
+    fn __s_add(self, o: i8) -> i8 { self.saturating_add(o) }
+    fn __s_sub(self, o: i8) -> i8 { self.saturating_sub(o) }
+    fn __s_mul(self, o: i8) -> i8 { self.saturating_mul(o) }
+}
+impl __WrapSat for i16 {
+    fn __w_shl(self, n: u32) -> i16 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> i16 { self.wrapping_shr(n) }
+    fn __w_add(self, o: i16) -> i16 { self.wrapping_add(o) }
+    fn __w_sub(self, o: i16) -> i16 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: i16) -> i16 { self.wrapping_mul(o) }
+    fn __s_add(self, o: i16) -> i16 { self.saturating_add(o) }
+    fn __s_sub(self, o: i16) -> i16 { self.saturating_sub(o) }
+    fn __s_mul(self, o: i16) -> i16 { self.saturating_mul(o) }
+}
+impl __WrapSat for i32 {
+    fn __w_shl(self, n: u32) -> i32 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> i32 { self.wrapping_shr(n) }
+    fn __w_add(self, o: i32) -> i32 { self.wrapping_add(o) }
+    fn __w_sub(self, o: i32) -> i32 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: i32) -> i32 { self.wrapping_mul(o) }
+    fn __s_add(self, o: i32) -> i32 { self.saturating_add(o) }
+    fn __s_sub(self, o: i32) -> i32 { self.saturating_sub(o) }
+    fn __s_mul(self, o: i32) -> i32 { self.saturating_mul(o) }
+}
+impl __WrapSat for i64 {
+    fn __w_shl(self, n: u32) -> i64 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> i64 { self.wrapping_shr(n) }
+    fn __w_add(self, o: i64) -> i64 { self.wrapping_add(o) }
+    fn __w_sub(self, o: i64) -> i64 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: i64) -> i64 { self.wrapping_mul(o) }
+    fn __s_add(self, o: i64) -> i64 { self.saturating_add(o) }
+    fn __s_sub(self, o: i64) -> i64 { self.saturating_sub(o) }
+    fn __s_mul(self, o: i64) -> i64 { self.saturating_mul(o) }
+}
+impl __WrapSat for i128 {
+    fn __w_shl(self, n: u32) -> i128 { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> i128 { self.wrapping_shr(n) }
+    fn __w_add(self, o: i128) -> i128 { self.wrapping_add(o) }
+    fn __w_sub(self, o: i128) -> i128 { self.wrapping_sub(o) }
+    fn __w_mul(self, o: i128) -> i128 { self.wrapping_mul(o) }
+    fn __s_add(self, o: i128) -> i128 { self.saturating_add(o) }
+    fn __s_sub(self, o: i128) -> i128 { self.saturating_sub(o) }
+    fn __s_mul(self, o: i128) -> i128 { self.saturating_mul(o) }
+}
+impl __WrapSat for isize {
+    fn __w_shl(self, n: u32) -> isize { self.wrapping_shl(n) }
+    fn __w_shr(self, n: u32) -> isize { self.wrapping_shr(n) }
+    fn __w_add(self, o: isize) -> isize { self.wrapping_add(o) }
+    fn __w_sub(self, o: isize) -> isize { self.wrapping_sub(o) }
+    fn __w_mul(self, o: isize) -> isize { self.wrapping_mul(o) }
+    fn __s_add(self, o: isize) -> isize { self.saturating_add(o) }
+    fn __s_sub(self, o: isize) -> isize { self.saturating_sub(o) }
+    fn __s_mul(self, o: isize) -> isize { self.saturating_mul(o) }
+}
+impl<T: __WrapSat + Copy> Add for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn add(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_add(o.0)) }
+}
+impl<T: __WrapSat + Copy> AddAssign for Wrapping<T> {
+    fn add_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_add(o.0); }
+}
+impl<T: __WrapSat + Copy> AddAssign<T> for Wrapping<T> {
+    fn add_assign(&mut self, o: T) { self.0 = self.0.__w_add(o); }
+}
+impl<T: __WrapSat + Copy> Sub for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn sub(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_sub(o.0)) }
+}
+// (`Wrapping(x) << n` / `>> n`: by n modulo the bits, as std's)
+impl<T: __WrapSat + Copy> Shl<usize> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn shl(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shl(n as u32)) }
+}
+impl<T: __WrapSat + Copy> Shr<usize> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
+}
+// (`-Wrapping(x)`: 0 - x, wrapping; the zero is x - x)
+impl<T: __WrapSat + Copy> Neg for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn neg(self) -> Wrapping<T> { Wrapping(self.0.__w_sub(self.0).__w_sub(self.0)) }
+}
+impl<T: __WrapSat + Copy> SubAssign for Wrapping<T> {
+    fn sub_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_sub(o.0); }
+}
+impl<T: __WrapSat + Copy> SubAssign<T> for Wrapping<T> {
+    fn sub_assign(&mut self, o: T) { self.0 = self.0.__w_sub(o); }
+}
+impl<T: __WrapSat + Copy> Mul for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn mul(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> MulAssign for Wrapping<T> {
+    fn mul_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_mul(o.0); }
+}
+impl<T: __WrapSat + Copy> MulAssign<T> for Wrapping<T> {
+    fn mul_assign(&mut self, o: T) { self.0 = self.0.__w_mul(o); }
+}
+impl<T: __WrapSat + Copy> Add for Saturating<T> {
+    type Output = Saturating<T>;
+    fn add(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_add(o.0)) }
+}
+impl<T: __WrapSat + Copy> AddAssign for Saturating<T> {
+    fn add_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_add(o.0); }
+}
+impl<T: __WrapSat + Copy> AddAssign<T> for Saturating<T> {
+    fn add_assign(&mut self, o: T) { self.0 = self.0.__s_add(o); }
+}
+impl<T: __WrapSat + Copy> Sub for Saturating<T> {
+    type Output = Saturating<T>;
+    fn sub(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> SubAssign for Saturating<T> {
+    fn sub_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_sub(o.0); }
+}
+impl<T: __WrapSat + Copy> SubAssign<T> for Saturating<T> {
+    fn sub_assign(&mut self, o: T) { self.0 = self.0.__s_sub(o); }
+}
+impl<T: __WrapSat + Copy> Mul for Saturating<T> {
+    type Output = Saturating<T>;
+    fn mul(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> MulAssign for Saturating<T> {
+    fn mul_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_mul(o.0); }
+}
+impl<T: __WrapSat + Copy> MulAssign<T> for Saturating<T> {
+    fn mul_assign(&mut self, o: T) { self.0 = self.0.__s_mul(o); }
+}
 
 /// `std::num::NonZeroU8` .. `NonZeroIsize`: an integer that is never 0 (`new` gives None for 0). Formatted as the
 /// number, as std's are. `leading_zeros` / `trailing_zeros` as the integer's (hashbrown's bitmask)
@@ -16346,6 +17011,15 @@ fn __exr_str_split_at<G>(s: &str, mid: usize) -> (&str, &str) {
     (__exr_sub::<()>(s.as_ptr(), mid), __exr_sub::<()>(unsafe { s.as_ptr().add(mid) }, s.len() - mid))
 }
 
+/// `s.get(a..b)`: the part of the string in the range's bounds (the lowering gives them, an inclusive end plus one),
+/// None where it is out of the string or not at char boundaries
+fn __exr_str_get<G>(s: &str, a: usize, b: usize) -> Option<&str> {
+    if a > b || b > s.len() || !__exr_str_is_char_boundary::<()>(s, a) || !__exr_str_is_char_boundary::<()>(s, b) {
+        return None;
+    }
+    Some(__exr_sub::<()>(unsafe { s.as_ptr().add(a) }, b - a))
+}
+
 fn __exr_str_strip_prefix<G>(s: &str, p: &str) -> Option<&str> {
     if __exr_str_starts_with::<()>(s, p) {
         Some(__exr_sub::<()>(unsafe { s.as_ptr().add(p.len()) }, s.len() - p.len()))
@@ -16410,6 +17084,44 @@ fn __exr_str_matches_count<G>(s: &str, t: &str) -> usize {
         }
     }
     n
+}
+
+// (`s.get(a..b)`: zustc lowers it to this, b `usize::MAX` for an open end; None past the end or off a char boundary)
+fn __exr_str_get_sub<G>(s: &str, a: usize, b: usize) -> Option<&str> {
+    let b = if b == usize::MAX { s.len() } else { b };
+    if a > b || b > s.len() || !__exr_str_is_char_boundary::<()>(s, a) || !__exr_str_is_char_boundary::<()>(s, b) {
+        return None;
+    }
+    Some(__exr_sub::<()>(unsafe { s.as_ptr().add(a) }, b - a))
+}
+
+// (a slice's `starts_with` / `ends_with`: by the elements' PartialEq)
+fn __exr_slice_starts_with<T: PartialEq>(s: &[T], p: &[T]) -> bool {
+    if p.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < p.len() {
+        if s[i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn __exr_slice_ends_with<T: PartialEq>(s: &[T], p: &[T]) -> bool {
+    if p.len() > s.len() {
+        return false;
+    }
+    let k = s.len() - p.len();
+    let mut i = 0;
+    while i < p.len() {
+        if s[k + i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn __exr_str_is_char_boundary<G>(s: &str, i: usize) -> bool {
@@ -17507,6 +18219,31 @@ impl<F: FnMut(char) -> bool> Iterator for SplitFn<F> {
 
 fn __exr_str_split_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> SplitFn<F> {
     SplitFn { p: s.as_ptr(), len: s.len(), i: 0, f: f, done: false }
+}
+
+// `s.splitn(n, |c| ..)`: at most n pieces, the last one the rest
+pub struct SplitNFn<F> {
+    it: SplitFn<F>,
+    n: usize,
+}
+
+impl<F: FnMut(char) -> bool> Iterator for SplitNFn<F> {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.n == 0 || self.it.done {
+            return None;
+        }
+        self.n -= 1;
+        if self.n == 0 {
+            self.it.done = true;
+            return Some(__exr_sub::<()>(unsafe { self.it.p.add(self.it.i) }, self.it.len - self.it.i));
+        }
+        self.it.next()
+    }
+}
+
+fn __exr_str_splitn_fn<G, F: FnMut(char) -> bool>(s: &str, n: usize, f: F) -> SplitNFn<F> {
+    SplitNFn { it: __exr_str_split_fn::<(), F>(s, f), n: n }
 }
 
 // (a byte of split_whitespace's spaces; with ascii (split_ascii_whitespace's) not the vertical tab)

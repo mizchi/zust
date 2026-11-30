@@ -474,6 +474,8 @@ pub enum VariantKind {
 pub struct Summary {
     /// (name, signature). One for an fn item, several for an extern block
     pub fns: Vec<(String, SigSyn)>,
+    /// A trait member's `const ZERO: Self;` (with or without a default): `Trait::ZERO` (Program::self_consts)
+    pub self_consts: Vec<String>,
     /// (name, fields). One for a struct item
     pub structs: Vec<(String, Vec<(String, TySyn)>)>,
     /// The names of the structs above that are unions (fields all at offset 0)

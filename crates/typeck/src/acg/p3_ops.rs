@@ -103,6 +103,10 @@ impl Cx<'_> {
                         .or(expected.filter(|t| t.is_int()))
                         .or_else(|| self.lets.get(&(lit_e as *const Expr as usize)).copied().filter(|t| t.is_int()))
                         .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| t.is_int()))
+                        // (a macro's argument read again, `assert_eq!(f(-1, 1), 5i8)`: inference's type by the
+                        // expression's shape, as peek reads it for a literal that is not negated)
+                        .or_else(|| (!self.texts.is_empty()).then(|| self.peek(lit_e)).flatten().filter(|t| t.is_int()))
+                        .or_else(|| (!self.texts.is_empty()).then(|| self.peek(e)).flatten().filter(|t| t.is_int()))
                         .unwrap_or(Ty::I32);
                     if ty.signed() {
                         if let Ok(n) = i.base10_digits().parse::<u128>() {
@@ -206,6 +210,22 @@ impl Cx<'_> {
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
             _ => unreachable!(),
         };
+        // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
+        // sees the slices the type inference saw)
+        if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            let (nl, nr) = (self.range_value_index(left), self.range_value_index(right));
+            if nl.is_some() || nr.is_some() {
+                let l = Box::new(nl.unwrap_or_else(|| left.clone()));
+                let r = Box::new(nr.unwrap_or_else(|| right.clone()));
+                let ne = match e {
+                    Expr::Binary(op, _, _, sp) => Expr::Binary(op.clone(), l, r, *sp),
+                    Expr::AssignOp(op, _, _, sp) => Expr::AssignOp(op.clone(), l, r, *sp),
+                    _ => unreachable!(),
+                };
+                let ne: &Expr = self.keep_expr(ne);
+                return self.binary(ne, expected);
+            }
+        }
         // (a fn item has no `==`: only fn pointers compare, `f as fn() == g as fn()`)
         if !assign && self.user_code && is_cmp(op) && self.fn_item(strip_paren(left)).is_some() {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
@@ -649,6 +669,18 @@ impl Cx<'_> {
                     r = f;
                     rt = ft;
                 }
+            } else if let (Ty::Struct(a), Ty::Struct(b)) = (lt, rt) {
+                // (`Cow<str> == String` and `String == Cow<str>`: both as their text)
+                let cow = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "__CowStr";
+                let string = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "String";
+                if (cow(a) && string(b)) || (string(a) && cow(b)) {
+                    if let (Some((f, ft)), Some((g, gt))) = (self.deref_to_slice(l, a, false), self.deref_to_slice(r, b, false)) {
+                        l = f;
+                        lt = ft;
+                        r = g;
+                        rt = gt;
+                    }
+                }
             }
         }
         // (fat raw pointers `*const [T]` / `*const dyn Tr`: their values, the data word then the metadata word, not the
@@ -851,6 +883,15 @@ impl Cx<'_> {
                     }
                     let c = self.cmp_call(l, r, *i)?;
                     let e = self.ord_code_test(c, op);
+                    return Ok((Some(e), Ty::Bool));
+                }
+            }
+            // (`&Box<T>` == / !=, syn's gen/eq.rs `self1 == other1` of `ReturnType::Type(_, self1)`: through the
+            // reference to the Box, to the values it points to)
+            if let (Ty::Ref(_, b @ Ty::Box(_)), "==" | "!=") = (lt, op) {
+                if !lt.is_fat() && !b.is_fat() {
+                    let e = self.eq_at(l, r, lt, SP)?;
+                    let e = if op == "!=" { self.b.ins().bxor_imm_u(e, 1) } else { e };
                     return Ok((Some(e), Ty::Bool));
                 }
             }
@@ -1610,7 +1651,13 @@ impl Cx<'_> {
                     if self.prog.base_of(e) == self.prog.base_of(base)
                         && (self.prog.structs[e as usize].base.is_some() || fields_of(self, e).iter().all(|f| !self.prog.has_param(f.1)))
                         && !self.prog.has_param(Ty::Struct(e))
-                        && !Ty::Struct(e).is_dst_struct() =>
+                        && !Ty::Struct(e).is_dst_struct()
+                        // (nor one with an unsized argument deeper in its last field, `NoDrop<dyn Tr>` of `struct
+                        // NoDrop<T: ?Sized>(ManuallyDrop<T>)` (syn): the fields decide, and the value is coerced. Not
+                        // behind a pointer, `Foo<[Bar]>` of `struct Foo<'a, B: ?Sized>(&'a B)`, which is sized)
+                        && !(vi.is_none()
+                            && self.prog.structs[e as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))
+                            && fields_of(self, e).last().is_some_and(|f| matches!(f.1, Ty::Struct(_) | Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))) =>
                 {
                     Some(e)
                 }

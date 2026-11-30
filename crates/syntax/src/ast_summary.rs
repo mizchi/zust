@@ -3576,6 +3576,23 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
         sm.trait_generics.push(("#supers_args".to_string(), std::iter::once(tps.join(",")).chain(sargs).collect()));
     }
+    // (and those that only bind associated types, `trait IterTrait<'a, T>: Iterator<Item = &'a T>` (syn), as written:
+    // a call of the supertrait's method through the trait's object takes the bound types (Program::trait_super_binds))
+    let sbinds: Vec<String> = supers
+        .iter()
+        .filter_map(|b| match b {
+            Bound::Trait(false, p) => p
+                .segs
+                .last()
+                .filter(|s| s.fn_args.is_none() && s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) && !s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_))))
+                .map(|s| s.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if !sbinds.is_empty() {
+        let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        sm.trait_generics.push(("#supers_binds".to_string(), std::iter::once(tps.join(",")).chain(sbinds).collect()));
+    }
     if !self_outlives.is_empty() {
         sm.trait_generics.push((crate::types::SELF_OUTLIVES.to_string(), self_outlives));
     }
@@ -3804,12 +3821,22 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     if tp.segs.len() != 1 {
         // (`impl foo::Point` / `impl Tr for std::result::Result<O, E>`: the type the path names, as in a
         // signature)
-        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn else {
+        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn.clone() else {
             return err("unsupported impl self type");
         };
+        // (`std::borrow::Cow<'a, str>`: __CowStr's, as above)
+        let n = if n == "Cow" && matches!(&self_syn, TySyn::App(_, a) if matches!(a.as_slice(), [TySyn::Str])) { "__CowStr".to_string() } else { n };
         sm.impl_self = Some(n);
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         sm.impl_self_path = true;
+        return Ok(());
+    }
+    // (`impl From<Enc> for Cow<'a, str>`: the methods of the prelude's __CowStr, the type `Cow<str>` is, not of
+    // `Cow<[T]>`'s Cow, which an `impl From<Dec> for Cow<'a, [u8]>` beside it has (#303))
+    let cow_str = |n: &str| n == "Cow" && matches!(self_syn, TySyn::App(_, a) if matches!(a.as_slice(), [TySyn::Str]));
+    if cow_str(&tp.segs[0].name) {
+        sm.impl_self = Some("__CowStr".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
     sm.impl_self = Some(tp.segs[0].name.clone());
@@ -4217,6 +4244,9 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
             // `const K: i32 = 3;` (with a default, a const named `Trait::K`)
             ItemKind::Const(n, t, e) => {
                 let mut sm = Summary::default();
+                if matches!(t, Some(crate::parse::Ty::Path(None, tp)) if tp.segs.len() == 1 && tp.segs[0].name == "Self" && tp.segs[0].args.is_empty()) {
+                    sm.self_consts.push(format!("{}::{}", ow.base, n));
+                }
                 if let (Some(t), Some(_)) = (t, e) {
                     sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
                 }

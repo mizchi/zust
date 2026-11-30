@@ -1,0 +1,10 @@
+true true
+true
+61 13 62 13
+true:66 col 27
+true true false
+Ok(true) Err(ParseBoolError) Ok(false)
+provided string was not `true` or `false`
+[true, false, true]
+Hint(7, None) Hint(3, Some(4)) Hint(7, None)
+M(42) 10 3.5

@@ -54,7 +54,22 @@ UA = "zust-crate-survey (https://github.com/mizchi/zust)"
 # (crates for another platform: built on Linux they are empty or fail as rustc's build would; listed, not probed)
 OTHER_PLATFORM = re.compile(r"^(windows|winapi|core-foundation|security-framework|r-efi|wasi|wasip|redox_|wasm-bindgen|js-sys|"
                             r"web-sys|wit-bindgen|objc|android|ndk|hermit-abi|libredox|cocoa|io-kit)")
-STATUSES = ["builds", "build-fail", "blocked", "errors", "graph-fail", "timeout", "fetch-fail", "survey-error"]
+STATUSES = ["builds", "build-fail", "blocked", "errors", "panic", "graph-fail", "timeout", "fetch-fail", "survey-error"]
+
+
+def panic_of(code, err):
+    """zago (or zustc in it) panicked: exit 101 or rust's "panicked at". The panic's message, as an error of its own
+    (#345: a panicking check was read as a clean one), else None"""
+    if code is None or code == 0 or (code != 101 and "panicked at" not in err):
+        return None
+    lines = err.splitlines()
+    for i, l in enumerate(lines):
+        if "panicked at" in l:
+            # (`thread 'main' panicked at src/x.rs:15:5:` then the message on the next line)
+            msg = lines[i + 1].strip() if i + 1 < len(lines) and l.rstrip().endswith(":") else l.split("panicked at", 1)[1].strip()
+            where = l.split("panicked at", 1)[1].strip().rstrip(":")
+            return f"zago panicked at {where}: {msg}" if msg and msg != where else f"zago panicked at {where}"
+    return f"zago exited with 101: {(lines or [''])[-1].strip()}"
 
 
 def sh(cmd, cwd=None, env=None, timeout=TIMEOUT):
@@ -403,6 +418,13 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         out.update(status="timeout", first_error="zago check: " + err)
         return
     errs, unchecked, fatal = parse_zago(err, by_lib, dirs)
+    # (a panic with no errors parsed: its own status and error, counted with the crate's errors, not a clean check)
+    pm = panic_of(code, err)
+    if pm and not any(errs.values()):
+        out.update(status="panic", first_error=pm[:300], errors=1)
+        for p in pkgs:
+            packages[key(p)]["errors"] = [pm] if p["id"] == top["id"] else None
+        return
     if fatal and code != 0:
         out.update(status="graph-fail", first_error=fatal[:300])
         return
@@ -430,6 +452,10 @@ def probe_in(r, d, work, jobs, tests, out, packages):
                 out.update(run_tests(out, src_dir, work, jobs))
         elif code is None:
             out.update(status="timeout", first_error="zago build: " + err)
+        elif panic_of(code, err) and not any(parse_zago(err, by_lib, dirs)[0].values()):
+            pm = panic_of(code, err)
+            out.update(status="panic", first_error=pm[:300], errors=1)
+            packages[key(top)]["errors"] = (packages[key(top)].get("errors") or []) + [pm]
         else:
             berrs, _, bfatal = parse_zago(err, by_lib, dirs)
             first = next(((pid, e[0]) for pid, e in berrs.items() if e), None)
@@ -522,7 +548,9 @@ def git_head():
 
 def kind_of(msg):
     """an error's kind: its text without the place, names and numbers (`no method `…` on type `…``)"""
-    m = re.sub(r"^[^ ]*?\.rs:\d+:\d+: ", "", msg)
+    # (a panic's envelope first, `zago panicked at crates/x.rs:12:5: msg`: its kind is the message's, wherever it was)
+    m = re.sub(r"^zago panicked at .*?\.rs:\d+:\d+(: |$)", "zago panicked: ", msg)
+    m = re.sub(r"^[^ ]*?\.rs:\d+:\d+: ", "", m)
     m = re.sub(r"^in [a-z]+ `[^`]*`: ", "", m)
     m = re.sub(r"`[^`]*`", "`…`", m)
     m = re.sub(r"\b\d+\b", "N", m)
@@ -710,7 +738,7 @@ def fixes(res):
             g["packages"].add(f'{c["name"]} {c["version"]}')
             g["errors"] += 1
             need.add(key)
-        elif c["status"] in ("errors", "blocked"):
+        elif c["status"] in ("errors", "blocked", "panic"):
             for p in [f'{c["name"]} {c["version"]}'] + list(c.get("blocked_by") or []):
                 need |= pkg_fixes.get(p, set())
         for key in need:
@@ -756,6 +784,7 @@ def write_report(res, history):
                "build-fail": "the check finds nothing, the build fails (code generation, linking)",
                "blocked": "its own code checks (or is not read), a dependency's does not",
                "errors": "zustc reports errors in its own code",
+               "panic": "zago or zustc panicked (exit 101) with no error reported: a compiler bug, its message is the error",
                "graph-fail": "zago cannot plan its graph (two versions of a crate, mizchi/zust#28, and others)",
                "timeout": f"over {TIMEOUT} s",
                "fetch-fail": "cargo could not resolve or fetch it",

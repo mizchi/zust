@@ -2064,6 +2064,21 @@ impl Cx<'_> {
                 return Ok(Some((Some(x), t)));
             }
         }
+        // (`f64::from_ne_bytes(b)`: the integer of its width's, as bits)
+        if matches!(name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") && p.segs.len() == 2 && cargs.len() == 1 {
+            if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_float()) {
+                let f32 = t == Ty::F32;
+                let n = if f32 { 4 } else { 8 };
+                let (v, _) = self.expr(&cargs[0], Some(Ty::Array(intern(Ty::U8), n)))?;
+                let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
+                let mut fl = MemFlagsData::new();
+                fl.set_notrap();
+                let x = self.b.ins().load(if f32 { types::I32 } else { types::I64 }, fl, a, 0);
+                let x = if name == "from_be_bytes" { self.b.ins().bswap(x) } else { x };
+                let ft = if f32 { types::F32 } else { types::F64 };
+                return Ok(Some((Some(self.b.ins().bitcast(ft, MemFlagsData::new(), x)), t)));
+            }
+        }
         // `u32::from_be(x)` / `from_le` (x86-64 is little-endian)
         if matches!(name.as_str(), "from_be" | "from_le") && p.segs.len() == 2 && cargs.len() == 1 {
             if let Some(t) = Ty::prim(&p.segs[0].name).filter(|t| t.is_int()) {
@@ -2656,6 +2671,22 @@ impl Cx<'_> {
         if let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
             return self.expr(target, _expected);
         }
+        // (`Box::new` / `Box::as_ref` / `Box::as_mut` as a value, `.map(Box::new)` (syn): the prelude's fn that calls
+        // it, Box's own being the compiler's)
+        if q.is_none() && p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") {
+            let f = match p.segs[1].name.as_str() {
+                "new" => Some("__exr_box_new"),
+                "as_ref" => Some("__exr_box_as_ref"),
+                "as_mut" => Some("__exr_box_as_mut"),
+                _ => None,
+            };
+            if let Some((f, &id)) = f.and_then(|f| self.prog.index.get(f).map(|id| (f, id))) {
+                let mut np = crate::acg::path_of(f);
+                np.segs[0].args = p.segs[1].args.clone();
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.fn_value(ne, id, _expected);
+            }
+        }
         if p.segs.iter().skip(1).any(|s| s.name == "crate") {
             return err(SP, "`crate` in paths can only be used in start position (E0433)");
         }
@@ -3123,7 +3154,9 @@ impl Cx<'_> {
             if let Some(&ci) = ty.and_then(|t| crate::program::vector_names(t).iter().filter(|v| !self.prog.struct_index.contains_key(**v)).find_map(|v| self.prog.const_index.get(&format!("{v}::{n}")))) {
                 return Some(ci);
             }
-            // Trait default: `Tr::N` of a trait the type implements
+            // Trait default: `Tr::N` of a trait the type implements (also a struct by its name, `Ident::peek_any` of
+            // syn's `IdentExt` for proc_macro2's Ident)
+            let ty = ty.or_else(|| self.prog.struct_index.get(&a).map(|&s| Ty::Struct(s)).filter(|_| self.lookup(&a).is_none()));
             if let Some(Ty::Struct(sid)) = ty {
                 let b = self.prog.base_of(sid);
                 for (s2, tr) in &self.prog.impls {

@@ -371,6 +371,11 @@ impl Cx<'_> {
     // --- place (lvalue) ---------------------------------------------------
 
     pub(crate) fn place(&mut self, e: &Expr) -> R<Place> {
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+        } else if let Some(ne) = self.range_value_index(e) {
+            let ne: &Expr = self.keep_expr(ne);
+            return self.place(ne);
+        }
         let outer = self.bk.place_depth == 0;
         self.bk.place_depth += 1;
         let r = self.place_inner(e).map_err(|m| self.at(err_pos(e), m));
@@ -671,6 +676,28 @@ impl Cx<'_> {
                     _ => err(SP, "internal: bad map index"),
                 }
             }
+            // (`v[sid]` of a Vec / slice / array by an index type of the program's, its own `impl<T> Index<StateID> for
+            // Vec<T>` (aho-corasick, #259): `*v.index_mut(sid)` / `*v.index(sid)` through a shared reference, not the
+            // builtin indexing by usize)
+            Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
+                // (index_mut only where the program has one for this index type: a read needs only Index)
+                // (and a read by value is Index's, whose impl may differ from IndexMut's (index_read))
+                let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)))
+                    || std::mem::take(&mut self.index_read) == e as *const Expr as usize
+                    || !self.peek(k).is_some_and(|kt| {
+                        self.prog.fns_named("index_mut").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&kt)))
+                    });
+                let e = self.keep_expr(mcall(Expr::Paren(b.clone()), if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                self.bk.shared_recv = e as *const Expr as usize;
+                let raw = std::mem::take(&mut self.raw_ref);
+                let r = self.expr(e, None);
+                self.raw_ref = raw;
+                let (v, t) = r?;
+                match (v, t) {
+                    (Some(p), Ty::Ref(_, inner)) => Ok(Place::Mem(p, 0, *inner)),
+                    _ => err(SP, "`index` must return a reference"),
+                }
+            }
             // `d[i]` / `m[&k]` (impl Index / IndexMut、VecDeque / BTreeMap): `*x.index_mut(i)` / `*x.index(i)`
             Expr::Index(b, k, _)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),
@@ -678,7 +705,9 @@ impl Cx<'_> {
                         && (self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some())) =>
             {
                 let Some(Ty::Struct(sid)) = self.peek_or_static(b).map(|t| self.strip_refs(t)) else { unreachable!() };
-                let m = if self.prog.method(sid, "index_mut").is_some() { "index_mut" } else { "index" };
+                // (a read by value is index's, as rustc: the two impls may give different elements (index_read))
+                let read = std::mem::take(&mut self.index_read) == e as *const Expr as usize && self.prog.method(sid, "index").is_some();
+                let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(mcall(Expr::Paren(b.clone()), m, vec![(**k).clone()]));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
                 // place itself)
@@ -740,6 +769,23 @@ impl Cx<'_> {
             }
             _ => err(SP, "expression is not assignable"),
         }
+    }
+
+    /// `b[k]` with b a Vec, a slice or an array (under references) and k of a struct of the program's that b's type has
+    /// an `index` for: the program's Index impl, not the builtin indexing
+    pub(crate) fn user_index_ty(&self, b: &Expr, k: &Expr) -> bool {
+        let Some(Ty::Struct(ks)) = self.peek(k) else { return false };
+        let ks0 = self.prog.base_of(ks);
+        if !self.prog.struct_item.get(ks0 as usize).is_some_and(|&i| i < self.prog.prelude_from) {
+            return false;
+        }
+        let base = self.peek(b).map(|t| self.strip_refs(t));
+        let seq = match base {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
+            _ => false,
+        };
+        seq && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks))))
     }
 
     /// The base of a field access: finds the struct's address with auto-deref
@@ -817,6 +863,31 @@ impl Cx<'_> {
             return err(expr_start(e), "implicit autoref creates a reference to the dereference of a raw pointer (dangerous_implicit_autorefs)");
         }
         Ok(())
+    }
+
+    /// `s[r]` / `&s[r.clone()]` with `r` a Range value (quick-xml's `slice[(*r).clone()]`, #304) of a sequence or a
+    /// string: the index of the written range of its fields, as the type inference reads it
+    pub(crate) fn range_value_index(&self, e: &Expr) -> Option<Expr> {
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        match e {
+            // (the key's shape, then its type, then the base's: most indexes are none of them)
+            Expr::Index(b, k, sp) if matches!(&**k, Expr::Path(..) | Expr::Field(..) | Expr::Unary(..) | Expr::MethodCall(..) | Expr::Paren(..)) => {
+                let r = self.range_of_value(k)?;
+                let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
+                    Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
+                    Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.prog.structs[self.prog.base_of(sid) as usize].name == "String",
+                    _ => false,
+                };
+                seq.then(|| Expr::Index(b.clone(), Box::new(r), *sp))
+            }
+            Expr::Ref(m, x) if matches!(&**x, Expr::Index(..)) => {
+                let ni = self.range_value_index(x)?;
+                Some(Expr::Ref(*m, Box::new(ni)))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn expr(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
@@ -1084,6 +1155,17 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // (`&ManuallyDrop<dyn Tr>` → `&dyn Tr`, unsized already: its deref, not an unsizing (syn's `NoDrop<dyn
+        // IterTrait>`'s `&self.0`))
+        if let (Some(want @ Ty::Ref(m2, wi @ Ty::Dyn(_))), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
+            let base = self.prog.base_of(*sid0);
+            let md = self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+            if md && Ty::Struct(*sid0).is_dst_struct() && (m1 || !m2) && self.prog.method(*sid0, "deref").is_some() {
+                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
+                    return Ok((Some(r), want));
+                }
+            }
+        }
         // `&T` → `&dyn Trait` (data pointer + vtable)
         if let (Some(want @ Ty::Ref(m2, Ty::Dyn(tr))), Some(v), Ty::Ref(m1, inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) && (m1 || !m2) {
@@ -1178,6 +1260,15 @@ impl Cx<'_> {
             None => None,
         };
         match e {
+            // (`&s[r.clone()]` / `s[r]` with a range value: the index of its written range, #304)
+            Expr::Index(..) | Expr::Ref(..) if crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) && self.range_value_index(e).is_some() => {
+                let Some(ne) = self.range_value_index(e) else { unreachable!() };
+                let ne: &Expr = self.keep_expr(ne);
+                if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                self.expr(ne, expected)
+            }
             Expr::Call(..) | Expr::MethodCall(..) | Expr::Struct(..) if self.ret_call == Some(e as *const Expr as usize) => {
                 self.ret_call = None;
                 self.dst_hint = self.sret;
@@ -1835,7 +1926,10 @@ impl Cx<'_> {
                 if copy_out {
                     self.bk_frame();
                 }
+                // (read by value: a program's Index, not its IndexMut)
+                let ir = std::mem::replace(&mut self.index_read, e as *const Expr as usize);
                 let p = self.place(e);
+                self.index_read = ir;
                 if copy_out {
                     let srcs = self.bk.frames.pop().unwrap_or_default();
                     match &p {
@@ -2230,7 +2324,26 @@ impl Cx<'_> {
                 self.mstart = saved_s;
                 r
             }
-            Expr::Try(_) => self.try_(e),
+            Expr::Try(x) => {
+                // (`o.try_into()?` / `o.try_into().ok()?` for an integer the use asks for: that integer, as for
+                // `.try_into().unwrap()`. An argument of a path call made a method call (`u8::checked_mul(x,
+                // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
+                if let Some(t) = expected.filter(|t| t.is_int()) {
+                    let inner = match strip_paren(x) {
+                        Expr::MethodCall(r, m, _, a, _) if m == "ok" && a.is_empty() => strip_paren(r),
+                        y => y,
+                    };
+                    if matches!(inner, Expr::MethodCall(_, m, _, a, _) if m == "try_into" && a.is_empty()) {
+                        self.try_into_hint = Some(t);
+                        // (taken by a builtin integer's try_into; one that is not (a type's own `try_into`) leaves it,
+                        // so it is cleared after the `?`, not left for a later try_into)
+                        let r = self.try_(e);
+                        self.try_into_hint = None;
+                        return r;
+                    }
+                }
+                self.try_(e)
+            }
             // `const { .. }` (an inline const): its value, computed where it is (the same value as at compile time)
             Expr::Const(b) => {
                 // (E0435: an inline const reads no local of the code around it: `if let Some(v) = .. { const { v } }`)
@@ -2767,7 +2880,16 @@ impl Cx<'_> {
                 self.bk_frame();
             }
             let pm = std::mem::replace(&mut self.bk.place_mut, m);
+            // (a shared borrow of an index, `&g[0]`, reads it: a program's Index (index_read))
+            let ir = if !m && matches!(strip_paren(rexpr), Expr::Index(..)) {
+                Some(std::mem::replace(&mut self.index_read, strip_paren(rexpr) as *const Expr as usize))
+            } else {
+                None
+            };
             let pl = self.place(rexpr);
+            if let Some(ir) = ir {
+                self.index_read = ir;
+            }
             self.bk.place_mut = pm;
             if let Some(l) = shr_root {
                 for s in self.bk.frames.pop().unwrap_or_default() {
@@ -4235,6 +4357,35 @@ impl Cx<'_> {
         }
         // (a supertrait's method: the arguments the supertrait is written with)
         let targs = self.dyn_decl_targs(decls[idx], tr, tr_full, &targs);
+        // (and what that supertrait binds as the object's trait writes it, `trait IterTrait<'a, T>: Iterator<Item = &'a
+        // T>` (syn's punctuated.rs): `next`'s `Self::Item` through a `dyn IterTrait<'a, T>`)
+        let mut binds = binds;
+        if let (Some(dt), false) = (self.prog.sigs[decls[idx] as usize].trait_of.clone(), self.prog.trait_super_binds.is_empty()) {
+            let dn = dt.rsplit("::").next().unwrap_or(&dt).to_string();
+            let trn = tr.rsplit("::").next().unwrap_or(tr).to_string();
+            if trn != dn {
+                if let Some((tps, sups)) = self.prog.trait_super_binds.get(tr).or_else(|| self.prog.trait_super_binds.get(&trn)).cloned() {
+                    let obj = crate::types::dyn_autos(tr_full).0;
+                    let inner = obj.split_once('<').map(|x| x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).unwrap_or("");
+                    // (the object's type arguments, its lifetimes left out: the trait's type parameters' order)
+                    let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
+                    let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn.as_str());
+                    if let Some(s) = sups.iter().find(named) {
+                        let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
+                            Some(i) => oargs.get(i).copied(),
+                            None => Some(tok),
+                        }).collect();
+                        if let Some(text) = text {
+                            for b in self.dyn_bindings(&text.join(" ")) {
+                                if !binds.iter().any(|x| x.0 == b.0) {
+                                    binds.push(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let ds = &self.prog.sigs[decls[idx] as usize];
         // (a method the vtable has no entry for: `self` by value / no `self` / generics of its own)
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
@@ -4263,12 +4414,23 @@ impl Cx<'_> {
         }
         let ps: Vec<Ty> = ds.params[1..].iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
         let ret = self.prog.partial_subst(ds.ret, &sol);
-        // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type)
-        let bound = |t: Ty| match t {
-            Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| b.1).unwrap_or(t),
-            Ty::Ref(m, Ty::Assoc(a)) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| Ty::Ref(m, intern(b.1))).unwrap_or(t),
-            t => t,
-        };
+        // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type, also inside another, `Option<Self::Item>`)
+        fn bound_in(p: &crate::program::Program, binds: &[(String, Ty)], t: Ty, depth: u32) -> Ty {
+            match t {
+                Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| b.1).unwrap_or(t),
+                _ if depth > 8 || binds.is_empty() => t,
+                Ty::Ref(m, i) => Ty::Ref(m, intern(bound_in(p, binds, *i, depth + 1))),
+                Ty::Struct(sid) if p.structs[sid as usize].base.is_some() => {
+                    let args: Vec<Ty> = p.structs[sid as usize].args.iter().map(|&a| bound_in(p, binds, a, depth + 1)).collect();
+                    if args == p.structs[sid as usize].args {
+                        return t;
+                    }
+                    p.instantiate(p.base_of(sid), args).map(Ty::Struct).unwrap_or(t)
+                }
+                t => t,
+            }
+        }
+        let bound = |t: Ty| bound_in(self.prog, &binds, t, 0);
         let ps: Vec<Ty> = ps.into_iter().map(bound).collect();
         let ret = bound(ret);
         if ps.iter().chain([&ret]).any(|&t| self.prog.has_param(t)) {
@@ -4406,6 +4568,21 @@ impl Cx<'_> {
         let own: Vec<String> = prog.sigs.get(self.root as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.clone()).unwrap_or_default();
         let hit = fs.params.iter().zip(&ps).any(|(&t, pt)| matches!(t, Ty::Param(_)) && crate::regions::binds_region(pt, &own, 0));
         hit.then(|| seg.name.clone())
+    }
+
+    /// The parameters of the Fn bound of a blanket impl of a bound's trait of parameter type pt: `T: Peek` with
+    /// `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` gives `[TokenMarker]` (concrete ones only)
+    pub(crate) fn blanket_fn_params(&self, sig: &FnSig, pt: Ty) -> Option<Vec<Ty>> {
+        let Ty::Param(g) = pt else { return None };
+        let (_, bounds) = sig.generics.get(g as usize)?;
+        bounds.iter().find_map(|b| {
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            self.prog.blanket_bounds.get(tr)?.iter().flatten().find_map(|x| {
+                let (_, ps, _) = crate::ast_summary::parse_fn_bound(x)?;
+                let ps = ps.iter().map(|t| self.prog.resolve_g(t, &[]).ok()).collect::<Option<Vec<Ty>>>()?;
+                (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
+            })
+        })
     }
 
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {
@@ -5145,6 +5322,21 @@ impl Cx<'_> {
                 return self.call(ne, expected);
             }
         }
+        // (`(u64::pow)(x, n)`, a macro's `($method)(..)`: the call of the path, as rustc reads it (#259, num-traits'
+        // pow_impl!: u64's inherent pow, not the program's `impl Pow<u8> for u64`'s))
+        if let Expr::Paren(_) = &**func {
+            let mut inner: &Expr = func;
+            while let Expr::Paren(x) = inner {
+                inner = x;
+            }
+            if matches!(inner, Expr::Path(..)) {
+                let ne: &Expr = self.keep_expr(Expr::Call(Box::new(inner.clone()), cargs.clone()));
+                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                return self.call(ne, expected);
+            }
+        }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
         if let Expr::Path(None, p) = &**func {
             if let Some(np) = self.prog.prim_alias_path(p, &self.env) {
@@ -5315,7 +5507,10 @@ impl Cx<'_> {
                         let simple = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none());
                         // (`<T as From<_>>::from(x)`, which takes From's impl beside an inherent `from`; T's `from` with no
                         // From impl at all (the prelude's `String::from` and the like stand for From): `T::from(x)`)
-                        if let Some(t) = expected.filter(|&t| simple(t) && !self.prog.has_param(t)) {
+                        // (or, with nothing expected here, the type inference gave the call from a later use: `let r =
+                        // From::from(v); Ok(r)` in a fn returning `Result<Input, ()>` (untrusted's read_bytes, #316))
+                        let target = expected.or_else(|| self.peek(c).filter(|&t| Some(t) != self.peek(x)));
+                        if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
                             let n = format!("{}::from", self.ty_key(t));
                             let src = if self.trait_candidate(&n, "From").is_some() {
                                 Some(format!("<{} as From>::from", self.prog.tn(t)))
@@ -5349,7 +5544,12 @@ impl Cx<'_> {
                     if let Some(t) = Ty::prim(&ts.name).filter(|t| t.is_int() || t.is_float()) {
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
                         // leaves the numbers' widening `from`)
-                        if self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none() || self.trait_candidate(&format!("{}::from", ts.name), "From").is_some() {
+                        // (and beside a program trait's `from` that std's From takes the path from, #318: the same
+                        // widening-only check, or `u8::from(300u16)` would be a cast)
+                        if self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+                            || self.trait_candidate(&format!("{}::from", ts.name), "From").is_some()
+                            || self.prog.prim_from_is_std(&ts.name)
+                        {
                             if let Some(a) = self.peek(x).filter(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char)) {
                                 // (not `f32::from(3.14)`: an unsuffixed float literal falls back to f32 there, which rustc accepts;
                                 // `f32::from(1f64)` is E0277)
@@ -5556,6 +5756,14 @@ impl Cx<'_> {
                     }
                     return r;
                 }
+            }
+        }
+        // (`String::from(b)` of a `Box<str>` (syn's lit.rs): its bytes back as a String, the prelude's
+        // `__exr_boxstr_into_string`, as `b.into_string()` is)
+        if let (Expr::Path(None, p), [arg]) = (&**func, cargs.as_slice()) {
+            if p.segs.len() == 2 && p.segs[0].name == "String" && p.segs[1].name == "from" && matches!(self.peek(arg), Some(Ty::Box(Ty::Str))) && self.prog.index.contains_key("__exr_boxstr_into_string") {
+                let e: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_boxstr_into_string")), vec![arg.clone()]));
+                return self.expr(e, expected);
             }
         }
         if let Some(r) = self.intrinsic_call(c, expected)? {

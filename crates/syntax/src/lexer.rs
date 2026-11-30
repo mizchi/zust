@@ -1587,6 +1587,64 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
     format!("{line}:{col}: prefix `{w}` is unknown")
 }
 
+/// `mod r#ref { .. }` / `crate::r#ref::Ref`: a module's raw name (a keyword's) as the plain name `__rmod_ref`, in each
+/// place the source writes it, so module paths prefix it like any other (zerocopy's `mod r#ref;`, #374). The lines
+/// stay as they are. None when no module has a raw name
+pub fn rename_raw_mods(src: &str) -> Option<String> {
+    let s = src.as_bytes();
+    let toks = tokenize(s);
+    // (a raw name at k: `r`, `#` and the name, adjacent; its end and the name)
+    let raw_at = |k: usize| -> Option<(usize, &[u8])> {
+        let (r, h, n) = (toks.get(k)?, toks.get(k + 1)?, toks.get(k + 2)?);
+        (r.0 == 0 && &s[r.1..r.2] == b"r" && h.0 == 1 && s[h.1] == b'#' && h.1 == r.2 && n.0 == 0 && n.1 == h.2).then(|| (n.2, &s[n.1..n.2]))
+    };
+    let mut names: Vec<&[u8]> = vec![];
+    for k in 0..toks.len() {
+        if toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"mod" {
+            if let Some((_, n)) = raw_at(k + 1) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut last = 0;
+    let mut k = 0;
+    while k < toks.len() {
+        if let Some((end, n)) = raw_at(k).filter(|(_, n)| names.contains(n)) {
+            out.push_str(&src[last..toks[k].1]);
+            // (a keyword's raw name, `r#ref`, gets a name of its own: its plain spelling is no identifier. Any other is
+            // the plain name, `r#foo` is `foo`, which the program may write too)
+            if is_keyword(n) {
+                out.push_str("__rmod_");
+            }
+            out.push_str(std::str::from_utf8(n).unwrap_or_default());
+            last = end;
+            k += 3;
+            continue;
+        }
+        k += 1;
+    }
+    out.push_str(&src[last..]);
+    Some(out)
+}
+
+/// Whether n is a keyword of Rust (strict, reserved or of an edition): a name that needs `r#` to be an identifier
+fn is_keyword(n: &[u8]) -> bool {
+    matches!(
+        n,
+        b"as" | b"break" | b"const" | b"continue" | b"crate" | b"else" | b"enum" | b"extern" | b"false" | b"fn" | b"for" | b"if"
+            | b"impl" | b"in" | b"let" | b"loop" | b"match" | b"mod" | b"move" | b"mut" | b"pub" | b"ref" | b"return" | b"self"
+            | b"Self" | b"static" | b"struct" | b"super" | b"trait" | b"true" | b"type" | b"unsafe" | b"use" | b"where" | b"while"
+            | b"async" | b"await" | b"dyn" | b"abstract" | b"become" | b"box" | b"do" | b"final" | b"macro" | b"override" | b"priv"
+            | b"typeof" | b"unsized" | b"virtual" | b"yield" | b"try" | b"gen"
+    )
+}
+
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
     let n = s.len();
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
@@ -2196,6 +2254,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 let mut end = None;
                 // (`const X: S = S { a: 0 };` / `static` / `type` / `use` end at the `;`, after any braces)
                 let semi_only = matches!(t, b"static" | b"type" | b"use") || (t == b"const" && !matches!(tok(ik + 1), b"fn" | b"unsafe" | b"extern" | b"async"));
+                // (an impl's / a trait's head may hold a block in its generic arguments, `impl Tr<{ N }> for S {`
+                // (zerocopy's `HasField<C, f, { ID }, { ident_id!(f) }>`, #374): its body is the `{` outside `<..>`)
+                let angled = matches!(t, b"impl" | b"trait");
+                let mut ang = 0i32;
                 while j < toks.len() {
                     if toks[j].0 == 1 {
                         match tok(j) {
@@ -2203,6 +2265,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                             b")" | b"]" => d -= 1,
                             b"{" if semi_only => d += 1,
                             b"}" if semi_only => d -= 1,
+                            b"<" if angled && d == 0 => ang += 1,
+                            b">" if angled && d == 0 && !(toks[j].1 > 0 && matches!(s[toks[j].1 - 1], b'-' | b'=')) => ang -= 1,
+                            b"{" if angled && ang > 0 => d += 1,
+                            b"}" if angled && ang > 0 && d > 0 => d -= 1,
                             b";" if d == 0 => {
                                 end = Some(j);
                                 break;
@@ -2497,10 +2563,107 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
         let no_item = macro_ns_toks(&toks, s);
+        // (nor a primitive type's associated item or a method / field: `$i::MIN` beside a nested `const MIN`
+        // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
+        // is the nested item, and a range's `..MIN` too)
+        let after_path = |k: usize| {
+            let b = s[..toks[k].1].trim_ascii_end();
+            if let Some(p) = b.strip_suffix(b"::") {
+                let p = p.trim_ascii_end();
+                let st = p.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |i| i + 1);
+                return matches!(
+                    &p[st..],
+                    b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"f32"
+                        | b"f64" | b"bool" | b"char" | b"str"
+                );
+            }
+            b.ends_with(b".") && !b.ends_with(b"..")
+        };
+        // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
+        // method the `.len()` calls keep their name for)
+        let member_decl = {
+            let mut m = vec![false; toks.len()];
+            // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
+            // `impl L<{ 1 + 1 }> {`, after which the header goes on)
+            let mut stack: Vec<u8> = vec![];
+            let mut start = 0usize;
+            for k in 0..toks.len() {
+                let t = tok(k);
+                if toks[k].0 == 1 && t == b"{" {
+                    // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
+                    // `fn f() -> impl Tr {`)
+                    let mut j = start;
+                    while j < k {
+                        if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
+                            let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
+                            let mut d = 0i32;
+                            j += usize::from(tok(j) == b"#");
+                            while j < k {
+                                if tok(j) == open {
+                                    d += 1;
+                                } else if tok(j) == close {
+                                    d -= 1;
+                                    if d <= 0 {
+                                        break;
+                                    }
+                                }
+                                j += 1;
+                            }
+                            j += 1;
+                        } else if toks[j].0 == 1 && tok(j) == b"!" {
+                            j += 1;
+                        } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
+                    let angle = (start..k).fold(0i32, |d, j| {
+                        if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
+                            d
+                        } else if tok(j) == b"<" {
+                            d + 1
+                        } else if tok(j) == b">" {
+                            d - 1
+                        } else {
+                            d
+                        }
+                    });
+                    if block && angle > 0 {
+                        stack.push(2);
+                        continue;
+                    }
+                    stack.push(u8::from(block));
+                    start = k + 1;
+                } else if toks[k].0 == 1 && t == b"}" {
+                    if stack.pop() != Some(2) {
+                        start = k + 1;
+                    }
+                } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
+                    start = k + 1;
+                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
+                    m[k] = true;
+                }
+            }
+            m
+        };
+        // (and a type's path to such a member, `Self::len()` / `L::len(&l)`: the member, as its declaration keeps its
+        // name. A module's `inner::len` is the nested item still)
+        let members: Vec<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
+        let member_ref = |k: usize| {
+            !members.is_empty()
+                && members.contains(&tok(k))
+                && k >= 3
+                && tok(k - 1) == b":"
+                && tok(k - 2) == b":"
+                && toks[k - 3].0 == 0
+                && (tok(k - 3) == b"Self" || tok(k - 3).first().is_some_and(|c| c.is_ascii_uppercase()))
+        };
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) {
+                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && !member_ref(k) && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
                     at.push((k, ri));
                 }
                 k += 1;
@@ -5907,4 +6070,14 @@ fn type_place_before(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
         p -= 1;
     }
     sym(p, b'&') && p >= 1 && after(p - 1)
+}
+
+#[cfg(test)]
+mod raw_mod_tests {
+    /// `mod r#ref` and the paths through it name the module `__rmod_ref` (#374)
+    #[test]
+    fn raw_module_names_become_plain() {
+        let src = "mod r#ref { pub struct R; }\nuse crate::r#ref::R;\nfn r#match() {}\n";
+        assert_eq!(super::rename_raw_mods(src).as_deref(), Some("mod __rmod_ref { pub struct R; }\nuse crate::__rmod_ref::R;\nfn r#match() {}\n"));
+    }
 }

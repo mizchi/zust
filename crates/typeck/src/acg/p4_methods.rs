@@ -31,6 +31,15 @@ impl Cx<'_> {
         matches!(args.get(1).map(strip_paren), Some(Expr::Closure(..))) && !text(t) && !base_text
     }
 
+    /// The receiver is known to be a slice, an array or a Vec (through references): no str
+    fn slice_recv(&self, recv: &Expr) -> bool {
+        match self.peek(recv).map(|t| self.strip_refs(t)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
@@ -72,6 +81,9 @@ impl Cx<'_> {
             "fill" => Some(("__exr_slice_fill", true)),
             "rotate_left" => Some(("__exr_slice_rotate_left", true)),
             "rotate_right" => Some(("__exr_slice_rotate_right", true)),
+            // (a slice's: not a str's, which has its own (a receiver known to be no text))
+            "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),
+            "ends_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_ends_with", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -128,18 +140,35 @@ impl Cx<'_> {
         // `v.drain(a..b)` / `v.drain(..)`: Vec::__drain(lo, hi)
         if name == "drain" && mc_args.len() == 1 {
             if let (Expr::Range(rg_start, rg_end, rg_closed), Some(Ty::Struct(sid))) = (strip_paren(&mc_args[0]), self.peek(&*mc_recv).map(|t| self.strip_refs(t))) {
-                if self.vec_fields(sid).is_some() && self.prog.method(sid, "__drain").is_some() {
+                // (a String's too: `s.drain(..5)`, its chars)
+                let is_string = self.prog.structs[self.prog.base_of(sid) as usize].name == "String";
+                if (self.vec_fields(sid).is_some() || is_string) && self.prog.method(sid, "__drain").is_some() {
                     let r = &*mc_recv;
                     let lo: Expr = match rg_start {
                         Some(e) => (**e).clone(),
                         None => Expr::Lit("0usize".to_string(), crate::parse::Pos::default()),
                     };
-                    let hi: Expr = match (rg_end, *rg_closed) {
-                        (Some(e), true) => Expr::Binary("+".to_string(), Box::new(Expr::Paren(e.clone())), Box::new(Expr::Lit("1".to_string(), crate::parse::Pos::default())), crate::parse::Span::default()),
-                        (Some(e), _) => (**e).clone(),
-                        (None, _) => mcall(Expr::Paren(Box::new(r.clone())), "len", vec![]),
+                    // (a receiver other than a local is evaluated once: bound first, its `len()` and `__drain` then of
+                    // the binding. A value, `make(&mut n).drain(..)`, by value; a place, `v[next(&mut i)].drain(..)`,
+                    // borrowed mutably)
+                    let local = matches!(strip_paren(r), Expr::Path(None, p) if p.segs.len() == 1);
+                    let place = matches!(strip_paren(r), Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Unary(..));
+                    let recv: Expr = if local { Expr::Paren(Box::new(r.clone())) } else { path_expr("__exr_drain_recv") };
+                    // (`..=e`: the inclusive end as it is, `__drain_incl` checks it against usize::MAX before the + 1)
+                    let (m, hi): (&str, Expr) = match (rg_end, *rg_closed) {
+                        (Some(e), true) => ("__drain_incl", (**e).clone()),
+                        (Some(e), _) => ("__drain", (**e).clone()),
+                        (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
-                    let e: Expr = mcall(Expr::Paren(Box::new(r.clone())), "__drain", vec![lo, hi]);
+                    let call: Expr = mcall(recv, m, vec![lo, hi]);
+                    let e: Expr = if local {
+                        call
+                    } else {
+                        let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
+                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default())];
+                        stmts.push(Stmt::Expr(call, false));
+                        Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
+                    };
                     return self.expr(&e, None).map(Some);
                 }
             }
@@ -346,14 +375,29 @@ impl Cx<'_> {
                 Ok(Some((Some(out), Ty::Struct(rs))))
             }
             // `s.get(a..b)` / `get_mut`: Some(&s[a..b]) if the range is inside
-            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) => {
+            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) || args.first().is_some_and(|a| self.range_of_value(a).is_some()) => {
                 let Some(rg) = args.first().copied() else { unreachable!() };
+                let rg: &Expr = match rg {
+                    Expr::Range(..) => rg,
+                    a => {
+                        let r = self.range_of_value(a).unwrap_or_else(|| a.clone());
+                        self.keep_expr(r)
+                    }
+                };
                 // (E0596 for `get_mut(a..b)` through a `&[T]`, as for an element's)
                 if name == "get_mut" && matches!(self.peek(&*mc_recv), Some(Ty::Ref(false, _))) {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
+                // (`..=usize::MAX`: its end + 1 wraps to 0; None, as the str's get)
+                let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
+                    let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    (self.b.ins().select(wrapped, one, lo), hi)
+                } else {
+                    (lo, hi)
+                };
                 let m = name == "get_mut";
                 let st = Ty::Ref(m, intern(Ty::Slice(intern(elem))));
                 let ot = opt(self, st)?;
@@ -580,6 +624,27 @@ impl Cx<'_> {
             t = *i;
         }
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
+        // (`s.get(1..3)` / `s.get(r)` with a range value (#304): the prelude's `__exr_str_get` of the range's bounds)
+        if mc_name.as_str() == "get" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_str_get") {
+            let rg: Option<&Expr> = match &mc_args[0] {
+                r @ Expr::Range(..) => Some(r),
+                a => self.range_of_value(a).map(|r| &*self.keep_expr(r)),
+            };
+            if let Some(rg) = rg {
+                let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                let (lo, hi) = self.range_bounds(rg, len)?;
+                // (`..=usize::MAX`: its end + 1 wraps to 0; out of bounds, None, as an empty range from 1 gives)
+                let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
+                    let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    (self.b.ins().select(wrapped, one, lo), hi)
+                } else {
+                    (lo, hi)
+                };
+                let sr = Ty::Ref(false, intern(Ty::Str));
+                return self.call_named("__exr_str_get", vec![Ty::Unit], &[(fat, sr), (lo, Ty::Usize), (hi, Ty::Usize)], SP).map(Some);
+            }
+        }
         Ok(Some(match mc_name.to_string().as_str() {
             "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
             "is_empty" => {
@@ -663,6 +728,24 @@ impl Cx<'_> {
                 }
                 return Ok(Some(r));
             }
+            // `s.get(a..b)` / `s.get(a..)` / `s.get(..=b)` (syn's lit.rs): the prelude's `__exr_str_get_sub(s, a, b)`, None
+            // past the end or off a char boundary (b `usize::MAX` for an open end)
+            "get" if mc_args.len() == 1 && matches!(strip_paren(&mc_args[0]), Expr::Range(..)) && self.prog.index.contains_key("__exr_str_get_sub") => {
+                let Expr::Range(a, b, inclusive) = strip_paren(&mc_args[0]) else { unreachable!() };
+                let mut bound = |x: &Option<Box<Expr>>, open: i64| -> R<Option<Value>> {
+                    match x {
+                        Some(x) => Ok(self.expr(x, Some(Ty::Usize))?.0),
+                        None => Ok(Some(self.b.ins().iconst(PTR, open))),
+                    }
+                };
+                let Some(av) = bound(a, 0)? else { return Ok(Some((None, Ty::Never))) };
+                let Some(mut bv) = bound(b, -1)? else { return Ok(Some((None, Ty::Never))) };
+                if *inclusive && b.is_some() {
+                    bv = self.b.ins().iadd_imm(bv, 1);
+                }
+                let sref = Ty::Ref(false, intern(Ty::Str));
+                return self.call_named("__exr_str_get_sub", vec![Ty::Unit], &[(fat, sref), (av, Ty::Usize), (bv, Ty::Usize)], SP).map(Some);
+            }
             // `s.chars()` / `s.bytes()`
             "chars" => {
                 return self
@@ -679,7 +762,8 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
-                let fn_pat = self.fn_pattern(mc_args.first());
+                // (splitn's pattern is its second argument)
+                let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let h = if m == "split" && !fn_pat {
                     "split_str"
                 } else if fn_pat
@@ -891,26 +975,35 @@ impl Cx<'_> {
     /// Built-in integer methods (wrapping_* / checked_* / saturating_* / min / max / abs / pow /
     /// count_ones / leading_zeros / trailing_zeros / is_power_of_two / rotate_* / swap_bytes / signum)
     /// a.div_euclid(b) / a.rem_euclid(b) (rem), b a divisor the division does not trap on
-    fn euclid(&mut self, a: Value, b: Value, signed: bool, rem: bool, ct: Type) -> Value {
+    /// (128-bit ones by the prelude's division, as `/` does: the wasm32 backend has no 128-bit division op)
+    fn euclid(&mut self, a: Value, b: Value, signed: bool, rem: bool, ct: Type) -> R<Value> {
+        let wide = ct == types::I128;
+        let t128 = if signed { Ty::I128 } else { Ty::U128 };
         if !signed {
-            return if rem { self.b.ins().urem(a, b) } else { self.b.ins().udiv(a, b) };
+            if wide {
+                return self.div128(a, b, t128, rem, SP);
+            }
+            return Ok(if rem { self.b.ins().urem(a, b) } else { self.b.ins().udiv(a, b) });
         }
         // r = a % b; r + |b| if r < 0, and the quotient is q - sign(b)
-        let rr = self.b.ins().srem(a, b);
-        let q = self.b.ins().sdiv(a, b);
+        let (rr, q) = if wide {
+            (self.div128(a, b, t128, true, SP)?, self.div128(a, b, t128, false, SP)?)
+        } else {
+            (self.b.ins().srem(a, b), self.b.ins().sdiv(a, b))
+        };
         let z = self.iconst_t(ct, 0);
         let neg = self.b.ins().icmp(IntCC::SignedLessThan, rr, z);
         if rem {
             let ab = self.b.ins().iabs(b);
             let fixed = self.b.ins().iadd(rr, ab);
-            return self.b.ins().select(neg, fixed, rr);
+            return Ok(self.b.ins().select(neg, fixed, rr));
         }
         let bpos = self.b.ins().icmp(IntCC::SignedGreaterThan, b, z);
         let one = self.iconst_t(ct, 1);
         let qm = self.b.ins().isub(q, one);
         let qp = self.b.ins().iadd(q, one);
         let adj = self.b.ins().select(bpos, qm, qp);
-        self.b.ins().select(neg, adj, q)
+        Ok(self.b.ins().select(neg, adj, q))
     }
 
     pub(crate) fn int_method(&mut self, mc: &Expr, t: Ty) -> R<Option<V>> {
@@ -938,7 +1031,7 @@ impl Cx<'_> {
             && t.bits() == 128
             && matches!(
                 name.as_str(),
-                "checked_div_euclid" | "checked_rem_euclid" | "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
+                "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
         if matches!((name.as_str(), t.signed()), ("saturating_abs" | "saturating_neg", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
@@ -1426,11 +1519,11 @@ impl Cx<'_> {
             }
             "rem_euclid" | "div_euclid" => {
                 let b = arg(self, 0, t)?;
-                (Some(self.euclid(a, b, s, name == "rem_euclid", ct)), t)
+                (Some(self.euclid(a, b, s, name == "rem_euclid", ct)?), t)
             }
             // (None when b is 0, or for a signed MIN / -1, as checked_div; the euclidean quotient or remainder with a safe
             // divisor)
-            "checked_div_euclid" | "checked_rem_euclid" if t.bits() < 128 => {
+            "checked_div_euclid" | "checked_rem_euclid" => {
                 let b = arg(self, 0, t)?;
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 let bad = if s {
@@ -1444,7 +1537,7 @@ impl Cx<'_> {
                 };
                 let one = self.iconst_t(ct, 1);
                 let safe = self.b.ins().select(bad, one, b);
-                let v = self.euclid(a, safe, s, name == "checked_rem_euclid", ct);
+                let v = self.euclid(a, safe, s, name == "checked_rem_euclid", ct)?;
                 self.option_if(v, t, bad)?
             }
             // (a panic when b is 0; a signed MIN / -1 wraps: MIN, and 0 for the remainder, which a divisor of 1 gives)
@@ -1464,7 +1557,7 @@ impl Cx<'_> {
                 };
                 let one = self.iconst_t(ct, 1);
                 let sb = self.b.ins().select(of, one, b);
-                let v = self.euclid(a, sb, s, rem, ct);
+                let v = self.euclid(a, sb, s, rem, ct)?;
                 if name.starts_with("wrapping") {
                     (Some(v), t)
                 } else {

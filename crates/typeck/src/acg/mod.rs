@@ -635,6 +635,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         or_groups: Default::default(),
         rel_parts: None,
         index_owns: false,
+        index_read: 0,
         scrut_mut: false,
         ann_init: 0,
         part_vars: vec![],
@@ -1467,6 +1468,9 @@ pub struct Cx<'p> {
     pub rel_parts: Option<PatParts>,
     /// The next indexable owns a new value it indexes (an index expression's place, `[A(1)][0]`)
     pub index_owns: bool,
+    /// The index expression being read by value (its address; 0: none): a program's `Index` / `IndexMut` there calls
+    /// `index`, as rustc does for a read; any other place of it (a write, `&mut`, a `&mut self` receiver) `index_mut`
+    pub index_read: usize,
     /// The next scrutinee is placed mutable: a pattern binds by `ref mut` (scrut_place)
     pub scrut_mut: bool,
     /// The initializer of the `let` with a type annotation being typed, by address (0 if none): the type it is
@@ -2926,7 +2930,7 @@ impl Cx<'_> {
                         }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
-                    if !self.prog.ref_dispatch.is_empty() {
+                    if self.prog.gen_tracked() {
                         let g = match ann_ty {
                             Some(t) => self.gen_ann(t),
                             None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
@@ -3539,6 +3543,12 @@ impl Cx<'_> {
                 }
             },
             Expr::Cast(_, ty) => self.parse_ty(ty).ok(),
+            // (`s[r]` / `&s[r]` with a Range value: the slice of its written range)
+            Expr::Index(_, ix, _) | Expr::Ref(_, ix)
+                if crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) && !matches!(&**ix, Expr::Range(..)) && self.range_value_index(e).is_some() =>
+            {
+                self.peek(&self.range_value_index(e)?)
+            }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
                 loop {
@@ -4100,7 +4110,7 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// Param, for the method lookup of #144 (Cx::gen_params): only when the program has such impls, and not of a closure's
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
-    if prog.ref_dispatch.is_empty() {
+    if !prog.gen_tracked() {
         return vec![];
     }
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
