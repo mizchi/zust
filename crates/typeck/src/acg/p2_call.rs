@@ -5165,6 +5165,26 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (two closure-trait bounds on the parameter whose signatures take other kinds of references (`F:
+                // Fn(&char) -> bool + Fn(char) -> bool`): a closure has one signature, so it meets one of them at most
+                // (closures/multiple-fn-bounds.rs))
+                let is_closure = matches!(strip_paren(a), Expr::Closure(..)) || matches!(t, Ty::Struct(cs) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(cs)));
+                if let (true, Ty::Param(g)) = (is_closure, match pt { Ty::Ref(_, i) => *i, x => x }) {
+                    let names: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+                    let sigs: Vec<Vec<Ty>> = sig0.generics.get(g as usize).map(|(_, bs)| bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).filter_map(|(_, ps, _)| ps.iter().map(|t| self.prog.resolve_g(t, &names).ok()).collect::<Option<Vec<Ty>>>()).collect()).unwrap_or_default();
+                    fn shape(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
+                        match (a, b) {
+                            (Ty::Ref(m1, x), Ty::Ref(m2, y)) => m1 != m2 || shape(p, *x, *y),
+                            (Ty::Ref(..), t) | (t, Ty::Ref(..)) => !p.has_param(t),
+                            _ => false,
+                        }
+                    }
+                    if let Some(first) = sigs.first() {
+                        if sigs[1..].iter().any(|ps| ps.len() != first.len() || ps.iter().zip(first).any(|(&x, &y)| shape(self.prog, x, y))) {
+                            return Err(self.at(super::borrowck::pos(a), "type mismatch in closure arguments: the closure has one signature where the parameter's bounds give two (E0631)".to_string()));
+                        }
+                    }
+                }
                 // (a closure made before and passed by name, whose parameter is annotated with another type than the
                 // bound gives: `|trader: Trader|` for `impl Fn(&mut Trader)` (suggestions/late-bound-in-borrow-closure-
                 // sugg.rs). An annotated parameter is one the closure's generic signature does not leave to its own
