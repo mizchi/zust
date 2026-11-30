@@ -14920,10 +14920,6 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     None
 }
 
-/// E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where the inputs' elided lifetimes are not one,
-/// counting those a struct or an enum of the program's has and an input writes it without (`&X` of `struct X<'a>`
-/// is two: `dyn Fn(&X) -> &X`, suggestions/missing-lt-for-hrtb.rs). Those of plain references are the summaries'
-/// (fn_elision_err); only where an ADT's hidden lifetimes are among the inputs or the result
 /// `fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(` (spaces between too): a fn pointer type or an `Fn` bound's
 /// sugar, not a fn item's `fn name(`
 fn has_fn_type(text: &str) -> bool {
@@ -14974,6 +14970,10 @@ fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool
     false
 }
 
+/// E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where the inputs' elided lifetimes are not one,
+/// counting those a struct or an enum of the program's has and an input writes it without (`&X` of `struct X<'a>`
+/// is two: `dyn Fn(&X) -> &X`, suggestions/missing-lt-for-hrtb.rs). Those of plain references are the summaries'
+/// (fn_elision_err); only where an ADT's hidden lifetimes are among the inputs or the result
 fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{GArg, Ty as PTy};
     let adts: crate::fxhash::FxMap<&str, usize> = sums[..user.min(sums.len())]
