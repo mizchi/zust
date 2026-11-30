@@ -14855,6 +14855,8 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         });
         m.get(n).cloned().flatten()
     };
+    // (the names of the program's type aliases to an associated type, by the summaries)
+    let alias_names: Vec<&str> = prog.aliases.iter().filter(|(_, (_, t))| matches!(t, crate::types::TySyn::Assoc(..))).map(|(n, _)| n.as_str()).collect();
     // (the program's type aliases to a qualified projection, `type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;`: their
     // lifetime and type parameters and their type, read from their items when an impl's header names one)
     let proj_aliases: std::cell::OnceCell<Vec<(String, Vec<String>, Vec<String>, PTy)>> = std::cell::OnceCell::new();
@@ -14939,7 +14941,9 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             let text = src.get(it.start..it.end).unwrap_or("");
             let head = text.split('{').next().unwrap_or(text);
             let qpath = head.contains(" as ") && head.contains(">::");
-            let aliased = !qpath && head.contains('<') && !proj_aliases().is_empty();
+            // (an alias to a projection by its name as a word in the header, the summaries' aliases asked first: the
+            // items of the aliases are parsed only then)
+            let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
             if (qpath || aliased) && !text.contains("#[cfg") {
                 let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
                 let Some(crate::parse::ItemKind::Impl(_, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
@@ -15055,9 +15059,10 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     None
 }
 
-/// `fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(` (spaces between too): a fn pointer type or an `Fn` bound's
-/// sugar, not a fn item's `fn name(`
-fn has_fn_type(text: &str) -> bool {
+/// A fn type (`fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(`, spaces between too: not a fn item's
+/// `fn name(`) whose parameters or result name one of these as a word: its parentheses, and after `->` the text to
+/// the end of the type (`,`, `)`, `>` or `{` outside brackets, or `;`)
+fn fn_type_names(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool {
     let b = text.as_bytes();
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     for pat in ["fn", "Fn"] {
@@ -15077,8 +15082,47 @@ fn has_fn_type(text: &str) -> bool {
             while b.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
                 j += 1;
             }
-            if b.get(j) == Some(&b'(') {
+            if b.get(j) != Some(&b'(') {
+                continue;
+            }
+            // (the parameters, to the matching `)`)
+            let (open, mut depth, mut k) = (j, 0i32, j);
+            while k < b.len() {
+                match b[k] {
+                    b'(' | b'[' | b'<' => depth += 1,
+                    b')' | b']' => depth -= 1,
+                    b'>' if k > 0 && b[k - 1] != b'-' => depth -= 1,
+                    _ => {}
+                }
+                k += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if names_any_word(&text[open..k.min(text.len())], names) {
                 return true;
+            }
+            // (the result)
+            let mut r = k;
+            while b.get(r).is_some_and(|c| c.is_ascii_whitespace()) {
+                r += 1;
+            }
+            if b[r.min(b.len())..].starts_with(b"->") {
+                let (from, mut depth, mut e) = (r + 2, 0i32, r + 2);
+                while e < b.len() {
+                    match b[e] {
+                        b'(' | b'[' | b'<' => depth += 1,
+                        b')' | b']' | b'>' | b',' | b'{' if depth == 0 => break,
+                        b')' | b']' => depth -= 1,
+                        b'>' if b[e - 1] != b'-' => depth -= 1,
+                        b';' => break,
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                if names_any_word(&text[from..e.min(text.len())], names) {
+                    return true;
+                }
             }
         }
     }
@@ -15359,11 +15403,36 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
             _ => {}
         }
     }
-    for it in &items[..user.min(items.len())] {
+    // (the items whose summaries have a fn type: a fn pointer type, a trait object or a bound of `Fn`'s, in a fn's
+    // signature and bounds or a struct's fields and bounds. Only their texts are looked at)
+    fn tysyn_fn(t: &crate::types::TySyn) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::FnPtr(_) => true,
+            TySyn::Dyn(s) | TySyn::Named(s) => s.contains("Fn"),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => tysyn_fn(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(tysyn_fn),
+            _ => false,
+        }
+    }
+    let user_items = &items[..user.min(items.len())];
+    let with_fn: Vec<usize> = sums[..user.min(sums.len())]
+        .iter()
+        .enumerate()
+        .filter(|(_, sm)| {
+            sm.fns.iter().any(|(_, sig)| sig.params.iter().chain([&sig.ret]).any(tysyn_fn) || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn"))))
+                || sm.structs.iter().any(|(_, fs)| fs.iter().any(|(_, t)| tysyn_fn(t)))
+                || sm.adt_bounds.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn")))
+        })
+        .map(|(ii, _)| ii)
+        .filter(|&ii| ii < user_items.len())
+        .collect();
+    for &ii in &with_fn {
+        let it = &user_items[ii];
         let text = src.get(it.start..it.end).unwrap_or("");
-        // (an item with a result type and a fn type, `fn (..)` spaced too, that names one of those structs and
-        // enums as a word: only it is parsed)
-        if !text.contains("->") || text.contains("#[cfg") || !has_fn_type(text) || !names_any_word(text, &adts) {
+        // (an item with a result type whose fn types name one of those structs and enums as a word: only it is
+        // parsed)
+        if !text.contains("->") || text.contains("#[cfg") || !fn_type_names(text, &adts) {
             continue;
         }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
