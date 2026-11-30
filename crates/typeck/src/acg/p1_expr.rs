@@ -3956,7 +3956,10 @@ impl Cx<'_> {
                 };
                 let targs = self.dyn_decl_targs(d, tr, tr0, &targs);
                 let ds = &self.prog.sigs[d as usize];
-                if ds.generics.len() > 1 + targs.len() {
+                // (generics of its own past those of its trait's: a supertrait's `position<P>` of Iterator through a
+                // `dyn IterTrait<'a, T>` has none, whatever the object's arguments are)
+                let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();
+                if ds.generics.len() > 1 + targs.len() || own_from.is_some_and(|n| ds.generics.len() > n) {
                     fns.push(u32::MAX);
                     continue;
                 }
@@ -4351,7 +4354,9 @@ impl Cx<'_> {
                     // (the object's type arguments, its lifetimes left out: the trait's type parameters' order)
                     let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
                     let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn.as_str());
-                    if let Some(s) = sups.iter().find(named) {
+                    // (the method's own trait's first, then the others': `next_back` of DoubleEndedIterator reads the
+                    // `Item` that `Iterator<Item = &'a T>` binds, its own supertrait's)
+                    for s in sups.iter().filter(named).chain(sups.iter().filter(|s| !named(s))) {
                         let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
                             Some(i) => oargs.get(i).copied(),
                             None => Some(tok),

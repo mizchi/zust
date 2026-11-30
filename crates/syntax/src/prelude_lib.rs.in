@@ -204,6 +204,27 @@ impl<T> Iterator for OptIter<T> {
     }
 }
 
+// (std's option::IntoIter / Iter are double-ended, exact-size and Clone: syn's punctuated.rs `last.next_back()` /
+// `last.len()` / `last.clone()`. Its own `len` is ExactSizeIterator's, as a slice's Iter's (implements_std). Only for a
+// program that names the types or the traits (gated_impl): every program that iterates keeps OptIter)
+impl<T> OptIter<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        self.v.take()
+    }
+    pub fn len(&self) -> usize {
+        match &self.v {
+            Some(_) => 1,
+            None => 0,
+        }
+    }
+    pub fn clone(&self) -> OptIter<T>
+    where
+        T: Clone,
+    {
+        OptIter { v: self.v.clone() }
+    }
+}
+
 impl<T> Option<T> {
     pub fn iter(&self) -> OptIter<&T> {
         OptIter { v: self.as_ref() }
@@ -18030,6 +18051,17 @@ fn __exr_str_starts_with<G>(s: &str, t: &str) -> bool {
 }
 
 // char の UTF-8 を p に書いて長さを返す (`s.contains('x')` の char を &str にする)
+// (`c.encode_utf8(&mut buf)`: the bytes written at the start of buf, as a str of them (syn's lit.rs). Too short a
+// buf panics, as std's)
+fn __exr_char_encode_utf8<G>(c: char, dst: &mut [u8]) -> &mut str {
+    let n = __exr_char_len_utf8::<G>(c);
+    if dst.len() < n {
+        panic!("encode_utf8: need {} bytes to encode U+{:X}, but the buffer has {}", n, c as u32, dst.len());
+    }
+    __exr_char_utf8::<G>(c, dst.as_mut_ptr());
+    unsafe { &mut *(&mut dst[..n] as *mut [u8] as *mut str) }
+}
+
 fn __exr_char_utf8<G>(c: char, p: *mut u8) -> usize {
     let c = c as u32;
     unsafe {

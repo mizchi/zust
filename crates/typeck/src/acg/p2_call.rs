@@ -2059,6 +2059,21 @@ impl Cx<'_> {
                                 }
                             }
                         }
+                        // (a blanket impl's `&self` method of a number a deref reached, `w.next()` of a `W<u8>` that
+                        // derefs to a u8, with `impl<T: ToTokens + ?Sized> Ext for T` and `u8: ToTokens`)
+                        if let (Some(&bid), Place::Mem(a, o, pt), true) = (self.prog.blanket.get(method), &p, derefs > 0) {
+                            let (a, o, pt) = (*a, *o, *pt);
+                            let bsig = &self.prog.sigs[bid as usize];
+                            let by_ref = bsig.has_self && matches!(bsig.params.first(), Some(Ty::Ref(false, _)));
+                            let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
+                            let prim = pt.is_int() || pt.is_float() || matches!(pt, Ty::Bool | Ty::Char);
+                            if by_ref && prim && bounds.is_none_or(|bs| blanket_impls_hold(self.prog, pt, bs, &mut vec![], &mut vec![])) {
+                                self.check_unsafe_call(bid, msp.start)?;
+                                let args: Vec<&Expr> = margs.iter().collect();
+                                let v = self.addr_plus(a, o);
+                                return self.call_fn(bid, Some((v, Ty::Ref(false, intern(pt)))), &args, tf, expected, SP);
+                            }
+                        }
                         let t = self.prog.tn(p.ty());
                         return err(SP, format!("no method `{}` on type `{t}`", method));
                     }
@@ -2097,7 +2112,18 @@ impl Cx<'_> {
             }
             // (a method with `self`: an associated function of the name is none, `v.get(i)` beside `impl Wire for Vec<T>
             // { fn get(r: &[u8]) -> Self }` is the inherent `get` (self_method))
-            if let Some(id) = self.prog.self_method_at(sid, &name, wrap).or_else(|| self.prog.self_default_method(sid, &name)) {
+            // (not a blanket impl's whose bounds do not hold of a type that derefs: rustc's probe goes on to what it
+            // derefs to, `self.inner.clone_box()` of a `Box<NoDrop<dyn IterTrait>>` beside `impl<I: Clone + ..>
+            // IterTrait for I` is the object's (syn's punctuated.rs))
+            let found = self.prog.self_method_at(sid, &name, wrap).or_else(|| self.prog.self_default_method(sid, &name)).filter(|&id| {
+                if self.prog.blanket.get(&name) != Some(&id) || self.prog.method(sid, "deref").is_none() {
+                    return true;
+                }
+                let bsig = &self.prog.sigs[id as usize];
+                let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
+                bounds.is_none_or(|bs| blanket_impls_hold(self.prog, Ty::Struct(sid), bs, &mut vec![], &mut vec![]))
+            });
+            if let Some(id) = found {
                 // (inherent overloads, in impls for other instances of the type: the one for this receiver's, before its
                 // receiver is borrowed (or not) as that method takes self)
                 let c = self.prog.inherent_overload_for(id, Ty::Struct(sid));
