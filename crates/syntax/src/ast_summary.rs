@@ -3219,10 +3219,55 @@ fn tail_borrows_own_local(b: &Block) -> Option<(u32, String, bool)> {
     Some((p.pos.line, seg.name.clone(), init.is_some()))
 }
 
+/// E0223 of a where clause's type that names an associated type of a type no type parameter is, without a trait
+/// (`where for<'a> <&'a S>::Item: Foo`, `where <Vec<S>>::Item: Foo`): only a trait gives a reference's, a tuple's or
+/// a generic type's associated types, as in rustc (suggestions/suggest-trait-in-ufcs-in-hrtb.rs). A signature's types
+/// are tysyn's
+fn where_qpath_err(item: &Item) -> Option<String> {
+    fn walk(t: &PTy) -> Option<String> {
+        match t {
+            PTy::Path(q, p) => {
+                if let (Some(q), [seg]) = (q, p.segs.as_slice()) {
+                    let concrete = match &**q {
+                        PTy::Ref(..) | PTy::Tuple(_) | PTy::Slice(_) | PTy::Array(..) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
+                        PTy::Path(None, qp) => qp.segs.last().is_some_and(|s| !s.args.is_empty() || s.fn_args.is_some()),
+                        _ => false,
+                    };
+                    if concrete {
+                        return Some(format!("ambiguous associated type `{}`: use fully-qualified syntax, `<{} as Trait>::{}` (E0223)", seg.name, crate::parse::ty_text(q), seg.name));
+                    }
+                }
+                if let Some(q) = q {
+                    if let Some(m) = walk(q) {
+                        return Some(m);
+                    }
+                }
+                p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| match a {
+                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => walk(t),
+                    _ => None,
+                })
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i),
+            PTy::Tuple(ts) => ts.iter().find_map(walk),
+            PTy::Fn(ps, r) => ps.iter().find_map(walk).or_else(|| walk(r)),
+            _ => None,
+        }
+    }
+    let g = match &item.kind {
+        ItemKind::Fn(fs, _) => &fs.generics,
+        ItemKind::Struct(_, g, _) | ItemKind::Enum(_, g, _) | ItemKind::Union(_, g, _) | ItemKind::Impl(g, ..) | ItemKind::Trait(_, g, ..) | ItemKind::Type(_, g, _, _) => g,
+        _ => return None,
+    };
+    g.preds.iter().find_map(|(t, _)| walk(t))
+}
+
 /// The summary of one item (front.rs's summarize)
 pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     if item_elision_err(item) {
         return err("missing lifetime specifier (E0106)");
+    }
+    if let Some(m) = where_qpath_err(item) {
+        return err(&m);
     }
     let mut sm = Summary::default();
     // (`type Assoc<T = u32>;` in a trait or an impl: an associated type's parameters take no defaults)

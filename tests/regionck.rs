@@ -7067,3 +7067,34 @@ fn part64_review_cases() {
     // (E0581 in an item of a fn body, at its line)
     errors_at("fn main() {\n    type Bad = for<'a> fn() -> &'a u8;\n}\n", &[(2, "(E0581)")], "local alias");
 }
+
+#[test]
+fn part65_hidden_adt_lifetimes_in_fn_elision() {
+    // (E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where an input writes a struct with a
+    // lifetime parameter without it: `&X` of `struct X<'a>` has two elided lifetimes. Each checked with rustc 1.97)
+    errors_at("struct X<'a>(&'a ());\nfn c(_f: fn(&X) -> &u8) {}\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "fn pointer");
+    errors_at("struct X<'a>(&'a ());\nstruct S<'a>(&'a dyn Fn(&X) -> &X);\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "Fn sugar in a field");
+    errors_at("struct X<'a>(&'a ());\nfn ok1(_f: fn(&X<'_>) -> &u8) {}\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "written '_");
+    errors_at("struct X<'a>(&'a ());\nfn ok(_f: for<'b> fn(&'b X<'b>) -> &'b u8, _g: &dyn Fn(&u8) -> &u8) {}\nfn main() {}\n", &[], "named");
+    errors_at("struct Ref<'a>(&'a ());\nfn ok(_f: fn(Ref) -> &u8) {}\nfn main() {}\n", &[], "one hidden");
+}
+
+#[test]
+fn part65_adt_fn_pointer_items_and_ambiguous_qpaths() {
+    // (E0599 of an item named on a type of the program's with a fn pointer type among its arguments whose impls are
+    // for that type with other binders: a path's type is matched invariantly. Each checked with rustc 1.97)
+    let b = "struct B<T>(T);\nimpl B<fn(&'static ())> {\n    fn method(self) {}\n}\n";
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    B::<for<'a> fn(&'a ())>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "no associated function or constant named `method` found for struct")], "bound against 'static");
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    <B<for<'a> fn(&'a ())>>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "(E0599)")], "qualified");
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    B::<fn(&'static ())>::method(y);\n}}\nfn main() {{}}\n"), &[], "the impl's type");
+    let hb = "struct B<T>(T);\nimpl B<for<'a> fn(&'a ())> {\n    fn method(self) {}\n}\n";
+    errors_at(&format!("{hb}fn foo(y: B<fn(&())>) {{\n    B::<fn(&())>::method(y);\n}}\nfn main() {{}}\n"), &[], "bound alike");
+    errors_at(&format!("{hb}fn foo<'x>(y: B<fn(&'x ())>) {{\n    B::<fn(&'x ())>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "(E0599)")], "the fn's lifetime against bound");
+    errors_at("struct B<T>(T);\nimpl<T> B<T> {\n    fn method(self) {}\n}\nimpl B<fn(&'static ())> {\n    fn other(self) {}\n}\nfn foo(y: B<fn(&())>) {\n    B::<fn(&())>::method(y);\n}\nfn main() {}\n", &[], "a generic impl's");
+    errors_at("struct B<T>(T);\ntrait Tr { fn m(self); }\nimpl Tr for B<fn(&'static ())> {\n    fn m(self) {}\n}\nfn foo(y: B<fn(&'static ())>) {\n    B::<for<'a> fn(&'a ())>::m(y);\n}\nfn main() {}\n", &[(7, "(E0599)")], "a trait's");
+    // (E0223: an associated type of a reference, a tuple or a generic type's named without a trait)
+    errors_at("pub struct Bar<S>(S);\npub trait Foo {}\nimpl<S> Foo for Bar<S> where for<'a> <&'a S>::Item: Foo {}\nfn main() {}\n", &[(3, "ambiguous associated type `Item`")], "a reference's in a where clause");
+    errors_at("pub struct Bar<S>(S);\npub trait Foo {}\nimpl<S> Foo for Bar<S> where <Vec<S>>::Item: Foo {}\nfn main() {}\n", &[(3, "(E0223)")], "a generic type's in a where clause");
+    errors_at("fn f<S>(_: <Vec<S>>::Item) {}\nfn main() {}\n", &[(1, "(E0223)")], "in a signature");
+    errors_at("pub trait Foo {}\nfn f<S: Iterator>(_: <S>::Item) where S::Item: Foo {}\nfn g<S>() where for<'a> &'a S: IntoIterator, for<'a> <&'a S as IntoIterator>::Item: Foo {}\nfn main() {}\n", &[], "a type parameter's, and with the trait");
+}
