@@ -720,6 +720,10 @@ pub struct Program {
     /// By method name, the methods of `impl<T> Tr for &T` / `&mut T` that a call on a reference dispatches to (#144,
     /// RefImplFn): empty in most programs (the prelude's such impl only forwards), so the method lookup asks only then
     pub ref_dispatch: FxMap<String, Vec<RefImplFn>>,
+    /// The methods of the program's trait impls for a number whose names a number has too (`impl Helper for u8 { fn
+    /// checked_mul(&self, ..) }`, rustls-pki-types'): on a value of a type parameter, the bound's, not the number's own
+    /// (#306). With ref_dispatch, what turns on the generic types of a body's values (gen_tracked)
+    pub num_trait_methods: FxSet<String>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -1842,6 +1846,7 @@ impl Program {
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),
             ref_dispatch: FxMap::default(),
+            num_trait_methods: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             prim_picks: Default::default(),
@@ -3227,6 +3232,7 @@ impl Program {
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
         }
+
         // (an unbounded blanket impl and any other impl of its trait in the program)
         for (tr, bl) in &unbounded_blankets {
             if let Some(line) = other_impls.iter().filter(|(t, l)| t == tr && l != bl).map(|(_, l)| *l).min() {
@@ -5393,6 +5399,30 @@ impl Program {
     /// Whether name is a method std's `[T]` or `str` has of its own, which a receiver `&[T]` / `&str` (t, through
     /// references) takes before a trait's method of the name: inherent methods come first in rustc's probe, and a
     /// trait impl for `[T]` may call it (`impl It for [T] { fn iter(&self) -> .. { self.iter() } }`)
+    /// num_trait_methods, once prelude_from tells the program's own items from the prelude's (the prelude's impls for
+    /// numbers are of std's traits)
+    pub fn note_num_trait_methods(&mut self) {
+        let mut out = FxSet::default();
+        for (i, sig) in self.sigs.iter().enumerate() {
+            let own = self.item_of.get(i).copied().flatten().is_some_and(|it| it < self.prelude_from);
+            if let (Some(t), Some(_), true, true) = (sig.self_ty, sig.impl_trait.as_ref(), sig.has_self, own) {
+                if t.is_int() || t.is_float() {
+                    let n = self.names[i].rsplit("::").next().unwrap_or("");
+                    if crate::ast_infer::is_builtin_scalar_method(n) {
+                        out.insert(n.to_string());
+                    }
+                }
+            }
+        }
+        self.num_trait_methods = out;
+    }
+
+    /// Whether the generic types of a body's values are followed (the code generator's gen_ty, inference's gen_vars):
+    /// for impls for references (ref_dispatch) and number-named trait methods (num_trait_methods)
+    pub fn gen_tracked(&self) -> bool {
+        !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty()
+    }
+
     pub fn std_inherent(t: Ty, name: &str) -> bool {
         let mut t = t;
         while let Ty::Ref(_, i) = t {

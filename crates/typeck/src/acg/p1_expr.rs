@@ -2313,7 +2313,21 @@ impl Cx<'_> {
                 self.mstart = saved_s;
                 r
             }
-            Expr::Try(_) => self.try_(e),
+            Expr::Try(x) => {
+                // (`o.try_into()?` / `o.try_into().ok()?` for an integer the use asks for: that integer, as for
+                // `.try_into().unwrap()`. An argument of a path call made a method call (`u8::checked_mul(x,
+                // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
+                if let Some(t) = expected.filter(|t| t.is_int()) {
+                    let inner = match strip_paren(x) {
+                        Expr::MethodCall(r, m, _, a, _) if m == "ok" && a.is_empty() => strip_paren(r),
+                        y => y,
+                    };
+                    if matches!(inner, Expr::MethodCall(_, m, _, a, _) if m == "try_into" && a.is_empty()) {
+                        self.try_into_hint = Some(t);
+                    }
+                }
+                self.try_(e)
+            }
             // `const { .. }` (an inline const): its value, computed where it is (the same value as at compile time)
             Expr::Const(b) => {
                 // (E0435: an inline const reads no local of the code around it: `if let Some(v) = .. { const { v } }`)
