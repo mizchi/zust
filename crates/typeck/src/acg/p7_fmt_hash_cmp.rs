@@ -1374,6 +1374,11 @@ impl Cx<'_> {
                 self.cmp_seq(a, l, b, l, *e)?
             }
             Ty::Struct(sid) => {
+                // (a `Cow<str>` by its text, as it compares and hashes, Owned or Borrowed)
+                if self.prog.structs[self.prog.base_of(sid) as usize].name == "__CowStr" && self.prog.index.contains_key("__cow_str_cmp") {
+                    let r = Ty::Ref(false, intern(t));
+                    return Ok(self.call_named("__cow_str_cmp", vec![], &[(a, r), (b, r)], SP)?.0.unwrap());
+                }
                 // Vec / String by their sequence of contents
                 if let Some((fa, ft)) = self.deref_to_slice(a, sid, false) {
                     let (fb, _) = self.deref_to_slice(b, sid, false).unwrap();

@@ -2447,16 +2447,18 @@ impl Session {
         });
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
-        // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list: the attribute's
-        // own parenthesis, not one that closed before the name)
+        // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
+        // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
+        // comment, which the blanked copy keeps the positions of)
+        let code = crate::cfg::blank_comments(&src);
         prog.deny_deprecated_safe = ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| {
-            src.match_indices(lint).any(|(i, _)| {
-                let Some(open) = src[..i].rfind('(') else { return false };
-                if src[open..i].contains(')') {
+            code.match_indices(lint).any(|(i, _)| {
+                let Some(open) = code[..i].rfind('(') else { return false };
+                if code[open..i].contains(')') {
                     return false;
                 }
-                let head = &src[src[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open];
-                matches!(head.trim(), "deny" | "forbid") && !in_text(i)
+                let head = code[code[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open].trim();
+                (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
             })
         });
         // (`#![feature(fn_traits)]`, from the crate's attributes)

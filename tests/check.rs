@@ -1191,6 +1191,22 @@ fn review106_attribute_scans() {
 }
 
 #[test]
+fn review478_deprecated_safe_scans() {
+    // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
+    let check = |edition: u16, src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let call = "fn main() {\n    std::env::set_var(\"ZK\", \"1\");\n}\n";
+    // (an attribute in a comment denies nothing)
+    assert_eq!(check(2021, &format!("/* #![deny(deprecated_safe_2024)] */\n// #![forbid(rust_2024_compatibility)]\n{call}")), None, "comments");
+    // (warn under `deny(warnings)` is denied; warn alone is not)
+    let msg = "call to deprecated safe function `set_var` is unsafe and requires unsafe block";
+    assert_eq!(check(2021, &format!("#![deny(warnings)]\n#![warn(deprecated_safe_2024)]\n{call}")).map(|d| d.1), Some(msg.to_string()), "warn_denied");
+    assert_eq!(check(2021, &format!("#![warn(deprecated_safe_2024)]\n{call}")), None, "warn");
+}
+
+#[test]
 fn review106_second_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {

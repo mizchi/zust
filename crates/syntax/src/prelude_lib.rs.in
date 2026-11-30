@@ -7423,6 +7423,20 @@ fn __cow_str_hash(c: &__CowStr) -> u64 {
     __exr_hash_bytes::<()>(s.as_bytes())
 }
 
+// (and order by it, as a String does: a BTreeMap's Owned key is found by a Borrowed one of the same text; cmp_at
+// calls it for a __CowStr)
+fn __cow_str_cmp(a: &__CowStr, b: &__CowStr) -> i32 {
+    let x: &str = match a {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    let y: &str = match b {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    __exr_str_cmp::<()>(x, y)
+}
+
 impl Deref for __CowStr {
     type Target = str;
     fn deref(&self) -> &str {
