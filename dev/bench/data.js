@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796003389254,
+  "lastUpdate": 1796004597609,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -81089,6 +81089,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.112,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "525b753b074fb8d02b59556a24bb4272db2b443c",
+          "message": "Promote `&CONST`, its fields and constants with pointers in them to static data (#433) (#452)\n\n* acg: promote `&CONST`, its fields and constants with pointers in them to static data (#433)\n\nA `&'static` reference to a constant pointed into a dead stack temporary: the program read stack garbage, or\nsegfaulted, with no error. rustc promotes such values to static data; zustc did only for values without pointers\nin them and of a few literal shapes.\n\n- `[x; N]` is promotable (`const C: S = S { tags: [0xff; 8] }`; `&[0xabcd; 5]`), and so are string literals and\n  shared borrows of constants (`&[\"a\", \"b\"]`, `&\"x\"`, `&[&[1, 2], &[3]]`)\n- A promoted value may point to more anonymous data (a string's bytes, the elements of an inner slice): a\n  function's data carries those pointers (Blob::data_relocs, in the cache too; CRCD0003), placed and deduplicated\n  with them, and ICF compares what they point to\n- A const of slice reference type (`const NUMS: &[u32] = &[..]`, openssl-probe's `CERTIFICATE_DIRS: &[&str]`):\n  its array literal takes the slice's element type when nothing inferred one\n- `&O.s.tags`, `&GRID[1][2]`, `&C.tags[2..]`: one projection at a time out of the promoted constant\n- The constant evaluator follows an associated const of a named type (`Tag::EMPTY`, hashbrown's\n  `Group::static_empty`), not `Self::X` or a const of more impls; a static of one evaluates too\n- Not promoted: `&mut`, a Drop type, interior mutability, also behind a reference in the value (`&&CELL`)\n- probes const_promote_ref, const_promote_slice, promote_literals, promote_hashbrown_tags, promote_not_locals\n  (each with a call that overwrites the stack before the reference is read)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: a range of a literal (`&[][..]`) is not rewritten as a promoted constant's slice (#433)\n\nOnly a named constant's, `&C.tags[2..]`: `&[][..]` keeps the element type the expected slice gives it (probe\nslice_str_splitn).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: no promotion of a `[x; N]` whose length does not evaluate (#433)\n\n`&A_I8_I[..]` of `const A_I8_I: [u32; 128] = [0; (i8::MAX + 1) as usize]` was promoted without lowering the const,\nand its E0080 went unreported (tests/ui consts/const-eval/const-eval-overflow-3.rs). A literal length other than\nthe type's is not evaluated either: the lowering reports it.\n\ntests/ui: rfcs/rfc-3348-c-string-literals/non-ascii.rs passes (baseline, ratchet).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: no promotion of a Drop value behind a reference; repeat lengths checked; ICF keys of data framed (#433)\n\n- `&&D(7)` and `&(1u8, &D(9))` promoted the `D` with the reference to it, and it was never dropped. What a value\n  promoted reaches through its references, fields and elements must not need dropping or have a type parameter\n  either (promote_blocked), as it must not have interior mutability (probe promote_drop_behind_ref)\n- `&[0; N]` of `const N: usize = 3` where a `&[u8; 2]` is expected was promoted as two zeros: the evaluator compares\n  every length it can evaluate with the type's, and the lowering reports the mismatch (compile_errors\n  promote_repeat_const_len)\n- ICF's key of anonymous data: the bytes after their length, the number of pointers, each pointer's offset and its\n  target's key. With delimiters only, plain data could spell the key of data with a pointer (unit test\n  distinct_data_have_distinct_keys)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: promotion decided by the value a `&` builds, not by its type; repeat lengths and Copy as the lowering checks them (#433)\n\n- `&None` of an `Option<&'static D>` (D with a Drop impl) or of an `Option<&Cell<u64>>` was not promoted any more,\n  as the type check saw the other variant's D or Cell, and the reference dangled. As rustc qualifies a value,\n  promote_blocked_val walks what the expression builds (literals, arrays, `[x; N]`, tuples, struct literals,\n  constructors with their arguments, `&` of those, named constants' values) and blocks it only for a part whose own\n  struct or enum has a Drop impl or interior mutability, or whose type has a parameter. `&&D(7)`, `&(1u8, &D(9))`,\n  `&&CELL` and `&W(&CELL)` stay not promoted (probe promote_inactive_variant)\n- `&[7; n]` of a local n (E0435) and `&[7; 1 / 0]` were promoted: a `[x; N]` is promoted only if the lowering's\n  length is the type's\n- `&[D(7); 2]` of a D that is not Copy (E0277) was promoted: two or more copies need x Copy, unless x is a named\n  constant\n- compile_errors promote_repeat_local_len, promote_repeat_div_zero_len, promote_repeat_not_copy\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* tests/ui: consts/rvalue-static-promotion.rs passes (baseline, ratchet) (#433)\n\n`&None` of an `Option<Cell<String>>` / `Option<Box<T>>` const is promoted by its value, as rustc does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: no promotion of a `[x; N]` whose element is not of the expected element type (#433)\n\n`&[1000u16; 2]` where a `&[u8; 2]` is expected was promoted as `[232, 232]`: an element's own type (a suffixed\nliteral's, a named constant's declared type, what inference gave) other than the expected element's, or a literal\nwithout a suffix past the expected integer type (`[1000; 2]`, overflowing_literals), leaves it to the lowering,\nwhich reports the mismatch as on main (compile_errors promote_repeat_elem_type, promote_repeat_lit_range).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: each part of a promoted value checked against the type expected where it is (#433)\n\nPromotion wrote every leaf at the type expected at its position, where the lowering type-checks it: `&&1000u16`\nfor a `&&u8` printed 232 and `&(1u8, &300u16)` for a `&(u8, &u8)` printed (1, 44), where main and rustc reject\nthem. promote_blocked_val now compares, at every level, a literal's own type (its suffix; a literal without one by\nthe expected integer type's range, a float's by being a float), a named constant's declared type, and a\nconstructor's struct or enum (Some / a struct literal of the expected type), and recurses into `&` referents,\narray elements, tuple and struct fields and constructor arguments with the expected types there. A mismatch leaves\nthe value to the lowering, which reports the error; a literal without a suffix that fits the expected type stays\npromoted. The array, tuple and struct literals of #458 (`&[1000u16, 7u16]`, `&(300u16, 1u8)`, `&S { a: 300u16 }`)\nnow get the lowering's mismatch too. A tuple where a struct of its fields is expected stays promoted as the\nevaluator writes it (probe ord_cross).\n\ncompile_errors promote_ref_ref_elem_type, promote_tuple_ref_elem_type.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: a struct or tuple constant where another struct is expected is promoted as main does (#433)\n\n`r.partial_cmp(&T)` of `const T: (i32, i32)` and an `impl PartialOrd<(i32, i32)> for Ver`, where zustc expects a\n`&Ver`, was rejected by T's declared type, and the lowering's mismatch was the build's error. As a tuple literal\nthere is, it is written as the struct expected, its value's parts checked against that struct's fields (probe\npromote_tuple_const_for_struct).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: an rvalue is promoted only after it is lowered as any other expression (#433)\n\n`&e` of a constant rvalue was promoted instead of being lowered, so every check of the lowering was skipped unless\ncopied into the promotion's walk: `&&1u8` where a `&&mut u8` is expected printed 1, `&S { x: &1u8 }` without its\nfield y read y as 0, and so on, a finding at a time. Now e is lowered first, as when it is not promoted: its errors\n(types and literal ranges at every level, missing / unknown / duplicate fields, arities, `&` against `&mut`, a\nrepeat's length and Copy) are the lowering's, and the value is then written as static data at the type the\nlowering gave it, the lowered code unused. A named constant (`&CONST`, `&C.tags`) is promoted as before, without\nlowering its value at each use, and a tuple of literals where zustc expects a struct of as many fields\n(`r.partial_cmp(&(1, 4))`) is written as that struct, as main does.\n\n- compile_errors promote_ref_for_mut_ref, promote_struct_missing_field\n- tests/promote_sweep.rs: 28 expressions shaped like promotable constants that rustc rejects, each with the\n  lowering's error (15 the same as main's; main accepts the 13 others, a part cut to the type expected or a missing\n  field zero)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: a named constant promoted only when its value is complete, as the lowering asks (#433)\n\n`&C` of a named constant is promoted without lowering its value at each use (a table, hashbrown's tags, would be\nbuilt in the frame each time). Its walk now also asks what the lowering asks of the shapes it promotes: every field\nof a struct literal once and no other, a tuple struct's or variant's constructor of as many arguments as fields,\na unit variant or unit struct where a path names one; a union is not promoted. A value that fails is lowered at\nthe use, which reports the error: `const C: S = S { a: 1 }` (no b) was promoted with b zero, on main too.\n\ntests/promote_sweep.rs: 7 named-constant cases more (35).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n* acg: what was lowered of a promoted rvalue is forgotten, not left in the frame (#433)\n\n`&[1u8; 10_000_000]` returned as `&'static` crashed: the rvalue is lowered before it is promoted, for the\nlowering's errors, and that lowering stayed in the fn, a 10 MB stack array and its initialization. The lowering is\nnow taken back when the value is promoted: Recorder::mark / rollback forget the instructions, values, blocks,\nvariables, slots and fn references recorded since a mark, FunctionBuilder's with its fns, symbols, constants and\njumps, and Cx::lower_rollback the temporaries' map, the fn references and the per-statement state taken since.\nIt does so only when lowering added nothing else that would point into what is forgotten (drops scheduled, drop\nflags, the borrow check's locals, loans and events ..); otherwise the lowered code stays, unused, as before. The\nregion check's records of the expression stay: they describe its types, not the code.\n\nprobe promote_not_in_frame: 200 KB values promoted (a repeat, of u32, in a struct, a tuple, nested, behind a\nreference, a named constant, as a slice) read on a thread of a 64 KiB stack, which overflows if they are built in\nthe frame.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9heL113jdaf9AgpKuz\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T02:02:04Z",
+          "tree_id": "a3a88b4c7534f80825cb60cf3059cc966c66e6b4",
+          "url": "https://github.com/mizchi/zust/commit/525b753b074fb8d02b59556a24bb4272db2b443c"
+        },
+        "date": 1796004597244,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 132.824,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.857,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.879,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.742,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.844,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.046,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.494,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 601.098,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.756,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 70.754,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 195.758,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.594,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.783,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3939.49,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.412,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 96.7,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.45,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.749,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.373,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 167.699,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.402,
             "unit": "ms"
           }
         ]
