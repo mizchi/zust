@@ -7256,19 +7256,34 @@ unsafe extern "C" {
     fn __exr_unsetenv(name: *const u8) -> i32;
 }
 
-// (`env::set_var(k, v)` / `env::remove_var(k)`: libc's setenv / unsetenv, as std's on unix)
+// (`env::set_var(k, v)` / `env::remove_var(k)`: libc's setenv / unsetenv, as std's on unix. A NUL in the key or the
+// value, and a key libc refuses (empty, or with a `=`), panic as std's do, not a prefix set or removed)
 pub fn __exr_env_set_var<K, V>(key: K, value: V) {
-    let k = __exr_c_path::<()>(key.__as_bytes());
-    let v = __exr_c_path::<()>(value.__as_bytes());
-    unsafe {
-        __exr_setenv(k.as_ptr(), v.as_ptr(), 1);
+    let (kb, vb) = (key.__as_bytes(), value.__as_bytes());
+    let (ks, vs) = unsafe { (core::str::from_utf8_unchecked(kb), core::str::from_utf8_unchecked(vb)) };
+    if __exr_has_nul::<()>(kb) || __exr_has_nul::<()>(vb) {
+        let m = format!("failed to set environment variable `{:?}` to `{:?}`: file name contained an unexpected NUL byte", ks, vs);
+        panic!("{}", m);
+    }
+    let k = __exr_c_path::<()>(kb);
+    let v = __exr_c_path::<()>(vb);
+    if unsafe { __exr_setenv(k.as_ptr(), v.as_ptr(), 1) } != 0 {
+        let m = format!("failed to set environment variable `{:?}` to `{:?}`: Invalid argument (os error 22)", ks, vs);
+        panic!("{}", m);
     }
 }
 
 pub fn __exr_env_remove_var<K>(key: K) {
-    let k = __exr_c_path::<()>(key.__as_bytes());
-    unsafe {
-        __exr_unsetenv(k.as_ptr());
+    let kb = key.__as_bytes();
+    let ks = unsafe { core::str::from_utf8_unchecked(kb) };
+    if __exr_has_nul::<()>(kb) {
+        let m = format!("failed to remove environment variable `{:?}`: file name contained an unexpected NUL byte", ks);
+        panic!("{}", m);
+    }
+    let k = __exr_c_path::<()>(kb);
+    if unsafe { __exr_unsetenv(k.as_ptr()) } != 0 {
+        let m = format!("failed to remove environment variable `{:?}`: Invalid argument (os error 22)", ks);
+        panic!("{}", m);
     }
 }
 

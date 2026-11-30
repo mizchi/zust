@@ -2356,7 +2356,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
         if sc.has("set_var") || sc.has("remove_var") {
-            need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path"]);
+            // (and the formatting of their panics' messages, the key and the value by `{:?}`)
+            need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
+            need.extend(FMT_NAMES.iter().copied());
         }
     }
     if sc.has("process::exit") {
