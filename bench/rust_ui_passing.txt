@@ -4371,6 +4371,7 @@ compile-fail	lint/dead-code/allow-trait-or-impl.rs
 check-pass	lint/dead-code/allow-unused-trait.rs
 run-pass	lint/dead-code/associated-type.rs
 compile-fail	lint/dead-code/basic.rs
+check-pass	lint/dead-code/const-and-self.rs
 check-pass	lint/dead-code/const-arg-used-in-pub-trait.rs
 check-pass	lint/dead-code/const-fn-used-in-impl-header.rs
 check-pass	lint/dead-code/const-underscore-issue-101532.rs
