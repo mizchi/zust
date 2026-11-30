@@ -6928,6 +6928,34 @@ fn part60_constants_of_impls_through_their_traits_lifetimes() {
 }
 
 #[test]
+fn part61_qualified_projections_need_their_trait() {
+    // (each checked with rustc 1.97. A qualified projection whose self type is a type parameter, `<T as Tr<A>>::X`
+    // in the signature, a `let`'s annotation or a value path, needs `T: Tr<A>` of the fn's bounds, by the trait itself
+    // or through a supertrait: E0277 (associated-types/associated-types-no-suitable-bound.rs,
+    // associated-types-invalid-trait-ref-issue-18865.rs, suggestions/assoc-const-as-fn.rs))
+    errors_at("trait Get { type Value; }\nstruct S;\nimpl S {\n    fn uhoh<T>(foo: <T as Get>::Value) {}\n}\nfn main() {}\n", &[(4, "the trait bound `T: Get` is not satisfied (E0277)")], "signature");
+    errors_at("trait Foo<T> { type Bar; fn get_bar(&self) -> Self::Bar; }\nfn f<T: Foo<isize>>(t: &T) {\n    let u: <T as Foo<usize>>::Bar = t.get_bar();\n}\nfn main() {}\n", &[(3, "the trait bound `T: Foo<usize>` is not satisfied (E0277)")], "other arguments");
+    errors_at("trait U {}\ntrait G: U { const F: fn(Self); }\nfn foo<T: U>(v: T) {\n    <T as G>::F(v);\n}\nfn main() {}\n", &[(4, "the trait bound `T: G` is not satisfied (E0277)")], "a subtrait's bound");
+    errors_at("trait Trait1<T> {}\ntrait Trait2<'a, 'b> { type Foo; }\nfn callee<'x, 'y, T>(t: &'x dyn for<'z> Trait1<<T as Trait2<'y, 'z>>::Foo>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Trait2<'y, 'z>` is not satisfied (E0277)")], "in a trait object's arguments");
+    errors_at("trait Trait1<T> {}\ntrait Trait2<'a> { type Ty; }\nfn ice(_p: Box<dyn for<'a> Trait1<<() as Trait2<'a>>::Ty>>) {}\nfn main() {}\n", &[(3, "the trait bound `(): Trait2<'a>` is not satisfied (E0277)")], "a concrete type with no impl");
+    errors_at("trait Tr { type X; }\nenum E { A }\nimpl Tr for E { type X = u8; }\nstruct G<T>(T);\nimpl<T> Tr for G<T> { type X = T; }\nimpl Tr for [u8] { type X = u32; }\nfn f(_: <E as Tr>::X, _: <G<u8> as Tr>::X, _: <[u8] as Tr>::X) {}\nfn main() {}\n", &[], "concrete types with impls");
+    errors_at("trait Get { type V; const C: u8; fn g(&self) -> Self::V; }\ntrait Sub: Get {}\ntrait Pair<A> { type O; }\nstruct S<T>(T);\nimpl<T: Get> S<T> { fn f(_: Option<<T as Get>::V>) -> u8 { <T as Get>::C } }\nimpl<T> S<T> where T: Sub { fn h(x: &T) -> <T as Get>::V { x.g() } }\nfn p<T: Pair<u8>>(_: Option<<T as Pair<u8>>::O>) {}\nfn r<T: Iterator>(_: Option<<T as Iterator>::Item>) {}\nfn v<'a, T>(_: &'a T) where for<'x> T: Pair<&'x u8> { let _o: Option<<T as Pair<&'a u8>>::O> = None; }\nfn main() {}\n", &[], "ok");
+}
+
+#[test]
+fn part61_generic_fns_rechecked_with_placeholders_for_static() {
+    // (each checked with rustc 1.97. A generic fn of which an instance is made, `bb(&a)`, is checked with
+    // placeholders too when its signature requires 'static of what it returns (`-> Box<dyn Foo>`, the object's default
+    // lifetime) or its body calls a fn of the program's that bounds a parameter by 'static: the instance's fresh
+    // regions do not tell (suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs,
+    // suggestions/suggest-impl-trait-lifetime.rs))
+    errors_at("trait Foo {}\nstruct Bar<R>(R);\nimpl<R> Foo for Bar<R> {}\nfn bb<R>(r: R) -> Box<dyn Foo> {\n    Box::new(Bar(r))\n}\nfn main() { let a = 1; let _b = bb(&a); }\n", &[(5, "may not live long enough (it must outlive `'static`) (E0310)")], "Box<dyn>");
+    errors_at("fn foo<T>(d: T) {\n    bar(d);\n}\nfn bar<T: 'static>(_d: T) {}\nfn main() { foo(1u8); }\n", &[(2, "may not live long enough (it must outlive `'static`) (E0310)")], "a 'static callee");
+    errors_at("use std::fmt::Debug;\nfn foo(d: impl Debug) {\n    bar(d);\n}\nfn bar(d: impl Debug + 'static) { println!(\"{:?}\", d) }\nfn main() { foo(\"hi\"); }\n", &[(3, "may not live long enough (it must outlive `'static`) (E0310)")], "impl Debug + 'static");
+    errors_at("trait Foo {}\nimpl<R> Foo for R {}\nfn ok<R: 'static>(r: R) -> Box<dyn Foo> { Box::new(r) }\nfn ok3<'a, R: Foo + 'a>(r: R) -> Box<dyn Foo + 'a> { Box::new(r) }\nfn ok4<R: Clone>(_r: &R) -> Box<dyn Fn() -> usize> { let n = 3; Box::new(move || n) }\nfn main() { let _ = ok(1u8); let _ = ok3(3u8); let _ = ok4(&1u8); }\n", &[], "ok");
+}
+
+#[test]
 fn implied_bounds_through_phantom_data_three_structs_down() {
     // (each checked with rustc 1.97. A tuple or a `PhantomData` holds its arguments only: what a field
     // `PhantomData<(&'a K, &'a V)>` implies (K: 'a) is implied through three structs around it as through one
@@ -6935,4 +6963,35 @@ fn implied_bounds_through_phantom_data_three_structs_down() {
     errors_at("mod raw {\n    pub struct RawIter<T> { pub p: *const T, pub items: usize }\n    impl<T> Clone for RawIter<T> { fn clone(&self) -> Self { Self { p: self.p, items: self.items } } }\n}\nmod map {\n    use std::marker::PhantomData;\n    use crate::raw::RawIter;\n    pub struct Iter<'a, K, V> { pub inner: RawIter<(K, V)>, pub marker: PhantomData<(&'a K, &'a V)> }\n    impl<K, V> Clone for Iter<'_, K, V> { fn clone(&self) -> Self { Iter { inner: self.inner.clone(), marker: PhantomData } } }\n    pub struct Keys<'a, K, V> { pub inner: Iter<'a, K, V> }\n    impl<K, V> Clone for Keys<'_, K, V> { fn clone(&self) -> Self { Keys { inner: self.inner.clone() } } }\n}\nmod set {\n    use crate::map::Keys;\n    pub struct Iter<'a, K> { pub iter: Keys<'a, K, ()> }\n    impl<K> Clone for Iter<'_, K> { fn clone(&self) -> Self { Iter { iter: self.iter.clone() } } }\n}\nfn main() {}\n", &[], "set::Iter clone");
     errors_at("use std::marker::PhantomData;\npub struct A<'a, K> { m: PhantomData<(&'a K, &'a ())> }\npub struct B<'a, K> { a: A<'a, K> }\npub struct C<'a, K> { b: B<'a, K> }\npub fn h<'a, K: Send>(_c: &C<'a, K>, k: K) -> Box<dyn Send + 'a> { Box::new(k) }\nfn main() {}\n", &[], "K: 'a implied");
     errors_at("use std::marker::PhantomData;\npub struct A<'a, K> { m: PhantomData<(&'a (), K)> }\npub struct B<'a, K> { a: A<'a, K> }\npub struct C<'a, K> { b: B<'a, K> }\npub fn h<'a, K: Send>(_c: &C<'a, K>, k: K) -> Box<dyn Send + 'a> { Box::new(k) }\nfn main() {}\n", &[(5, "the parameter type `K` may not live long enough (it must outlive `'a`) (E0309)")], "nothing implied");
+}
+
+#[test]
+fn part61_qualified_projections_review_cases() {
+    // (each checked with rustc 1.97: a `let` in an `if`'s body is read too; a bound that leaves an argument to the
+    // trait's default, or a trait with a where clause on Self, gives the trait)
+    errors_at("trait Get { type Value; }\nfn f<T>() {\n    if true { let _x: Option<<T as Get>::Value> = None; }\n}\nfn main() {}\n", &[(3, "the trait bound `T: Get` is not satisfied (E0277)")], "in an if");
+    errors_at("trait Pick<A, B = u8> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u8>>::Out>) {}\nfn main() {}\n", &[], "defaults");
+    errors_at("trait Get { type Value; }\ntrait Sub where Self: Get {}\nfn f<T: Sub>(_: Option<<T as Get>::Value>) {}\nfn main() {}\n", &[], "where Self");
+    // (the defaults filled in before the arguments are compared: `T: Pick<u16>` is `Pick<u16, u8>`, not `Pick<u16,
+    // u32>`; `Rhs = Self` is the self type)
+    errors_at("trait Pick<A, B = u8> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u32>>::Out>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Pick<u16, u32>` is not satisfied (E0277)")], "defaults differ");
+    errors_at("trait Pick<A, B = u8> { type Out; }\nfn h<T: Pick<u16, u8>>(_: Option<<T as Pick<u16>>::Out>) {}\nfn main() {}\n", &[], "defaults on the path");
+    errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<T>>::Output>) {}\nfn main() {}\n", &[], "Self default");
+    errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<u8>>::Output>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Add2<u8>` is not satisfied (E0277)")], "Self default differs");
+    // (a default that names the trait's parameters, with the arguments in their places: `B = A`, `B = Vec<A>`)
+    errors_at("trait Pick<A, B = A> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u32>>::Out>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Pick<u16, u32>` is not satisfied (E0277)")], "default of a parameter differs");
+    errors_at("trait Wrap<A, B = Vec<A>> { type Out; }\nfn g<T: Wrap<u8>>(_: Option<<T as Wrap<u8, Vec<u16>>>::Out>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Wrap<u8, Vec<u16>>` is not satisfied (E0277)")], "default naming a parameter differs");
+    errors_at("trait Pick<A, B = A> { type Out; }\ntrait Wrap<A, B = Vec<A>> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u16>>::Out>) {}\nfn g<T: Wrap<u8>>(_: Option<<T as Wrap<u8, Vec<u8>>>::Out>) {}\nfn k<T: Pick<u16, u16>>(_: Option<<T as Pick<u16>>::Out>) {}\nfn main() {}\n", &[], "defaults naming parameters match");
+    // (a supertrait's arguments with the bound's in place of its trait's parameters: `T: Sub<u8>` with `trait Sub<A>:
+    // Get<A>` gives `Get<u8>`, not `Get<u16>`)
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\nfn f<T: Sub<u8>>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "supertrait args differ");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub2: Get<u8> {}\nfn g<T: Sub2>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "supertrait writes args");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Sub2: Get<u8> {}\ntrait Mid<B>: Sub<B> {}\nfn f<T: Sub<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn g<T: Sub2>(_: Option<<T as Get<u8>>::Out>) {}\nfn h<T: Mid<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn main() {}\n", &[], "supertrait args match");
+    // (through supertraits of supertraits, each one's parameters replaced by the arguments it is given)
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\nfn f<T: Mid<u8>>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(4, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "two levels differ");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Top<C>: Mid<Vec<C>> {}\nfn g<T: Top<u8>>(_: Option<<T as Get<Vec<u16>>>::Out>) {}\nfn main() {}\n", &[(5, "the trait bound `T: Get<Vec<u16>>` is not satisfied (E0277)")], "three levels differ");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Plain: Mid<u8> {}\nfn h<T: Plain>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(5, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "plain through levels differs");
+    errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Top<C>: Mid<Vec<C>> {}\ntrait Plain: Mid<u8> {}\nfn f<T: Mid<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn g<T: Top<u8>>(_: Option<<T as Get<Vec<u8>>>::Out>) {}\nfn h<T: Plain>(_: Option<<T as Get<u8>>::Out>) {}\nfn main() {}\n", &[], "levels match");
+    // (a blanket impl's constant by its const arguments too: `PickN<(), 4>` is not `impl<T> PickN<T, 3> for T`'s)
+    errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "cannot find value")], "const argument differs");
 }

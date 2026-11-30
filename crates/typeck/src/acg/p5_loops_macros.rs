@@ -3022,21 +3022,32 @@ impl Cx<'_> {
             found.push(ci);
         }
         // (the trait's arguments the path writes, as an impl's: `<() as Pick<u16>>::C`)
+        // (a const argument as the impl's summary keeps it, `[(); 3]` of `PickN<(), 3>`: `PickN<(), 4>` is not `impl<T>
+        // PickN<T, 3> for T`'s)
         let want: Option<Vec<crate::types::TySyn>> = args.and_then(|a| {
             a.iter()
-                .filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None })
+                .filter_map(|a| match a {
+                    crate::parse::GArg::Ty(t) => Some(crate::ast_types::tysyn(t, None).ok()),
+                    crate::parse::GArg::Const(e) => Some(crate::ast_types::const_arg_syn(e).ok()),
+                    _ => None,
+                })
                 .collect()
         });
-        // (an impl's arguments that name its parameter tell nothing here)
+        // (argument by argument: one of the impl's that names its parameter tells nothing here (`impl<T> Pick<T, u8> for
+        // T`), the others are the path's (`<() as Pick<(), u16>>::C` is not that impl's))
+        // (the arguments both write, by place: those one of them leaves to the trait's defaults are not compared;
+        // others by the types they resolve to (`Byte` for `u8`), when both do)
         let fits = |ci: &u32| {
             let (_, g, bargs) = &self.prog.blanket_consts[ci];
-            want.as_ref().is_none_or(|w| bargs.is_empty() || w == bargs || format!("{bargs:?}").contains(&format!("Named({g:?})")))
+            let names_g = |b: &crate::types::TySyn| format!("{b:?}").contains(&format!("Named({g:?})"));
+            let differ = |w: &crate::types::TySyn, b: &crate::types::TySyn| matches!((self.prog.resolve_g(w, &[]), self.prog.resolve_g(b, &[])), (Ok(x), Ok(y)) if x != y);
+            want.as_ref().is_none_or(|w| w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b) || !differ(w, b)))
         };
         if found.len() > 1 {
             if tr.is_none() {
                 return None;
             }
-            found.retain(|ci| want.as_ref().is_some_and(|w| &self.prog.blanket_consts[ci].2 == w));
+            found.retain(|ci| want.is_some() && fits(ci));
             if found.len() != 1 {
                 return Some(Err(()));
             }

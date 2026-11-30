@@ -155,6 +155,30 @@ impl Session {
         let mut blobs: FxMap<u32, Blob> = FxMap::default();
         let log_compiled = std::env::var_os("ZUSTC_LOG_COMPILED").is_some();
         let mut wave = user_live.clone();
+        // (the groups of fns referred to whose fns are all live: a body that refers to one again adds none of them. The
+        // traits bench's waves of instances of a few generic bodies collected each group's fns once per instance, and
+        // took them off the stack as live. Which fns are added, and in which order, is as before: a fn that is live is
+        // passed over where it is taken off)
+        let mut gdone = vec![false; a.prog.ref_groups.len()];
+        let mut gpushed: Vec<u32> = vec![];
+        let refs_of = |id: usize, live: &[bool], gdone: &mut [bool], gpushed: &mut Vec<u32>| -> Vec<u32> {
+            let mut v: Vec<u32> = vec![];
+            for &g in &a.refs[id] {
+                if gdone[g as usize] {
+                    continue;
+                }
+                let n = v.len();
+                v.extend(a.prog.ref_groups[g as usize].iter().copied().filter(|&f| !live[f as usize]));
+                if v.len() == n {
+                    gdone[g as usize] = true;
+                } else {
+                    gpushed.push(g);
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
         while !wave.is_empty() {
             let cur = wave.clone();
             let mut misses = vec![];
@@ -233,7 +257,18 @@ impl Session {
             };
             // (the fns referred to, in the order of their ids, as before the groups (#188): the order they are pushed in is
             // the order of the functions in the object)
-            let mut stack: Vec<u32> = starts.iter().flat_map(|&b| a.ref_fns(b as usize)).collect();
+            // (a body more instances of the wave have is expanded once, where it is last: its fns are taken off the
+            // stack there first)
+            let mut stack: Vec<u32> = {
+                let mut seen: FxSet<u32> = FxSet::default();
+                let mut lists: Vec<Vec<u32>> = vec![];
+                for &b in starts.iter().rev() {
+                    if seen.insert(b) {
+                        lists.push(refs_of(b as usize, &live, &mut gdone, &mut gpushed));
+                    }
+                }
+                lists.into_iter().rev().flatten().collect()
+            };
             if starts.iter().any(|&b| matches!(a.prog.names[b as usize].as_str(), "__exr_display" | "__exr_debug")) {
                 stack.extend((0..a.prog.names.len() as u32).filter(|&i| matches!(a.prog.sigs[i as usize].impl_trait.as_deref(), Some("Display" | "Debug"))));
             }
@@ -244,11 +279,15 @@ impl Session {
                 if a.is_ext(i) {
                     continue;
                 }
-                stack.extend(a.ref_fns(i as usize));
+                stack.extend(refs_of(i as usize, &live, &mut gdone, &mut gpushed));
                 if concrete(&a.prog, i as usize) && !blobs.contains_key(&i) {
                     user_live.push(i);
                     wave.push(i);
                 }
+            }
+            // (the stack taken off: the fns of the groups pushed are live)
+            for g in gpushed.drain(..) {
+                gdone[g as usize] = true;
             }
         }
         let insts = insts.into_inner().unwrap();
