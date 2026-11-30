@@ -6966,6 +6966,15 @@ fn implied_bounds_through_phantom_data_three_structs_down() {
 }
 
 #[test]
+fn placeholder_comparisons_and_opaque_trait_returns() {
+    // (each checked with rustc 1.97. `a == b` of placeholders compares through a `PartialEq<U>` bound of the
+    // parameter's or of the fn's where clause, `where Ident: PartialEq<I>` (syn's Path::is_ident); a fn whose
+    // `-> impl Parser<Output = ()>` is no `impl Fn` returns its tail closure (syn's meta::parser))
+    let src = "pub trait Parser: Sized {\n    type Output;\n    fn parse_str(self, s: &str) -> Result<Self::Output, String>;\n}\nimpl<F, T> Parser for F\nwhere\n    F: FnOnce(&str) -> Result<T, String>,\n{\n    type Output = T;\n    fn parse_str(self, s: &str) -> Result<T, String> {\n        self(s)\n    }\n}\npub fn parser(mut logic: impl FnMut(&str) -> Result<(), String>) -> impl Parser<Output = ()> {\n    move |input: &str| logic(input)\n}\npub fn f<U: ?Sized, T: PartialEq<U>>(a: &T, b: &U) -> bool {\n    a == b\n}\npub struct Ident(pub u8);\nimpl PartialEq<str> for Ident {\n    fn eq(&self, o: &str) -> bool {\n        o.len() == self.0 as usize\n    }\n}\npub fn g<I: ?Sized>(a: &Ident, b: &I) -> bool\nwhere\n    Ident: PartialEq<I>,\n{\n    a == b\n}\nfn main() {}\n";
+    errors_at(src, &[], "placeholder ==, opaque Parser");
+}
+
+#[test]
 fn part61_qualified_projections_review_cases() {
     // (each checked with rustc 1.97: a `let` in an `if`'s body is read too; a bound that leaves an argument to the
     // trait's default, or a trait with a where clause on Self, gives the trait)
