@@ -7228,3 +7228,15 @@ fn part68_where_clauses_on_the_programs_types() {
     errors_at("struct Foo;\ntype Alias = Foo;\nfn f() where Foo: From<Alias> {}\nfn main() { f(); }\n", &[], "From of an alias of the type");
     errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { let _ = \"f(\"; }\n", &[], "a string's text");
 }
+
+#[test]
+fn part69_concrete_where_clauses_of_traits_and_structs() {
+    // (a trait's or a struct's where clause on a concrete type that no impl can meet (the trait's impls each ask a
+    // trait no impl gives): at a bound of the trait, or an impl of the struct. Each checked with rustc 1.97)
+    let h = "trait BufferMut {}\nstruct Ctx<D>(D);\ntrait Buf<B> {}\nimpl<B: BufferMut, C> Buf<B> for C {}\n";
+    errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{}}\nfn f<C: Stack>() {{}}\nfn main() {{}}\n"), &[(6, "the trait bound `for<'a> Ctx<()>: Buf<&'a ()>` is not satisfied (E0277)")], "a fn's bound");
+    errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{\n    type D;\n}}\ntrait Timer {{}}\nimpl<C> Timer for C\nwhere\n    C: Stack,\n    // a comment\n{{\n}}\nfn main() {{}}\n"), &[(11, "(E0277)")], "a blanket impl's where clause");
+    errors_at(&format!("{h}struct W<C>(C) where Ctx<()>: for<'a> Buf<&'a ()>;\nimpl<C> W<C> {{}}\nfn main() {{}}\n"), &[(6, "(E0277)")], "an impl of the struct");
+    errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{}}\nfn main() {{}}\n"), &[], "not used");
+    errors_at("trait BufferMut {}\nimpl BufferMut for &() {}\nstruct Ctx<D>(D);\ntrait Buf<B> {}\nimpl<B: BufferMut, C> Buf<B> for C {}\ntrait Stack where Ctx<()>: for<'a> Buf<&'a ()> {}\nfn f<C: Stack>() {}\nfn main() {}\n", &[], "an impl gives it");
+}
