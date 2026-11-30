@@ -248,7 +248,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-11-30, cc8561e<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-11-30, 3ca84f9<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -276,9 +276,9 @@ table, with instruction counts, cache and binary sizes and memory, is in [PERFOR
 <!-- auto:kpi-summary -->
 | | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 133 ms | 603 ms |
+| cold build | 132 ms | 601 ms |
 | no-op build | 0.8 ms | 0.7 ms |
-| build after editing one function | 19.6 ms | 69.8 ms |
+| build after editing one function | 18.5 ms | 68.9 ms |
 | `check` | 44 ms | 194 ms |
 <!-- /auto:kpi-summary -->
 
