@@ -7117,3 +7117,42 @@ fn part65_review_cases() {
     errors_at("struct S;\ntrait Marker<X> {}\nfn f<T>() where T: Marker<<&'static S>::Item> {}\nfn main() {}\n", &[(3, "(E0223)")], "in a bound");
     errors_at("struct S;\ntrait Marker<X> {}\ntrait Tr { type Item; }\nimpl Tr for S { type Item = u8; }\nfn f<T>() where T: Marker<<S as Tr>::Item> {}\nfn g<T: Marker<<S as Tr>::Item>>() {}\nfn main() {}\n", &[], "with the trait");
 }
+
+#[test]
+fn part66_impl_header_projections_and_trait_where_clauses() {
+    // (the trait a qualified projection in an impl's header needs, through the program's type aliases too. Each
+    // checked with rustc 1.97)
+    let tu = "trait ToUnit<'a> {\n    type Unit;\n}\ntrait Overlap<T> {}\n";
+    errors_at(&format!("{tu}type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;\nimpl<T> Overlap<T> for T {{}}\nimpl<T> Overlap<for<'a> fn(&'a (), Assoc<'a, T>)> for T {{}}\nfn main() {{}}\n"), &[(7, "the trait bound `T: ToUnit<'a>` is not satisfied (E0277)")], "through an alias");
+    errors_at(&format!("{tu}type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;\nimpl<T: for<'b> ToUnit<'b>> Overlap<for<'a> fn(&'a (), Assoc<'a, T>)> for T {{}}\nfn main() {{}}\n"), &[], "an alias with the bound");
+    errors_at(&format!("{tu}impl<T> Overlap<for<'a> fn(&'a (), <T as ToUnit<'a>>::Unit)> for T where T: for<'b> ToUnit<'b> {{}}\nfn main() {{}}\n"), &[], "the where clause's");
+    errors_at(&format!("{tu}impl<T> Overlap<<T as ToUnit<'static>>::Unit> for T {{}}\nfn main() {{}}\n"), &[(5, "(E0277)")], "a trait's argument");
+    errors_at("trait Sup { type Unit; }\ntrait Sub: Sup {}\ntrait Overlap<T> {}\nimpl<T: Sub> Overlap<<T as Sup>::Unit> for T {}\nfn main() {}\n", &[], "by a supertrait");
+    // (a trait's where clause on a type with `Self` in it other than `Self`: a bound of the trait must give it)
+    let foo = "trait Foo where for<'b> &'b Self: Bar {}\ntrait Bar {}\nimpl Bar for &() {}\nimpl Foo for () {}\n";
+    errors_at(&format!("{foo}fn foo<T: Foo>() {{}}\nfn main() {{}}\n"), &[(5, "the trait bound `for<'b> &'b T: Bar` is not satisfied (E0277)")], "a fn's bound");
+    errors_at(&format!("{foo}fn foo<T: Foo>() where for<'a> &'a T: Bar {{}}\nfn main() {{}}\n"), &[], "given");
+    errors_at(&format!("{foo}struct W<T>(T);\nimpl<T: Foo> W<T> {{}}\nfn main() {{}}\n"), &[(6, "(E0277)")], "an impl's bound");
+    errors_at("trait Foo where for<'b> &'b Self: Bar {}\ntrait Bar {}\nimpl<T> Bar for &T {}\nfn foo<T: Foo>() {}\nfn main() {}\n", &[], "a generic impl gives it");
+    errors_at("trait Foo: Sized where Vec<Self>: Bar {}\ntrait Bar {}\nimpl Bar for Vec<u8> {}\nfn foo<T>() where T: Foo {}\nfn bar<T>() where T: Foo, Vec<T>: Bar {}\nfn main() {}\n", &[(4, "the trait bound `Vec<T>: Bar` is not satisfied (E0277)")], "a generic type");
+    errors_at("trait Foo where Self: Bar {}\ntrait Bar {}\nfn foo<T: Foo>() {}\nfn main() {}\n", &[], "a supertrait");
+}
+
+#[test]
+fn part66_trait_where_clauses_on_associated_types_are_given() {
+    // (a trait's where clause on its own generic associated type is the bound's: associated-type-bounds/
+    // nested-gat-projection.rs, checked with rustc 1.97)
+    errors_at("trait Trait\nwhere\n    for<'a> Self::Gat<'a>: OtherTrait,\n{\n    type Gat<'a>;\n}\ntrait OtherTrait {}\nfn f<T: Trait>() {}\nfn main() {}\n", &[], "Self::Gat");
+}
+
+#[test]
+fn part66_bound_argument_types_are_well_formed() {
+    // (the types a fn's bounds write under no binder are well-formed at the fn, as rustc checks them; those under a
+    // binder (`for<'a>`, or an elided lifetime of `Fn(&X)`) are not. Each checked with rustc 1.97)
+    let nb = "trait Bound {}\nstruct NeedsBound<T: Bound>(T);\ntrait Tr<X> {}\n";
+    errors_at(&format!("{nb}fn c<T, F: FnOnce(NeedsBound<T>)>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[(4, "the trait bound `T: Bound` is not satisfied (E0277)")], "Fn sugar");
+    errors_at(&format!("{nb}fn c<T, F>(_: T, _: F) where F: Fn() -> NeedsBound<T> {{}}\nfn main() {{}}\n"), &[(4, "(E0277)")], "a where clause's result");
+    errors_at(&format!("{nb}fn c<T, F: Tr<NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[(4, "(E0277)")], "a trait's argument");
+    errors_at(&format!("{nb}fn c<T: Bound, F: Tr<NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[], "bounded");
+    errors_at(&format!("{nb}fn c<T, F: FnOnce(&NeedsBound<T>)>(_: T, _: F) {{}}\nfn d<T, F: for<'a> Tr<&'a NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[], "under a binder");
+}
