@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795999270683,
+  "lastUpdate": 1795999780799,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -80453,6 +80453,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.792,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3ca84f9446ec596c76b7feade8013f35faf04e02",
+          "message": "hashbrown, parts 7 and 8: `zago check` of hashbrown 0.17.2 is clean (#463)\n\n* hashbrown, part 7: a `&mut (ref k, ref mut v)` pattern borrows the fields it names\n\nMatching a reference took a reborrow of all of `*e` for the bindings (default binding modes), also under an explicit\n`&` / `&mut` pattern, whose `ref` bindings borrow the fields they name: in `|&mut (ref k, ref mut v)| (self.f)(k, v)`\n(hashbrown's ExtractIf::next) k held a mutable loan of all of `*__p0`, and v's `ref mut` of `(*__p0).1` was E0499.\nA pattern that is a `&` / `&mut` pattern takes no such reborrow.\n\nhashbrown 0.17.2's own crate: 2 borrow-check false positives to 1 (set.rs's E0311 is left).\n\nTests: tests/acg/closure_param_ref_pat_fields.rs (== rustc, with and without -O); tests/security/\nborrow_ref_pat_closure_param_conflict.rs (`let &mut (ref mut a, _) = p; let c = &p.0; *a += 1;` is still rejected).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 8: implied bounds through a PhantomData three structs down\n\nWhat a signature's types imply among its regions followed type arguments four levels down and fields three. A\n`PhantomData<(&'a K, &'a V)>` field took two of those levels (PhantomData, then the tuple), so under three structs\n(hashbrown's `set::Iter<'a, K> { iter: Keys<'a, K, ()> }`, `Keys { inner: map::Iter<'a, K, V> }`) K: 'a was not\nimplied and `impl<K> Clone for Iter<'_, K>`, checked with placeholders, was E0311. A tuple's and a `PhantomData`'s\ntype arguments are now read at their own depth: they only hold them.\n\nhashbrown 0.17.2's own crate: no errors left under `zago check` (it was 25 at the start of these parts).\n\nTest: tests/regionck.rs implied_bounds_through_phantom_data_three_structs_down (each checked with rustc: two\naccepted, and E0309 where the PhantomData does not name `&'a K`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:43:15+09:00",
+          "tree_id": "ce2ddf07729ec0a1cc921a4ac85a0163a2567e6b",
+          "url": "https://github.com/mizchi/zust/commit/3ca84f9446ec596c76b7feade8013f35faf04e02"
+        },
+        "date": 1795999780061,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 131.599,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.778,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.542,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 44.039,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.805,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.074,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.289,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 601.119,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.673,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 68.941,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 193.589,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 57.555,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.757,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3940.118,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.733,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.435,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 43.168,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 53.356,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.125,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 156.262,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.552,
             "unit": "ms"
           }
         ]
