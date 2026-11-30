@@ -2160,11 +2160,16 @@ impl RgSt {
                     self.imp_rec.push(vec![]);
                 }
                 // (its type arguments are well formed: `Option<&'s &'l ()>` implies 'l: 's)
+                // (a tuple's or a `PhantomData`'s at the same depth: they only hold their arguments, and a field
+                // `PhantomData<(&'a K, &'a V)>` three structs down (hashbrown's set::Iter, Keys, map::Iter) still
+                // implies K: 'a)
                 if depth < 4 && !is_closure(prog, sid) {
                     if let Some((_, args)) = self.split_adt(prog, sid, &me) {
+                        let (_, base, tuple) = adt(prog, sid);
+                        let d = if tuple || prog.structs[base as usize].name == "PhantomData" { depth } else { depth + 1 };
                         for (&a, at) in prog.structs[sid as usize].args.iter().zip(args) {
                             if let Some(at) = at {
-                                self.implied(prog, a, &at, depth + 1);
+                                self.implied(prog, a, &at, d);
                             }
                         }
                     }
@@ -2956,6 +2961,8 @@ impl Cx<'_> {
             Expr::Field(x, _, _) => self.not_const(x),
             Expr::Block(None, _, b) if b.stmts.len() == 1 => matches!(&b.stmts[0], Stmt::Expr(t, false) if self.not_const(t)),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(|x| self.not_const(x)),
+            // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515)
+            Expr::Repeat(x, _) => self.not_const(x),
             Expr::Struct(_, fs, _) => fs.iter().any(|f| self.not_const(&f.1)),
             _ => false,
         }

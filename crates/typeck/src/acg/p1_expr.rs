@@ -2273,6 +2273,8 @@ impl Cx<'_> {
             Expr::Unary(op, x, _) => op == "-" && self.const_pure(x, depth),
             Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| self.const_pure(&f.1, depth)),
             Expr::Tuple(t) | Expr::Array(t) => t.iter().all(|x| self.const_pure(x, depth)),
+            // (`[Tag::EMPTY; 16]`: hashbrown's `static_empty`, `&ALIGNED_TAGS.tags`, borrowed out of the constant)
+            Expr::Repeat(x, len) => super::const_len(self, len) && self.const_pure(x, depth),
             Expr::Call(_, args) => is_promotable(self, e) && args.iter().all(|x| self.const_pure(x, depth)),
             Expr::Path(..) => match self.const_of(e) {
                 Some(ci) => {

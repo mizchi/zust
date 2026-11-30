@@ -6954,3 +6954,13 @@ fn part61_generic_fns_rechecked_with_placeholders_for_static() {
     errors_at("use std::fmt::Debug;\nfn foo(d: impl Debug) {\n    bar(d);\n}\nfn bar(d: impl Debug + 'static) { println!(\"{:?}\", d) }\nfn main() { foo(\"hi\"); }\n", &[(3, "may not live long enough")], "impl Debug + 'static");
     errors_at("trait Foo {}\nimpl<R> Foo for R {}\nfn ok<R: 'static>(r: R) -> Box<dyn Foo> { Box::new(r) }\nfn ok3<'a, R: Foo + 'a>(r: R) -> Box<dyn Foo + 'a> { Box::new(r) }\nfn ok4<R: Clone>(_r: &R) -> Box<dyn Fn() -> usize> { let n = 3; Box::new(move || n) }\nfn main() { let _ = ok(1u8); let _ = ok3(3u8); let _ = ok4(&1u8); }\n", &[], "ok");
 }
+
+#[test]
+fn implied_bounds_through_phantom_data_three_structs_down() {
+    // (each checked with rustc 1.97. A tuple or a `PhantomData` holds its arguments only: what a field
+    // `PhantomData<(&'a K, &'a V)>` implies (K: 'a) is implied through three structs around it as through one
+    // (hashbrown's set::Iter<'a, K> { iter: Keys<'a, K, ()> }, whose Clone impl is checked with placeholders))
+    errors_at("mod raw {\n    pub struct RawIter<T> { pub p: *const T, pub items: usize }\n    impl<T> Clone for RawIter<T> { fn clone(&self) -> Self { Self { p: self.p, items: self.items } } }\n}\nmod map {\n    use std::marker::PhantomData;\n    use crate::raw::RawIter;\n    pub struct Iter<'a, K, V> { pub inner: RawIter<(K, V)>, pub marker: PhantomData<(&'a K, &'a V)> }\n    impl<K, V> Clone for Iter<'_, K, V> { fn clone(&self) -> Self { Iter { inner: self.inner.clone(), marker: PhantomData } } }\n    pub struct Keys<'a, K, V> { pub inner: Iter<'a, K, V> }\n    impl<K, V> Clone for Keys<'_, K, V> { fn clone(&self) -> Self { Keys { inner: self.inner.clone() } } }\n}\nmod set {\n    use crate::map::Keys;\n    pub struct Iter<'a, K> { pub iter: Keys<'a, K, ()> }\n    impl<K> Clone for Iter<'_, K> { fn clone(&self) -> Self { Iter { iter: self.iter.clone() } } }\n}\nfn main() {}\n", &[], "set::Iter clone");
+    errors_at("use std::marker::PhantomData;\npub struct A<'a, K> { m: PhantomData<(&'a K, &'a ())> }\npub struct B<'a, K> { a: A<'a, K> }\npub struct C<'a, K> { b: B<'a, K> }\npub fn h<'a, K: Send>(_c: &C<'a, K>, k: K) -> Box<dyn Send + 'a> { Box::new(k) }\nfn main() {}\n", &[], "K: 'a implied");
+    errors_at("use std::marker::PhantomData;\npub struct A<'a, K> { m: PhantomData<(&'a (), K)> }\npub struct B<'a, K> { a: A<'a, K> }\npub struct C<'a, K> { b: B<'a, K> }\npub fn h<'a, K: Send>(_c: &C<'a, K>, k: K) -> Box<dyn Send + 'a> { Box::new(k) }\nfn main() {}\n", &[(5, "the parameter type `K` may not live long enough (it must outlive `'a`) (E0309)")], "nothing implied");
+}
