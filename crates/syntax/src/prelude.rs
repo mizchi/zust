@@ -2037,7 +2037,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (to the call's own `)`, past the nested ones, `splitn(count(), |c| ..)`, and past a string's or a char's
                 // literal, `splitn(")".len(), ..)` / `splitn(2, ')')`, escapes too)
                 let rb = rest.as_bytes();
-                let (mut d, mut q, mut end) = (0i32, 0usize, rest.len());
+                // (and the first comma outside them: the separator before the pattern, not one in the count's own
+                // literal or call, `splitn(r#","#.len() + 1, sep)`)
+                let (mut d, mut q, mut end, mut comma) = (0i32, 0usize, rest.len(), None);
                 while q < rb.len() {
                     // (a raw string, `r"..."` / `r#".."#`: to the quote with as many `#` after it, with no escapes)
                     if rb[q] == b'r' && !(q > 0 && (rb[q - 1].is_ascii_alphanumeric() && rb[q - 1] != b'b' || rb[q - 1] == b'_')) {
@@ -2066,21 +2068,22 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                             }
                         }
                         b'\'' if rb.get(q + 2) == Some(&b'\'') => q += 2,
-                        b'(' => d += 1,
-                        b')' => {
+                        b'(' | b'[' | b'{' => d += 1,
+                        b')' | b']' | b'}' => {
                             d -= 1;
                             if d < 0 {
                                 end = q;
                                 break;
                             }
                         }
+                        b',' if d == 0 && comma.is_none() => comma = Some(q),
                         _ => {}
                     }
                     q += 1;
                 }
                 let arg = &rest[..end];
                 // (or a predicate by name: a second argument that is not a string or char literal)
-                let pat = arg.split_once(',').map_or("", |(_, p)| p.trim_start());
+                let pat = comma.filter(|&c| c < end).map_or("", |c| rest[c + 1..end].trim_start());
                 arg.contains('|') || arg.contains("char::") || arg.contains("::is_") || pat.starts_with(|c: char| c.is_alphabetic() || c == '_')
             })
         }) {
