@@ -2198,7 +2198,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (what Vec::drain gives, the prelude's IntoIter, is iterated: `v.drain(..).next()`. `vec::Drain<'a, T>` is that
     // IntoIter, whose name does not appear)
     if need.contains("drain") {
-        need.extend(["__drain", "IntoIter", "Iterator"]);
+        need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
     if cache.vec_drain {

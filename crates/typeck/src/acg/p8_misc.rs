@@ -1067,7 +1067,14 @@ impl Cx<'_> {
                 return err(SP, "`to_int_unchecked` needs an integer type to convert to");
             };
             let tn = self.prog.tn(to);
-            let e = self.keep_expr(Expr::Cast(Box::new(Expr::Paren(receiver.clone())), crate::acg::p2_call::ty_named(&tn)));
+            // (of the float behind a reference too, `r.to_int_unchecked::<i32>()` with `r: &f64`, as autoderef reads it)
+            let mut x = Expr::Paren(receiver.clone());
+            let mut rt = self.peek(receiver);
+            while let Some(Ty::Ref(_, i)) = rt {
+                x = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(x), Default::default())));
+                rt = Some(*i);
+            }
+            let e = self.keep_expr(Expr::Cast(Box::new(x), crate::acg::p2_call::ty_named(&tn)));
             return self.expr(e, Some(to)).map(Some);
         }
         // The receiver (its pointee if a reference)

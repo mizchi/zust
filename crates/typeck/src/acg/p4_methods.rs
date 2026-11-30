@@ -136,12 +136,24 @@ impl Cx<'_> {
                         Some(e) => (**e).clone(),
                         None => Expr::Lit("0usize".to_string(), crate::parse::Pos::default()),
                     };
-                    let hi: Expr = match (rg_end, *rg_closed) {
-                        (Some(e), true) => Expr::Binary("+".to_string(), Box::new(Expr::Paren(e.clone())), Box::new(Expr::Lit("1".to_string(), crate::parse::Pos::default())), crate::parse::Span::default()),
-                        (Some(e), _) => (**e).clone(),
-                        (None, _) => mcall(Expr::Paren(Box::new(r.clone())), "len", vec![]),
+                    // (a receiver that is not a place, `make(&mut n).drain(..)`, is evaluated once: bound first, its
+                    // `len()` and `__drain` then of the binding)
+                    let place = matches!(strip_paren(r), Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Unary(..));
+                    let recv: Expr = if place { Expr::Paren(Box::new(r.clone())) } else { path_expr("__exr_drain_recv") };
+                    // (`..=e`: the inclusive end as it is, `__drain_incl` checks it against usize::MAX before the + 1)
+                    let (m, hi): (&str, Expr) = match (rg_end, *rg_closed) {
+                        (Some(e), true) => ("__drain_incl", (**e).clone()),
+                        (Some(e), _) => ("__drain", (**e).clone()),
+                        (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
-                    let e: Expr = mcall(Expr::Paren(Box::new(r.clone())), "__drain", vec![lo, hi]);
+                    let call: Expr = mcall(recv, m, vec![lo, hi]);
+                    let e: Expr = if place {
+                        call
+                    } else {
+                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, true, "__exr_drain_recv".to_string(), None), None, Some(r.clone()), None, Default::default())];
+                        stmts.push(Stmt::Expr(call, false));
+                        Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
+                    };
                     return self.expr(&e, None).map(Some);
                 }
             }
@@ -930,26 +942,35 @@ impl Cx<'_> {
     /// Built-in integer methods (wrapping_* / checked_* / saturating_* / min / max / abs / pow /
     /// count_ones / leading_zeros / trailing_zeros / is_power_of_two / rotate_* / swap_bytes / signum)
     /// a.div_euclid(b) / a.rem_euclid(b) (rem), b a divisor the division does not trap on
-    fn euclid(&mut self, a: Value, b: Value, signed: bool, rem: bool, ct: Type) -> Value {
+    /// (128-bit ones by the prelude's division, as `/` does: the wasm32 backend has no 128-bit division op)
+    fn euclid(&mut self, a: Value, b: Value, signed: bool, rem: bool, ct: Type) -> R<Value> {
+        let wide = ct == types::I128;
+        let t128 = if signed { Ty::I128 } else { Ty::U128 };
         if !signed {
-            return if rem { self.b.ins().urem(a, b) } else { self.b.ins().udiv(a, b) };
+            if wide {
+                return self.div128(a, b, t128, rem, SP);
+            }
+            return Ok(if rem { self.b.ins().urem(a, b) } else { self.b.ins().udiv(a, b) });
         }
         // r = a % b; r + |b| if r < 0, and the quotient is q - sign(b)
-        let rr = self.b.ins().srem(a, b);
-        let q = self.b.ins().sdiv(a, b);
+        let (rr, q) = if wide {
+            (self.div128(a, b, t128, true, SP)?, self.div128(a, b, t128, false, SP)?)
+        } else {
+            (self.b.ins().srem(a, b), self.b.ins().sdiv(a, b))
+        };
         let z = self.iconst_t(ct, 0);
         let neg = self.b.ins().icmp(IntCC::SignedLessThan, rr, z);
         if rem {
             let ab = self.b.ins().iabs(b);
             let fixed = self.b.ins().iadd(rr, ab);
-            return self.b.ins().select(neg, fixed, rr);
+            return Ok(self.b.ins().select(neg, fixed, rr));
         }
         let bpos = self.b.ins().icmp(IntCC::SignedGreaterThan, b, z);
         let one = self.iconst_t(ct, 1);
         let qm = self.b.ins().isub(q, one);
         let qp = self.b.ins().iadd(q, one);
         let adj = self.b.ins().select(bpos, qm, qp);
-        self.b.ins().select(neg, adj, q)
+        Ok(self.b.ins().select(neg, adj, q))
     }
 
     pub(crate) fn int_method(&mut self, mc: &Expr, t: Ty) -> R<Option<V>> {
@@ -1465,7 +1486,7 @@ impl Cx<'_> {
             }
             "rem_euclid" | "div_euclid" => {
                 let b = arg(self, 0, t)?;
-                (Some(self.euclid(a, b, s, name == "rem_euclid", ct)), t)
+                (Some(self.euclid(a, b, s, name == "rem_euclid", ct)?), t)
             }
             // (None when b is 0, or for a signed MIN / -1, as checked_div; the euclidean quotient or remainder with a safe
             // divisor)
@@ -1483,7 +1504,7 @@ impl Cx<'_> {
                 };
                 let one = self.iconst_t(ct, 1);
                 let safe = self.b.ins().select(bad, one, b);
-                let v = self.euclid(a, safe, s, name == "checked_rem_euclid", ct);
+                let v = self.euclid(a, safe, s, name == "checked_rem_euclid", ct)?;
                 self.option_if(v, t, bad)?
             }
             // (a panic when b is 0; a signed MIN / -1 wraps: MIN, and 0 for the remainder, which a divisor of 1 gives)
@@ -1503,7 +1524,7 @@ impl Cx<'_> {
                 };
                 let one = self.iconst_t(ct, 1);
                 let sb = self.b.ins().select(of, one, b);
-                let v = self.euclid(a, sb, s, rem, ct);
+                let v = self.euclid(a, sb, s, rem, ct)?;
                 if name.starts_with("wrapping") {
                     (Some(v), t)
                 } else {

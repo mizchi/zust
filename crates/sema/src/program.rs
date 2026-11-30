@@ -5407,7 +5407,9 @@ impl Program {
             let own = self.item_of.get(i).copied().flatten().is_some_and(|it| it < self.prelude_from);
             if let (Some(t), Some(_), true, true) = (sig.self_ty, sig.impl_trait.as_ref(), sig.has_self, own) {
                 if t.is_int() || t.is_float() {
+                    // (a later overload's name has a `#N` suffix, `u8::checked_mul#1`: the method's name without it)
                     let n = self.names[i].rsplit("::").next().unwrap_or("");
+                    let n = n.split('#').next().unwrap_or(n);
                     if crate::ast_infer::is_builtin_scalar_method(n) {
                         out.insert(n.to_string());
                     }
@@ -5421,6 +5423,18 @@ impl Program {
     /// for impls for references (ref_dispatch) and number-named trait methods (num_trait_methods)
     pub fn gen_tracked(&self) -> bool {
         !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty()
+    }
+
+    /// Whether the associated consts named n are each of its impl's own type, as a trait's `const ZERO: Self` gives
+    /// them (`impl H for u8 { const ZERO: Self = 0; }`): `T::ZERO` is then a value of T. Not a `const N: u32` that
+    /// every impl gives one type
+    pub fn const_is_self_typed(&self, n: &str) -> bool {
+        let Some(cs) = self.const_by_last.get(n) else { return false };
+        !cs.is_empty()
+            && cs.iter().all(|&c| {
+                let cd = &self.consts[c as usize];
+                cd.name.rsplit_once("::").is_some_and(|(owner, _)| owner == self.tn(cd.ty))
+            })
     }
 
     pub fn std_inherent(t: Ty, name: &str) -> bool {

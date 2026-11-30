@@ -1145,6 +1145,13 @@ impl<T> Vec<T> {
         r
     }
     // `v.drain(a..b)` (codegen が範囲を (lo, hi) にして呼ぶ)。取り出した要素を持つ IntoIter を返す
+    // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_incl(&mut self, lo: usize, e: usize) -> IntoIter<T> {
+        if e == usize::MAX {
+            panic!("range end index {} out of range for slice of length {}", e, self.len);
+        }
+        self.__drain(lo, e + 1)
+    }
     pub fn __drain(&mut self, lo: usize, hi: usize) -> IntoIter<T> {
         if lo > hi || hi > self.len {
             panic!("range end index out of range");
@@ -2748,17 +2755,27 @@ impl String {
     // lives, so no one sees it before std would have taken them out)
     pub fn drain<R: RangeBounds<usize>>(&mut self, r: R) -> StrDrain {
         let n = self.vec.len;
+        // (a bound past usize::MAX is out of range, as std's slice::range reports it: not wrapped to 0)
         let lo = match r.start_bound() {
             Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, n),
             Bound::Excluded(s) => *s + 1,
             Bound::Unbounded => 0,
         };
         let hi = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
             Bound::Included(e) => *e + 1,
             Bound::Excluded(e) => *e,
             Bound::Unbounded => n,
         };
         self.__drain(lo, hi)
+    }
+    // (`s.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_incl(&mut self, lo: usize, e: usize) -> StrDrain {
+        if e == usize::MAX {
+            panic!("range end index {} out of range for slice of length {}", e, self.vec.len);
+        }
+        self.__drain(lo, e + 1)
     }
     // (`s.drain(a..b)` of a range as written: the call codegen makes, with the range's (lo, hi), as Vec's)
     pub fn __drain(&mut self, lo: usize, hi: usize) -> StrDrain {

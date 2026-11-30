@@ -5848,7 +5848,8 @@ impl Cx<'_> {
             Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
                 let gens = &self.prog.sigs.get(self.root as usize)?.generics;
                 let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
-                Some(Ty::Param(i as u8))
+                // (only a constant of Self's type, `const ZERO: Self`; not `const N: u32`)
+                self.prog.const_is_self_typed(&p.segs[1].name).then_some(Ty::Param(i as u8))
             }
             Expr::Path(None, p) => {
                 let n = ident_of(p)?;
@@ -6259,8 +6260,24 @@ impl Cx<'_> {
                     args.extend(margs.iter().cloned());
                     return Some(Expr::Call(Box::new(Expr::Path(q, p)), args));
                 }
-                // (the impl's method, or the trait's default when the impl leaves it out: `<u16 as S0>::scaled`)
-                let Some(id) = self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)) else { continue };
+                // (the impl's method, or the trait's default when the impl leaves it out: `<u16 as S0>::scaled`; of the
+                // bound's supertraits too, `T: Child` with `trait Child: Base` and Base's method)
+                let mut trs: Vec<String> = vec![tr.to_string()];
+                let mut k = 0;
+                while k < trs.len() && trs.len() < 16 {
+                    for sup in self.prog.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                        let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                        if !trs.contains(&sup) {
+                            trs.push(sup);
+                        }
+                    }
+                    k += 1;
+                }
+                let Some((id, tr)) = trs.iter().find_map(|tr| {
+                    self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)).map(|id| (id, tr.as_str()))
+                }) else {
+                    continue;
+                };
                 let first = self.prog.sigs[id as usize].params.first().copied();
                 let takes_ref = matches!(first, Some(Ty::Ref(..)));
                 let takes_mut = matches!(first, Some(Ty::Ref(true, _)));

@@ -454,7 +454,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
             out.update(status="timeout", first_error="zago build: " + err)
         elif panic_of(code, err) and not any(parse_zago(err, by_lib, dirs)[0].values()):
             pm = panic_of(code, err)
-            out.update(status="panic", first_error=pm[:300])
+            out.update(status="panic", first_error=pm[:300], errors=1)
             packages[key(top)]["errors"] = (packages[key(top)].get("errors") or []) + [pm]
         else:
             berrs, _, bfatal = parse_zago(err, by_lib, dirs)
@@ -548,7 +548,9 @@ def git_head():
 
 def kind_of(msg):
     """an error's kind: its text without the place, names and numbers (`no method `…` on type `…``)"""
-    m = re.sub(r"^[^ ]*?\.rs:\d+:\d+: ", "", msg)
+    # (a panic's envelope first, `zago panicked at crates/x.rs:12:5: msg`: its kind is the message's, wherever it was)
+    m = re.sub(r"^zago panicked at [^ ]*?\.rs:\d+:\d+(: |$)", "zago panicked: ", msg)
+    m = re.sub(r"^[^ ]*?\.rs:\d+:\d+: ", "", m)
     m = re.sub(r"^in [a-z]+ `[^`]*`: ", "", m)
     m = re.sub(r"`[^`]*`", "`…`", m)
     m = re.sub(r"\b\d+\b", "N", m)
@@ -736,7 +738,7 @@ def fixes(res):
             g["packages"].add(f'{c["name"]} {c["version"]}')
             g["errors"] += 1
             need.add(key)
-        elif c["status"] in ("errors", "blocked"):
+        elif c["status"] in ("errors", "blocked", "panic"):
             for p in [f'{c["name"]} {c["version"]}'] + list(c.get("blocked_by") or []):
                 need |= pkg_fixes.get(p, set())
         for key in need:

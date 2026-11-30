@@ -2579,10 +2579,61 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             }
             b.ends_with(b".") && !b.ends_with(b"..")
         };
+        // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
+        // method the `.len()` calls keep their name for)
+        let member_decl = {
+            let mut m = vec![false; toks.len()];
+            let mut stack: Vec<bool> = vec![];
+            let mut start = 0usize;
+            for k in 0..toks.len() {
+                let t = tok(k);
+                if toks[k].0 == 1 && t == b"{" {
+                    // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
+                    // `fn f() -> impl Tr {`)
+                    let mut j = start;
+                    while j < k {
+                        if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
+                            let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
+                            let mut d = 0i32;
+                            j += usize::from(tok(j) == b"#");
+                            while j < k {
+                                if tok(j) == open {
+                                    d += 1;
+                                } else if tok(j) == close {
+                                    d -= 1;
+                                    if d <= 0 {
+                                        break;
+                                    }
+                                }
+                                j += 1;
+                            }
+                            j += 1;
+                        } else if toks[j].0 == 1 && tok(j) == b"!" {
+                            j += 1;
+                        } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
+                    stack.push(block);
+                    start = k + 1;
+                } else if toks[k].0 == 1 && t == b"}" {
+                    stack.pop();
+                    start = k + 1;
+                } else if toks[k].0 == 1 && t == b";" {
+                    start = k + 1;
+                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&true) {
+                    m[k] = true;
+                }
+            }
+            m
+        };
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
+                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
                     at.push((k, ri));
                 }
                 k += 1;

@@ -250,6 +250,11 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                 .or_else(|| {
                     (matches!(name, "Wrapping" | "Saturating" | "Reverse")
                         && !ar.iter().any(|a| a.1 == *name)
+                        // (nor any item of the program's of the name: a unit `struct Wrapping;`, a `fn Wrapping`)
+                        && !toks.windows(2).any(|w| {
+                            w[0].0 == 0 && w[1].0 == 0 && &s[w[1].1..w[1].2] == name.as_bytes()
+                                && matches!(&s[w[0].1..w[0].2], b"struct" | b"enum" | b"union" | b"fn" | b"const" | b"static" | b"type")
+                        })
                         && is_sym(p, b'(')
                         && p >= 1
                         && toks[p - 1].0 == 0
