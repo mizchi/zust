@@ -2407,6 +2407,17 @@ impl<T> Drop for Vec<T> {
     }
 }
 
+// (`Box::new` / `Box::as_ref` / `Box::as_mut` as values, `.map(Box::new)`: Box's own fns are the compiler's)
+pub fn __exr_box_new<T>(x: T) -> Box<T> {
+    Box::new(x)
+}
+pub fn __exr_box_as_ref<T: ?Sized>(b: &Box<T>) -> &T {
+    &**b
+}
+pub fn __exr_box_as_mut<T: ?Sized>(b: &mut Box<T>) -> &mut T {
+    &mut **b
+}
+
 // (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
 pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
     let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };

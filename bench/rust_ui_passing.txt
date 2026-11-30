@@ -310,7 +310,9 @@ compile-fail	associated-types/constraint-on-bogus-type-param-in-where-clause.rs
 compile-fail	associated-types/dyn-impl-missing-assoc-type-ice-152668.rs
 check-pass	associated-types/enum-variant-with-assoc-type-and-lifetimes.rs
 compile-fail	associated-types/fn-ptr-coercion-normalize-ice-132767.rs
+compile-fail	associated-types/hr-associated-type-bound-1.rs
 compile-fail	associated-types/hr-associated-type-bound-object.rs
+compile-fail	associated-types/hr-associated-type-bound-param-1.rs
 compile-fail	associated-types/hr-associated-type-bound-param-2.rs
 compile-fail	associated-types/hr-associated-type-bound-param-3.rs
 compile-fail	associated-types/hr-associated-type-bound-param-4.rs
@@ -1678,6 +1680,7 @@ compile-fail	coherence/coherence-blanket-conflicts-with-specific.rs
 compile-fail	coherence/coherence-error-suppression.rs
 check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs
 check-pass	coherence/coherence-fn-inputs.rs
+compile-fail	coherence/coherence-free-vs-bound-region.rs
 compile-fail	coherence/coherence-impl-trait-for-trait-dyn-compatible.rs
 compile-fail	coherence/coherence-impl-trait-for-trait.rs
 compile-fail	coherence/coherence-inherited-subtyping.rs
@@ -5437,6 +5440,7 @@ check-pass	nll/issue-55825-const-fn.rs
 compile-fail	nll/issue-57100.rs
 compile-fail	nll/issue-57280-1-flipped.rs
 compile-fail	nll/issue-57362-1.rs
+compile-fail	nll/issue-57362-2.rs
 compile-fail	nll/issue-57642-higher-ranked-subtype.rs
 compile-fail	nll/issue-57843.rs
 run-pass	nll/issue-57960.rs
@@ -6828,6 +6832,7 @@ check-pass	regions/closure-prop-issue-104477-case2.rs
 check-pass	regions/closure-prop-issue-148289.rs
 compile-fail	regions/do-not-suggest-adding-bound-to-opaque-type.rs
 compile-fail	regions/explicit-static-bound-on-trait.rs
+compile-fail	regions/forall-wf-ref-reflexive.rs
 check-pass	regions/forall-wf-reflexive.rs
 compile-fail	regions/higher-ranked-implied.rs
 run-pass	regions/init-res-into-things.rs

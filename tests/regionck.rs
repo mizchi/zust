@@ -7004,3 +7004,33 @@ fn part61_qualified_projections_review_cases() {
     // (a blanket impl's constant by its const arguments too: `PickN<(), 4>` is not `impl<T> PickN<T, 3> for T`'s)
     errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "cannot find value")], "const argument differs");
 }
+
+#[test]
+fn part62_fn_pointer_impls_and_their_binders() {
+    // (each checked with rustc 1.97. An impl for a fn pointer type of one lifetime (`impl<'a> X for fn(&'a ())`) is
+    // not one for the type that binds it (`fn(&())`, `for<'a> fn(&'a ())`): its items are not found on that type
+    // (E0599, nll/issue-57362-2.rs); and two impls of one trait that differ in that alone are the coherence_leak_check
+    // lint, an error where it is denied (coherence/coherence-free-vs-bound-region.rs))
+    errors_at("trait X { fn m() -> u8; }\nimpl<'a> X for fn(&'a ()) { fn m() -> u8 { 1 } }\nfn main() {\n    let _ = <for<'a> fn(&'a ())>::m();\n}\n", &[(4, "no function or associated item named `m` found for fn pointer")], "bound against one lifetime");
+    errors_at("trait X { fn m() -> u8; }\nimpl X for fn(&()) { fn m() -> u8 { 1 } }\nimpl<'a> X for fn(&'a u8) { fn m() -> u8 { 2 } }\nfn f<'b>() -> u8 { <fn(&())>::m() + <for<'c> fn(&'c ())>::m() + <fn(&'b u8)>::m() }\nfn main() { f(); }\n", &[], "ok");
+    errors_at("#![deny(coherence_leak_check)]\ntrait TheTrait {}\nimpl<'a> TheTrait for fn(&'a u8) {}\nimpl TheTrait for fn(&u8) {}\nfn main() {}\n", &[(4, "conflicting implementations of trait `TheTrait`")], "coherence_leak_check denied");
+    errors_at("trait TheTrait {}\nimpl<'a> TheTrait for fn(&'a u8) {}\nimpl TheTrait for fn(&u8) {}\nfn main() {}\n", &[], "the lint warns by default");
+    // (a callee's where clause a binder's lifetime outlives, `for<'a> &'a T: 'a`, of a caller's type parameter not
+    // bounded by 'static: rustc proves it from no where clause, the caller's same one included; of `u8`, or of a `T:
+    // 'static`, it holds. Each checked with rustc 1.97)
+    errors_at("fn self_wf2<T>()\nwhere\n    for<'a> &'a T: 'a,\n{\n    self_wf2::<T>();\n}\nfn main() {}\n", &[(5, "`T` does not live long enough")], "forall-wf-ref-reflexive");
+    errors_at("fn self_wf2<T>() where for<'a> &'a T: 'a {}\nfn a() { self_wf2::<u8>(); }\nfn b<T: 'static>() { self_wf2::<T>(); }\nfn c<T: 'static>() { self_wf2::<T>(); }\nfn main() { a(); b::<u8>(); }\n", &[], "forall-wf holds");
+}
+
+#[test]
+fn part63_trait_where_clauses_on_associated_types() {
+    // (a trait's where clause on one of its own associated types, `<Self as X>::U: Clone`, `Self::U: Clone`, or
+    // higher-ranked, `for<'b> <Self as X<'b>>::U: Clone`: each impl's definition meets it, as a declared `type U:
+    // Clone`, at the definition. Each checked with rustc 1.97)
+    errors_at("trait X where <Self as X>::U: Clone { type U: ?Sized; }\nimpl X for i32 { type U = str; }\nfn main() {}\n", &[(2, "the trait bound `str: Clone` is not satisfied (E0277)")], "qualified");
+    errors_at("trait X where Self::U: Clone { type U: ?Sized; }\nimpl X for i32 {\n    type U = str;\n}\nfn main() {}\n", &[(3, "the trait bound `str: Clone` is not satisfied (E0277)")], "Self::U");
+    errors_at("trait X<'a> where for<'b> <Self as X<'b>>::U: Clone { type U: ?Sized; }\nimpl X<'_> for i32 { type U = str; }\nimpl X<'_> for u8 { type U = u8; }\nfn main() {}\n", &[(2, "the trait bound `str: Clone` is not satisfied (E0277)")], "higher-ranked");
+    // (one that holds, a supertrait's associated type (`Self::Item` of `Iterator`, not the trait's own: not taken),
+    // a default method that uses the bound, and a trait object binding the type)
+    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");
+}

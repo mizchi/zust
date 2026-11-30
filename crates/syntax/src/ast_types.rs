@@ -520,6 +520,20 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("IntoIter".into(), vec![tysyn(a, self_ty)?]));
     }
+    // `option::IntoIter<T>` / `option::Iter<'a, T>` (syn's `last: option::IntoIter<&'a T>`): what Option's `into_iter()`
+    // / `iter()` give, the prelude's OptIter of T / of `&'a T`. Not a type of the program's own `mod option`
+    if n >= 2 && p.segs[n - 2].name == "option" && (n == 2 || std_root(n - 3)) && matches!(last.name.as_str(), "IntoIter" | "Iter" | "IterMut") {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err(format!("`option::{}` needs a type argument", last.name));
+        };
+        let a = tysyn(a, self_ty)?;
+        let item = match last.name.as_str() {
+            "Iter" => TySyn::Ref(false, Box::new(a)),
+            "IterMut" => TySyn::Ref(true, Box::new(a)),
+            _ => a,
+        };
+        return Ok(TySyn::App("OptIter".into(), vec![item]));
+    }
     // `thread::Result<T>` (a join's result: Err is the panic's payload, the prelude's __ThreadPanic)
     if n >= 2 && p.segs[n - 2].name == "thread" && last.name == "Result" {
         let Some(GArg::Ty(a)) = last.args.first() else {
