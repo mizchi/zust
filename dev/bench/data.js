@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796000512841,
+  "lastUpdate": 1796000517011,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -155825,6 +155825,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3ca84f9446ec596c76b7feade8013f35faf04e02"
         },
         "date": 1795999787828,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.774,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.992,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "191cf1c9d139d5e0a2ac4989d4d07b1468455fe2",
+          "message": "hashbrown, part 9: a repeat of constants is promoted to static data (#465)\n\n`&[Tag(8); 2]`, and `&CONST` of a constant written `[9; 4]`, were not promoted (const_pure / is_promotable had no\narm for a repeat expression): the value was built in the frame and the function returned a dangling reference.\nhashbrown's `Group::static_empty` (`&ALIGNED_TAGS.tags` of `[Tag::EMPTY; Group::WIDTH]`), the control bytes of\nevery empty table, read garbage, so the first probe of an empty map ran past its end (\"Went past end of probe\nsequence\"). A repeat of a promotable value with a constant length is now promoted, and the constant evaluator\nfollows an associated constant by its type's name (`Tag::EMPTY`).\n\nThe other side: `&[x; 2]` of a local x was not a temporary to the region check, so returning it was accepted (and\nread a dead frame). It is E0515 now, as `&[x, x]` is.\n\nhashbrown 0.17.2: the probe program's `zago run` prints what `cargo run` prints, debug and release, valgrind clean.\n\nTests: tests/acg/promoted_repeat_const.rs (== rustc, with and without -O); tests/security/\nborrow_repeat_of_local_returned.rs (E0515).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:54:36+09:00",
+          "tree_id": "4d357cb35cbfab6dbd54e182af296ef03b62a1dd",
+          "url": "https://github.com/mizchi/zust/commit/191cf1c9d139d5e0a2ac4989d4d07b1468455fe2"
+        },
+        "date": 1796000516277,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
