@@ -2571,6 +2571,9 @@ impl Session {
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user) {
             return Err(e);
         }
@@ -14619,6 +14622,156 @@ fn param_maybe_unsized(text: &str, n: &str) -> bool {
 /// with no blanket impl: std's have impls zustc does not see (`impl<I: Iterator> IntoIterator for I`). A bound of Tr
 /// with other type arguments does not give it (`T: Foo<isize>` for `<T as Foo<usize>>::Bar`). Read from the fns whose
 /// text writes one (` as ` and `>::`), whatever their bodies call (the placeholder instances leave out many)
+/// E0491 of an impl's associated type value where the impl's header has a projection whose trait's impls all give a
+/// type that names no lifetime nor type parameter (`impl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget>`
+/// with `impl<T> GoodBye for T { type Forget = (); }`): rustc takes an impl's implied bounds from its normalized header
+/// alone, so `<&'a &'b ()>`'s 'b: 'a is not one, and `type Assoc = &'a &'b ();` is an error
+/// (implied-bounds/impl-header-unnormalized-types.rs). The summary's check leaves the lifetimes in a projection
+/// unchecked; this checks again with each such projection normalized. Only for an impl that declares no bounds and no
+/// where clause
+fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, ItemKind, Ty as PTy};
+    let n = user.min(sums.len()).min(items.len());
+    // (an impl's source: its header, the members that follow it, and the closing brace)
+    let impl_text = |i: usize| -> Option<String> {
+        let h = &items[i];
+        let mut end = h.end;
+        for m in &items[i + 1..n] {
+            if m.kind != crate::lexer::ItemKind::ImplMember(i as u32) {
+                break;
+            }
+            end = m.end;
+        }
+        Some(format!("{}\n}}", src.get(h.start..end)?))
+    };
+    // (a value that names no lifetime nor type parameter: `()`, a number, bool, char, str, a tuple or a slice of them)
+    fn plain(t: &PTy, depth: u32) -> bool {
+        depth < 8
+            && match t {
+                PTy::Path(None, p) => p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && (crate::types::Ty::prim(&p.segs[0].name).is_some() || p.segs[0].name == "str"),
+                PTy::Tuple(v) => v.iter().all(|x| plain(x, depth + 1)),
+                PTy::Slice(i) => plain(i, depth + 1),
+                PTy::Never => true,
+                _ => false,
+            }
+    }
+    // (every impl of tr gives x as a plain type, and there is one: read from the impls' source, whose associated types
+    // the summaries keep apart)
+    let normalizes = |tr: &str, x: &str| -> bool {
+        let mut any = false;
+        for (i, sm) in sums[..n].iter().enumerate() {
+            if items[i].kind != crate::lexer::ItemKind::ImplHeader || sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) != Some(tr) {
+                continue;
+            }
+            any = true;
+            let Some(text) = impl_text(i) else { return false };
+            let Ok(file) = crate::parse::parse_file(&text) else { return false };
+            let Some(ItemKind::Impl(_, _, _, members)) = file.items.first().map(|i| &i.kind) else { return false };
+            let given = members.iter().find_map(|m| match &m.kind {
+                ItemKind::Type(name, mg, _, Some(v)) if name == x => Some(mg.params.is_empty() && plain(v, 0)),
+                _ => None,
+            });
+            if given != Some(true) {
+                return false;
+            }
+        }
+        any
+    };
+    // (t with each projection that normalizes replaced by `()`; None where one does not)
+    fn norm(t: &PTy, normalizes: &dyn Fn(&str, &str) -> bool, changed: &mut bool, depth: u32) -> Option<PTy> {
+        if depth > 12 {
+            return None;
+        }
+        let go = |x: &PTy, c: &mut bool| norm(x, normalizes, c, depth + 1);
+        Some(match t {
+            PTy::Path(Some(_), p) => {
+                let k = p.segs.len();
+                if k < 2 || !p.segs[k - 1].args.is_empty() || !normalizes(&p.segs[k - 2].name, &p.segs[k - 1].name) {
+                    return None;
+                }
+                *changed = true;
+                PTy::Tuple(vec![])
+            }
+            PTy::Path(None, p) => {
+                let mut p = p.clone();
+                for s in &mut p.segs {
+                    for a in &mut s.args {
+                        if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                            *x = go(x, changed)?;
+                        }
+                    }
+                }
+                PTy::Path(None, p)
+            }
+            PTy::Ref(l, m, i) => PTy::Ref(l.clone(), *m, Box::new(go(i, changed)?)),
+            PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(go(i, changed)?)),
+            PTy::Slice(i) => PTy::Slice(Box::new(go(i, changed)?)),
+            PTy::Tuple(v) => PTy::Tuple(v.iter().map(|x| go(x, changed)).collect::<Option<Vec<_>>>()?),
+            PTy::Fn(..) | PTy::Dyn(_) | PTy::Impl(_) | PTy::Array(..) | PTy::Macro(_) => return None,
+            t => t.clone(),
+        })
+    }
+    for i in 0..n {
+        let sm = &sums[i];
+        if sm.impl_self.is_none() || sm.impl_generics.iter().any(|g| !g.1.is_empty()) {
+            continue;
+        }
+        let Some(r) = sm.hdr_regions.as_deref() else { continue };
+        if !r.outlives.is_empty() || !r.ty_outlives.is_empty() {
+            continue;
+        }
+        let it = &items[i];
+        if it.kind != crate::lexer::ItemKind::ImplHeader {
+            continue;
+        }
+        let Some(head) = src.get(it.start..it.end) else { continue };
+        if !head.contains(">::") || !head.contains(" as ") || head.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "where") {
+            continue;
+        }
+        let Some(text) = impl_text(i) else { continue };
+        let Ok(file) = crate::parse::parse_file(&text) else { continue };
+        let Some(ItemKind::Impl(g, tr, self_ty, members)) = file.items.first().map(|i| &i.kind) else { continue };
+        if !g.preds.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        let Some(st) = norm(self_ty, &normalizes, &mut changed, 0) else { continue };
+        let mut targs = vec![];
+        let mut all = true;
+        if let Some((_, tp)) = tr {
+            for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
+                if let GArg::Ty(t) = a {
+                    match norm(t, &normalizes, &mut changed, 0) {
+                        Some(x) => targs.push(x),
+                        None => all = false,
+                    }
+                }
+            }
+        }
+        if !changed || !all {
+            continue;
+        }
+        let mut k = crate::wf::Known::default();
+        k.add_generics(g);
+        k.implied(&st, 0);
+        for t in &targs {
+            k.implied(t, 0);
+        }
+        for m in members {
+            if let ItemKind::Type(_, mg, _, Some(v)) = &m.kind {
+                if !mg.params.is_empty() {
+                    continue;
+                }
+                if let Some((pos, msg)) = k.check(v, false, 0) {
+                    let line = pos.map_or(m.line as usize, |p| p.line as usize);
+                    return Some(format!("{}:{}: in type `{}`, {msg}", it.line + line.max(1) - 1, pos.map_or(1, |p| p.col + 1), crate::parse::ty_text(v)));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
     type Found<'f> = &'f mut dyn FnMut(&PTy, &Seg, Pos);

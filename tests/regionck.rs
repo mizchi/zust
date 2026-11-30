@@ -7416,3 +7416,14 @@ fn part75_review_cases() {
     errors_at("struct W<T: ?Sized>(T);\nfn take(_: fn(&[W<str>])) {}\nfn main() {}\n", &[(2, "cannot be known at compilation time (E0277)")], "a generic struct of str under a binder");
     errors_at("fn take(_: &dyn Iterator<Item = fn(&[str])>) {}\nfn main() {}\n", &[(1, "the size for values of type `str` cannot be known at compilation time (E0277)")], "an associated type binding of a trait object");
 }
+
+#[test]
+fn part76_implied_bounds_of_normalized_impl_headers() {
+    // (an impl's implied bounds come from its header with each projection normalized: `<&'a &'b () as GoodBye>::Forget`
+    // with `type Forget = ();` implies nothing, so `type Assoc = &'a &'b ();` is E0491. Each checked with rustc 1.97)
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> {\n    type Assoc = &'a &'b ();\n}\nfn main() {}\n", &[(6, "reference has a longer lifetime than the data it references (E0491)")], "a projection in the self type");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = &'b &'a (); }\nfn main() {}\n", &[(5, "reference has a longer lifetime than the data it references (E0491)")], "the other way");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsT<'a, 'b, X> { type Assoc; }\nimpl<'a, 'b> NeedsT<'a, 'b, <&'a &'b () as GoodBye>::Forget> for Foo<()> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[(5, "reference has a longer lifetime than the data it references (E0491)")], "a projection in the trait's arguments");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<(<&'a &'b () as GoodBye>::Forget, &'a &'b ())> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[], "implied by another type of the header");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = (&'a (), &'b ()); }\nstruct Bar<'a, 'b>(&'a &'b ());\nimpl<'a, 'b> NeedsWf<'a, 'b> for Bar<'a, 'b> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[], "no reference to a reference, or a header without projections");
+}
