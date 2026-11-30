@@ -2574,6 +2574,12 @@ impl Session {
         if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = proj_elision_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -11188,7 +11194,10 @@ fn hoisted_err_holds(msg: &str) -> bool {
         // (an impl's method against its trait's: an impl in a fn body is hoisted)
         "impl has stricter requirements than trait",
         // (a fn pointer type's binder in a local item's type: `type Bad = for<'a> fn() -> &'a u8;` in a fn body)
-        "return type references lifetime `"];
+        "return type references lifetime `",
+        // (a generic associated type's binding's lifetime that no binder of the item declares: an item in a fn body
+        // sees no lifetime of the fn's)
+        "use of undeclared lifetime name `"];
     let unused = msg.starts_with("function `") && msg.contains("is never used") || msg.starts_with("type parameter `") && msg.ends_with("is never used (E0091)")
         // (two variants or foreign items of one name, in the item itself)
         || msg.starts_with("the name `") && msg.ends_with("is defined multiple times (E0428)");
@@ -15063,6 +15072,315 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     None
 }
 
+/// E0261 of a lifetime in a generic associated type's binding's arguments (`dyn for<'a> X<Y<'x> = &'a [u32]>`) that
+/// neither the item's generics nor a `for<..>` binder declares: the parser leaves the binding's arguments out
+/// (generic-associated-types/gat-in-trait-path-undeclared-lifetime.rs). Of free fns, structs, enums and type aliases
+/// only (a method's impl may declare it), and only where the item writes a binder (`for<`), as the summaries check
+/// the others
+fn gat_binding_lt_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    let user_items = &items[..user.min(items.len())];
+    // (only a program that declares a type of lifetime parameters by `type Name<'..`, a generic associated type's
+    // or an alias's: the items that begin with `type`)
+    let gat = user_items.iter().any(|it| {
+        let t = src.get(it.start..it.end).unwrap_or("").trim_start();
+        let t = t.strip_prefix("pub ").unwrap_or(t);
+        t.strip_prefix("type ").is_some_and(|r| r.split([';', '=', ':']).next().is_some_and(|h| h.contains("<'")))
+    });
+    if !gat {
+        return None;
+    }
+    for (ii, it) in user_items.iter().enumerate() {
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains("for<") || !text.contains("<'") || text.contains("#[cfg") {
+            continue;
+        }
+        let sm = sums.get(ii)?;
+        if sm.impl_self.is_some() || sm.trait_decl.is_some() || sm.fns.iter().any(|(_, s)| s.impl_of.is_some() || s.trait_of.is_some()) {
+            continue;
+        }
+        // (a fn's signature only: its body's `<`s are comparisons, its `'`s char literals)
+        let text = if sm.fns.is_empty() { text } else { text.split('{').next().unwrap_or(text) };
+        let b = text.as_bytes();
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let lt_at = |i: usize| -> &str {
+            let mut j = i + 1;
+            while j < b.len() && id(b[j]) {
+                j += 1;
+            }
+            &text[i..j]
+        };
+        // (the lifetimes declared: those of `for<..>` binders and of the item's own generics, every `<..>` right after
+        // `for`, `fn name`, `struct name`, `enum name` or `type name`)
+        let mut declared: Vec<&str> = vec!["'static", "'_"];
+        for (i, _) in text.match_indices('<') {
+            let before = text[..i].trim_end();
+            let word_end = before.len();
+            let word_start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+            let word = &before[word_start..word_end];
+            let prev = before[..word_start].trim_end();
+            let prev_word = &prev[prev.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1)..];
+            let decl = word == "for" || matches!(prev_word, "fn" | "struct" | "enum" | "type" | "union");
+            if !decl {
+                continue;
+            }
+            let mut depth = 0;
+            let mut k = i;
+            while k < b.len() {
+                match b[k] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b'\'' if depth == 1 => declared.push(lt_at(k)),
+                    _ => {}
+                }
+                k += 1;
+            }
+        }
+        // (a binding of a generic associated type: a name with arguments after `<` or `,`, then `=` or `:`)
+        for (i, _) in text.match_indices('<') {
+            let before = text[..i].trim_end();
+            let ws = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+            if ws == before.len() || !before[..ws].trim_end().ends_with(['<', ',']) {
+                continue;
+            }
+            let mut depth = 0;
+            let mut k = i;
+            let mut lts = vec![];
+            while k < b.len() {
+                match b[k] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b'\'' => lts.push(k),
+                    _ => {}
+                }
+                k += 1;
+            }
+            let after = text.get(k + 1..).unwrap_or("").trim_start();
+            let binding = (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>")) || (after.starts_with(':') && !after.starts_with("::"));
+            if !binding {
+                continue;
+            }
+            if let Some(&at) = lts.iter().find(|&&at| !declared.contains(&lt_at(at))) {
+                let line = it.line + text[..at].matches('\n').count();
+                let col = at - text[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
+                return Some(format!("{line}:{col}: use of undeclared lifetime name `{}` (E0261)", lt_at(at)));
+            }
+        }
+    }
+    None
+}
+
+/// The items whose summaries have a fn type: a fn pointer type, a trait object or a bound of `Fn`'s, in a fn's
+/// signature and bounds or a struct's fields and bounds (hidden_lt_elision_error's and proj_elision_error's: only their
+/// texts are looked at)
+fn items_with_fn_types(sums: &[Summary], n: usize) -> Vec<usize> {
+    fn tysyn_fn(t: &crate::types::TySyn) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::FnPtr(_) => true,
+            TySyn::Dyn(s) | TySyn::Named(s) => s.contains("Fn"),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => tysyn_fn(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(tysyn_fn),
+            _ => false,
+        }
+    }
+    sums[..n.min(sums.len())]
+        .iter()
+        .enumerate()
+        .filter(|(_, sm)| {
+            sm.fns.iter().any(|(_, sig)| {
+                sig.params.iter().chain([&sig.ret]).any(tysyn_fn)
+                    || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn")))
+                    || sig.preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains("Fn")))
+            })
+                || sm.structs.iter().any(|(_, fs)| fs.iter().any(|(_, t)| tysyn_fn(t)))
+                || sm.adt_bounds.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn")))
+        })
+        .map(|(ii, _)| ii)
+        .collect()
+}
+
+/// A fn type's elided result where the inputs' one elided lifetime is written only inside a qualified projection
+/// (`impl Fn(<S as T<'_>>::A) -> <S as T<'_>>::A`): a projection does not constrain its lifetimes, so the result
+/// takes one the inputs do not give. rustc: "binding for associated type `Output` references an anonymous lifetime,
+/// which does not appear in the trait input types" (E0582) of `Fn(..)`'s sugar, "return type references an anonymous
+/// lifetime, which is not constrained by the fn input types" (E0581) of a fn pointer type
+/// (associated-types/issue-62200.rs). Inputs with more elided lifetimes, one of them in a projection, are E0106
+fn proj_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, Ty as PTy};
+    // (a projection's `'_` is a lifetime argument of its trait's: only a program with a trait of lifetime parameters
+    // is looked at, by the traits' headers)
+    let user_items = &items[..user.min(items.len())];
+    if !user_items.iter().zip(sums).any(|(it, sm)| sm.trait_decl.is_some() && src.get(it.start..it.end).is_some_and(|t| t.split('{').next().unwrap_or(t).contains("<'"))) {
+        return None;
+    }
+    // (elided lifetimes outside and inside qualified projections, named ones)
+    #[derive(Default)]
+    struct C {
+        out: usize,
+        inside: usize,
+        named: usize,
+    }
+    fn elided(c: &mut C, proj: bool) {
+        if proj {
+            c.inside += 1
+        } else {
+            c.out += 1
+        }
+    }
+    fn lts(t: &PTy, proj: bool, c: &mut C) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                match l.as_deref() {
+                    None | Some("'_") => elided(c, proj),
+                    Some(_) => c.named += 1,
+                }
+                lts(i, proj, c);
+            }
+            PTy::Path(q, p) => {
+                let proj = proj || q.is_some();
+                if let Some(q) = q {
+                    lts(q, proj, c);
+                }
+                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                    match a {
+                        GArg::Lifetime(l) if l == "'_" => elided(c, proj),
+                        GArg::Lifetime(_) => c.named += 1,
+                        GArg::Ty(t) => lts(t, proj, c),
+                        _ => {}
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => lts(i, proj, c),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| lts(t, proj, c)),
+            _ => {}
+        }
+    }
+    // (the error of one fn type, `sugar` for `Fn(..)`'s)
+    let check = |ps: &[PTy], r: &PTy, sugar: bool| -> Option<&'static str> {
+        let mut rc = C::default();
+        lts(r, false, &mut rc);
+        if rc.out + rc.inside == 0 {
+            return None;
+        }
+        let mut c = C::default();
+        ps.iter().for_each(|p| lts(p, false, &mut c));
+        if c.inside == 0 {
+            return None;
+        }
+        if c.out + c.inside + c.named > 1 {
+            return Some("missing lifetime specifier (E0106)");
+        }
+        if c.named == 0 && c.out == 0 {
+            return Some(if sugar {
+                "binding for associated type `Output` references an anonymous lifetime, which does not appear in the trait input types (E0582)"
+            } else {
+                "return type references an anonymous lifetime, which is not constrained by the fn input types (E0581)"
+            });
+        }
+        None
+    };
+    type Check<'c> = &'c dyn Fn(&[PTy], &PTy, bool) -> Option<&'static str>;
+    fn walk(t: &PTy, check: Check, found: &mut Option<&'static str>) {
+        if found.is_some() {
+            return;
+        }
+        match t {
+            PTy::Fn(ps, r) => {
+                *found = check(ps, r, false);
+                ps.iter().for_each(|p| walk(p, check, found));
+                walk(r, check, found);
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, check, found),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| walk(t, check, found)),
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    walk(q, check, found);
+                }
+                for sg in &p.segs {
+                    if let Some((ps, r)) = &sg.fn_args {
+                        if let Some(r) = r {
+                            if found.is_none() {
+                                *found = check(ps, r, true);
+                            }
+                            walk(r, check, found);
+                        }
+                        ps.iter().for_each(|x| walk(x, check, found));
+                    }
+                    for a in &sg.args {
+                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                            walk(t, check, found);
+                        }
+                    }
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    if let crate::parse::Bound::Trait(_, p) = b {
+                        walk(&PTy::Path(None, p.clone()), check, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for ii in items_with_fn_types(sums, user_items.len()) {
+        let it = &user_items[ii];
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains("'_") || !text.contains(">::") || !text.contains("->") || text.contains("#[cfg") {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let mut tys: Vec<PTy> = vec![];
+        let mut generics = |g: &crate::parse::Generics, tys: &mut Vec<PTy>| {
+            for p in &g.params {
+                if let crate::parse::GParam::Ty(_, bs, _) = p {
+                    tys.push(PTy::Impl(bs.clone()));
+                }
+            }
+            for (t, bs) in &g.preds {
+                tys.push(t.clone());
+                tys.push(PTy::Impl(bs.clone()));
+            }
+        };
+        for item in &file.items {
+            match &item.kind {
+                crate::parse::ItemKind::Fn(fs, _) => {
+                    generics(&fs.generics, &mut tys);
+                    tys.extend(fs.params.iter().map(|p| p.1.clone()));
+                    tys.extend(fs.ret.iter().cloned());
+                }
+                crate::parse::ItemKind::Struct(_, g, fields) => {
+                    generics(g, &mut tys);
+                    match fields {
+                        crate::parse::Fields::Tuple(v) => tys.extend(v.iter().cloned()),
+                        crate::parse::Fields::Named(v) => tys.extend(v.iter().map(|x| x.1.clone())),
+                        crate::parse::Fields::Unit => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for t in &tys {
+            walk(t, &check, &mut found);
+            if let Some(m) = found {
+                return Some(format!("{}:1: {m}", it.line));
+            }
+        }
+    }
+    None
+}
+
 /// A fn type (`fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(`, spaces between too: not a fn item's
 /// `fn name(`) whose parameters or result name one of these as a word: its parentheses, and after `->` the text to
 /// the end of the type (`,`, `)`, `>` or `{` outside brackets, or `;`)
@@ -15436,34 +15754,8 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
             _ => {}
         }
     }
-    // (the items whose summaries have a fn type: a fn pointer type, a trait object or a bound of `Fn`'s, in a fn's
-    // signature and bounds or a struct's fields and bounds. Only their texts are looked at)
-    fn tysyn_fn(t: &crate::types::TySyn) -> bool {
-        use crate::types::TySyn;
-        match t {
-            TySyn::FnPtr(_) => true,
-            TySyn::Dyn(s) | TySyn::Named(s) => s.contains("Fn"),
-            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => tysyn_fn(i),
-            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(tysyn_fn),
-            _ => false,
-        }
-    }
     let user_items = &items[..user.min(items.len())];
-    let with_fn: Vec<usize> = sums[..user.min(sums.len())]
-        .iter()
-        .enumerate()
-        .filter(|(_, sm)| {
-            sm.fns.iter().any(|(_, sig)| {
-                sig.params.iter().chain([&sig.ret]).any(tysyn_fn)
-                    || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn")))
-                    || sig.preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains("Fn")))
-            })
-                || sm.structs.iter().any(|(_, fs)| fs.iter().any(|(_, t)| tysyn_fn(t)))
-                || sm.adt_bounds.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn")))
-        })
-        .map(|(ii, _)| ii)
-        .filter(|&ii| ii < user_items.len())
-        .collect();
+    let with_fn = items_with_fn_types(sums, user_items.len());
     for &ii in &with_fn {
         let it = &user_items[ii];
         let text = src.get(it.start..it.end).unwrap_or("");

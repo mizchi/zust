@@ -7175,3 +7175,30 @@ fn part66_review_cases() {
     // (a bound's binder defers only the types that name its lifetime: `NeedsBound<T>` is checked)
     errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\ntrait Tr<'a, X> {}\nfn c<T, F: for<'a> Tr<'a, NeedsBound<T>>>(_: T, _: F) {}\nfn main() {}\n", &[(4, "the trait bound `T: Bound` is not satisfied (E0277)")], "under a binder, not naming it");
 }
+
+#[test]
+fn part67_anonymous_lifetimes_through_projections() {
+    // (a fn type's elided result where the inputs' one elided lifetime is written only inside a qualified projection:
+    // E0582 of `Fn(..)` sugar, E0581 of a fn pointer type; more elided inputs with one in a projection: E0106. Each
+    // checked with rustc 1.97)
+    let h = "struct S {}\ntrait T<'a> {\n    type A;\n}\nimpl T<'_> for S {\n    type A = u32;\n}\n";
+    errors_at(&format!("{h}fn foo(x: impl Fn(<S as T<'_>>::A) -> <S as T<'_>>::A) {{}}\nfn main() {{}}\n"), &[(8, "binding for associated type `Output` references an anonymous lifetime, which does not appear in the trait input types (E0582)")], "impl Fn");
+    errors_at(&format!("{h}fn foo(x: fn(<S as T<'_>>::A) -> <S as T<'_>>::A) {{}}\nfn main() {{}}\n"), &[(8, "return type references an anonymous lifetime, which is not constrained by the fn input types (E0581)")], "fn pointer");
+    errors_at(&format!("{h}fn foo(x: impl Fn(<S as T<'_>>::A) -> &u8) {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "a reference's");
+    errors_at(&format!("{h}fn foo(x: Box<dyn Fn(<S as T<'_>>::A) -> <S as T<'_>>::A>) {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "dyn Fn");
+    errors_at(&format!("{h}fn foo<F>(x: F) where F: Fn(<S as T<'_>>::A) -> <S as T<'_>>::A {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "a where clause");
+    errors_at(&format!("{h}fn foo(x: impl Fn(<S as T<'_>>::A, &u8) -> &u8) {{}}\nfn main() {{}}\n"), &[(8, "missing lifetime specifier (E0106)")], "two inputs");
+    errors_at(&format!("{h}fn foo(x: impl Fn(&u8) -> <S as T<'_>>::A) {{}}\nfn bar(x: impl for<'a> Fn(<S as T<'a>>::A, &'a u8) -> &'a u8) {{}}\nfn main() {{}}\n"), &[], "constrained");
+}
+
+#[test]
+fn part67_gat_binding_lifetimes() {
+    // (E0261 of a lifetime in a generic associated type's binding's arguments that neither the item's generics nor a
+    // `for<..>` declares, the parser leaving the arguments out. Each checked with rustc 1.97)
+    let t = "trait X {\n    type Y<'x>;\n}\n";
+    errors_at(&format!("{t}fn f(_: Box<dyn for<'a> X<Y<'x> = &'a [u32]>>) {{}}\nfn main() {{}}\n"), &[(4, "use of undeclared lifetime name `'x` (E0261)")], "in a trait object");
+    errors_at(&format!("{t}fn f<T>() where T: for<'a> X<Y<'b> = &'a u8> {{}}\nfn main() {{}}\n"), &[(4, "(E0261)")], "in a where clause");
+    errors_at(&format!("{t}struct S<T>(T) where T: for<'a> X<Y<'c> = u8>;\nfn main() {{}}\n"), &[(4, "(E0261)")], "in a struct's where clause");
+    errors_at(&format!("{t}fn f<'b, T>() where T: for<'a> X<Y<'b> = &'b u8> {{}}\nfn g<T>() where T: for<'a> X<Y<'a> = &'a u8> {{}}\nstruct S<'b, T>(T, &'b u8) where T: for<'a> X<Y<'b> = &'b u8>;\nfn main() {{}}\n"), &[], "declared");
+    errors_at("fn f(a: u8, b: char) -> bool { let _g: Box<dyn for<'q> Fn(&'q u8)>; g(a, b < 'c', 1 >= 2) }\nfn g(_: u8, _: bool, _: bool) -> bool { true }\nfn main() {}\n", &[], "a body's comparisons");
+}
