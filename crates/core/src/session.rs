@@ -15038,6 +15038,10 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
         if !text.contains("->") || !(text.contains("fn(") || text.contains("Fn(") || text.contains("FnMut(") || text.contains("FnOnce(")) || text.contains("#[cfg") {
             continue;
         }
+        // (only an item that names one of those structs and enums is parsed)
+        if !text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| adts.contains_key(w)) {
+            continue;
+        }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         let mut tys: Vec<&PTy> = vec![];
         for item in &file.items {
