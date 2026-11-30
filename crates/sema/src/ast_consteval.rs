@@ -170,9 +170,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
         }
     }
-    // Other consts / statics are followed by name
+    // Other consts / statics are followed by name (an associated one by its type's: `Tag::EMPTY`, as hashbrown's
+    // `[Tag::EMPTY; Group::WIDTH]`)
     if let Expr::Path(None, p) = e {
-        if let Some(id) = ident(p) {
+        let assoc = (!p.global && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())).then(|| format!("{}::{}", p.segs[0].name, p.segs[1].name));
+        if let Some(id) = ident(p).or(assoc.as_deref()) {
             if let Some(&ci) = prog.const_index.get(id) {
                 // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
                 if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
