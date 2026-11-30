@@ -1650,6 +1650,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn",
+            // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
+            "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
             "Any",
             // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .., TraitHeaders and so with no names of their own)
@@ -1679,6 +1681,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             continue;
         }
         let mut names: Vec<&'static str> = vec![];
+        // (whether the item writes `.parse()`, a parse whose type is inferred (one with a turbofish names it): asked
+        // once, at its first `bool`. The item's own text, as the names it brings are kept by its hash)
+        let mut parse_text: Option<bool> = None;
         // (`__p_Duration`, a std path to a prelude type the program shadows (std_paths_to_shadowed): the prelude's
         // `Duration`, which the program's own name alone does not bring. A loop of its own, only for such a source)
         if shadow_paths {
@@ -1738,10 +1743,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     continue;
                 }
                 // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
-                if (*n == "bool" && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<") || bytes[b as usize..].starts_with(b"::from_str")) || *n == "ParseBoolError")
+                // (a `bool` with an inferred parse in its item: `let b: bool = s.parse().unwrap()`)
+                if (*n == "bool"
+                    && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
+                        || bytes[b as usize..].starts_with(b"::from_str")
+                        || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()"))))
+                    || *n == "ParseBoolError")
                     && !names.contains(&BOOL_PARSE)
                 {
                     names.push(BOOL_PARSE);
+                }
+                if *n == "bool" {
+                    continue;
                 }
                 // (`Vec::from(..)`: a mark, VEC_FROM)
                 if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {

@@ -596,6 +596,14 @@ impl Cx<'_> {
             if let Some(rg) = rg {
                 let len = self.b.ins().load(types::I64, mf(), fat, 8);
                 let (lo, hi) = self.range_bounds(rg, len)?;
+                // (`..=usize::MAX`: its end + 1 wraps to 0; out of bounds, None, as an empty range from 1 gives)
+                let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
+                    let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    (self.b.ins().select(wrapped, one, lo), hi)
+                } else {
+                    (lo, hi)
+                };
                 let sr = Ty::Ref(false, intern(Ty::Str));
                 return self.call_named("__exr_str_get", vec![Ty::Unit], &[(fat, sr), (lo, Ty::Usize), (hi, Ty::Usize)], SP).map(Some);
             }

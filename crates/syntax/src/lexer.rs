@@ -1617,7 +1617,11 @@ pub fn rename_raw_mods(src: &str) -> Option<String> {
     while k < toks.len() {
         if let Some((end, n)) = raw_at(k).filter(|(_, n)| names.contains(n)) {
             out.push_str(&src[last..toks[k].1]);
-            out.push_str("__rmod_");
+            // (a keyword's raw name, `r#ref`, gets a name of its own: its plain spelling is no identifier. Any other is
+            // the plain name, `r#foo` is `foo`, which the program may write too)
+            if is_keyword(n) {
+                out.push_str("__rmod_");
+            }
             out.push_str(std::str::from_utf8(n).unwrap_or_default());
             last = end;
             k += 3;
@@ -1627,6 +1631,18 @@ pub fn rename_raw_mods(src: &str) -> Option<String> {
     }
     out.push_str(&src[last..]);
     Some(out)
+}
+
+/// Whether n is a keyword of Rust (strict, reserved or of an edition): a name that needs `r#` to be an identifier
+fn is_keyword(n: &[u8]) -> bool {
+    matches!(
+        n,
+        b"as" | b"break" | b"const" | b"continue" | b"crate" | b"else" | b"enum" | b"extern" | b"false" | b"fn" | b"for" | b"if"
+            | b"impl" | b"in" | b"let" | b"loop" | b"match" | b"mod" | b"move" | b"mut" | b"pub" | b"ref" | b"return" | b"self"
+            | b"Self" | b"static" | b"struct" | b"super" | b"trait" | b"true" | b"type" | b"unsafe" | b"use" | b"where" | b"while"
+            | b"async" | b"await" | b"dyn" | b"abstract" | b"become" | b"box" | b"do" | b"final" | b"macro" | b"override" | b"priv"
+            | b"typeof" | b"unsized" | b"virtual" | b"yield" | b"try" | b"gen"
+    )
 }
 
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
