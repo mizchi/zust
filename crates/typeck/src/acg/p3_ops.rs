@@ -765,6 +765,13 @@ impl Cx<'_> {
                 let e = if op == "!=" { self.b.ins().bxor_imm_u(e, 1) } else { e };
                 return Ok((Some(e), Ty::Bool));
             }
+            // (a placeholder instance's (zustc check of a generic fn nothing instantiates), the comparison a bound
+            // gives: `T: PartialEq<U>` of the placeholder itself, or a where clause of the fn on the other side,
+            // `Ident: PartialEq<I>` (syn's `Path::is_ident`). It holds whatever the parameters are; the instance is
+            // not called)
+            if self.ph_cmp_bound(lt, rt, "PartialEq") {
+                return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
+            }
         }
         // `&a == &b` (a, b structs and so on): peel the references and compare the contents
         // `&&str == &&str` / `&&[T] == &&[T]`: a `&&str` value is where the `&str` is (= a `&str` value): peel the type
@@ -934,6 +941,31 @@ impl Cx<'_> {
     }
 
     /// The R of lt's comparison impls that fits the right side's shape (literal, tuple, array), if exactly one does
+    /// One of lt / rt is (a reference to) a placeholder and a bound gives `lt: tr<..>`: the placeholder's own bounds
+    /// (`T: PartialEq<U>`), or a where clause of the fn being compiled whose type is lt's (`Ident: PartialEq<I>`)
+    pub(crate) fn ph_cmp_bound(&self, lt: Ty, rt: Ty, tr: &str) -> bool {
+        let bare = |mut t: Ty| {
+            while let Ty::Ref(_, i) = t {
+                t = *i;
+            }
+            t
+        };
+        let (a, b) = (bare(lt), bare(rt));
+        let ph = |t: Ty| matches!(t, Ty::Struct(s) if self.prog.is_placeholder(s));
+        if !ph(a) && !ph(b) {
+            return false;
+        }
+        let gives = |bs: &[String]| bs.iter().any(|x| x.contains('<') && x.split('<').next().unwrap_or(x).trim() == tr);
+        if let Ty::Struct(s) = a {
+            if self.prog.structs[s as usize].placeholder.as_deref().is_some_and(gives) {
+                return true;
+            }
+        }
+        let Some(preds) = self.prog.fn_preds.get(&self.root) else { return false };
+        let names: Vec<&str> = self.prog.sigs[self.root as usize].generics.iter().map(|g| g.0.as_str()).collect();
+        preds.iter().any(|(syn, q, bs)| q.is_empty() && gives(bs) && self.prog.resolve_g(syn, &names).is_ok_and(|t| t == a))
+    }
+
     pub(crate) fn rhs_hint_from_impls(&self, cands: &[u32], lt: Ty, rhs: &Expr) -> Option<Ty> {
         if cands.is_empty() {
             return None;

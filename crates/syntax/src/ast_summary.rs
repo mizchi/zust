@@ -2882,8 +2882,13 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let k = cs.iter().position(|c| format!("{c:?}") == key).ok_or("internal: tail closure")?;
         let Some(PTy::Impl(ibs)) = &sig_ast.ret else { return err("internal: impl return") };
         let bs = bound_names(ibs)?;
+        // (a trait other than the Fn ones that a closure has by a blanket impl, syn's `-> impl Parser<Output = ()>`
+        // with `impl<F, T> Parser for F where F: FnOnce(ParseStream) -> Result<T>`: the opaque result as any other
+        // tail's, its hidden type the closure's)
         let Some((_, bargs, bret)) = bs.iter().find_map(|b| parse_fn_bound(b)) else {
-            return err("`impl Trait` return types must be `impl Fn(..) -> ..`");
+            sig.ret = TySyn::Named(OPAQUE_RET.into());
+            sm.closures = out;
+            return Ok(());
         };
         let cl = &out[k];
         let mut args: Vec<TySyn> = sig.generics.iter().map(|g| TySyn::Named(g.0.clone())).collect();

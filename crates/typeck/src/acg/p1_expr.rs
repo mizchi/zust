@@ -5294,9 +5294,25 @@ impl Cx<'_> {
             let exact = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty_exact(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
             exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c)).count() == 1)
         };
+        // (else the one of the impls for that self type whose parameters' bounds hold of it: `<Option<Label> as
+        //  Parse>::parse` (or `T::parse` with T that type) beside `impl<T: Parse + Token> Parse for Option<T>` (syn))
+        let by_bounds = |st: Ty| -> Option<u32> {
+            let g = group?;
+            let fits = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len().max(1)]));
+            let fit: Vec<u32> = g.iter().copied().filter(|&c| fits(c) && self.prog.impl_bounds_hold(c, st)).collect();
+            match fit[..] {
+                [one] if one != id && fits(id) && !self.prog.has_param(st) => Some(one),
+                _ => None,
+            }
+        };
+        let mut chosen = id;
         if let (Some(st), Expr::Path(None, _)) = (self.seg_self, &**func) {
             if one_for(st) {
                 self.keep_overload.set(Some(id));
+                kept = true;
+            } else if let Some(one) = by_bounds(st) {
+                chosen = one;
+                self.keep_overload.set(Some(one));
                 kept = true;
             }
         }
@@ -5306,10 +5322,15 @@ impl Cx<'_> {
                     if !self.prog.has_param(qt) && one_for(qt) {
                         self.keep_overload.set(Some(id));
                         kept = true;
+                    } else if let Some(one) = by_bounds(qt) {
+                        chosen = one;
+                        self.keep_overload.set(Some(one));
+                        kept = true;
                     }
                 }
             }
         }
+        let id = chosen;
         let r = self.call_fn(id, None, &args, tf, expected, SP);
         if kept {
             self.keep_overload.set(None);
