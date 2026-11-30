@@ -614,7 +614,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
                         | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory"
-                        | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" => Some(w),
+                        | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
                         // (std::num's NonZero types: their impls only with them)
                         w if w.starts_with("NonZero") => Some(w),
                         // HashMap's iterators (HmIter and so on) only when HashMap is used
@@ -1939,6 +1939,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
+    }
+    // (`string::Drain<'a>` as a type: the prelude's StrDrain, what `String::drain` gives)
+    if sc.has("string::") && sc.has("Drain") {
+        need.extend(["StrDrain", "String", "drain", "Iterator", "next"]);
     }
     // (`option::IntoIter<T>` / `option::Iter<'a, T>` as types: the prelude's OptIter, what Option's iterators are)
     if sc.has("option::") && (sc.has("IntoIter") || sc.has("Iter<")) {

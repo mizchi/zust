@@ -2744,6 +2744,46 @@ impl String {
         v.extend_from_slice(&b[r.end..]);
         self.vec = v;
     }
+    // (`s.drain(a..b)`: the range's chars, taken out of the string now; the string is borrowed while the Drain
+    // lives, so no one sees it before std would have taken them out)
+    pub fn drain<R: RangeBounds<usize>>(&mut self, r: R) -> StrDrain {
+        let n = self.vec.len;
+        let lo = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let hi = match r.end_bound() {
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => n,
+        };
+        self.__drain(lo, hi)
+    }
+    // (`s.drain(a..b)` of a range as written: the call codegen makes, with the range's (lo, hi), as Vec's)
+    pub fn __drain(&mut self, lo: usize, hi: usize) -> StrDrain {
+        let n = self.vec.len;
+        if lo > hi {
+            panic!("slice index starts at {} but ends at {}", lo, hi);
+        }
+        if hi > n {
+            panic!("range end index {} out of range for slice of length {}", hi, n);
+        }
+        let b = self.as_bytes();
+        if lo < n && (b[lo] & 0xC0) == 0x80 {
+            panic!("assertion failed: self.is_char_boundary(start)");
+        }
+        if hi < n && (b[hi] & 0xC0) == 0x80 {
+            panic!("assertion failed: self.is_char_boundary(end)");
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(hi - lo);
+        out.extend_from_slice(&b[lo..hi]);
+        let mut v: Vec<u8> = Vec::with_capacity(n - (hi - lo));
+        v.extend_from_slice(&b[..lo]);
+        v.extend_from_slice(&b[hi..]);
+        self.vec = v;
+        StrDrain { s: String { vec: out }, front: 0, back: hi - lo }
+    }
     pub fn as_str(&self) -> &str {
         unsafe { core::str::from_utf8_unchecked(self.vec.as_slice()) }
     }
@@ -4313,6 +4353,47 @@ impl String {
         Copied {
             iter: __exr_slice_iter(self.as_bytes()),
         }
+    }
+}
+
+// `std::string::Drain`, what `String::drain` gives: the chars taken out, front to back
+pub struct StrDrain {
+    s: String,
+    front: usize,
+    back: usize,
+}
+
+impl StrDrain {
+    pub fn as_str(&self) -> &str {
+        &self.s.as_str()[self.front..self.back]
+    }
+}
+
+impl Iterator for StrDrain {
+    type Item = char;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        ((self.back - self.front + 3) / 4, Some(self.back - self.front))
+    }
+    fn next(&mut self) -> Option<char> {
+        let c = self.s.as_str()[self.front..self.back].chars().next()?;
+        self.front += c.len_utf8();
+        Some(c)
+    }
+}
+
+impl DoubleEndedIterator for StrDrain {
+    fn next_back(&mut self) -> Option<char> {
+        if self.back <= self.front {
+            return None;
+        }
+        let b = self.s.as_bytes();
+        let mut i = self.back - 1;
+        while i > self.front && (b[i] & 0xC0) == 0x80 {
+            i -= 1;
+        }
+        let c = self.s.as_str()[i..self.back].chars().next()?;
+        self.back = i;
+        Some(c)
     }
 }
 

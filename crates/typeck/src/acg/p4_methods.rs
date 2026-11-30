@@ -128,7 +128,9 @@ impl Cx<'_> {
         // `v.drain(a..b)` / `v.drain(..)`: Vec::__drain(lo, hi)
         if name == "drain" && mc_args.len() == 1 {
             if let (Expr::Range(rg_start, rg_end, rg_closed), Some(Ty::Struct(sid))) = (strip_paren(&mc_args[0]), self.peek(&*mc_recv).map(|t| self.strip_refs(t))) {
-                if self.vec_fields(sid).is_some() && self.prog.method(sid, "__drain").is_some() {
+                // (a String's too: `s.drain(..5)`, its chars)
+                let is_string = self.prog.structs[self.prog.base_of(sid) as usize].name == "String";
+                if (self.vec_fields(sid).is_some() || is_string) && self.prog.method(sid, "__drain").is_some() {
                     let r = &*mc_recv;
                     let lo: Expr = match rg_start {
                         Some(e) => (**e).clone(),
