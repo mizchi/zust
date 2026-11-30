@@ -3443,6 +3443,7 @@ check-pass	generics/unnecessary-path-disambiguator-36116.rs
 compile-fail	generics/unused-type-and-lifetime-param.rs
 check-pass	generics/unused-type-parameter-regression-36075.rs
 compile-fail	generics/wrong-number-of-args-in-macro.rs
+compile-fail	generics/wrong-number-of-args.rs
 compile-fail	half-open-range-patterns/feature-gate-half-open-range-patterns-in-slices.rs
 compile-fail	half-open-range-patterns/half-open-range-pats-bad-types.rs
 compile-fail	half-open-range-patterns/half-open-range-pats-exhaustive-fail.rs
