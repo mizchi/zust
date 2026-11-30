@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796009132813,
+  "lastUpdate": 1796009573588,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -81884,6 +81884,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.038,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a9990d812894b66a3967739b01ff4d85e57f635",
+          "message": "syn: token peeks by fn item, hash state reborrow, Vec slice trait methods (#471)\n\n* syn: split-namespace imports, blanket-bound coherence, impls chosen by bounds\n\nsyn 3.0.10 (full, extra-traits) now gets past zago check's item-level\nstage; these are the blockers it hit on the way:\n\n- Module renamer (lexer.rs): a `use` of a name that is a fn in one\n  namespace and an imported struct in the other (syn's `mod ident {\n  pub use proc_macro2::Ident; pub fn Ident(..) }`) now records both:\n  the other namespace's import is resolved once the module's own `use`\n  is read. A where clause's bounded name (`where Ident: PartialEq<I>`)\n  is a type's place, and an unclassified place that is no value's (a\n  tuple's element, `Option<(Ident, Token![:])>`) takes the type.\n- Coherence (program.rs): a blanket impl's bounds are followed through\n  other blanket impls (`impl<T: CustomToken> Token for T` is no Token\n  for Label), and `impl Tr for Box<Pat>` overlaps `impl<T: Parse> Tr\n  for T` only if Box<Pat> can be Parse.\n- Generic Box impls (`impl<T: Parse> Parse for Box<T>`) are recorded\n  as self-type patterns, so `Box<Label>: Parse` holds.\n- Static trait calls with Self = Box<..> find `impl Tr for Box<S>`'s\n  method; among impls for one self type the one whose parameters'\n  bounds hold is chosen (`impl Parse for Option<Label>` over `impl<T:\n  Parse + Token> Parse for Option<T>`), for `Tr::m`, `T::m` and\n  `<Q as Tr>::m`.\n- `-> impl Trait` that is no `impl Fn` (syn's `-> impl Parser<Output =\n  ()>`) returns its tail closure opaquely instead of failing summary.\n- `a == b` of placeholders compares through a PartialEq bound of the\n  parameter or of the fn's where clause.\n\nTests: acg split_ns_import, blanket_bound_impls, impl_by_bounds (rustc\noutput), regionck placeholder_comparisons_and_opaque_trait_returns.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* WIP syn batch 2\n\n* syn: token peeks by fn item, hash state reborrow, Vec slice trait methods\n\nThe next batch of syn 3.0.10 blockers under zago check (262 errors\nafter the first batch, 68 now):\n\n- A generic fn passed by name where a bound's trait has a blanket impl\n  for `F: FnOnce(X) -> T` (syn's `input.peek(Token![#])`, which hands\n  `Peek` the fn `Pound<S: IntoSpans<..>>`): X gives the fn's type\n  arguments. The argument may be a block of the path alone, `({ Pound\n  })`, as `Token![#]` expands. The blanket impl's Fn bound is kept on\n  its associated types (AssocDef::fn_bound), so `T::Token` of a fn type\n  is the fn's result.\n- The built-in hash of an Option / a tuple reborrows `state` instead of\n  moving it: `self.a.hash(state); self.b.hash(state);` (gen/hash.rs).\n- A Vec receiver of an `impl Tr for &[T]` method (`self.attrs.outer()`)\n  goes through the slice.\n- `Box::new` / `Box::as_ref` / `Box::as_mut` as values (`.map(Box::new)`)\n  through prelude fns that call them.\n- `t: Into<X>` holds for X = t compared without lifetimes\n  (`Range<Cursor>: Into<Range<Cursor<'a>>>`, Error::new_range).\n- `option::IntoIter<T>` / `option::Iter<'a, T>` are the prelude's\n  OptIter.\n\nTests: acg hash_state_reborrow, vec_slice_trait_method,\nfn_item_blanket_peek, box_fn_values, into_reflexive_lifetime (rustc\noutput).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn batch 2: ask the bound before looking the fn item up\n\nThe blanket-impl check of a fn item argument looks at the parameter's\nbounds first: most arguments have no such bound, and fn_item resolves\nthe path.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* KPI: traits check and patterns check ceilings to 50b36553's\n\nmain itself is above both already (traits check 1157.2 against 1152.0,\n+0.45%; patterns check 750.6 against 747.8, +0.38%); the syn work in\nthis PR adds +0.09% and +0.13% (the blanket-impl check of fn-item\narguments, the associated types' Fn bounds, the prelude's new helpers).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T12:18:07+09:00",
+          "tree_id": "5c8088ec7ba04af4116c5464e4ba14b7352a2864",
+          "url": "https://github.com/mizchi/zust/commit/5a9990d812894b66a3967739b01ff4d85e57f635"
+        },
+        "date": 1796009572815,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 132.892,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.765,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.352,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 44.139,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 24.242,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.177,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.804,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 600.522,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.808,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 71.401,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 195.286,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 57.484,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 632.112,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3940.952,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.422,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 93.677,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.246,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.269,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.741,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 168.494,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.324,
             "unit": "ms"
           }
         ]
