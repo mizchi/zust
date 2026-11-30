@@ -2298,7 +2298,23 @@ impl Cx<'_> {
                 // (a named constant is evaluated for each element, `[C; 4]`: no Copy needed, nor for fewer than two)
                 let constant = matches!(strip_paren(x), c @ Expr::Path(..) if self.const_of(c).is_some());
                 let copy = super::borrowck::is_copy(self.prog, *et, 0) && !super::p3_ops::copy_mut_ref(self.prog, *et, 0);
-                self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
+                // (an element of a type of its own other than the expected element's, `[1000u16; 2]` for a `[u8; 2]`:
+                // the lowering's mismatch, not a value cut to the expected type)
+                let other = self.own_ty(x).is_some_and(|o| o != *et && !has_hole(self.prog, o));
+                // (a literal without a suffix past the expected integer type, `[1000; 2]` for a `[u8; 2]`:
+                // overflowing_literals, as the lowering denies it)
+                let fits = |l: &Expr, neg: bool| match strip_paren(l) {
+                    Expr::Lit(l, _) => !matches!(lit::lit(l), Some(Lit::Int(i)) if i.suffix().is_empty() && !super::p2_call::lit_fits(*et, i.base10_digits(), neg)),
+                    _ => true,
+                };
+                let unfit = et.is_int()
+                    && self.user_code
+                    && !self.prog.allow_overflowing_literals
+                    && match strip_paren(x) {
+                        Expr::Unary(op, y, _) if op == "-" => !fits(y, true),
+                        l => !fits(l, false),
+                    };
+                other || unfit || self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
             }
             (Expr::Repeat(..), _) => true,
             (Expr::Ref(false, x), Ty::Ref(_, i)) => self.promote_blocked_val(x, *i, depth + 1),
@@ -2335,6 +2351,30 @@ impl Cx<'_> {
                 },
             },
             _ => self.promote_blocked(t),
+        }
+    }
+
+    /// The type e has whatever is expected of it: a suffixed literal's (`1000u16`), what inference gave another
+    /// expression; None for a literal without a suffix, which takes the expected type
+    fn own_ty(&self, e: &Expr) -> Option<Ty> {
+        match strip_paren(e) {
+            Expr::Lit(l, _) => match lit::lit(l) {
+                Some(Lit::Int(i)) => Ty::from_suffix(i.suffix()).or(match i.suffix() {
+                    "f32" => Some(Ty::F32),
+                    "f64" => Some(Ty::F64),
+                    _ => None,
+                }),
+                Some(Lit::Float(f)) => match f.suffix() {
+                    "f32" => Some(Ty::F32),
+                    "f64" => Some(Ty::F64),
+                    _ => None,
+                },
+                _ => self.peek(e),
+            },
+            Expr::Unary(op, x, _) if op == "-" => self.own_ty(x),
+            // (a named constant: its declared type)
+            c @ Expr::Path(..) if self.const_of(c).is_some() => self.const_of(c).map(|ci| self.prog.consts[ci as usize].ty).filter(|&t| !has_hole(self.prog, t)),
+            _ => self.peek(e),
         }
     }
 
