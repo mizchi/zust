@@ -2715,6 +2715,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(f);
         }
     }
+    // (its source is any range, `src.copy_within(a..=b, d)`)
+    if sc.has("copy_within") {
+        need.extend(["__exr_slice_copy_within", "RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
+    }
     if iter_lib {
         need.insert("Iterator");
         // (that fn may be given a `&mut Vec<T>` / `&mut [T]`, whose into_iter is iter_mut)

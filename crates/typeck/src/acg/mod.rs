@@ -3708,6 +3708,8 @@ impl Cx<'_> {
                 }
                 let m = *m;
                 match t {
+                    // (through a Box, `b.dict[a..b]` with `dict: Box<[u8; N]>` (miniz_oxide))
+                    Ty::Box(Ty::Array(e, _) | Ty::Slice(e)) => Some(Ty::Ref(m, intern(Ty::Slice(*e)))),
                     Ty::Array(e, _) => Some(Ty::Ref(m, intern(Ty::Slice(e)))),
                     Ty::Ref(_, Ty::Slice(e)) => Some(Ty::Ref(m, intern(Ty::Slice(e)))),
                     Ty::Ref(_, Ty::Str) => Some(Ty::Ref(m, intern(Ty::Str))),
