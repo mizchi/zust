@@ -724,6 +724,9 @@ pub struct Program {
     /// checked_mul(&self, ..) }`, rustls-pki-types'): on a value of a type parameter, the bound's, not the number's own
     /// (#306). With ref_dispatch, what turns on the generic types of a body's values (gen_tracked)
     pub num_trait_methods: FxSet<String>,
+    /// The associated consts a program trait declares of type Self (`trait H { const ZERO: Self; }`): `T::ZERO` of a
+    /// `T: H` is a value of T (gen_ty), not a `const N: u32`'s
+    pub self_consts: FxSet<String>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -1847,6 +1850,7 @@ impl Program {
             blanket_traits: Default::default(),
             ref_dispatch: FxMap::default(),
             num_trait_methods: FxSet::default(),
+            self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             prim_picks: Default::default(),
@@ -2198,6 +2202,7 @@ impl Program {
         }
         // 1. Register the struct / enum names
         p.trait_decls = sums.iter().filter_map(|sm| sm.trait_decl.clone()).collect();
+        p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let adts = sm
@@ -5429,6 +5434,11 @@ impl Program {
     /// them (`impl H for u8 { const ZERO: Self = 0; }`): `T::ZERO` is then a value of T. Not a `const N: u32` that
     /// every impl gives one type
     pub fn const_is_self_typed(&self, n: &str) -> bool {
+        // (declared `const ZERO: Self` in a trait of the program's: by the declaration, not only by the impls' types,
+        // which agree with Self by chance where the one impl is for the type a `const N: u32` names)
+        if !self.self_consts.contains(n) {
+            return false;
+        }
         let Some(cs) = self.const_by_last.get(n) else { return false };
         !cs.is_empty()
             && cs.iter().all(|&c| {

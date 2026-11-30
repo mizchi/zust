@@ -2583,7 +2583,9 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // method the `.len()` calls keep their name for)
         let member_decl = {
             let mut m = vec![false; toks.len()];
-            let mut stack: Vec<bool> = vec![];
+            // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
+            // `impl L<{ 1 + 1 }> {`, after which the header goes on)
+            let mut stack: Vec<u8> = vec![];
             let mut start = 0usize;
             for k in 0..toks.len() {
                 let t = tok(k);
@@ -2617,14 +2619,30 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         }
                     }
                     let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
-                    stack.push(block);
+                    let angle = (start..k).fold(0i32, |d, j| {
+                        if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
+                            d
+                        } else if tok(j) == b"<" {
+                            d + 1
+                        } else if tok(j) == b">" {
+                            d - 1
+                        } else {
+                            d
+                        }
+                    });
+                    if block && angle > 0 {
+                        stack.push(2);
+                        continue;
+                    }
+                    stack.push(u8::from(block));
                     start = k + 1;
                 } else if toks[k].0 == 1 && t == b"}" {
-                    stack.pop();
+                    if stack.pop() != Some(2) {
+                        start = k + 1;
+                    }
+                } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
                     start = k + 1;
-                } else if toks[k].0 == 1 && t == b";" {
-                    start = k + 1;
-                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&true) {
+                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
                     m[k] = true;
                 }
             }

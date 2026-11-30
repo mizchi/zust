@@ -136,10 +136,12 @@ impl Cx<'_> {
                         Some(e) => (**e).clone(),
                         None => Expr::Lit("0usize".to_string(), crate::parse::Pos::default()),
                     };
-                    // (a receiver that is not a place, `make(&mut n).drain(..)`, is evaluated once: bound first, its
-                    // `len()` and `__drain` then of the binding)
+                    // (a receiver other than a local is evaluated once: bound first, its `len()` and `__drain` then of
+                    // the binding. A value, `make(&mut n).drain(..)`, by value; a place, `v[next(&mut i)].drain(..)`,
+                    // borrowed mutably)
+                    let local = matches!(strip_paren(r), Expr::Path(None, p) if p.segs.len() == 1);
                     let place = matches!(strip_paren(r), Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Unary(..));
-                    let recv: Expr = if place { Expr::Paren(Box::new(r.clone())) } else { path_expr("__exr_drain_recv") };
+                    let recv: Expr = if local { Expr::Paren(Box::new(r.clone())) } else { path_expr("__exr_drain_recv") };
                     // (`..=e`: the inclusive end as it is, `__drain_incl` checks it against usize::MAX before the + 1)
                     let (m, hi): (&str, Expr) = match (rg_end, *rg_closed) {
                         (Some(e), true) => ("__drain_incl", (**e).clone()),
@@ -147,10 +149,11 @@ impl Cx<'_> {
                         (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
                     let call: Expr = mcall(recv, m, vec![lo, hi]);
-                    let e: Expr = if place {
+                    let e: Expr = if local {
                         call
                     } else {
-                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, true, "__exr_drain_recv".to_string(), None), None, Some(r.clone()), None, Default::default())];
+                        let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
+                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default())];
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };
