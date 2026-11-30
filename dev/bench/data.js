@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795998785604,
+  "lastUpdate": 1795998788974,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -186784,6 +186784,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5577,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1e5d936fe498f5cd72e516f9913af676640e3059",
+          "message": "Region check part 60: methods of slice impls on arrays, constants of impls through their traits' lifetimes (higher-ranked bounds, 18) (#461)\n\nRegion check part 60: methods of slice impls on arrays, constants of impls through their traits' lifetimes (higher-ranked bounds, 18)",
+          "timestamp": "2026-11-30T09:26:05+09:00",
+          "tree_id": "9f8b6862d12a8fab990b6a3b15979edaffeb3da1",
+          "url": "https://github.com/mizchi/zust/commit/1e5d936fe498f5cd72e516f9913af676640e3059"
+        },
+        "date": 1795998788445,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.4,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2004,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1609,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.53,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5579,
             "unit": "tests"
           }
         ]
