@@ -190,8 +190,12 @@ impl Cx<'_> {
         // (a method call is a value: a `&mut` place around it (`&mut *s.0.borrow_mut()`) does not make its receiver a
         // mutable place, the method's `self` does)
         let pm = std::mem::replace(&mut self.bk.place_mut, false);
+        let took0 = self.rg.last_took.take();
+        let kept0 = self.keep.len();
         let r = self.method_call_inner(e, expected);
         self.bk.place_mut = pm;
+        // (lowered as another method call (`(&*x).m()`): its tree is this one's)
+        self.rg_alias_lowered(e, took0, kept0, r.as_ref().ok().map(|v| v.1));
         if let Some(u) = copy_out {
             let srcs = self.bk.frames.pop().unwrap_or_default();
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
@@ -1716,6 +1720,7 @@ impl Cx<'_> {
         // (str / スライスへの trait 実装は、組み込みのメソッドより先に: `"x".hash(&mut h)`)
         if !prim_own && self.peek(recv).is_some_and(|t| matches!(self.strip_refs(t), Ty::Str | Ty::Slice(_) | Ty::Array(..))) {
             if let Some(r) = self.prim_trait_method(e, expected)? {
+                self.rg_took_call(e);
                 return Ok(r);
             }
         }
@@ -1724,7 +1729,10 @@ impl Cx<'_> {
             return Ok(r);
         }
         if !prim_own {
+            // (the result's tree is the call's, as on the other paths: `x.m()` of an `impl X for u8` with
+            // `fn m(&self) -> &u8` borrows x)
             if let Some(r) = self.prim_trait_method(e, expected)? {
+                self.rg_took_call(e);
                 return Ok(r);
             }
         }
@@ -3493,10 +3501,16 @@ impl Cx<'_> {
         // (`x.inc()` with `fn inc(&mut self)`: the address of x itself (through its references), not of a copy)
         if matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))) && (is_place_expr(recv) || matches!(self.peek(recv), Some(Ty::Ref(true, _)))) {
             let mut rt = self.peek(recv);
+            // (the receiver's tree for the region check: the `&mut` itself, or `&mut x` of a place; through another
+            // reference, the borrow is bounded by that one's region too, which is not followed)
+            let mut recv_tree: Option<&Expr> = None;
             let r = if matches!(rt, Some(Ty::Ref(true, _))) {
                 // (a `&mut i32` (or `&mut &mut i32`): its value is the address; one load per extra reference)
                 let (v, mut vt) = self.expr(recv, None)?;
                 let mut v = v.ok_or("internal: receiver without a value")?;
+                if !matches!(vt, Ty::Ref(_, Ty::Ref(..))) {
+                    recv_tree = Some(recv);
+                }
                 while let Ty::Ref(_, i @ Ty::Ref(..)) = vt {
                     v = self.b.ins().load(PTR, mf(), v, 0);
                     vt = *i;
@@ -3507,9 +3521,13 @@ impl Cx<'_> {
                 let re = self.keep_expr(Expr::Ref(true, Box::new(recv.clone())));
                 let (v, vt) = self.expr(re, None)?;
                 rt = Some(vt);
+                recv_tree = Some(re);
                 v.ok_or("internal: receiver without an address")?
             };
             if rt == Some(Ty::Ref(true, intern(t))) {
+                if let Some(x) = recv_tree {
+                    self.rg_prim_recv(x, recv, 0);
+                }
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(id, Some((r, Ty::Ref(true, intern(t)))), &args, tf, expected, SP).map(Some);
             }
@@ -3517,20 +3535,34 @@ impl Cx<'_> {
         // (`a.loan()` / `id(&a).loan()` with `fn loan(&self) -> &Self`: the address of a itself, not of a copy, so the
         // result is `a` (`ptr::eq(r, &a)`))
         if matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, _))) && !lit_int && (is_place_expr(recv) || matches!(self.peek(recv), Some(Ty::Ref(..)))) {
+            // (the receiver's tree for the region check: the reference passed, through shared references only)
+            let mut recv_tree: Option<(&Expr, usize)> = None;
             let (r, rt) = if matches!(self.peek(recv), Some(Ty::Ref(..))) {
                 let (v, mut vt) = self.expr(recv, None)?;
                 let mut v = v.ok_or("internal: receiver without a value")?;
-                while let Ty::Ref(_, i @ Ty::Ref(..)) = vt {
+                let mut n = 0;
+                let mut shared = true;
+                while let Ty::Ref(m, i @ Ty::Ref(..)) = vt {
                     v = self.b.ins().load(PTR, mf(), v, 0);
+                    shared &= !m;
                     vt = *i;
+                    n += 1;
+                }
+                shared &= !matches!(vt, Ty::Ref(true, _)) || n == 0;
+                if shared {
+                    recv_tree = Some((recv, n));
                 }
                 (v, vt)
             } else {
                 let re = self.keep_expr(Expr::Ref(false, Box::new(recv.clone())));
                 let (v, vt) = self.expr(re, None)?;
+                recv_tree = Some((re, 0));
                 (v.ok_or("internal: receiver without an address")?, vt)
             };
             if matches!(rt, Ty::Ref(_, i) if *i == t) {
+                if let Some((x, n)) = recv_tree {
+                    self.rg_prim_recv(x, recv, n);
+                }
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(id, Some((r, Ty::Ref(false, intern(t)))), &args, tf, expected, SP).map(Some);
             }

@@ -921,6 +921,48 @@ fn ty_parts(t: &PTy, paths: &str, tps: &[&str], lts: &mut Vec<(String, String)>,
     }
 }
 
+/// The lifetimes a type names (`&'a u8`, `S<'a, &'b T>`), but 'static and elided ones, each with the paths it is
+/// inside, as ty_parts writes them (`S`, `Vec,S`): what an alias erases (`type Erased<'a> = ()`) is left out by them
+fn named_lts(t: &PTy, paths: &str, out: &mut Vec<(String, String)>, depth: u32) {
+    if depth > 12 {
+        return;
+    }
+    let mut push = |ps: &str, l: &String| {
+        if l != "'_" && l != "'static" && !out.iter().any(|(p, x)| p == ps && x == l) {
+            out.push((ps.to_string(), l.clone()));
+        }
+    };
+    match t {
+        PTy::Ref(l, _, i) => {
+            if let Some(l) = l {
+                push(paths, l);
+            }
+            named_lts(i, paths, out, depth + 1);
+        }
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => named_lts(i, paths, out, depth + 1),
+        PTy::Tuple(ts) => ts.iter().for_each(|t| named_lts(t, paths, out, depth + 1)),
+        PTy::Path(None, p) => {
+            let Some(last) = p.segs.last() else { return };
+            let inner = if paths.is_empty() { last.name.clone() } else { format!("{paths},{}", last.name) };
+            for sg in &p.segs {
+                for a in &sg.args {
+                    match a {
+                        GArg::Lifetime(l) => {
+                            let l = l.clone();
+                            if l != "'_" && l != "'static" && !out.iter().any(|(p, x)| *p == inner && *x == l) {
+                                out.push((inner.clone(), l));
+                            }
+                        }
+                        GArg::Ty(t) => named_lts(t, &inner, out, depth + 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The regions of a fn signature (None when it names no lifetime: then every region in it is elided)
 /// impl_lts: the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to
 /// (`impl Debug + 'static`: (`__implN`, `'static`)), which a caller must meet (E0310)
@@ -952,11 +994,28 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
         let c = s.code(Some(l));
         ty_outlives.push((g.clone(), c));
     }
-    let (derived, derived_ty) = s.derived.take().unwrap_or_default();
+    let (mut derived, derived_ty) = s.derived.take().unwrap_or_default();
     // (a parameter's type that is a projection (`<&'a &'b () as Tr>::Type`) is normalized away, and with it what its
     // well-formedness implies ('b: 'a): kept as declared bounds)
     for (_, t) in &sig.params {
         s.qself_implied(t, &mut outlives);
+        // (and what the trait's impls may ask of the self type, `&'a u8: Tr` with `impl<T: 'static> Tr for T`: each
+        // lifetime the self type names, to outlive 'static where the program finds every impl asks it (Program),
+        // marked with the trait (`#proj:Tr`))
+        // (`#proj:Tr#paths`, with the paths each lifetime is inside, which Program leaves out where one is an alias)
+        if let PTy::Path(Some(q), p) = t {
+            if let Some(tr) = p.segs.len().checked_sub(2).map(|i| p.segs[i].name.clone()) {
+                let mut ls = vec![];
+                named_lts(q, "", &mut ls, 0);
+                for (paths, l) in ls {
+                    let c = s.code(Some(&l));
+                    let key = format!("#proj:{tr}#{paths}");
+                    if c < R_STATIC && !derived.iter().any(|d| d.0 == key && d.1 == c) {
+                        derived.push((key, c, R_STATIC));
+                    }
+                }
+            }
+        }
     }
     // (or a self type that writes 'static: `impl A<&'static u8>`)
     let self_static = outer.is_some_and(|o| o.self_slots.contains(&R_STATIC));
