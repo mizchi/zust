@@ -15079,6 +15079,16 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
 /// the others
 fn gat_binding_lt_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     let user_items = &items[..user.min(items.len())];
+    // (only a program that declares a type of lifetime parameters by `type Name<'..`, a generic associated type's
+    // or an alias's: the items that begin with `type`)
+    let gat = user_items.iter().any(|it| {
+        let t = src.get(it.start..it.end).unwrap_or("").trim_start();
+        let t = t.strip_prefix("pub ").unwrap_or(t);
+        t.strip_prefix("type ").is_some_and(|r| r.split([';', '=', ':']).next().is_some_and(|h| h.contains("<'")))
+    });
+    if !gat {
+        return None;
+    }
     for (ii, it) in user_items.iter().enumerate() {
         let text = src.get(it.start..it.end).unwrap_or("");
         if !text.contains("for<") || !text.contains("<'") || text.contains("#[cfg") {
@@ -15207,6 +15217,12 @@ fn items_with_fn_types(sums: &[Summary], n: usize) -> Vec<usize> {
 /// (associated-types/issue-62200.rs). Inputs with more elided lifetimes, one of them in a projection, are E0106
 fn proj_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{GArg, Ty as PTy};
+    // (a projection's `'_` is a lifetime argument of its trait's: only a program with a trait of lifetime parameters
+    // is looked at, by the traits' headers)
+    let user_items = &items[..user.min(items.len())];
+    if !user_items.iter().zip(sums).any(|(it, sm)| sm.trait_decl.is_some() && src.get(it.start..it.end).is_some_and(|t| t.split('{').next().unwrap_or(t).contains("<'"))) {
+        return None;
+    }
     // (elided lifetimes outside and inside qualified projections, named ones)
     #[derive(Default)]
     struct C {
@@ -15317,7 +15333,6 @@ fn proj_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
             _ => {}
         }
     }
-    let user_items = &items[..user.min(items.len())];
     for ii in items_with_fn_types(sums, user_items.len()) {
         let it = &user_items[ii];
         let text = src.get(it.start..it.end).unwrap_or("");
