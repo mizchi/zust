@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795999784571,
+  "lastUpdate": 1795999788508,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -155518,6 +155518,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/cc8561e5a9dbe154a3391fc5098d5a140ce4de7a"
         },
         "date": 1795999266370,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 98.824,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.774,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.992,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3ca84f9446ec596c76b7feade8013f35faf04e02",
+          "message": "hashbrown, parts 7 and 8: `zago check` of hashbrown 0.17.2 is clean (#463)\n\n* hashbrown, part 7: a `&mut (ref k, ref mut v)` pattern borrows the fields it names\n\nMatching a reference took a reborrow of all of `*e` for the bindings (default binding modes), also under an explicit\n`&` / `&mut` pattern, whose `ref` bindings borrow the fields they name: in `|&mut (ref k, ref mut v)| (self.f)(k, v)`\n(hashbrown's ExtractIf::next) k held a mutable loan of all of `*__p0`, and v's `ref mut` of `(*__p0).1` was E0499.\nA pattern that is a `&` / `&mut` pattern takes no such reborrow.\n\nhashbrown 0.17.2's own crate: 2 borrow-check false positives to 1 (set.rs's E0311 is left).\n\nTests: tests/acg/closure_param_ref_pat_fields.rs (== rustc, with and without -O); tests/security/\nborrow_ref_pat_closure_param_conflict.rs (`let &mut (ref mut a, _) = p; let c = &p.0; *a += 1;` is still rejected).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* hashbrown, part 8: implied bounds through a PhantomData three structs down\n\nWhat a signature's types imply among its regions followed type arguments four levels down and fields three. A\n`PhantomData<(&'a K, &'a V)>` field took two of those levels (PhantomData, then the tuple), so under three structs\n(hashbrown's `set::Iter<'a, K> { iter: Keys<'a, K, ()> }`, `Keys { inner: map::Iter<'a, K, V> }`) K: 'a was not\nimplied and `impl<K> Clone for Iter<'_, K>`, checked with placeholders, was E0311. A tuple's and a `PhantomData`'s\ntype arguments are now read at their own depth: they only hold them.\n\nhashbrown 0.17.2's own crate: no errors left under `zago check` (it was 25 at the start of these parts).\n\nTest: tests/regionck.rs implied_bounds_through_phantom_data_three_structs_down (each checked with rustc: two\naccepted, and E0309 where the PhantomData does not name `&'a K`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:43:15+09:00",
+          "tree_id": "ce2ddf07729ec0a1cc921a4ac85a0163a2567e6b",
+          "url": "https://github.com/mizchi/zust/commit/3ca84f9446ec596c76b7feade8013f35faf04e02"
+        },
+        "date": 1795999787828,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
