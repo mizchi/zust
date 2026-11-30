@@ -3439,7 +3439,7 @@ impl Cx<'_> {
         }
         // (E0631: a parameter written with another type than the bound of a callee of the program's gives it (`|_: ()|
         // {}` for `F: Fn(&())`), regions aside; not where either names a type parameter or writes a hole)
-        if bound.is_some() && !to_prelude && self.user_code {
+        if (bound.is_some() || to_prelude) && self.user_code {
             if let Some((hps, _)) = hint.as_ref() {
                 for (i, p) in inputs.iter().enumerate() {
                     let (Some(a), Some(&h)) = (p.1.as_ref(), hps.get(i)) else { continue };
@@ -3450,6 +3450,26 @@ impl Cx<'_> {
                     let Some(&at) = sig0.params.get(i + 1) else { continue };
                     if at != h && !prog.has_param(at) && !prog.names_placeholder(at, 0) {
                         return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", prog.tn(at), prog.tn(h))));
+                    }
+                }
+                // (one type parameter of the callee's at two of the bound's places, which the closure writes as two
+                // types: `|x: u32, y: i32|` for `F: FnOnce(A, A)` (closure-expected-type/expect-infer-var-appearing-twice.rs))
+                let mut seen: Vec<(Ty, Ty)> = vec![];
+                for (i, p) in inputs.iter().enumerate() {
+                    let (Some(a), Some(&h @ Ty::Param(_))) = (p.1.as_ref(), hps.get(i)) else { continue };
+                    if crate::regions::has_hole(a) {
+                        continue;
+                    }
+                    let Some(&at) = sig0.params.get(i + 1) else { continue };
+                    if prog.has_param(at) || prog.names_placeholder(at, 0) {
+                        continue;
+                    }
+                    match seen.iter().find(|x| x.0 == h) {
+                        Some(&(_, first)) if first != at => {
+                            return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: the closure takes `{}` and `{}` where the bound gives one type (E0631)", prog.tn(first), prog.tn(at))));
+                        }
+                        Some(_) => {}
+                        None => seen.push((h, at)),
                     }
                 }
             }

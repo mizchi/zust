@@ -1368,6 +1368,7 @@ check-pass	check-cfg/cfg-select.rs
 check-pass	check-cfg/nested-cfg.rs
 check-pass	closure-expected-type/expect-fn-supply-fn-multiple.rs
 compile-fail	closure-expected-type/expect-fn-supply-fn.rs
+compile-fail	closure-expected-type/expect-infer-var-appearing-twice.rs
 check-pass	closure-expected-type/expect-infer-var-supply-ty-with-bound-region.rs
 check-pass	closure-expected-type/expect-infer-var-supply-ty-with-free-region.rs
 compile-fail	closure-expected-type/expect-two-infer-vars-supply-ty-with-bound-region.rs
@@ -5145,6 +5146,7 @@ compile-fail	mismatched_types/assignment-operator-unimplemented.rs
 compile-fail	mismatched_types/async-unwrap-suggestion.rs
 compile-fail	mismatched_types/binops.rs
 compile-fail	mismatched_types/closure-arg-count-expected-type-issue-47244.rs
+compile-fail	mismatched_types/closure-arg-type-mismatch.rs
 compile-fail	mismatched_types/closure-parameter-type-inference-mismatch.rs
 compile-fail	mismatched_types/deref-fn-ptr-arg-type-mismatch.rs
 compile-fail	mismatched_types/diagnostic-method-lookup-returns-sig-with-fewer-args.rs
@@ -5155,6 +5157,7 @@ compile-fail	mismatched_types/expectation-from-return-type.rs
 compile-fail	mismatched_types/float-integer-subtraction-error-24352.rs
 compile-fail	mismatched_types/float-literal-inference-restrictions.rs
 compile-fail	mismatched_types/fn-pointer-mismatch-diagnostics.rs
+compile-fail	mismatched_types/fn-variance-1.rs
 compile-fail	mismatched_types/for-loop-has-unit-body.rs
 compile-fail	mismatched_types/for-loop-in-vec-type-mismatchrs-50585.rs
 compile-fail	mismatched_types/generic-mismatch-reporting-issue-116615.rs
@@ -5167,6 +5170,7 @@ compile-fail	mismatched_types/issue-13033.rs
 compile-fail	mismatched_types/issue-1362.rs
 compile-fail	mismatched_types/issue-1448-2.rs
 compile-fail	mismatched_types/issue-19109.rs
+compile-fail	mismatched_types/issue-36053-2.rs
 compile-fail	mismatched_types/issue-38371-unfixable.rs
 compile-fail	mismatched_types/issue-38371.rs
 compile-fail	mismatched_types/issue-47706.rs
@@ -8021,6 +8025,7 @@ compile-fail	suggestions/issue-94171.rs
 compile-fail	suggestions/issue-99240-2.rs
 compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs
 compile-fail	suggestions/js-style-comparison-op.rs
+compile-fail	suggestions/late-bound-in-borrow-closure-sugg.rs
 compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
 compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
@@ -9023,6 +9028,7 @@ run-pass	unboxed-closures/unboxed-closures-static-call-fn-once.rs
 run-pass	unboxed-closures/unboxed-closures-sugar-object.rs
 compile-fail	unboxed-closures/unboxed-closures-type-mismatch-closure-from-another-scope.rs
 compile-fail	unboxed-closures/unboxed-closures-type-mismatch.rs
+compile-fail	unboxed-closures/unboxed-closures-wrong-arg-type-extern-fn.rs
 run-pass	unboxed-closures/unboxed-closures-zero-args.rs
 run-pass	underscore-lifetime/basic-underscore-lifetime-elision.rs
 compile-fail	underscore-lifetime/dyn-trait-underscore-in-struct.rs
