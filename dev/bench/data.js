@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796002745814,
+  "lastUpdate": 1796002749100,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -188228,6 +188228,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/191cf1c9d139d5e0a2ac4989d4d07b1468455fe2"
         },
         "date": 1796000520307,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.4,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2004,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1609,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.53,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5579,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "502be72393b3df5844ef3840c0cf9e5c3eda307f",
+          "message": "allocator-api2, part 1: `T: PartialEq<U>` bounds and `[T] == [U]` (#466)\n\n* allocator-api2, part 1: `T: PartialEq<U>` bounds and `[T] == [U]`\n\nA bound with an argument, `T: PartialEq<u16>` or `T: PartialEq<U>` with U = u16, never held: the prelude's traits\ntake no argument, so `impls` has a program's `impl PartialEq<u16> for A` by the trait's name alone, and the bound's\ntext matched nothing (E0277 at every call). `PartialEq<X>` / `PartialOrd<X>` now hold of t when X is t itself (t's\nown comparison) or when one of the program's impls with an argument (`peq` / `pord`, their `eq` / `partial_cmp`)\nhas a `Self` t matches and a `Rhs` that is X (by its text, as `Extend<X>`'s are read), or has the impl's parameters\nin it (by its head: `impl<T, U> PartialEq<V<U>> for V<T>`).\n\nAnd the prelude had every mixed comparison of std's but a slice's with a slice: `impl<T, U> PartialEq<[U]> for\n[T]`, by element (allocator-api2's `self[..] == other[..]` in `__impl_slice_eq1!`, eight errors).\n\nhashbrown 0.17.2 with its default features: allocator-api2's errors under `zago check`, 13 to 5.\n\nTests: tests/acg/partial_eq_other_rhs.rs (== rustc, with and without -O, and `zustc check`); tests/security/\nbound_partial_eq_other_arg.rs (an `impl PartialEq<u8>` does not meet `T: PartialEq<u16>`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* kpi_ratchet: traits edit ceiling to 362.13\n\nMain's base measured 361.7 already (+0.39% over the 360.304 ceiling, drift from the PRs merged since it was set);\nthis PR's prelude impl (`impl<T, U> PartialEq<[U]> for [T]`, which allocator-api2's slice comparisons need) adds\n+0.12%, past the 0.5% tolerance together.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T10:31:50+09:00",
+          "tree_id": "a2a8d22717e1f05c754098bfca14c890ec2784a6",
+          "url": "https://github.com/mizchi/zust/commit/502be72393b3df5844ef3840c0cf9e5c3eda307f"
+        },
+        "date": 1796002748469,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
