@@ -8648,6 +8648,7 @@ compile-fail	try-trait/option-to-result.rs
 compile-fail	try-trait/try-on-option-diagnostics.rs
 compile-fail	try-trait/try-on-option.rs
 run-pass	try-trait/try-operator-expansion-hygiene.rs
+run-pass	try-trait/try-operator-various-contexts.rs
 compile-fail	tuple/add-tuple-within-arguments.rs
 compile-fail	tuple/array-diagnostics.rs
 check-pass	tuple/coercion-never.rs

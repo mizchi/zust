@@ -758,7 +758,10 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, cra
         // (or a module a `use` named from std: `fmt::Error` after `use std::fmt;`, vcpkg's `error::Error` beside its own
         // `enum Error`)
         let first = &src[toks[j].1..toks[j].2];
-        if j < k && (matches!(first, "std" | "core" | "alloc") || (!(j > 0 && toks[j - 1].0 == 1 && &src[toks[j - 1].1..toks[j - 1].2] == ":") && aliases.contains(&first))) {
+        // (a path from an alias, not one after a `::` (`x::io::Error`); a single `:` before it is a type ascription,
+        // `let e: io::Error`, `fn f(e: io::Error)`)
+        let after_path = j >= 2 && toks[j - 1].0 == 1 && toks[j - 2].0 == 1 && &src[toks[j - 2].1..toks[j - 1].2] == "::";
+        if j < k && (matches!(first, "std" | "core" | "alloc") || (!after_path && aliases.contains(&first))) {
             continue;
         }
         out.push_str(&src[at..t.1]);
