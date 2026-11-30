@@ -14940,7 +14940,11 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if sm.impl_self.is_some() && !sm.impl_generics.is_empty() {
             let text = src.get(it.start..it.end).unwrap_or("");
             let head = text.split('{').next().unwrap_or(text);
-            let qpath = head.contains(" as ") && head.contains(">::");
+            // (`as` as a word and `>::` with any spaces: a header written over lines)
+            let qpath = head.contains("as") && names_word(head, "as") && head.contains("::") && {
+                let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.contains(">::")
+            };
             // (an alias to a projection by its name as a word in the header, the summaries' aliases asked first: the
             // items of the aliases are parsed only then)
             let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
@@ -15115,7 +15119,7 @@ fn fn_type_names(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool 
                         b')' | b']' | b'>' | b',' | b'{' if depth == 0 => break,
                         b')' | b']' => depth -= 1,
                         b'>' if b[e - 1] != b'-' => depth -= 1,
-                        b';' => break,
+                        b';' if depth == 0 => break,
                         _ => {}
                     }
                     e += 1;
@@ -15155,10 +15159,11 @@ fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool
 /// Bar`), suggestions/correct-binder-for-arbitrary-bound-sugg.rs. Of the program's traits whose impls are none for
 /// a type of an impl's parameter (`impl<T> Bar for &T` would give it)
 fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
-    use crate::parse::{Bound, GParam, ItemKind, Ty as PTy};
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Ty as PTy};
     let user_items = &items[..user.min(items.len())];
     // (the clauses: trait, the type with `Self` in it, the bound's trait)
-    let mut clauses: Vec<(String, PTy, String)> = vec![];
+    // (the clauses: trait, the type with `Self` in it, the bound's trait, the trait's type parameters)
+    let mut clauses: Vec<(String, PTy, String, Vec<String>)> = vec![];
     for (it, sm) in user_items.iter().zip(sums) {
         let Some(tn) = sm.trait_decl.as_deref() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
@@ -15168,6 +15173,8 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
         let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
         let Some(ItemKind::Trait(_, g, _, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let tparams: Vec<String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+        let tlts: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
         for (t, bs) in &g.preds {
             // (`Self` itself is a supertrait; `Self::U`, `Self::Gat<'a>` and `<Self as N>::U` are bounds of its
             // associated types, which a bound of the trait gives (part 63's))
@@ -15175,14 +15182,15 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 || matches!(t, PTy::Path(None, p) if p.segs.first().is_some_and(|s| s.name != "Self") && p.segs.last().is_some_and(|s| !s.args.is_empty()));
             let text = crate::parse::ty_text(t);
             let names_self = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self");
-            if !is_ref_like || !names_self {
+            // (a clause on the trait's own lifetimes is left out: what a bound gives them is not read)
+            if !is_ref_like || !names_self || tlts.iter().any(|l| names_word(&text, &l[1..])) {
                 continue;
             }
             for b in bs {
                 if let Bound::Trait(false, bp) = b {
                     if let Some(last) = bp.segs.last() {
                         if prog.user_traits.contains(&last.name) && last.args.is_empty() {
-                            clauses.push((tn.to_string(), t.clone(), last.name.clone()));
+                            clauses.push((tn.to_string(), t.clone(), last.name.clone(), tparams.clone()));
                         }
                     }
                 }
@@ -15192,17 +15200,39 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     if clauses.is_empty() {
         return None;
     }
-    // (a type's text with no lifetimes nor spaces: the clause and the item's where clause compared so)
-    let bare = |t: &str| {
-        let mut out = String::new();
-        let mut it = t.chars().peekable();
-        while let Some(c) = it.next() {
-            if c == '\'' {
-                while it.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
-                    it.next();
+    // (a type's text with its words replaced (`Self` by the parameter, the trait's parameters by the bound's
+    // arguments), before the spaces go: `&'a mut Self`)
+    fn subst_words(t: &str, map: &[(&str, String)]) -> String {
+        t.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+            .map(|w| {
+                let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(w.len()));
+                match map.iter().find(|(k, _)| *k == word) {
+                    Some((_, v)) => format!("{v}{rest}"),
+                    None => w.to_string(),
                 }
-            } else if !c.is_whitespace() {
-                out.push(c);
+            })
+            .collect()
+    }
+    // (a type's text with no spaces, and its lifetimes as what they are: `'static`, one the item declares (`'p`),
+    // or one a binder declares (`'_`): `&'static T` does not give `for<'a> &'a T`)
+    let norm = |t: &str, own: &[&str]| {
+        let mut out = String::new();
+        let b = t.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                let l = &t[i..j];
+                out.push_str(if l == "'static" { "'static" } else if own.contains(&l) { "'p" } else { "'_" });
+                i = j;
+            } else {
+                if !b[i].is_ascii_whitespace() {
+                    out.push(b[i] as char);
+                }
+                i += 1;
             }
         }
         out
@@ -15234,6 +15264,7 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             Some(ItemKind::Impl(g, ..)) => g,
             _ => continue,
         };
+        let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
         // (each type parameter's bounds, written on it or in the where clause)
         for p in &g.params {
             let GParam::Ty(tp, bs, _) = p else { continue };
@@ -15241,23 +15272,25 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             for b in bs.iter().chain(wh) {
                 let Bound::Trait(_, bp) = b else { continue };
                 let Some(last) = bp.segs.last() else { continue };
-                for (_, ct, cb) in clauses.iter().filter(|c| c.0 == last.name) {
+                for (_, ct, cb, tparams) in clauses.iter().filter(|c| c.0 == last.name) {
                     if generic_impl(cb) {
                         continue;
                     }
+                    // (`Self` the parameter, the trait's parameters the bound's arguments: `T: Foo<u8>` asks `(T, u8):
+                    // Bar` of `trait Foo<A> where (Self, A): Bar`. Arguments left to defaults are not read)
+                    let targs: Vec<String> = last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(crate::parse::ty_text(t)) } else { None }).collect();
+                    if targs.len() != tparams.len() {
+                        continue;
+                    }
+                    let mut map: Vec<(&str, String)> = vec![("Self", tp.clone())];
+                    map.extend(tparams.iter().map(String::as_str).zip(targs));
                     // (the clause for this parameter, `&'a T`, in the item's where clause with the bound)
-                    let want = bare(&crate::parse::ty_text(ct)).split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_')).map(|w| {
-                        let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(w.len()));
-                        if word == "Self" { format!("{tp}{rest}") } else { w.to_string() }
-                    }).collect::<String>();
+                    let shown = subst_words(&crate::parse::ty_text(ct), &map);
+                    let want = norm(&shown, &[]);
                     let given = g.preds.iter().any(|(t, bs)| {
-                        bare(&crate::parse::ty_text(t)) == want && bs.iter().any(|b| matches!(b, Bound::Trait(_, x) if x.segs.last().is_some_and(|s| s.name == *cb)))
+                        norm(&crate::parse::ty_text(t), &own) == want && bs.iter().any(|b| matches!(b, Bound::Trait(_, x) if x.segs.last().is_some_and(|s| s.name == *cb)))
                     });
                     if !given {
-                        let shown = crate::parse::ty_text(ct).split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_')).map(|w| {
-                            let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(w.len()));
-                            if word == "Self" { format!("{tp}{rest}") } else { w.to_string() }
-                        }).collect::<String>();
                         // (the lifetimes the clause's binder declares: those the trait does not)
                         let ctext = crate::parse::ty_text(ct);
                         let mut hr: Vec<&str> = vec![];
@@ -15420,7 +15453,11 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
         .iter()
         .enumerate()
         .filter(|(_, sm)| {
-            sm.fns.iter().any(|(_, sig)| sig.params.iter().chain([&sig.ret]).any(tysyn_fn) || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn"))))
+            sm.fns.iter().any(|(_, sig)| {
+                sig.params.iter().chain([&sig.ret]).any(tysyn_fn)
+                    || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn")))
+                    || sig.preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains("Fn")))
+            })
                 || sm.structs.iter().any(|(_, fs)| fs.iter().any(|(_, t)| tysyn_fn(t)))
                 || sm.adt_bounds.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn")))
         })

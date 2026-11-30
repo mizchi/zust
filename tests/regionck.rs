@@ -7156,3 +7156,22 @@ fn part66_bound_argument_types_are_well_formed() {
     errors_at(&format!("{nb}fn c<T: Bound, F: Tr<NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[], "bounded");
     errors_at(&format!("{nb}fn c<T, F: FnOnce(&NeedsBound<T>)>(_: T, _: F) {{}}\nfn d<T, F: for<'a> Tr<&'a NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[], "under a binder");
 }
+
+#[test]
+fn part66_review_cases() {
+    // (from the review of #481, each checked with rustc 1.97)
+    // (a trait's where clause with the trait's parameters: the bound's arguments in their places; `Self` replaced
+    // before the spaces go; a `'static` or the item's own lifetime does not give a binder's)
+    errors_at("trait Bar {}\ntrait Foo<A>: Sized where (Self, A): Bar {}\nfn f<T: Foo<u8>>() where (T, u8): Bar {}\nfn main() {}\n", &[], "the trait's arguments");
+    errors_at("trait Bar {}\ntrait Foo<A>: Sized where (Self, A): Bar {}\nfn f<T: Foo<u8>>() {}\nfn main() {}\n", &[(3, "the trait bound `(T, u8): Bar` is not satisfied (E0277)")], "the trait's arguments missing");
+    errors_at("trait Bar {}\ntrait Foo where for<'a> &'a mut Self: Bar {}\nfn f<T: Foo>() where for<'b> &'b mut T: Bar {}\nfn main() {}\n", &[], "a mutable reference");
+    errors_at("trait Bar {}\ntrait Foo where for<'a> &'a Self: Bar {}\nfn f<T: Foo + 'static>() where &'static T: Bar {}\nfn main() {}\n", &[(3, "(E0277)")], "'static for a binder's");
+    errors_at("trait Bar {}\ntrait Foo where for<'a> &'a Self: Bar {}\nfn f<'x, T: Foo>() where &'x T: Bar {}\nfn main() {}\n", &[(3, "(E0277)")], "the fn's for a binder's");
+    // (`as` and `>::` across lines and tabs)
+    errors_at("trait ToUnit<'a> { type Unit; }\ntrait Overlap<T> {}\nimpl<T> Overlap<<T\tas ToUnit<'static>>\n::Unit> for T {}\nfn main() {}\n", &[(3, "(E0277)")], "a header over lines");
+    // (E0106: an array's `;` in a result, a where clause on another type than a parameter)
+    errors_at("struct Frame<'a>(&'a u8);\nfn f(_: fn() -> ([u8; 1], Frame)) {}\nfn main() {}\n", &[(2, "(E0106)")], "an array in the result");
+    errors_at("struct Frame<'a>(&'a u8);\nstruct Wrap<F>(F);\nfn f<F>() where Wrap<F>: Fn(&Frame) -> &Frame {}\nfn main() {}\n", &[(3, "(E0106)")], "a where clause on Wrap<F>");
+    // (a bound's binder defers only the types that name its lifetime: `NeedsBound<T>` is checked)
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\ntrait Tr<'a, X> {}\nfn c<T, F: for<'a> Tr<'a, NeedsBound<T>>>(_: T, _: F) {}\nfn main() {}\n", &[(4, "the trait bound `T: Bound` is not satisfied (E0277)")], "under a binder, not naming it");
+}
