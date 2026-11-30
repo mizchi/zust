@@ -1765,7 +1765,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if (*n == "bool"
                     && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
                         || bytes[b as usize..].starts_with(b"::from_str")
-                        || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()"))))
+                        || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
                     || *n == "ParseBoolError")
                     && !names.contains(&BOOL_PARSE)
                 {
@@ -2034,19 +2034,38 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         && !sc.any_pre("splitn_fn", &["splitn("], &|s| {
             s.match_indices("splitn(").any(|(i, _)| {
                 let rest = &s[i + 7..];
-                // (to the call's own `)`, past the nested ones: `splitn(count(), |c| ..)`)
-                let mut d = 0i32;
-                let end = rest
-                    .bytes()
-                    .position(|c| {
-                        match c {
-                            b'(' => d += 1,
-                            b')' => d -= 1,
-                            _ => {}
+                // (to the call's own `)`, past the nested ones, `splitn(count(), |c| ..)`, and past a string's or a char's
+                // literal, `splitn(")".len(), ..)` / `splitn(2, ')')`, escapes too)
+                let rb = rest.as_bytes();
+                let (mut d, mut q, mut end) = (0i32, 0usize, rest.len());
+                while q < rb.len() {
+                    match rb[q] {
+                        b'"' => {
+                            q += 1;
+                            while q < rb.len() && rb[q] != b'"' {
+                                q += if rb[q] == b'\\' { 2 } else { 1 };
+                            }
                         }
-                        d < 0
-                    })
-                    .unwrap_or(rest.len());
+                        // (a char literal: `'x'` or `'\x..'`; a lifetime's `'` has no closing quote right after)
+                        b'\'' if rb.get(q + 1) == Some(&b'\\') => {
+                            q += 2;
+                            while q < rb.len() && rb[q] != b'\'' {
+                                q += 1;
+                            }
+                        }
+                        b'\'' if rb.get(q + 2) == Some(&b'\'') => q += 2,
+                        b'(' => d += 1,
+                        b')' => {
+                            d -= 1;
+                            if d < 0 {
+                                end = q;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    q += 1;
+                }
                 let arg = &rest[..end];
                 // (or a predicate by name: a second argument that is not a string or char literal)
                 let pat = arg.split_once(',').map_or("", |(_, p)| p.trim_start());

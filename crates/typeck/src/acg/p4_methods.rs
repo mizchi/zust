@@ -361,6 +361,14 @@ impl Cx<'_> {
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
+                // (`..=usize::MAX`: its end + 1 wraps to 0; None, as the str's get)
+                let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
+                    let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    (self.b.ins().select(wrapped, one, lo), hi)
+                } else {
+                    (lo, hi)
+                };
                 let m = name == "get_mut";
                 let st = Ty::Ref(m, intern(Ty::Slice(intern(elem))));
                 let ot = opt(self, st)?;

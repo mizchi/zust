@@ -644,6 +644,12 @@ fn written_mod(raw: &str, name: &str) -> bool {
         if toks[i].0 == 0 && tk(i) == b"mod" && i + 2 < toks.len() && toks[i + 1].0 == 0 && tk(i + 1) == name.as_bytes() && sym(i + 2, b';') {
             return true;
         }
+        // (a raw name, `mod r#leaf;`: `r`, `#` and the name, as load_mods merges them)
+        if let Some(n) = name.strip_prefix("r#") {
+            if toks[i].0 == 0 && tk(i) == b"mod" && i + 4 < toks.len() && tk(i + 1) == b"r" && sym(i + 2, b'#') && tk(i + 3) == n.as_bytes() && sym(i + 4, b';') {
+                return true;
+            }
+        }
         i += 1;
     }
     false
