@@ -348,6 +348,10 @@ impl Cx<'_> {
             x if plain(x) => x,
             _ => return None,
         };
+        // (none where type inference met none)
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let Some(Ty::Struct(sid)) = self.peek(e) else { return None };
         let b = self.prog.base_of(sid) as usize;
         if !self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from) {

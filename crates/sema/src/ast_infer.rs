@@ -3750,8 +3750,23 @@ impl Inf<'_> {
                     };
                     if let Some(&id) = self.prog.index.get(&format!("__exr_str_{h}")) {
                         // (`s.get(r)`: the range's bounds are usize, as str's SliceIndex impls are)
-                        if h == "get" {
-                            avs.first().map(|&a| self.is_range_value(a));
+                        // (`s.get(range)`: Option<&str>, the range's bounds usize, as str's SliceIndex impls are; the helper takes the
+                        // bounds the lowering computes)
+                        if h == "get" && avs.len() == 1 {
+                            if let Some(&a) = avs.first() {
+                                if let Expr::Range(lo, hi, _) = &args[0] {
+                                    for x in lo.iter().chain(hi.iter()) {
+                                        let v = self.expr(x);
+                                        let k = self.known(Ty::Usize);
+                                        self.unify(v, k);
+                                    }
+                                } else {
+                                    self.is_range_value(a);
+                                }
+                            }
+                            let s = self.known(Ty::Str);
+                            let rr = self.with(Shape::Ref(false, s));
+                            return self.option_of(rr);
                         }
                         return self.apply_helper(id, tf, avs);
                     }
@@ -3795,6 +3810,14 @@ impl Inf<'_> {
 
     /// a Range / RangeFrom / RangeTo value (`b.get(r)` with `r: Range<usize>`, #304), read as a written range
     fn is_range_value(&mut self, v: u32) -> bool {
+        let r = self.is_range_value_in(v);
+        if r {
+            RANGE_VALUES.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn is_range_value_in(&mut self, v: u32) -> bool {
         let root = self.find(v);
         let sid = match self.shape[root as usize] {
             Some(Shape::Known(Ty::Struct(sid))) => sid,
@@ -3969,8 +3992,23 @@ impl Inf<'_> {
             if let Some(&id) = self.prog.index.get(&format!("{pre}{h}")) {
                 let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_ptr");
                 if !builtin {
-                    if h == "get" {
-                        avs.first().map(|&a| self.is_range_value(a));
+                    // (`s.get(range)`: Option<&str>, the range's bounds usize, as str's SliceIndex impls are; the helper takes the
+                    // bounds the lowering computes)
+                    if h == "get" && avs.len() == 1 {
+                        if let Some(&a) = avs.first() {
+                            if let Expr::Range(lo, hi, _) = &args[0] {
+                                for x in lo.iter().chain(hi.iter()) {
+                                    let v = self.expr(x);
+                                    let k = self.known(Ty::Usize);
+                                    self.unify(v, k);
+                                }
+                            } else {
+                                self.is_range_value(a);
+                            }
+                        }
+                        let s = self.known(Ty::Str);
+                        let rr = self.with(Shape::Ref(false, s));
+                        return self.option_of(rr);
                     }
                     return self.apply_helper(id, tf, avs);
                 }
@@ -4297,3 +4335,7 @@ fn named_fmt_arg<'a>(g: &'a str, name: &str) -> Option<&'a str> {
     }
     None
 }
+
+/// Whether type inference has met a range value where a range is read (`s[r]`, `b.get(r)`, #304): the lowering looks
+/// for one only then (set before the lowering of the fn that has it; it stays set)
+pub static RANGE_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

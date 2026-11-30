@@ -208,7 +208,7 @@ impl Cx<'_> {
         };
         // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
         // sees the slices the type inference saw)
-        if matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..)) {
+        if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
             let (nl, nr) = (self.range_value_index(left), self.range_value_index(right));
             if nl.is_some() || nr.is_some() {
                 let l = Box::new(nl.unwrap_or_else(|| left.clone()));

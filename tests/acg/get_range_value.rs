@@ -32,7 +32,9 @@ fn main() {
     let t = to(&mut w, ..4).is_none();
     println!("{:?} {:?}", w, t);
     let a = [1, 2, 3, 4];
-    let (i, j, k) = (1..=2, ..=1, ..1);
+    let i = 1..=2;
+    let j: std::ops::RangeToInclusive<usize> = ..=1;
+    let k: std::ops::RangeTo<usize> = ..1;
     println!("{:?} {:?} {:?} {:?}", a.get(i), a.get(j), a.get(k), a.get(2..=9));
     let s = "héllo";
     let r = 1..3;

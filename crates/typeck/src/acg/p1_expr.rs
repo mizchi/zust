@@ -371,7 +371,8 @@ impl Cx<'_> {
     // --- place (lvalue) ---------------------------------------------------
 
     pub(crate) fn place(&mut self, e: &Expr) -> R<Place> {
-        if let Some(ne) = self.range_value_index(e) {
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+        } else if let Some(ne) = self.range_value_index(e) {
             let ne: &Expr = self.keep_expr(ne);
             return self.place(ne);
         }
@@ -859,20 +860,21 @@ impl Cx<'_> {
     /// `s[r]` / `&s[r.clone()]` with `r` a Range value (quick-xml's `slice[(*r).clone()]`, #304) of a sequence or a
     /// string: the index of the written range of its fields, as the type inference reads it
     pub(crate) fn range_value_index(&self, e: &Expr) -> Option<Expr> {
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         match e {
-            Expr::Index(b, k, sp) if !matches!(&**k, Expr::Range(..)) => {
+            // (the key's shape, then its type, then the base's: most indexes are none of them)
+            Expr::Index(b, k, sp) if matches!(&**k, Expr::Path(..) | Expr::Field(..) | Expr::Unary(..) | Expr::MethodCall(..) | Expr::Paren(..)) => {
+                let r = self.range_of_value(k)?;
                 let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
                     Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
                     Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.prog.structs[self.prog.base_of(sid) as usize].name == "String",
                     _ => false,
                 };
-                if !seq {
-                    return None;
-                }
-                let r = self.range_of_value(k)?;
-                Some(Expr::Index(b.clone(), Box::new(r), *sp))
+                seq.then(|| Expr::Index(b.clone(), Box::new(r), *sp))
             }
-            Expr::Ref(m, x) => {
+            Expr::Ref(m, x) if matches!(&**x, Expr::Index(..)) => {
                 let ni = self.range_value_index(x)?;
                 Some(Expr::Ref(*m, Box::new(ni)))
             }
@@ -881,15 +883,6 @@ impl Cx<'_> {
     }
 
     pub(crate) fn expr(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
-        if matches!(e, Expr::Index(..) | Expr::Ref(_, _)) {
-            if let Some(ne) = self.range_value_index(e) {
-                let ne: &Expr = self.keep_expr(ne);
-                if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
-                    self.lets.insert(ne as *const Expr as usize, t);
-                }
-                return self.expr(ne, expected);
-            }
-        }
         // (no value has an unsized type: `&S { .. }` where `&S<[T]>` is expected makes an `S<[T; N]>`, then coerced)
         let expected = expected.filter(|t| !t.is_dst_struct());
         if self.user_code && matches!(e, Expr::MethodCall(..) | Expr::Index(..)) {
@@ -1245,6 +1238,15 @@ impl Cx<'_> {
             None => None,
         };
         match e {
+            // (`&s[r.clone()]` / `s[r]` with a range value: the index of its written range, #304)
+            Expr::Index(..) | Expr::Ref(..) if crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) && self.range_value_index(e).is_some() => {
+                let Some(ne) = self.range_value_index(e) else { unreachable!() };
+                let ne: &Expr = self.keep_expr(ne);
+                if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                self.expr(ne, expected)
+            }
             Expr::Call(..) | Expr::MethodCall(..) | Expr::Struct(..) if self.ret_call == Some(e as *const Expr as usize) => {
                 self.ret_call = None;
                 self.dst_hint = self.sret;

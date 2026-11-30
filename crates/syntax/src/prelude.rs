@@ -1968,16 +1968,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (a written `&str` counts for the ASCII ones only: `replace` / `repeat` are `mem::replace`'s, `Option::replace`'s
     // too; and not in a no_std program, which has no String for them to give and uses them of bytes)
     // (`s.get(1..3)` / `s.get(r)` with a range type the program names: a get of a range)
-    let get_range = need.contains("get")
-        && (["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive"].iter().any(|r| need.contains(*r))
-            || sc.any_pre("get_range", &[".get("], &|s| {
-                s.match_indices(".get(").any(|(i, _)| {
-                    let rest = &s[i + 5..];
-                    let end = rest.find(')').unwrap_or(rest.len());
-                    rest[..end].contains("..")
-                })
-            }));
     let mut str_evidence = |n: &str| -> bool {
+        // (`s.get(1..3)` / `s.get(r)` with a range type the program names: a get of a range, looked for only once
+        // the program has strings)
+        if n == "get" {
+            return (need.contains("String") || sc.has("\".get("))
+                && (["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive"].iter().any(|r| need.contains(*r))
+                    || sc.any_pre("get_range", &[".get("], &|s| {
+                        s.match_indices(".get(").any(|(i, _)| {
+                            let rest = &s[i + 5..];
+                            let end = rest.find(')').unwrap_or(rest.len());
+                            rest[..end].contains("..")
+                        })
+                    }));
+        }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
             || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !sc.has("no_std")
@@ -1986,12 +1990,25 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         .iter()
         .filter(|n| {
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
-                || str_evidence(n) && (**n != "get" || get_range)
+                || str_evidence(n)
         })
         .filter_map(|n| hs.get(n))
         .flatten()
         .copied()
         .collect();
+    // (`s.splitn(2, |c| ..)`: the closure form only with a closure or a fn written in a splitn's arguments)
+    let found: Vec<&'static str> = if found.contains(&"__exr_str_splitn_fn")
+        && !sc.any_pre("splitn_fn", &["splitn("], &|s| {
+            s.match_indices("splitn(").any(|(i, _)| {
+                let rest = &s[i + 7..];
+                let arg = &rest[..rest.find(')').unwrap_or(rest.len())];
+                arg.contains('|') || arg.contains("char::") || arg.contains("::is_")
+            })
+        }) {
+        found.into_iter().filter(|f| *f != "__exr_str_splitn_fn").collect()
+    } else {
+        found
+    };
     // (helpers that loop over chars and helpers that return an iterator also need the iterator parts)
     let iter_helper = found.iter().any(|f| {
         matches!(
@@ -2002,10 +2019,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (codegen turns a char passed for a helper's &str argument into UTF-8)
     if found.iter().any(|f| f.starts_with("__exr_str_")) {
         need.insert("__exr_char_utf8");
-    }
-    // (`s.get(..2)`: the helper takes any range, whose types a program may never name)
-    if found.contains(&"__exr_str_get") {
-        need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "RangeBounds", "start_bound", "end_bound"]);
     }
     // (a helper giving a String: the String it is, and its `&*s` / `as_str` (`&*NAME.to_ascii_lowercase()`))
     if found.iter().any(|f| matches!(*f, "__exr_str_to_ascii_lowercase" | "__exr_str_to_ascii_uppercase" | "__exr_str_to_lowercase" | "__exr_str_to_uppercase")) {

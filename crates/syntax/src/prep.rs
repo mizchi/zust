@@ -49,6 +49,21 @@ fn mix(h: u64, x: u64) -> u64 {
     h ^ (h >> 29)
 }
 
+/// Whether src writes `mod r#..`: by its `#`s (a byte search; the text with the prelude is large, and most `#`s are
+/// attributes')
+fn has_raw_mod(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut i = 0;
+    while let Some(k) = src[i..].find('#') {
+        let at = i + k;
+        if at >= 5 && &b[at - 5..at] == b"mod r" {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
 /// Preprocesses the whole (in with_prelude_in's original order)
 pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>) -> R<Prep> {
     let tl = lexer::expand_thread_local(src);
@@ -65,7 +80,7 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
         let _ = std::fs::write(p, s2);
     }
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
-    let unraw = if s2.contains("mod r#") { lexer::rename_raw_mods(s2) } else { None };
+    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods(s2) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
     let flat = lexer::flatten_modules_fix(s2, crates, fix);
     let s3: &str = match &flat {

@@ -16700,10 +16700,9 @@ fn __exr_str_split_at<G>(s: &str, mid: usize) -> (&str, &str) {
     (__exr_sub::<()>(s.as_ptr(), mid), __exr_sub::<()>(unsafe { s.as_ptr().add(mid) }, s.len() - mid))
 }
 
-/// `s.get(a..b)`: the part of the string in the range, None where it is out of the string or not at char boundaries
-fn __exr_str_get<R: RangeBounds<usize>>(s: &str, r: R) -> Option<&str> {
-    let a = match r.start_bound() { Bound::Included(&x) => x, Bound::Excluded(&x) => x + 1, Bound::Unbounded => 0 };
-    let b = match r.end_bound() { Bound::Included(&x) => x + 1, Bound::Excluded(&x) => x, Bound::Unbounded => s.len() };
+/// `s.get(a..b)`: the part of the string in the range's bounds (the lowering gives them, an inclusive end plus one),
+/// None where it is out of the string or not at char boundaries
+fn __exr_str_get<G>(s: &str, a: usize, b: usize) -> Option<&str> {
     if a > b || b > s.len() || !__exr_str_is_char_boundary::<()>(s, a) || !__exr_str_is_char_boundary::<()>(s, b) {
         return None;
     }

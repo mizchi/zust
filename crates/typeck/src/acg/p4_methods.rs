@@ -587,6 +587,19 @@ impl Cx<'_> {
             t = *i;
         }
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
+        // (`s.get(1..3)` / `s.get(r)` with a range value (#304): the prelude's `__exr_str_get` of the range's bounds)
+        if mc_name.as_str() == "get" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_str_get") {
+            let rg: Option<&Expr> = match &mc_args[0] {
+                r @ Expr::Range(..) => Some(r),
+                a => self.range_of_value(a).map(|r| &*self.keep_expr(r)),
+            };
+            if let Some(rg) = rg {
+                let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                let (lo, hi) = self.range_bounds(rg, len)?;
+                let sr = Ty::Ref(false, intern(Ty::Str));
+                return self.call_named("__exr_str_get", vec![Ty::Unit], &[(fat, sr), (lo, Ty::Usize), (hi, Ty::Usize)], SP).map(Some);
+            }
+        }
         Ok(Some(match mc_name.to_string().as_str() {
             "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
             "is_empty" => {
