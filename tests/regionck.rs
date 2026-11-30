@@ -7224,4 +7224,7 @@ fn part68_where_clauses_on_the_programs_types() {
     errors_at("struct Foo;\ntrait Tr {}\nimpl<T> Tr for T {}\nfn f() where Foo: Tr {}\nfn main() { f(); }\n", &[], "a blanket impl");
     errors_at("struct Foo;\nimpl From<&String> for Foo { fn from(_: &String) -> Foo { Foo } }\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { f(); }\n", &[], "an impl");
     errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a Foo> {}\nfn main() {}\n", &[], "not called");
+    // (from the review of #483: an alias of the type is the type; a call is a call expression, not a string's text)
+    errors_at("struct Foo;\ntype Alias = Foo;\nfn f() where Foo: From<Alias> {}\nfn main() { f(); }\n", &[], "From of an alias of the type");
+    errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { let _ = \"f(\"; }\n", &[], "a string's text");
 }

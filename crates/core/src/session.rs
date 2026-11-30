@@ -15113,9 +15113,10 @@ fn global_pred_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 let violated = if prog.user_traits.contains(tn) {
                     !prog.blanket_traits.contains(tn) && !has_impl
                 } else if tn == "From" {
-                    // (std's `From<T> for T` gives it only for the type itself)
-                    let arg = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(crate::parse::ty_text(t)) } else { None });
-                    !has_impl && arg.is_some_and(|a| a.trim() != seg.name)
+                    // (std's `From<T> for T` gives it only for the type itself, an alias of it too)
+                    let arg = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                    let same = arg.and_then(|t| crate::ast_types::tysyn(t, None).ok()).and_then(|t| prog.resolve_g(&t, &[]).ok()) == Some(crate::types::Ty::Struct(sid));
+                    !has_impl && arg.is_some() && !same
                 } else {
                     false
                 };
@@ -15132,20 +15133,43 @@ fn global_pred_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 if !hr {
                     return Some(format!("{}:1: the trait bound `{}: {bound}` is not satisfied (E0277)", it.line, seg.name));
                 }
-                // (the first call: `f(` as a word outside its own item)
+                // (the first call: a call expression of a path that ends in the fn's name, in another fn's body)
                 let name = fname.rsplit("::").next().unwrap_or(fname);
                 for (jj, jt) in user_items.iter().enumerate() {
                     if jj == ii {
                         continue;
                     }
                     let jtext = src.get(jt.start..jt.end).unwrap_or("");
-                    let jb = jtext.as_bytes();
-                    for (k, _) in jtext.match_indices(name) {
-                        let before_ok = k == 0 || !(jb[k - 1].is_ascii_alphanumeric() || jb[k - 1] == b'_' || jb[k - 1] == b'.');
-                        let after = jtext[k + name.len()..].trim_start();
-                        if before_ok && after.starts_with('(') && !jtext[..k].trim_end().ends_with("fn") {
-                            let line = jt.line + jtext[..k].matches('\n').count();
-                            let col = k - jtext[..k].rfind('\n').map_or(0, |n| n + 1) + 1;
+                    if !jtext.contains(name) {
+                        continue;
+                    }
+                    let Ok(jfile) = crate::parse::parse_file(jtext) else { continue };
+                    let Some(ItemKind::Fn(_, Some(body))) = jfile.items.first().map(|i| &i.kind) else { continue };
+                    let mut at: Option<crate::parse::Pos> = None;
+                    fn walk(e: &crate::parse::Expr, name: &str, at: &mut Option<crate::parse::Pos>) {
+                        if at.is_some() {
+                            return;
+                        }
+                        if let crate::parse::Expr::Call(callee, _) = e {
+                            if let crate::parse::Expr::Path(None, p) = &**callee {
+                                if p.segs.last().is_some_and(|s| s.name == name) {
+                                    *at = Some(p.pos);
+                                    return;
+                                }
+                            }
+                        }
+                        crate::ast_closure::each_child_pub(e, &mut |c| walk(c, name, at));
+                    }
+                    for st in &body.stmts {
+                        match st {
+                            crate::parse::Stmt::Let(_, _, Some(e), ..) | crate::parse::Stmt::Expr(e, _) => walk(e, name, &mut at),
+                            _ => {}
+                        }
+                    }
+                    if let Some(pos) = at {
+                        {
+                            let line = jt.line + (pos.line as usize).max(1) - 1;
+                            let col = pos.col as usize + 1;
                             let lts: Vec<String> = {
                                 let t = crate::parse::path_text(bp);
                                 let mut v: Vec<String> = vec![];
