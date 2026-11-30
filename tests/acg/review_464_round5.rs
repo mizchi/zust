@@ -1,5 +1,5 @@
 // (#464 review, round 5) a line comment between `mod` and a raw name; a slice's get to `..=usize::MAX` (a range value
-// too); bool's FromStr by `FromStr::from_str`; splitn with a `)` in a literal of its count
+// too); bool's FromStr by `FromStr::from_str`; splitn with a `)` in a literal of its count, raw strings too
 use std::str::FromStr;
 mod // a comment
 r#ref {
@@ -14,4 +14,7 @@ fn main() {
     println!("{}", b);
     let v: Vec<&str> = "a,b,c".splitn(")".len() + 1, |c: char| c == ',').collect();
     println!("{:?}", v);
+    // (a raw string's quote does not end the literal for the scan)
+    let w: Vec<&str> = "a,b,c".splitn(r#"" )"#.len() - 2, |c: char| c == ',').collect();
+    println!("{:?}", w);
 }

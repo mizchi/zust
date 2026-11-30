@@ -2039,6 +2039,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 let rb = rest.as_bytes();
                 let (mut d, mut q, mut end) = (0i32, 0usize, rest.len());
                 while q < rb.len() {
+                    // (a raw string, `r"..."` / `r#".."#`: to the quote with as many `#` after it, with no escapes)
+                    if rb[q] == b'r' && !(q > 0 && (rb[q - 1].is_ascii_alphanumeric() && rb[q - 1] != b'b' || rb[q - 1] == b'_')) {
+                        let h = rb[q + 1..].iter().take_while(|&&c| c == b'#').count();
+                        if rb.get(q + 1 + h) == Some(&b'"') {
+                            q += h + 2;
+                            while q < rb.len() && !(rb[q] == b'"' && rb.len() > q + h && rb[q + 1..=q + h].iter().all(|&c| c == b'#')) {
+                                q += 1;
+                            }
+                            q += h + 1;
+                            continue;
+                        }
+                    }
                     match rb[q] {
                         b'"' => {
                             q += 1;
