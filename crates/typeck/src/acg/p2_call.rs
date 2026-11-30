@@ -5177,6 +5177,9 @@ impl Cx<'_> {
                             let s0 = &self.prog.sigs[cid as usize];
                             let args = &self.prog.structs[cs as usize].args;
                             if s0.params.len() == bps.len() + 1 {
+                                // (and, as for a closure written there, two annotated parameters for one type parameter
+                                // of the bound's that it leaves unsolved (`F: FnOnce(A, A)`): of one type)
+                                let mut seen: Vec<(Ty, Ty)> = vec![];
                                 for (j, &b) in bps.iter().enumerate() {
                                     let gp = s0.params[j + 1];
                                     if matches!(gp, Ty::Param(k) if k as usize >= np + nc) || self.prog.has_param(self.prog.subst(gp, args)) {
@@ -5184,6 +5187,16 @@ impl Cx<'_> {
                                     }
                                     let at = self.prog.subst(gp, args);
                                     let bb = self.prog.partial_subst(b, &sol);
+                                    if let (Ty::Param(_), false) = (bb, self.prog.names_placeholder(at, 0)) {
+                                        match seen.iter().find(|x| x.0 == bb) {
+                                            Some(&(_, first)) if first != at => {
+                                                return Err(self.at(super::borrowck::pos(a), format!("type mismatch in closure arguments: the closure takes `{}` and `{}` where the bound gives one type (E0631)", self.prog.tn(first), self.prog.tn(at))));
+                                            }
+                                            Some(_) => {}
+                                            None => seen.push((bb, at)),
+                                        }
+                                        continue;
+                                    }
                                     if self.prog.has_param(bb) || self.prog.names_placeholder(bb, 0) || self.prog.names_placeholder(at, 0) || at == bb {
                                         continue;
                                     }
