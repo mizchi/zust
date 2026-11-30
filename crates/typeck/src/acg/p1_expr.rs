@@ -781,7 +781,8 @@ impl Cx<'_> {
         }
         let base = self.peek(b).map(|t| self.strip_refs(t));
         let seq = match base {
-            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            // (a str's too, `impl Index<Span> for str` (aho-corasick))
+            Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str) => true,
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
             _ => false,
         };
@@ -883,8 +884,34 @@ impl Cx<'_> {
                 seq.then(|| Expr::Index(b.clone(), Box::new(r), *sp))
             }
             Expr::Ref(m, x) if matches!(&**x, Expr::Index(..)) => {
-                let ni = self.range_value_index(x)?;
-                Some(Expr::Ref(*m, Box::new(ni)))
+                if let Some(ni) = self.range_value_index(x) {
+                    return Some(Expr::Ref(*m, Box::new(ni)));
+                }
+                // (a range a call gives, `&s[span.range()]` (aho-corasick's `impl Index<Span> for str`): evaluated once,
+                // `{ let __exr_rv = span.range(); &s[__exr_rv.start..__exr_rv.end] }`)
+                let Expr::Index(b, k, sp) = &**x else { return None };
+                if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
+                    return None;
+                }
+                let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
+                let base = self.prog.base_of(sid) as usize;
+                if !self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from) {
+                    return None;
+                }
+                let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
+                    Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
+                    Some(Ty::Struct(s)) => self.vec_fields(s).is_some() || self.prog.structs[self.prog.base_of(s) as usize].name == "String",
+                    _ => false,
+                };
+                if !seq {
+                    return None;
+                }
+                let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
+                let stmts = vec![
+                    Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()),
+                    Stmt::Expr(Expr::Ref(*m, Box::new(Expr::Index(b.clone(), Box::new(r), *sp))), false),
+                ];
+                Some(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }))
             }
             _ => None,
         }

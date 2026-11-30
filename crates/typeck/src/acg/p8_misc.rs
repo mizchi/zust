@@ -376,8 +376,13 @@ impl Cx<'_> {
         if !self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from) {
             return None;
         }
+        Self::range_fields(&self.prog.structs[b].name, e)
+    }
+
+    /// The written range of a range value's fields: `e.start..e.end` of a Range, and so on (None for another type)
+    pub(crate) fn range_fields(name: &str, e: &Expr) -> Option<Expr> {
         let f = |x: &str| Some(Box::new(Expr::Field(Box::new(Expr::Paren(Box::new(e.clone()))), x.to_string(), Default::default())));
-        match self.prog.structs[b].name.as_str() {
+        match name {
             "Range" => Some(Expr::Range(f("start"), f("end"), false)),
             "RangeFrom" => Some(Expr::Range(f("start"), None, false)),
             "RangeTo" => Some(Expr::Range(None, f("end"), false)),
