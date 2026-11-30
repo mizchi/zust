@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795998230100,
+  "lastUpdate": 1795998233713,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -186373,6 +186373,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/dd9eda923656fff078fa24dfb26a21eeb57e6d19"
         },
         "date": 1795997775782,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2002,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1609,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 75.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5577,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "62d7f5be74c472df170060f0ee189c2483cdf286",
+          "message": "hashbrown, part 5: a loop over a program's own `iter` that borrows nothing (#457)\n\n`for x in v.iter()` took a loan of v for the whole loop, as `&v`, whatever `iter` is: right for std's views, which\nborrow v, but not for a program's own `iter` whose result the signature says borrows nothing of its receiver\n(hashbrown's `fn iter(&self) -> RawIter<T>`, raw pointers): `for item in self.table.iter() { self.table.erase(item) }`\n(HashMap::retain, HashTable::retain) was E0502. Such a loop takes the loan only where bk_ret_from says the result\nborrows self.\n\nhashbrown 0.17.2's own crate: 9 borrow-check false positives to 7.\n\nTests: tests/acg/own_iter_without_borrow.rs (accepted), tests/security/borrow_own_iter_holds_receiver.rs (an `iter`\nreturning `std::slice::Iter<'_, u32>` is still E0502).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:05:42+09:00",
+          "tree_id": "c512b9f4a25c2c590cd19c9a25f48dee135546da",
+          "url": "https://github.com/mizchi/zust/commit/62d7f5be74c472df170060f0ee189c2483cdf286"
+        },
+        "date": 1795998233109,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
