@@ -7397,6 +7397,22 @@ impl __CowStr {
     }
 }
 
+// (`Cow<str>`s equal by their text, Owned or Borrowed: two from_utf8_lossy results of one text; `==` calls it, as a
+// String's inherent `eq`)
+impl __CowStr {
+    pub fn eq(&self, other: &__CowStr) -> bool {
+        let a: &str = match self {
+            __CowStr::Borrowed(s) => *s,
+            __CowStr::Owned(v) => v.as_str(),
+        };
+        let b: &str = match other {
+            __CowStr::Borrowed(s) => *s,
+            __CowStr::Owned(v) => v.as_str(),
+        };
+        a.as_bytes() == b.as_bytes()
+    }
+}
+
 impl Deref for __CowStr {
     type Target = str;
     fn deref(&self) -> &str {
