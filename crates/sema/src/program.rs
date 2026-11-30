@@ -4321,6 +4321,12 @@ impl Program {
         // (`t: Into<X>` for a type X of the program's: std's `impl<T, U: From<T>> Into<U> for T`, so X's `From<t>`, X
         // itself, or the program's `impl Into<X> for t`; anything else as before)
         if let Some(x) = tr.strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(str::trim) {
+            // (t itself, compared without lifetimes: `Range<Cursor>: Into<Range<Cursor<'a>>>` (syn's Error::new_range),
+            // by std's `impl<T> From<T> for T`)
+            let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
+            if !self.has_param(t) && plain(x) == plain(&self.tn(t)) {
+                return true;
+            }
             if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
                 let xt = Ty::Struct(xs);
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
