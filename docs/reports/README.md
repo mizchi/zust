@@ -157,3 +157,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-29 | [Region (lifetime) checking, part 57: generic supertraits through trait objects, impls told apart by the trait's arguments (higher-ranked bounds, 15)](2026-11-29-09-region-check-57.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 58: lifetime arguments of calls, late-bound and early-bound lifetimes (higher-ranked bounds, 16)](2026-11-29-10-region-check-58.md) |
 | 2026-11-29 | [Region (lifetime) checking, part 59: type aliases' lifetime arguments, generic fns for higher-ranked bounds in generic bodies (higher-ranked bounds, 17)](2026-11-29-11-region-check-59.md) |
+| 2026-11-30 | [Region (lifetime) checking, part 60: methods of slice impls on arrays, constants of impls through their traits' lifetimes (higher-ranked bounds, 18)](2026-11-30-01-region-check-60.md) |
