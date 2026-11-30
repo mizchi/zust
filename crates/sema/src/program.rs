@@ -2708,7 +2708,8 @@ impl Program {
                 }
                 if ss.track_caller {
                     // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
-                    if need_main && ii < user && name == "main" && ss.is_main {
+                    // (not under `--test`, whose entry is the harness's: the crate's main is a fn there, as rustc's)
+                    if need_main && ii < user && name == "main" && ss.is_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY)) {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);

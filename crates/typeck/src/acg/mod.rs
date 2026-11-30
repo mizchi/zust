@@ -635,6 +635,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         or_groups: Default::default(),
         rel_parts: None,
         index_owns: false,
+        index_read: 0,
         scrut_mut: false,
         ann_init: 0,
         part_vars: vec![],
@@ -1467,6 +1468,9 @@ pub struct Cx<'p> {
     pub rel_parts: Option<PatParts>,
     /// The next indexable owns a new value it indexes (an index expression's place, `[A(1)][0]`)
     pub index_owns: bool,
+    /// The index expression being read by value (its address; 0: none): a program's `Index` / `IndexMut` there calls
+    /// `index`, as rustc does for a read; any other place of it (a write, `&mut`, a `&mut self` receiver) `index_mut`
+    pub index_read: usize,
     /// The next scrutinee is placed mutable: a pattern binds by `ref mut` (scrut_place)
     pub scrut_mut: bool,
     /// The initializer of the `let` with a type annotation being typed, by address (0 if none): the type it is

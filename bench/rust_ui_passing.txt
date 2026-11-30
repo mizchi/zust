@@ -417,6 +417,7 @@ compile-fail	async-await/async-closures/kind-due-to-arg-with-box-wrap.rs
 check-pass	async-await/async-closures/mac-body.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
 compile-fail	async-await/async-closures/not-clone-closure.rs
+compile-fail	async-await/async-closures/pretty-async-fn-opaque.rs
 check-pass	async-await/async-closures/sig-from-bare-fn.rs
 compile-fail	async-await/async-closures/suggest-async-block-issue-140265.rs
 compile-fail	async-await/async-closures/suggest-impl-async-fn-issue-148493.rs
@@ -1146,6 +1147,7 @@ compile-fail	borrowck/issue-87456-point-to-closure.rs
 compile-fail	borrowck/issue-91206.rs
 compile-fail	borrowck/issue-92015.rs
 compile-fail	borrowck/issue-93093.rs
+compile-fail	borrowck/issue-95079-missing-move-in-nested-closure.rs
 run-pass	borrowck/lazy-init.rs
 compile-fail	borrowck/liberated-region-from-outer-closure.rs
 compile-fail	borrowck/many-mutable-borrows.rs
@@ -4449,6 +4451,7 @@ check-pass	lint/int_to_ptr-no_std.rs
 check-pass	lint/int_to_ptr-unsized.rs
 check-pass	lint/int_to_ptr.rs
 compile-fail	lint/invalid_null_args.rs
+check-pass	lint/issue-102705.rs
 check-pass	lint/issue-103317.rs
 compile-fail	lint/issue-103435-extra-parentheses.rs
 compile-fail	lint/issue-104392.rs
@@ -5047,6 +5050,7 @@ compile-fail	methods/method-self-arg-1.rs
 compile-fail	methods/method-self-arg-2.rs
 run-pass	methods/method-self-arg.rs
 compile-fail	methods/method-suggestion-trait-with-extra-generics-no-ice.rs
+run-pass	methods/method-two-trait-defer-resolution-2.rs
 run-pass	methods/method-two-traits-distinguished-via-where-clause.rs
 compile-fail	methods/method-value-without-call.rs
 run-pass	methods/method-where-clause.rs
@@ -7486,6 +7490,7 @@ compile-fail	self/point-at-arbitrary-self-type-trait-method.rs
 run-pass	self/self-as-trait-call-in-method-body.rs
 check-pass	self/self-ctor-nongeneric.rs
 compile-fail	self/self-ctor.rs
+run-pass	self/self-impl-2.rs
 check-pass	self/self-in-method-body-resolves.rs
 run-pass	self/self-in-mut-slot-immediate-value.rs
 compile-fail	self/self-infer.rs
@@ -8320,6 +8325,7 @@ compile-fail	traits/coercion-generic-bad.rs
 compile-fail	traits/coercion-generic-regions.rs
 run-pass	traits/coercion-generic.rs
 check-pass	traits/composition-trivial.rs
+run-pass	traits/conditional-dispatch.rs
 check-pass	traits/const-traits/call-generic-method-nonconst-bound.rs
 compile-fail	traits/const-traits/gate.rs
 check-pass	traits/const-traits/group-traits.rs

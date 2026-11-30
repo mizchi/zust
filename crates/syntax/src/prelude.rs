@@ -1985,15 +1985,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (`s.get(1..3)` / `s.get(r)` with a range type the program names: a get of a range, looked for only once
         // the program has strings)
         if n == "get" {
-            return (need.contains("String") || sc.has("\".get(") || sc.has("&str") || sc.has(" str") || sc.has("'static str"))
-                && (["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive"].iter().any(|r| need.contains(*r))
-                    || sc.any_pre("get_range", &[".get("], &|s| {
-                        s.match_indices(".get(").any(|(i, _)| {
-                            let rest = &s[i + 5..];
-                            let end = rest.find(')').unwrap_or(rest.len());
-                            rest[..end].contains("..")
-                        })
-                    }));
+            // (a string literal anywhere counts, `let s = "abc"; s.get(r)`; and a range anywhere, `let r = 0..2;`)
+            return (need.contains("String") || sc.has("\"") || sc.has("&str") || sc.has(" str"))
+                && (["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive", "RangeFull"].iter().any(|r| need.contains(*r)) || sc.has(".."));
         }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
@@ -2014,7 +2008,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         && !sc.any_pre("splitn_fn", &["splitn("], &|s| {
             s.match_indices("splitn(").any(|(i, _)| {
                 let rest = &s[i + 7..];
-                let arg = &rest[..rest.find(')').unwrap_or(rest.len())];
+                // (to the call's own `)`, past the nested ones: `splitn(count(), |c| ..)`)
+                let mut d = 0i32;
+                let end = rest
+                    .bytes()
+                    .position(|c| {
+                        match c {
+                            b'(' => d += 1,
+                            b')' => d -= 1,
+                            _ => {}
+                        }
+                        d < 0
+                    })
+                    .unwrap_or(rest.len());
+                let arg = &rest[..end];
                 // (or a predicate by name: a second argument that is not a string or char literal)
                 let pat = arg.split_once(',').map_or("", |(_, p)| p.trim_start());
                 arg.contains('|') || arg.contains("char::") || arg.contains("::is_") || pat.starts_with(|c: char| c.is_alphabetic() || c == '_')

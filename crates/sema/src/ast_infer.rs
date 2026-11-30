@@ -3854,7 +3854,7 @@ impl Inf<'_> {
         };
         let b = self.prog.base_of(sid) as usize;
         if !(self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from)
-            && matches!(self.prog.structs[b].name.as_str(), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive"))
+            && matches!(self.prog.structs[b].name.as_str(), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive" | "RangeFull"))
         {
             return false;
         }

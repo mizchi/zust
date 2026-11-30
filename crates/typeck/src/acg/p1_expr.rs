@@ -681,7 +681,9 @@ impl Cx<'_> {
             // builtin indexing by usize)
             Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
                 // (index_mut only where the program has one for this index type: a read needs only Index)
+                // (and a read by value is Index's, whose impl may differ from IndexMut's (index_read))
                 let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)))
+                    || std::mem::take(&mut self.index_read) == e as *const Expr as usize
                     || !self.peek(k).is_some_and(|kt| {
                         self.prog.fns_named("index_mut").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&kt)))
                     });
@@ -703,7 +705,9 @@ impl Cx<'_> {
                         && (self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some())) =>
             {
                 let Some(Ty::Struct(sid)) = self.peek_or_static(b).map(|t| self.strip_refs(t)) else { unreachable!() };
-                let m = if self.prog.method(sid, "index_mut").is_some() { "index_mut" } else { "index" };
+                // (a read by value is index's, as rustc: the two impls may give different elements (index_read))
+                let read = std::mem::take(&mut self.index_read) == e as *const Expr as usize && self.prog.method(sid, "index").is_some();
+                let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(mcall(Expr::Paren(b.clone()), m, vec![(**k).clone()]));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
                 // place itself)
@@ -1911,7 +1915,10 @@ impl Cx<'_> {
                 if copy_out {
                     self.bk_frame();
                 }
+                // (read by value: a program's Index, not its IndexMut)
+                let ir = std::mem::replace(&mut self.index_read, e as *const Expr as usize);
                 let p = self.place(e);
+                self.index_read = ir;
                 if copy_out {
                     let srcs = self.bk.frames.pop().unwrap_or_default();
                     match &p {
@@ -2843,7 +2850,16 @@ impl Cx<'_> {
                 self.bk_frame();
             }
             let pm = std::mem::replace(&mut self.bk.place_mut, m);
+            // (a shared borrow of an index, `&g[0]`, reads it: a program's Index (index_read))
+            let ir = if !m && matches!(strip_paren(rexpr), Expr::Index(..)) {
+                Some(std::mem::replace(&mut self.index_read, strip_paren(rexpr) as *const Expr as usize))
+            } else {
+                None
+            };
             let pl = self.place(rexpr);
+            if let Some(ir) = ir {
+                self.index_read = ir;
+            }
             self.bk.place_mut = pm;
             if let Some(l) = shr_root {
                 for s in self.bk.frames.pop().unwrap_or_default() {

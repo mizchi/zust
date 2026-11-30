@@ -448,7 +448,22 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         return Ok(text);
     }
     let b = text.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let mut toks = crate::lexer::tokenize(b);
+    // (a raw name as one token, as load_mods does: `mod r#ref;` in a macro's body declares `ref.rs`)
+    if text.contains("r#") {
+        let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
+        let mut k = 0;
+        while k < toks.len() {
+            if k + 2 < toks.len() && toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == b"r" && toks[k + 1].0 == 1 && b[toks[k + 1].1] == b'#' && toks[k + 1].1 == toks[k].2 && toks[k + 2].0 == 0 && toks[k + 2].1 == toks[k + 1].2 {
+                m.push((0, toks[k].1, toks[k + 2].2));
+                k += 3;
+                continue;
+            }
+            m.push(toks[k]);
+            k += 1;
+        }
+        toks = m;
+    }
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
     let opens = |k: usize| is_sym(k, b'{') || is_sym(k, b'(') || is_sym(k, b'[');

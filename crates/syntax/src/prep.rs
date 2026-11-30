@@ -56,8 +56,12 @@ fn has_raw_mod(src: &str) -> bool {
     let mut i = 0;
     while let Some(k) = src[i..].find('#') {
         let at = i + k;
-        if at >= 5 && &b[at - 5..at] == b"mod r" {
-            return true;
+        // (`mod r#ref`, any whitespace or a comment between `mod` and `r#`: the tokens decide, rename_raw_mods)
+        if at >= 1 && b[at - 1] == b'r' && (at < 2 || !(b[at - 2].is_ascii_alphanumeric() || b[at - 2] == b'_')) {
+            let before = src[..at - 1].trim_end();
+            if before.ends_with("mod") || before.ends_with("*/") {
+                return true;
+            }
         }
         i = at + 1;
     }

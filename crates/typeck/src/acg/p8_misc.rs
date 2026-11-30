@@ -362,8 +362,16 @@ impl Cx<'_> {
             "Range" => Some(Expr::Range(f("start"), f("end"), false)),
             "RangeFrom" => Some(Expr::Range(f("start"), None, false)),
             "RangeTo" => Some(Expr::Range(None, f("end"), false)),
-            "RangeInclusive" => Some(Expr::Range(f("start"), f("end"), true)),
+            // (an exhausted one (`done`, which next() sets with its ends equal) starts past its end, as std's
+            // into_slice_range: `[start, end + 1][done as usize]`, an empty range at end + 1)
+            "RangeInclusive" => {
+                let past = Expr::MethodCall(f("end")?, "wrapping_add".into(), vec![], vec![Expr::Lit("1usize".to_string(), crate::parse::Pos::default())], Default::default());
+                let done = Expr::Cast(f("done")?, Box::new(crate::parse::Ty::Path(None, crate::acg::path_of("usize"))));
+                let start = Expr::Index(Box::new(Expr::Array(vec![*f("start")?, past])), Box::new(done), Default::default());
+                Some(Expr::Range(Some(Box::new(start)), f("end"), true))
+            }
             "RangeToInclusive" => Some(Expr::Range(None, f("end"), true)),
+            "RangeFull" => Some(Expr::Range(None, None, false)),
             _ => None,
         }
     }
