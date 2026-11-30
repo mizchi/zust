@@ -14038,7 +14038,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     && sig.generics.iter().any(|(_, bs)| !bs.iter().any(|b| b == "'static"))
                     && (sig_static
                         || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
-                            static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| body.contains(&format!("{n}(")) && names_word(body, n))
+                            static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                         }));
                 if !moves && !statics {
                     if !wanted() {
@@ -14590,6 +14590,19 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     fn in_expr(e: &Expr, f: Found) {
         match e {
             Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return in_block(b, f),
+            // (the bodies of `if`, `while` and `for` as blocks, whose `let`s' annotations are read)
+            Expr::If(c, b, els) => {
+                in_expr(c, f);
+                in_block(b, f);
+                if let Some(x) = els {
+                    in_expr(x, f);
+                }
+                return;
+            }
+            Expr::While(_, c, b) | Expr::For(_, _, c, b) => {
+                in_expr(c, f);
+                return in_block(b, f);
+            }
             Expr::Path(Some(q), p) if p.segs.len() >= 2 => f(q, &p.segs[p.segs.len() - 2], crate::wf::pos_of(q).unwrap_or(p.pos)),
             Expr::Cast(_, t) => in_ty(t, f),
             _ => {}
@@ -14597,7 +14610,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         crate::ast_closure::each_child_pub(e, &mut |c| in_expr(c, f));
     }
     // (the bound of the trait seg for the type parameter q, or the error)
-    fn check(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
+    fn check(prog: &Program, generics: &[(String, Vec<String>)], where_traits: &[&str], q: &PTy, tr: &Seg) -> Option<String> {
         if !prog.user_traits.contains(&tr.name) || prog.blanket_traits.contains(&tr.name) {
             return None;
         }
@@ -14667,9 +14680,13 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if head.rsplit("::").next() == Some(tr.name.as_str()) {
                 let inner = b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
                 let got: Vec<String> = crate::program::written_type_args(inner).iter().map(|a| bare(a)).collect();
-                return want.is_empty() || got.is_empty() || want == got;
+                // (arguments one writes that the other leaves to the trait's defaults (`T: Pick<u16>` for `<T as
+                // Pick<u16, u8>>`), or a type alias's name (`Byte` for `u8`): taken to give it)
+                let alias = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| prog.aliases.contains_key(w));
+                return want.len() != got.len() || want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g));
             }
-            prog.bound_implies(b, &[tr.name.as_str()], true, 0)
+            // (through a supertrait, or a trait with a where clause, which may name one: `trait Sub where Self: Get`)
+            prog.bound_implies(b, &[tr.name.as_str()], true, 0) || (!where_traits.is_empty() && prog.bound_implies(b, where_traits, false, 0))
         };
         if bounds.iter().any(gives) {
             return None;
@@ -14680,6 +14697,18 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     if prog.user_traits.is_empty() {
         return None;
     }
+    // (the program's traits whose header has a where clause, which may give supertraits (`where Self: Get`) the
+    // summaries' supertraits leave out)
+    let where_traits: Vec<&str> = items[..user.min(items.len())]
+        .iter()
+        .zip(sums)
+        .filter_map(|(it, sm)| {
+            let n = sm.trait_decl.as_deref()?;
+            let text = src.get(it.start..it.end)?;
+            let head = text.split('{').next().unwrap_or(text);
+            head.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "where").then_some(n)
+        })
+        .collect();
     for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
         let Some((_, sig)) = sm.fns.first() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
@@ -14691,7 +14720,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         let mut found: Option<(Pos, String)> = None;
         let mut f = |q: &PTy, tr: &Seg, pos: Pos| {
             if found.is_none() {
-                found = check(prog, &sig.generics, q, tr).map(|m| (pos, m));
+                found = check(prog, &sig.generics, &where_traits, q, tr).map(|m| (pos, m));
             }
         };
         for t in fsig.params.iter().map(|p| &p.1).chain(fsig.ret.iter()) {

@@ -6949,9 +6949,9 @@ fn part61_generic_fns_rechecked_with_placeholders_for_static() {
     // lifetime) or its body calls a fn of the program's that bounds a parameter by 'static: the instance's fresh
     // regions do not tell (suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs,
     // suggestions/suggest-impl-trait-lifetime.rs))
-    errors_at("trait Foo {}\nstruct Bar<R>(R);\nimpl<R> Foo for Bar<R> {}\nfn bb<R>(r: R) -> Box<dyn Foo> {\n    Box::new(Bar(r))\n}\nfn main() { let a = 1; let _b = bb(&a); }\n", &[(5, "may not live long enough")], "Box<dyn>");
-    errors_at("fn foo<T>(d: T) {\n    bar(d);\n}\nfn bar<T: 'static>(_d: T) {}\nfn main() { foo(1u8); }\n", &[(2, "may not live long enough")], "a 'static callee");
-    errors_at("use std::fmt::Debug;\nfn foo(d: impl Debug) {\n    bar(d);\n}\nfn bar(d: impl Debug + 'static) { println!(\"{:?}\", d) }\nfn main() { foo(\"hi\"); }\n", &[(3, "may not live long enough")], "impl Debug + 'static");
+    errors_at("trait Foo {}\nstruct Bar<R>(R);\nimpl<R> Foo for Bar<R> {}\nfn bb<R>(r: R) -> Box<dyn Foo> {\n    Box::new(Bar(r))\n}\nfn main() { let a = 1; let _b = bb(&a); }\n", &[(5, "may not live long enough (it must outlive `'static`) (E0310)")], "Box<dyn>");
+    errors_at("fn foo<T>(d: T) {\n    bar(d);\n}\nfn bar<T: 'static>(_d: T) {}\nfn main() { foo(1u8); }\n", &[(2, "may not live long enough (it must outlive `'static`) (E0310)")], "a 'static callee");
+    errors_at("use std::fmt::Debug;\nfn foo(d: impl Debug) {\n    bar(d);\n}\nfn bar(d: impl Debug + 'static) { println!(\"{:?}\", d) }\nfn main() { foo(\"hi\"); }\n", &[(3, "may not live long enough (it must outlive `'static`) (E0310)")], "impl Debug + 'static");
     errors_at("trait Foo {}\nimpl<R> Foo for R {}\nfn ok<R: 'static>(r: R) -> Box<dyn Foo> { Box::new(r) }\nfn ok3<'a, R: Foo + 'a>(r: R) -> Box<dyn Foo + 'a> { Box::new(r) }\nfn ok4<R: Clone>(_r: &R) -> Box<dyn Fn() -> usize> { let n = 3; Box::new(move || n) }\nfn main() { let _ = ok(1u8); let _ = ok3(3u8); let _ = ok4(&1u8); }\n", &[], "ok");
 }
 
@@ -6963,4 +6963,13 @@ fn implied_bounds_through_phantom_data_three_structs_down() {
     errors_at("mod raw {\n    pub struct RawIter<T> { pub p: *const T, pub items: usize }\n    impl<T> Clone for RawIter<T> { fn clone(&self) -> Self { Self { p: self.p, items: self.items } } }\n}\nmod map {\n    use std::marker::PhantomData;\n    use crate::raw::RawIter;\n    pub struct Iter<'a, K, V> { pub inner: RawIter<(K, V)>, pub marker: PhantomData<(&'a K, &'a V)> }\n    impl<K, V> Clone for Iter<'_, K, V> { fn clone(&self) -> Self { Iter { inner: self.inner.clone(), marker: PhantomData } } }\n    pub struct Keys<'a, K, V> { pub inner: Iter<'a, K, V> }\n    impl<K, V> Clone for Keys<'_, K, V> { fn clone(&self) -> Self { Keys { inner: self.inner.clone() } } }\n}\nmod set {\n    use crate::map::Keys;\n    pub struct Iter<'a, K> { pub iter: Keys<'a, K, ()> }\n    impl<K> Clone for Iter<'_, K> { fn clone(&self) -> Self { Iter { iter: self.iter.clone() } } }\n}\nfn main() {}\n", &[], "set::Iter clone");
     errors_at("use std::marker::PhantomData;\npub struct A<'a, K> { m: PhantomData<(&'a K, &'a ())> }\npub struct B<'a, K> { a: A<'a, K> }\npub struct C<'a, K> { b: B<'a, K> }\npub fn h<'a, K: Send>(_c: &C<'a, K>, k: K) -> Box<dyn Send + 'a> { Box::new(k) }\nfn main() {}\n", &[], "K: 'a implied");
     errors_at("use std::marker::PhantomData;\npub struct A<'a, K> { m: PhantomData<(&'a (), K)> }\npub struct B<'a, K> { a: A<'a, K> }\npub struct C<'a, K> { b: B<'a, K> }\npub fn h<'a, K: Send>(_c: &C<'a, K>, k: K) -> Box<dyn Send + 'a> { Box::new(k) }\nfn main() {}\n", &[(5, "the parameter type `K` may not live long enough (it must outlive `'a`) (E0309)")], "nothing implied");
+}
+
+#[test]
+fn part61_qualified_projections_review_cases() {
+    // (each checked with rustc 1.97: a `let` in an `if`'s body is read too; a bound that leaves an argument to the
+    // trait's default, or a trait with a where clause on Self, gives the trait)
+    errors_at("trait Get { type Value; }\nfn f<T>() {\n    if true { let _x: Option<<T as Get>::Value> = None; }\n}\nfn main() {}\n", &[(3, "the trait bound `T: Get` is not satisfied (E0277)")], "in an if");
+    errors_at("trait Pick<A, B = u8> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u8>>::Out>) {}\nfn main() {}\n", &[], "defaults");
+    errors_at("trait Get { type Value; }\ntrait Sub where Self: Get {}\nfn f<T: Sub>(_: Option<<T as Get>::Value>) {}\nfn main() {}\n", &[], "where Self");
 }

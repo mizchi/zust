@@ -3029,16 +3029,19 @@ impl Cx<'_> {
         });
         // (argument by argument: one of the impl's that names its parameter tells nothing here (`impl<T> Pick<T, u8> for
         // T`), the others are the path's (`<() as Pick<(), u16>>::C` is not that impl's))
+        // (arguments the path leaves to the trait's defaults or writes as constants, which `want` leaves out, are not
+        // compared; others by the types they resolve to (`Byte` for `u8`), when both do)
         let fits = |ci: &u32| {
             let (_, g, bargs) = &self.prog.blanket_consts[ci];
             let names_g = |b: &crate::types::TySyn| format!("{b:?}").contains(&format!("Named({g:?})"));
-            want.as_ref().is_none_or(|w| bargs.is_empty() || (w.len() == bargs.len() && w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b))))
+            let differ = |w: &crate::types::TySyn, b: &crate::types::TySyn| matches!((self.prog.resolve_g(w, &[]), self.prog.resolve_g(b, &[])), (Ok(x), Ok(y)) if x != y);
+            want.as_ref().is_none_or(|w| bargs.is_empty() || w.len() != bargs.len() || w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b) || !differ(w, b)))
         };
         if found.len() > 1 {
             if tr.is_none() {
                 return None;
             }
-            found.retain(|ci| want.as_ref().is_some_and(|w| &self.prog.blanket_consts[ci].2 == w));
+            found.retain(|ci| want.is_some() && fits(ci));
             if found.len() != 1 {
                 return Some(Err(()));
             }
