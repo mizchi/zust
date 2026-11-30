@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795999259321,
+  "lastUpdate": 1795999263175,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -115300,6 +115300,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 169.828,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc8561e5a9dbe154a3391fc5098d5a140ce4de7a",
+          "message": "hashbrown, part 6: a closure argument apart from the result; `ref` bindings under `&mut` patterns (#462)\n\nA closure passed by value always flowed what it borrows into the call's result, so a result bound to a local and\nreturned held the closure's capture: `let r = t.get(0, |k| is_match(k)); r` with `fn get(&self, _: u64, eq: impl\nFnMut(&T) -> bool) -> Option<&T>` was E0373 (hashbrown raw_entry.rs `search`, `insert_with_hasher`). An argument\nwhose parameter is a type parameter the result does not name, bound by an `Fn..` given only shared references or\nvalues and returning a value with no reference (`-> bool`, `-> u64`), is now apart from the result: what it borrows\nis held until the call only (bk_call_temp_all), so conflicts with it there are still reported.\n\n`let &mut (ref mut k, ref mut v) = table.insert_entry(..); (k, v)` borrowed the temporary that holds the returned\n`&mut`, not what it points to: E0515. A `ref` binding under a `&` / `&mut` pattern no longer takes a loan of the\nscrutinee's temporary, unless the scrutinee is `&e` of a temporary itself (`let &mut (ref mut k, _) = &mut (1, 2);`\nreturning k is still E0515).\n\nhashbrown 0.17.2's own crate: 7 borrow-check false positives to 2 (the two E0373 and three E0515 in raw_entry.rs).\n\nTests: tests/acg/closure_arg_apart_from_result.rs (== rustc, with and without -O); tests/security/\nborrow_closure_arg_held_until_call.rs (E0502), borrow_closure_arg_result_outlives_table.rs (E0597),\nborrow_ref_pat_of_temporary.rs (E0515).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T09:34:38+09:00",
+          "tree_id": "f3e45b3bccf2e4df045cd854a453198065368204",
+          "url": "https://github.com/mizchi/zust/commit/cc8561e5a9dbe154a3391fc5098d5a140ce4de7a"
+        },
+        "date": 1795999262524,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.286,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.063,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.245,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 19.771,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.474,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.87,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.498,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 247.855,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 169.918,
             "unit": "MiB"
           }
         ]
