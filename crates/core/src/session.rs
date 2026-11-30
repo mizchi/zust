@@ -2580,6 +2580,9 @@ impl Session {
         if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = global_pred_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -15067,6 +15070,98 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
         if let Some((pos, m)) = found {
             return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+        }
+    }
+    None
+}
+
+/// E0277 of a free fn's where clause on a type of the program's (no type parameter of its own) whose trait has no impl
+/// for the type at all: `fn f() where for<'a> Foo: From<&'a String>` with no `impl From<..> for Foo`
+/// (traits/explicit-reference-cast-hrtb.rs). rustc proves a higher-ranked one at each call (at the first call's
+/// place here) and another at the fn. Of the program's traits with no blanket impl, and of `From` with an argument
+/// other than the type
+fn global_pred_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        let Some((fname, sig)) = sm.fns.first() else { continue };
+        if sig.preds.is_empty() || !sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() {
+            continue;
+        }
+        let Some(it) = user_items.get(ii) else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end())) else { continue };
+        let Some(ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let own: Vec<&str> = fs.generics.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        for (t, bs) in &fs.generics.preds {
+            let PTy::Path(None, tp) = t else { continue };
+            let [seg] = tp.segs.as_slice() else { continue };
+            if !seg.args.is_empty() || seg.fn_args.is_some() {
+                continue;
+            }
+            let Ok(crate::types::Ty::Struct(sid)) = prog.resolve_g(&crate::types::TySyn::Named(seg.name.clone()), &[]) else { continue };
+            if prog.struct_item.get(sid as usize).is_none_or(|&i| i as usize >= user) {
+                continue;
+            }
+            let base = prog.base_of(sid);
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                let tn = last.name.as_str();
+                let has_impl = prog.impls.iter().any(|(s2, x)| *s2 == base && x.split('<').next().unwrap_or(x).trim() == tn);
+                let violated = if prog.user_traits.contains(tn) {
+                    !prog.blanket_traits.contains(tn) && !has_impl
+                } else if tn == "From" {
+                    // (std's `From<T> for T` gives it only for the type itself)
+                    let arg = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(crate::parse::ty_text(t)) } else { None });
+                    !has_impl && arg.is_some_and(|a| a.trim() != seg.name)
+                } else {
+                    false
+                };
+                if !violated {
+                    continue;
+                }
+                // (a lifetime the fn does not declare: the clause's binder's, proven at the calls)
+                let hr = crate::parse::path_text(bp).match_indices('\'').any(|(i, _)| {
+                    let t = crate::parse::path_text(bp);
+                    let l = &t[i..i + 1 + t[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(t.len() - i - 1)];
+                    l != "'static" && l != "'_" && !own.contains(&l)
+                });
+                let bound = crate::parse::path_text(bp);
+                if !hr {
+                    return Some(format!("{}:1: the trait bound `{}: {bound}` is not satisfied (E0277)", it.line, seg.name));
+                }
+                // (the first call: `f(` as a word outside its own item)
+                let name = fname.rsplit("::").next().unwrap_or(fname);
+                for (jj, jt) in user_items.iter().enumerate() {
+                    if jj == ii {
+                        continue;
+                    }
+                    let jtext = src.get(jt.start..jt.end).unwrap_or("");
+                    let jb = jtext.as_bytes();
+                    for (k, _) in jtext.match_indices(name) {
+                        let before_ok = k == 0 || !(jb[k - 1].is_ascii_alphanumeric() || jb[k - 1] == b'_' || jb[k - 1] == b'.');
+                        let after = jtext[k + name.len()..].trim_start();
+                        if before_ok && after.starts_with('(') && !jtext[..k].trim_end().ends_with("fn") {
+                            let line = jt.line + jtext[..k].matches('\n').count();
+                            let col = k - jtext[..k].rfind('\n').map_or(0, |n| n + 1) + 1;
+                            let lts: Vec<String> = {
+                                let t = crate::parse::path_text(bp);
+                                let mut v: Vec<String> = vec![];
+                                for (i, _) in t.match_indices('\'') {
+                                    let l = &t[i..i + 1 + t[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(t.len() - i - 1)];
+                                    if l != "'static" && l != "'_" && !own.contains(&l) && !v.iter().any(|x| x == l) {
+                                        v.push(l.to_string());
+                                    }
+                                }
+                                v
+                            };
+                            return Some(format!("{line}:{col}: the trait bound `for<{}> {}: {bound}` is not satisfied (E0277)", lts.join(", "), seg.name));
+                        }
+                    }
+                }
+            }
         }
     }
     None

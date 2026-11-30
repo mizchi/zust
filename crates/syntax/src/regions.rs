@@ -177,6 +177,33 @@ pub fn mentions_lt(t: &PTy, l: &str) -> bool {
     }
 }
 
+/// mentions_lt, but a qualified projection (`<S as T<'a>>::A`) does not constrain the lifetimes it names: a binder's
+/// lifetime that only projections among the inputs name is no input's (E0581, E0582 as rustc)
+pub fn constrains_lt(t: &PTy, l: &str) -> bool {
+    let in_path = |p: &crate::parse::Path| {
+        p.segs.iter().any(|s| {
+            s.args.iter().any(|a| match a {
+                GArg::Ty(t) | GArg::Bind(_, t) => constrains_lt(t, l),
+                GArg::Lifetime(x) => x == l,
+                _ => false,
+            }) || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().any(|t| constrains_lt(t, l)) || r.as_deref().is_some_and(|t| constrains_lt(t, l)))
+        })
+    };
+    match t {
+        PTy::Ref(x, _, i) => x.as_deref() == Some(l) || constrains_lt(i, l),
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => constrains_lt(i, l),
+        PTy::Tuple(ts) => ts.iter().any(|t| constrains_lt(t, l)),
+        PTy::Path(Some(_), _) => false,
+        PTy::Path(None, p) => in_path(p),
+        PTy::Fn(ps, r) => ps.iter().any(|t| constrains_lt(t, l)) || constrains_lt(r, l),
+        PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| match b {
+            Bound::Lifetime(x) => x == l,
+            Bound::Trait(_, p) => in_path(p),
+        }),
+        PTy::Never | PTy::Infer | PTy::Macro(_) => false,
+    }
+}
+
 /// A `let` of e whose annotation writes `'static` (`let p: &'static mut usize = &mut self.food;`), not in a closure
 /// in e (checked on its own)
 pub fn annotates_static(e: &crate::parse::Expr) -> bool {

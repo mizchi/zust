@@ -8389,6 +8389,7 @@ compile-fail	traits/error-reporting/ambiguity-in-dropck-err-reporting.rs
 compile-fail	traits/error-reporting/conditionally-implemented-trait-158423.rs
 compile-fail	traits/error-reporting/incomplete-partial-ord-impl.rs
 compile-fail	traits/eval-caching-error-region.rs
+compile-fail	traits/explicit-reference-cast-hrtb.rs
 compile-fail	traits/explicit-reference-cast-unrelated-leaf.rs
 compile-fail	traits/explicit-reference-cast.rs
 run-pass	traits/false-ambiguity-where-clause-builtin-bound.rs
