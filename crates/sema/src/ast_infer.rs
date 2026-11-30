@@ -3313,8 +3313,27 @@ impl Inf<'_> {
                 }
             }
         }
-        let rv = self.deref_expr(r);
-        let root = self.find(rv);
+        let mut rv = self.deref_expr(r);
+        let mut root = self.find(rv);
+        // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
+        // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take
+        // other methods)
+        if is_builtin_scalar_method(n) {
+            for _ in 0..4 {
+                let sid = match self.shape[root as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) => sid,
+                    Some(Shape::Adt(b, _, _)) => b,
+                    _ => break,
+                };
+                if self.prog.self_method(sid, n).is_some() {
+                    break;
+                }
+                let Some(did) = self.prog.method(sid, "deref") else { break };
+                let d = self.apply_recv(Some(did), vec![], rv);
+                rv = self.deref_expr(d);
+                root = self.find(rv);
+            }
+        }
         // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's
         // method the program implements for it, `true.saturating_mul(3)`, as any other method)
         let not_scalar = match self.shape[root as usize] {

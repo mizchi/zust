@@ -1284,6 +1284,11 @@ impl<T, U, const N: usize> PartialEq<[U; N]> for [T] {
         __exr_seq_eq(self, other)
     }
 }
+impl<T, U> PartialEq<[U]> for [T] {
+    fn eq(&self, other: &[U]) -> bool {
+        __exr_seq_eq(self, other)
+    }
+}
 impl<T, U, const N: usize> PartialEq<[U]> for [T; N] {
     fn eq(&self, other: &[U]) -> bool {
         __exr_seq_eq(self, other)

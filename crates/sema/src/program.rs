@@ -3764,7 +3764,22 @@ impl Program {
                     && !self.is_tuple(sid)
                     && self.impls.contains(&(self.base_of(sid), "Copy".to_string())) =>
             {
-                Some(self.structs[sid as usize].args.iter().all(|&a| self.implements(a, "Copy")))
+                // (a written one holds by its own bounds: `impl<T: ?Sized> Copy for Unique<T> {}` is `Unique<str>`'s,
+                // `impl<T: Copy> Copy for W<T>` is not `W<String>`'s)
+                let b = self.base_of(sid);
+                if self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == "Copy")) {
+                    return Some(self.structs[sid as usize].args.iter().all(|&a| self.implements(a, "Copy")));
+                }
+                Some(self.impl_selfs.get(&(b, "Copy".to_string())).is_none_or(|v| {
+                    v.iter().any(|(st, n, bounds)| {
+                        let mut sol = vec![None; *n];
+                        self.match_ty(*st, t, &mut sol)
+                            && bounds.iter().all(|(i, bn)| match sol.get(*i).copied().flatten() {
+                                Some(a) if !relaxed_bound(bn) => self.implements(a, bn),
+                                _ => true,
+                            })
+                    })
+                }))
             }
             // (iterables: iterators, `&[T; N]` / `&[T]` / `&Vec<T>`, Option, ranges and the collections with into_iter)
             (_, "IntoIterator") => {
@@ -4226,6 +4241,35 @@ impl Program {
                     let squeeze = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
                     return own.iter().any(|(_, a, _)| a.len() != 1 || self.has_param(a[0]) || squeeze(self.tn(a[0])) == x2);
                 }
+            }
+        }
+        // (`t: PartialEq<X>` / `PartialOrd<X>`: t's own comparison when X is t, or a program's `impl PartialEq<X> for
+        // t` by its argument's text (`impl PartialEq<u16> for A`, `T: PartialEq<U>` with U = u16), one whose argument
+        // has the impl's parameters taken to fit by its head (`impl<T, U> PartialEq<V<U>> for V<T>`): the prelude's
+        // traits take no argument, so `impls` has them by name alone, and `peq` / `pord` the impls with one)
+        if let Some((n, x)) = ["PartialEq", "PartialOrd"].into_iter().find_map(|n| {
+            tr.strip_prefix(n).map(str::trim).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|x| (n, x))
+        }) {
+            let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let x2 = squeeze(x);
+            if x2 == squeeze(&self.tn(t)) {
+                return self.implements(t, n);
+            }
+            let head = |s: &str| s.split('<').next().unwrap_or(s).to_string();
+            // (the impls' `eq` / `partial_cmp`, `fn eq(&self, other: &Rhs)`: Self matched by t, Rhs by X)
+            let fits = if n == "PartialEq" { &self.peq } else { &self.pord }.iter().any(|&id| {
+                let sg = &self.sigs[id as usize];
+                let (Some(&Ty::Ref(_, st)), Some(&Ty::Ref(_, rt))) = (sg.params.first(), sg.params.get(1)) else { return false };
+                let mut sol = vec![None; sg.generics.len()];
+                self.match_ty(*st, t, &mut sol)
+                    && match self.partial_subst(*rt, &sol) {
+                        Ty::Param(_) => true,
+                        at if self.has_param(at) => head(&squeeze(&self.tn(at))) == head(&x2),
+                        at => squeeze(&self.tn(at)) == x2,
+                    }
+            });
+            if fits {
+                return true;
             }
         }
         // The targets of collect (built-in): String / Vec / HashMap and so on

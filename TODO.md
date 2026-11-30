@@ -17,19 +17,19 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-30 01:03 UTC on `191cf1c`: 61 of 273 crates build (22.8% of their downloads); 1261 errors in 171 packages.
+Survey of 2026-11-30 01:51 UTC on `f015f50`: 62 of 273 crates build (24.1% of their downloads); 1242 errors in 170 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.1% | 0 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.1% | 0 |
+| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.3% | 1 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.6% | 0 |
 | 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.4% | 4 |
 | 4 | conflicting implementations of trait `…` for `…` | none yet | 3.9% | 5 |
 | 5 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 2.1% | 0 |
 | 6 | `…` return types must be `…` | none yet | 1.7% | 0 |
 | 7 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.6% | 1 |
-| 9 | cannot find constant `…` | none yet | 1.3% | 1 |
+| 9 | cannot find constant `…` | none yet | 1.4% | 1 |
 | 10 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.3% | 0 |
 | 11 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.2% | 1 |
 | 12 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 1.2% | 0 |
@@ -39,8 +39,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 13.8% | 45 | prelude: type `Location` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.1% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.6% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#304](https://github.com/mizchi/zust/issues/304) | 2.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.6% | 1 | value paths zustc cannot resolve |
@@ -49,7 +49,6 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#253](https://github.com/mizchi/zust/issues/253) | 0.7% | 1 | a fn pointer cast to `*mut ()` in a static |
-| T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.5% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#305](https://github.com/mizchi/zust/issues/305) | 0.4% | 1 | literals in `assert_eq!` / `debug_assert!` not typed by their use |
 | T2 | [#298](https://github.com/mizchi/zust/issues/298) | 0.3% | 1 | a std trait's default method zustc requires |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.3% | 1 | a trait's methods named like a number's (`checked_mul`) |
@@ -59,7 +58,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.1% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: conflicting implementations of trait `…` for `…` (3.9%); `…` return types must be `…` (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); cannot find constant `…` (1.3%); the trait bound `…` is not satisfied (for `…`) (1.2%).
+No issue yet, the next to file: conflicting implementations of trait `…` for `…` (3.9%); `…` return types must be `…` (1.7%); inherent impls cannot be unsafe (E0197) (1.7%); cannot find constant `…` (1.4%); the trait bound `…` is not satisfied (for `…`) (1.2%).
 
 <!-- /crate-priorities -->
 
