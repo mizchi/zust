@@ -17,3 +17,17 @@ impl Gauge {
         nonneg(self.0)
     }
 }
+
+// (#254: a tuple struct's constructor as a value in a crate, whose names are the crate's (`util__Handle`), as
+// same-file's `.map(Handle)`; and two impls of std's Error kept apart by a bound the crate's own type does not meet,
+// as anyhow's `impl<C, E: StdError> StdError for ContextError<C, E>` beside `.. for ContextError<C, Error>`)
+#[derive(Debug)]
+pub struct Handle(pub u32);
+pub fn handle(x: Option<u32>) -> Option<Handle> { x.map(Handle) }
+#[derive(Debug)]
+pub struct Wrap<E>(pub E);
+impl<E> std::fmt::Display for Wrap<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "wrap") }
+}
+impl<E: std::error::Error> std::error::Error for Wrap<E> {}
+impl std::error::Error for Wrap<Handle> {}

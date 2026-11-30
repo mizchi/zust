@@ -358,14 +358,29 @@ impl Cx<'_> {
                 Ok(Some((Some(out), Ty::Struct(rs))))
             }
             // `s.get(a..b)` / `get_mut`: Some(&s[a..b]) if the range is inside
-            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) => {
+            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) || args.first().is_some_and(|a| self.range_of_value(a).is_some()) => {
                 let Some(rg) = args.first().copied() else { unreachable!() };
+                let rg: &Expr = match rg {
+                    Expr::Range(..) => rg,
+                    a => {
+                        let r = self.range_of_value(a).unwrap_or_else(|| a.clone());
+                        self.keep_expr(r)
+                    }
+                };
                 // (E0596 for `get_mut(a..b)` through a `&[T]`, as for an element's)
                 if name == "get_mut" && matches!(self.peek(&*mc_recv), Some(Ty::Ref(false, _))) {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
+                // (`..=usize::MAX`: its end + 1 wraps to 0; None, as the str's get)
+                let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
+                    let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    (self.b.ins().select(wrapped, one, lo), hi)
+                } else {
+                    (lo, hi)
+                };
                 let m = name == "get_mut";
                 let st = Ty::Ref(m, intern(Ty::Slice(intern(elem))));
                 let ot = opt(self, st)?;
@@ -592,6 +607,27 @@ impl Cx<'_> {
             t = *i;
         }
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
+        // (`s.get(1..3)` / `s.get(r)` with a range value (#304): the prelude's `__exr_str_get` of the range's bounds)
+        if mc_name.as_str() == "get" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_str_get") {
+            let rg: Option<&Expr> = match &mc_args[0] {
+                r @ Expr::Range(..) => Some(r),
+                a => self.range_of_value(a).map(|r| &*self.keep_expr(r)),
+            };
+            if let Some(rg) = rg {
+                let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                let (lo, hi) = self.range_bounds(rg, len)?;
+                // (`..=usize::MAX`: its end + 1 wraps to 0; out of bounds, None, as an empty range from 1 gives)
+                let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
+                    let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    (self.b.ins().select(wrapped, one, lo), hi)
+                } else {
+                    (lo, hi)
+                };
+                let sr = Ty::Ref(false, intern(Ty::Str));
+                return self.call_named("__exr_str_get", vec![Ty::Unit], &[(fat, sr), (lo, Ty::Usize), (hi, Ty::Usize)], SP).map(Some);
+            }
+        }
         Ok(Some(match mc_name.to_string().as_str() {
             "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
             "is_empty" => {
@@ -709,7 +745,8 @@ impl Cx<'_> {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
-                let fn_pat = self.fn_pattern(mc_args.first());
+                // (splitn's pattern is its second argument)
+                let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
                 let h = if m == "split" && !fn_pat {
                     "split_str"
                 } else if fn_pat

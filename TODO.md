@@ -17,48 +17,45 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-11-30 03:07 UTC on `a965a51`: 62 of 273 crates build (24.1% of their downloads); 1454 errors in 164 packages.
+Survey of 2026-11-30 05:01 UTC on `cd7b60f`: 63 of 273 crates build (24.0% of their downloads); 1208 errors in 157 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.1% | 1 |
-| 2 | prelude: trait `Index` | [#250](https://github.com/mizchi/zust/issues/250) | 4.7% | 11 |
-| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.4% | 0 |
-| 4 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.4% | 4 |
-| 5 | prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `S… | [#304](https://github.com/mizchi/zust/issues/304) | 2.2% | 0 |
-| 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.8% | 1 |
-| 7 | inherent impls cannot be unsafe (E0197) | none yet | 1.7% | 4 |
-| 8 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.3% | 1 |
-| 9 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 1.3% | 0 |
-| 10 | conflicting implementations of trait `…` for `…` | none yet | 1.2% | 3 |
-| 11 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 1.2% | 0 |
-| 12 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.1% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.2% | 2 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 5.5% | 1 |
+| 3 | prelude: trait `Index` | [#250](https://github.com/mizchi/zust/issues/250) | 4.7% | 11 |
+| 4 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 3.7% | 3 |
+| 5 | expected `…` or `…` (found …) | none yet | 2.1% | 4 |
+| 6 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 1.5% | 1 |
+| 7 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.5% | 1 |
+| 8 | x86_64 intrinsics zustc lacks | none yet | 1.4% | 2 |
+| 9 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.3% | 1 |
+| 10 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.3% | 0 |
+| 11 | conflicting implementations of trait `…` for `…` | none yet | 1.2% | 3 |
+| 12 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 1.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 18.3% | 45 | prelude: trait `Index` |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.4% | 1 | mismatched types (to sort by cause) |
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#304](https://github.com/mizchi/zust/issues/304) | 2.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
-| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.8% | 1 | value paths zustc cannot resolve |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 16.3% | 44 | prelude: trait `Index` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.2% | 1 | mismatched types (to sort by cause) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 5.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 3.7% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.5% | 1 | value paths zustc cannot resolve |
 | T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.2% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
+| T1 | [#303](https://github.com/mizchi/zust/issues/303) | 1.0% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#253](https://github.com/mizchi/zust/issues/253) | 0.7% | 1 | a fn pointer cast to `*mut ()` in a static |
-| T2 | [#305](https://github.com/mizchi/zust/issues/305) | 0.4% | 1 | literals in `assert_eq!` / `debug_assert!` not typed by their use |
-| T2 | [#298](https://github.com/mizchi/zust/issues/298) | 0.3% | 1 | a std trait's default method zustc requires |
+| T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.5% | 1 | parser: syntax zustc does not parse |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.3% | 1 | a trait's methods named like a number's (`checked_mul`) |
-| T2 | [#257](https://github.com/mizchi/zust/issues/257) | 0.3% | 1 | parser: syntax zustc does not parse |
-| T2 | [#320](https://github.com/mizchi/zust/issues/320) | 0.2% | 1 | float literals for a generic's parameter left unsolved (`T0`) |
-| T2 | [#318](https://github.com/mizchi/zust/issues/318) | 0.1% | 1 | `<u32>::from(x)` takes a program's `NumCast::from` that is not in scop… |
-| T2 | [#302](https://github.com/mizchi/zust/issues/302) | 0.1% | 1 | a generic's `&Box<T>` argument not deref-coerced to the `&T` the expec… |
+| T2 | [#298](https://github.com/mizchi/zust/issues/298) | 0.3% | 1 | a std trait's default method zustc requires |
+| T2 | [#318](https://github.com/mizchi/zust/issues/318) | 0.2% | 1 | `<u32>::from(x)` takes a program's `NumCast::from` that is not in scop… |
+| T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.1% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: inherent impls cannot be unsafe (E0197) (1.7%); the trait bound `…` is not satisfied (for `…`) (1.3%); cannot infer the return type of this closure; annotate it (`… (1.3%); conflicting implementations of trait `…` for `…` (1.2%); the trait bound `…` is not satisfied (for `…`) (E0277) (1.1%).
+No issue yet, the next to file: expected `…` or `…` (found …) (2.1%); cannot infer the return type of this closure; annotate it (`… (1.5%); x86_64 intrinsics zustc lacks (1.4%); the trait bound `…` is not satisfied (for `…`) (1.3%); the trait bound `…` is not satisfied (for `…`) (E0277) (1.3%).
 
 <!-- /crate-priorities -->
 
@@ -166,7 +163,7 @@ obligations, dyn coercions and auto traits (reports: [part 1](docs/reports/2026-
 These cannot happen today. Each case fails as soon as zustc gets the API, and must then become a test of the CVE's
 behavior: `cve_2020_36323_join_borrow` (join over a `Borrow<str>` of the program's), `cve_2021_28875_read_to_end`
 (a `Read` impl of the program's), `cve_2021_28876_28878_zip_both_ends` (`Zip::next_back`), `cve_2021_29922_ip_octal`
-(`std::net`), `cve_2022_21658_remove_dir_all` and `rt_char_boundary_get` (`str::get`). The full table is
+(`std::net`) and `cve_2022_21658_remove_dir_all`. The full table is
 [tests/security/cves.txt](tests/security/cves.txt).
 
 ## wasm32-unknown-unknown (`crates/wasm`, `tests/wasm/`)

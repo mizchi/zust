@@ -345,6 +345,56 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// A Range / RangeFrom / RangeTo / RangeInclusive / RangeToInclusive value written as a path or a field (`b.get(r)` with `r: Range<usize>`, #304): the
+    /// range expression of its fields, `r.start..r.end`, which `get` / `get_mut` read as a written range
+    pub(crate) fn range_of_value(&self, e0: &Expr) -> Option<Expr> {
+        let e = e0;
+        // (a place read again for each field: a path, a field, a deref of one (`(*r).clone()` with `r: &Range<usize>`))
+        fn plain(e: &Expr) -> bool {
+            match strip_paren(e) {
+                Expr::Path(..) => true,
+                Expr::Field(x, ..) => plain(x),
+                Expr::Unary(op, x, _) => op == "*" && plain(x),
+                _ => false,
+            }
+        }
+        // (`r.clone()` of a place reads as the place: its fields are Copy indices)
+        let e = match strip_paren(e) {
+            Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() && plain(x) => x,
+            x if plain(x) => x,
+            _ => return None,
+        };
+        // (none where type inference met none)
+        if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // (`r.clone()` of `r: &Range<usize>`: the Range behind the reference, which the clone copies; a bare `&Range` is
+        // no index)
+        let cloned = !std::ptr::eq(e, strip_paren(e0));
+        let Some(Ty::Struct(sid)) = self.peek(e).map(|t| if cloned { self.strip_refs(t) } else { t }) else { return None };
+        let b = self.prog.base_of(sid) as usize;
+        if !self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        let f = |x: &str| Some(Box::new(Expr::Field(Box::new(Expr::Paren(Box::new(e.clone()))), x.to_string(), Default::default())));
+        match self.prog.structs[b].name.as_str() {
+            "Range" => Some(Expr::Range(f("start"), f("end"), false)),
+            "RangeFrom" => Some(Expr::Range(f("start"), None, false)),
+            "RangeTo" => Some(Expr::Range(None, f("end"), false)),
+            // (an exhausted one (`done`, which next() sets with its ends equal) starts past its end, as std's
+            // into_slice_range: `[start, end + 1][done as usize]`, an empty range at end + 1)
+            "RangeInclusive" => {
+                let past = Expr::MethodCall(f("end")?, "wrapping_add".into(), vec![], vec![Expr::Lit("1usize".to_string(), crate::parse::Pos::default())], Default::default());
+                let done = Expr::Cast(f("done")?, Box::new(crate::parse::Ty::Path(None, crate::acg::path_of("usize"))));
+                let start = Expr::Index(Box::new(Expr::Array(vec![*f("start")?, past])), Box::new(done), Default::default());
+                Some(Expr::Range(Some(Box::new(start)), f("end"), true))
+            }
+            "RangeToInclusive" => Some(Expr::Range(None, f("end"), true)),
+            "RangeFull" => Some(Expr::Range(None, None, false)),
+            _ => None,
+        }
+    }
+
     /// The (lo, hi) of a range `a..b` / `a..=b` / `..b` / `a..`
     pub(crate) fn range_bounds(&mut self, rg: &Expr, len: Value) -> R<(Value, Value)> {
         let Expr::Range(start, end, inclusive) = rg else {

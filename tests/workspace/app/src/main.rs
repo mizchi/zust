@@ -13,6 +13,8 @@ fn main() {
     // (`::util::pick`: a path from the extern crate)
     println!("{}", ::util::pick(&[7, 8], 0));
     println!("calls {}", util::calls());
+    let w = util::Wrap(util::Handle(1));
+    println!("{:?} {} {}", util::handle(Some(5)).map(|h| h.0), util::handle(None).is_none(), w);
     // (5 arguments: an out-of-range index inside a generic fn of a dependency crate (the location is in that crate's file))
     if std::env::args().count() == 6 {
         println!("{}", util::pick(&[1u8, 2, 3], 9));

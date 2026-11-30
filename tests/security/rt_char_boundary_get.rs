@@ -1,7 +1,7 @@
-//! The checked forms answer None at a byte inside a char (and do not panic). zustc has no `str::get` yet: when it
-//! gets one, this case fails and must become `expect: run`.
+//! The checked forms answer None at a byte inside a char (and do not panic): `str::get` of every range of a string
+//! with two- and three-byte chars, and `is_char_boundary`.
 //@ pattern: char boundary
-//@ expect: unsupported
+//@ expect: run
 fn main() {
     let s = String::from("añb€");
     let n = s.len();

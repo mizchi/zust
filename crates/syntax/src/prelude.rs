@@ -252,7 +252,7 @@ const OP_TRAITS: &[&str] = &[
     "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
     "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
     "Shl", "Shr", "Index", "IndexMut", "From", "Deref", "IntoIterator", "Error", "AsRef", "AsMut", "Into", "Borrow", "BorrowMut",
-    "FromIterator", "Extend",
+    "FromIterator", "Extend", "Sum", "Product",
 ];
 
 /// The trait's name, when h declares an operator trait (computed once per item)
@@ -309,6 +309,8 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
+                    // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
+                    ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
                     // (`{:?}` of a range: only for a program that formats with Debug)
                     ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
@@ -603,7 +605,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "Bytes" | "ToCase" | "CharEscape" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
-                        | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock"
+                        | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock"
                         | "BufWriter" | "BufReader" | "Cursor" | "ChunksMut" | "IoError" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
@@ -643,7 +645,7 @@ const SHADOWABLE: &[&str] = &[
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
-    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment",
+    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
 ];
 
 /// Whether the prelude's item of the name is renamed when the program defines one (SHADOWABLE, hashed: asked for each
@@ -1133,6 +1135,11 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 
 /// The mark in need of a path `Vec::from` (no prelude item has the name)
 const VEC_FROM: &str = "#Vec::from";
+/// `fmt::format(args)` written, a path's last segment (the fn, not the macro `format!`): a mark, as VEC_FROM
+const FMT_FORMAT: &str = "#fmt::format";
+/// A bool parsed by name: `parse::<bool>()`, `bool::from_str(..)`, or ParseBoolError named. A mark: `impl FromStr for
+/// bool` comes with it, not with every program that names bool and parses something
+const BOOL_PARSE: &str = "#bool::parse";
 
 /// The mark in need of `align` written as a Formatter's (`.align()`, `fmt::Formatter::align(f)`): its member is wanted
 const FMT_ALIGN: &str = "#Formatter::align";
@@ -1670,6 +1677,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn",
+            // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
+            "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
             "Any",
             // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .., TraitHeaders and so with no names of their own)
@@ -1699,6 +1708,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             continue;
         }
         let mut names: Vec<&'static str> = vec![];
+        // (whether the item writes `.parse()`, a parse whose type is inferred (one with a turbofish names it): asked
+        // once, at its first `bool`. The item's own text, as the names it brings are kept by its hash)
+        let mut parse_text: Option<bool> = None;
         // (`__p_Duration`, a std path to a prelude type the program shadows (std_paths_to_shadowed): the prelude's
         // `Duration`, which the program's own name alone does not bring. A loop of its own, only for such a source)
         if shadow_paths {
@@ -1744,6 +1756,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
                     && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
                 {
+                    // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
+                    if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
+                        names.extend([FMT_FORMAT, *n]);
+                    }
                     continue;
                 }
                 if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
@@ -1751,6 +1767,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 }
                 // (the program's own function `clamp(v, lo, hi)` does not add it)
                 if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
+                    continue;
+                }
+                // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
+                // (a `bool` with an inferred parse in its item: `let b: bool = s.parse().unwrap()`)
+                if (*n == "bool"
+                    && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
+                        || bytes[b as usize..].starts_with(b"::from_str")
+                        || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
+                    || *n == "ParseBoolError")
+                    && !names.contains(&BOOL_PARSE)
+                {
+                    names.push(BOOL_PARSE);
+                }
+                if *n == "bool" {
                     continue;
                 }
                 // (`Vec::from(..)`: a mark, VEC_FROM)
@@ -1885,6 +1915,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
     // program may never name)
+    // (Wrapping / Saturating arithmetic: their impls' trait and the integers' methods they call)
+    if need.contains("Wrapping") || need.contains("Saturating") {
+        need.extend(["__WrapSat", "__w_add", "__w_sub", "__w_mul", "__s_add", "__s_sub", "__s_mul", "wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub", "saturating_mul"]);
+    }
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
@@ -1985,7 +2019,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (or a `&str` / `&'static str` written: `NAME.to_ascii_lowercase()` with `static NAME: &'static str`)
     // (a written `&str` counts for the ASCII ones only: `replace` / `repeat` are `mem::replace`'s, `Option::replace`'s
     // too; and not in a no_std program, which has no String for them to give and uses them of bytes)
+    // (`s.get(1..3)` / `s.get(r)` with a range type the program names: a get of a range)
     let mut str_evidence = |n: &str| -> bool {
+        // (`s.get(1..3)` / `s.get(r)` with a range type the program names: a get of a range, looked for only once
+        // the program has strings)
+        if n == "get" {
+            // (a string literal anywhere counts, `let s = "abc"; s.get(r)`; and a range anywhere, `let r = 0..2;`)
+            return (need.contains("String") || sc.has("\"") || sc.has("&str") || sc.has(" str"))
+                && (["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive", "RangeFull"].iter().any(|r| need.contains(*r)) || sc.has(".."));
+        }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
             || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !sc.has("no_std")
@@ -1993,13 +2035,75 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let found: Vec<&'static str> = need
         .iter()
         .filter(|n| {
-            !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat")
+            !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
         })
         .filter_map(|n| hs.get(n))
         .flatten()
         .copied()
         .collect();
+    // (`s.splitn(2, |c| ..)`: the closure form only with a closure or a fn written in a splitn's arguments)
+    let found: Vec<&'static str> = if found.contains(&"__exr_str_splitn_fn")
+        && !sc.any_pre("splitn_fn", &["splitn("], &|s| {
+            s.match_indices("splitn(").any(|(i, _)| {
+                let rest = &s[i + 7..];
+                // (to the call's own `)`, past the nested ones, `splitn(count(), |c| ..)`, and past a string's or a char's
+                // literal, `splitn(")".len(), ..)` / `splitn(2, ')')`, escapes too)
+                let rb = rest.as_bytes();
+                // (and the first comma outside them: the separator before the pattern, not one in the count's own
+                // literal or call, `splitn(r#","#.len() + 1, sep)`)
+                let (mut d, mut q, mut end, mut comma) = (0i32, 0usize, rest.len(), None);
+                while q < rb.len() {
+                    // (a raw string, `r"..."` / `r#".."#`: to the quote with as many `#` after it, with no escapes)
+                    if rb[q] == b'r' && !(q > 0 && (rb[q - 1].is_ascii_alphanumeric() && rb[q - 1] != b'b' || rb[q - 1] == b'_')) {
+                        let h = rb[q + 1..].iter().take_while(|&&c| c == b'#').count();
+                        if rb.get(q + 1 + h) == Some(&b'"') {
+                            q += h + 2;
+                            while q < rb.len() && !(rb[q] == b'"' && rb.len() > q + h && rb[q + 1..=q + h].iter().all(|&c| c == b'#')) {
+                                q += 1;
+                            }
+                            q += h + 1;
+                            continue;
+                        }
+                    }
+                    match rb[q] {
+                        b'"' => {
+                            q += 1;
+                            while q < rb.len() && rb[q] != b'"' {
+                                q += if rb[q] == b'\\' { 2 } else { 1 };
+                            }
+                        }
+                        // (a char literal: `'x'` or `'\x..'`; a lifetime's `'` has no closing quote right after)
+                        b'\'' if rb.get(q + 1) == Some(&b'\\') => {
+                            q += 2;
+                            while q < rb.len() && rb[q] != b'\'' {
+                                q += 1;
+                            }
+                        }
+                        b'\'' if rb.get(q + 2) == Some(&b'\'') => q += 2,
+                        b'(' | b'[' | b'{' => d += 1,
+                        b')' | b']' | b'}' => {
+                            d -= 1;
+                            if d < 0 {
+                                end = q;
+                                break;
+                            }
+                        }
+                        b',' if d == 0 && comma.is_none() => comma = Some(q),
+                        _ => {}
+                    }
+                    q += 1;
+                }
+                let arg = &rest[..end];
+                // (or a predicate by name: a second argument that is not a string or char literal)
+                let pat = comma.filter(|&c| c < end).map_or("", |c| rest[c + 1..end].trim_start());
+                arg.contains('|') || arg.contains("char::") || arg.contains("::is_") || pat.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            })
+        }) {
+        found.into_iter().filter(|f| *f != "__exr_str_splitn_fn").collect()
+    } else {
+        found
+    };
     // (helpers that loop over chars and helpers that return an iterator also need the iterator parts)
     let iter_helper = found.iter().any(|f| {
         matches!(
@@ -2460,6 +2564,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse");
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
+    // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
+    // position (ITER_NAMES), so its own `fn sum` does not bring it)
+    for (tr, m) in [("Sum", "sum"), ("Product", "product")] {
+        if op_impls.contains(&tr) {
+            need.insert(m);
+        }
+    }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
         op_impls.extend(["Deref", "From", "IntoIterator"]);
@@ -2590,6 +2701,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_panic_fmt");
     }
     let mut dur_ops = false;
+    let mut wrap_ops = false;
     let mut fmt_write = false;
     let mut any_trait = false;
     // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .. that the program names: the helper codegen calls for each)
@@ -2654,6 +2766,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // (the prelude's Duration impls + - * / and += -=; Duration is also chosen as the argument of `thread::sleep`,
         // so this is checked inside the loop)
+        // (Wrapping / Saturating's + - * and += -= *=, with a wrapper or an integer on the right)
+        if !wrap_ops && (need.contains("Wrapping") || need.contains("Saturating")) {
+            wrap_ops = true;
+            changed = true;
+            op_impls.extend(["Add", "Sub", "Mul", "AddAssign", "SubAssign", "MulAssign"]);
+            need.extend(["add", "sub", "mul", "add_assign", "sub_assign", "mul_assign"]);
+        }
         if !dur_ops && need.contains("Duration") {
             dur_ops = true;
             op_impls.extend(["Add", "Sub", "Mul", "Div", "AddAssign", "SubAssign"]);
@@ -2741,6 +2860,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                 }
+            }
+            // (`fmt::format(args)`, `__core_format` (looked up as format): only with it written (FMT_FORMAT), not with
+            // every `format!`)
+            if name.as_deref() == Some("format") && !need.contains(FMT_FORMAT) {
+                continue;
             }
             // (Formatter's `align`, and with it fmt::Alignment: only with `.align()` or `Alignment` written, not with a
             // Layout's `align` another prelude item names)

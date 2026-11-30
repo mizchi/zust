@@ -351,8 +351,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
                 (p, join_disp(&ddisp, &pa), sub, ddisp.clone())
             }
             None => {
-                let a = dir.join(format!("{name}.rs"));
-                let b = dir.join(&name).join("mod.rs");
+                let a = dir.join(format!("{}.rs", fs_name(&name)));
+                let b = dir.join(fs_name(&name)).join("mod.rs");
                 map.probes.push(a.clone());
                 map.probes.push(b.clone());
                 // (a `mod x;` a macro body declares (serde_core's `crate_root!` in crate_root.rs, called in lib.rs): rustc
@@ -364,11 +364,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
                         Ok(n) | Err(n) => n,
                     });
                 }
-                let (c, d) = (hdir.join(format!("{name}.rs")), hdir.join(&name).join("mod.rs"));
+                let (c, d) = (hdir.join(format!("{}.rs", fs_name(&name))), hdir.join(fs_name(&name)).join("mod.rs"));
                 if a.exists() {
-                    (a, join_disp(&ddisp, &format!("{name}.rs")), dir.join(&name), join_disp(&ddisp, &name))
+                    (a, join_disp(&ddisp, &format!("{}.rs", fs_name(&name))), dir.join(fs_name(&name)), join_disp(&ddisp, fs_name(&name)))
                 } else if b.exists() {
-                    (b, join_disp(&ddisp, &format!("{name}/mod.rs")), dir.join(&name), join_disp(&ddisp, &name))
+                    (b, join_disp(&ddisp, &format!("{}/mod.rs", fs_name(&name))), dir.join(fs_name(&name)), join_disp(&ddisp, fs_name(&name)))
                 } else if hdir != dir && !written_mod(&raw, &name) && (c.exists() || d.exists()) {
                     map.probes.push(c.clone());
                     map.probes.push(d.clone());
@@ -377,9 +377,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
                         None => String::new(),
                     };
                     if c.exists() {
-                        (c, join_disp(&pdisp, &format!("{name}.rs")), hdir.join(&name), join_disp(&pdisp, &name))
+                        (c, join_disp(&pdisp, &format!("{}.rs", fs_name(&name))), hdir.join(fs_name(&name)), join_disp(&pdisp, fs_name(&name)))
                     } else {
-                        (d, join_disp(&pdisp, &format!("{name}/mod.rs")), hdir.join(&name), join_disp(&pdisp, &name))
+                        (d, join_disp(&pdisp, &format!("{}/mod.rs", fs_name(&name))), hdir.join(fs_name(&name)), join_disp(&pdisp, fs_name(&name)))
                     }
                 } else {
                     return Err(mod_not_found(display, &src, &name));
@@ -415,14 +415,14 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             map.segs.push((start + line_count(&text) - 1, fi, 1 + line_count(&src)));
             continue;
         }
-        let a = mod_dir.join(format!("{name}.rs").as_str());
-        let b = mod_dir.join(name.as_str()).join("mod.rs");
+        let a = mod_dir.join(format!("{}.rs", fs_name(&name)).as_str());
+        let b = mod_dir.join(fs_name(&name)).join("mod.rs");
         map.probes.push(a.clone());
         map.probes.push(b.clone());
         let (p, disp, sub, sub_disp) = if a.exists() {
-            (a, join_disp(disp_dir, &format!("{name}.rs")), mod_dir.join(name.as_str()), join_disp(disp_dir, &name))
+            (a, join_disp(disp_dir, &format!("{}.rs", fs_name(&name))), mod_dir.join(fs_name(&name)), join_disp(disp_dir, fs_name(&name)))
         } else if b.exists() {
-            (b, join_disp(disp_dir, &format!("{name}/mod.rs")), mod_dir.join(name.as_str()), join_disp(disp_dir, &name))
+            (b, join_disp(disp_dir, &format!("{}/mod.rs", fs_name(&name))), mod_dir.join(fs_name(&name)), join_disp(disp_dir, fs_name(&name)))
         } else {
             return Err(mod_not_found(display, &src, &name));
         };
@@ -448,7 +448,22 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         return Ok(text);
     }
     let b = text.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let mut toks = crate::lexer::tokenize(b);
+    // (a raw name as one token, as load_mods does: `mod r#ref;` in a macro's body declares `ref.rs`)
+    if text.contains("r#") {
+        let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
+        let mut k = 0;
+        while k < toks.len() {
+            if k + 2 < toks.len() && toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == b"r" && toks[k + 1].0 == 1 && b[toks[k + 1].1] == b'#' && toks[k + 1].1 == toks[k].2 && toks[k + 2].0 == 0 && toks[k + 2].1 == toks[k + 1].2 {
+                m.push((0, toks[k].1, toks[k + 2].2));
+                k += 3;
+                continue;
+            }
+            m.push(toks[k]);
+            k += 1;
+        }
+        toks = m;
+    }
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
     let opens = |k: usize| is_sym(k, b'{') || is_sym(k, b'(') || is_sym(k, b'[');
@@ -574,14 +589,14 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
             let sub = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             (p, join_disp(disp_dir, &pa), sub, disp_dir.to_string())
         } else {
-            let a = mod_dir.join(format!("{name}.rs"));
-            let c = mod_dir.join(&name).join("mod.rs");
+            let a = mod_dir.join(format!("{}.rs", fs_name(&name)));
+            let c = mod_dir.join(fs_name(&name)).join("mod.rs");
             map.probes.push(a.clone());
             map.probes.push(c.clone());
             if a.exists() {
-                (a, join_disp(disp_dir, &format!("{name}.rs")), mod_dir.join(&name), join_disp(disp_dir, &name))
+                (a, join_disp(disp_dir, &format!("{}.rs", fs_name(&name))), mod_dir.join(fs_name(&name)), join_disp(disp_dir, fs_name(&name)))
             } else if c.exists() {
-                (c, join_disp(disp_dir, &format!("{name}/mod.rs")), mod_dir.join(&name), join_disp(disp_dir, &name))
+                (c, join_disp(disp_dir, &format!("{}/mod.rs", fs_name(&name))), mod_dir.join(fs_name(&name)), join_disp(disp_dir, fs_name(&name)))
             } else {
                 return Err(format!("{}: file not found for module `{name}` (declared by a macro invoked here)", path.display()));
             }
@@ -628,6 +643,12 @@ fn written_mod(raw: &str, name: &str) -> bool {
         }
         if toks[i].0 == 0 && tk(i) == b"mod" && i + 2 < toks.len() && toks[i + 1].0 == 0 && tk(i + 1) == name.as_bytes() && sym(i + 2, b';') {
             return true;
+        }
+        // (a raw name, `mod r#leaf;`: `r`, `#` and the name, as load_mods merges them)
+        if let Some(n) = name.strip_prefix("r#") {
+            if toks[i].0 == 0 && tk(i) == b"mod" && i + 4 < toks.len() && tk(i + 1) == b"r" && sym(i + 2, b'#') && tk(i + 3) == n.as_bytes() && sym(i + 4, b';') {
+                return true;
+            }
         }
         i += 1;
     }
@@ -684,7 +705,22 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
     // (the branches of `cfg_if!` calls not taken: their `mod x;` is blanked and not read)
     let not_taken = crate::cfg::cfg_if_not_taken(src, cfg);
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let mut toks = crate::lexer::tokenize(s);
+    // (a raw name, `r`, `#` and the name adjacent, as one: `mod r#ref;` (zerocopy, #374) declares `ref.rs`)
+    if src.contains("r#") {
+        let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
+        let mut k = 0;
+        while k < toks.len() {
+            if k + 2 < toks.len() && toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"r" && toks[k + 1].0 == 1 && s[toks[k + 1].1] == b'#' && toks[k + 1].1 == toks[k].2 && toks[k + 2].0 == 0 && toks[k + 2].1 == toks[k + 1].2 {
+                m.push((0, toks[k].1, toks[k + 2].2));
+                k += 3;
+                continue;
+            }
+            m.push(toks[k]);
+            k += 1;
+        }
+        toks = m;
+    }
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut out = s.to_vec();
@@ -742,7 +778,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
                 }
             }
             let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
-            inline.push((depth + 1, pa.ok_or(name)));
+            inline.push((depth + 1, pa.ok_or_else(|| fs_name(&name).to_string())));
         } else if toks[k].0 == 0 && tok(k) == b"mod" && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b';') {
             let nested = (depth != 0).then(|| (toks[k + 2].2, inline.iter().map(|m| m.1.clone()).collect::<Vec<_>>()));
             // (also erases the `pub` / `pub(crate)` and `#[..]` before it)
@@ -1078,4 +1114,9 @@ mod missing_mod_tests {
         assert!(text.contains("unsaved text") && !text.contains("disk text"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A module's name as its file and directory are named: `mod r#ref;` is in `ref.rs` (zerocopy, #374)
+fn fs_name(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
 }
