@@ -1059,6 +1059,10 @@ impl Cx<'_> {
         }
         // (`x.to_int_unchecked::<I>()`: `x as I`; the caller promises x is in I's range, where the two agree)
         if name == "to_int_unchecked" {
+            // (an `unsafe fn` in std: E0133 outside unsafe)
+            if let Expr::MethodCall(_, _, _, _, msp) = mc {
+                self.check_unsafe_op("to_int_unchecked", msp.at)?;
+            }
             let Some(to) = self.peek(mc).filter(|t| t.is_int()) else {
                 return err(SP, "`to_int_unchecked` needs an integer type to convert to");
             };

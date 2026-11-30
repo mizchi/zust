@@ -2563,11 +2563,21 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
         let no_item = macro_ns_toks(&toks, s);
-        // (nor a path's later segment or a method / field: `$i::MIN` beside a nested `const MIN` (num-traits' cast.rs)
-        // is i32's; `v.len()` beside a nested `fn len` is the method. A range's `..MIN` is the item)
+        // (nor a primitive type's associated item or a method / field: `$i::MIN` beside a nested `const MIN`
+        // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
+        // is the nested item, and a range's `..MIN` too)
         let after_path = |k: usize| {
             let b = s[..toks[k].1].trim_ascii_end();
-            b.ends_with(b"::") || (b.ends_with(b".") && !b.ends_with(b".."))
+            if let Some(p) = b.strip_suffix(b"::") {
+                let p = p.trim_ascii_end();
+                let st = p.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |i| i + 1);
+                return matches!(
+                    &p[st..],
+                    b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"f32"
+                        | b"f64" | b"bool" | b"char" | b"str"
+                );
+            }
+            b.ends_with(b".") && !b.ends_with(b"..")
         };
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
