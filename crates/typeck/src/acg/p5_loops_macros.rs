@@ -2656,6 +2656,22 @@ impl Cx<'_> {
         if let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
             return self.expr(target, _expected);
         }
+        // (`Box::new` / `Box::as_ref` / `Box::as_mut` as a value, `.map(Box::new)` (syn): the prelude's fn that calls
+        // it, Box's own being the compiler's)
+        if q.is_none() && p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") {
+            let f = match p.segs[1].name.as_str() {
+                "new" => Some("__exr_box_new"),
+                "as_ref" => Some("__exr_box_as_ref"),
+                "as_mut" => Some("__exr_box_as_mut"),
+                _ => None,
+            };
+            if let Some((f, &id)) = f.and_then(|f| self.prog.index.get(f).map(|id| (f, id))) {
+                let mut np = crate::acg::path_of(f);
+                np.segs[0].args = p.segs[1].args.clone();
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.fn_value(ne, id, _expected);
+            }
+        }
         if p.segs.iter().skip(1).any(|s| s.name == "crate") {
             return err(SP, "`crate` in paths can only be used in start position (E0433)");
         }

@@ -1290,6 +1290,24 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
 
 /// Whether the source has a path `Box::from` in any spelling the parser takes: spaces around `::`, a turbofish
 /// (`Box::<[u8]>::from`). Comments are not told apart (a match there only selects a few names more)
+/// The source names `Box::new` / `Box::as_ref` / `Box::as_mut` as a value: no `(` (nor a turbofish) after it
+fn box_fn_value(src: &str) -> bool {
+    let b = src.as_bytes();
+    ["Box::new", "Box::as_ref", "Box::as_mut"].iter().any(|pat| {
+        src.match_indices(pat).any(|(i, _)| {
+            let mut j = i + pat.len();
+            // (a longer name, `Box::new_uninit`, is another)
+            if j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                return false;
+            }
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            j < b.len() && b[j] != b'(' && b[j] != b':'
+        })
+    })
+}
+
 fn box_from_path(src: &str) -> bool {
     let b = src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
@@ -1872,6 +1890,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
+    }
+    // (`option::IntoIter<T>` / `option::Iter<'a, T>` as types: the prelude's OptIter, what Option's iterators are)
+    if sc.has("option::") && (sc.has("IntoIter") || sc.has("Iter<")) {
+        need.extend(["OptIter", "Option", "Iterator", "next"]);
+    }
+    // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
+    if sc.has("Box::") && box_fn_value(sc.src) {
+        need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut"]);
     }
     // (a `Box<str>`'s `into_string` / `clone`: the bytes back as a String, a String's copy boxed again)
     if sc.has("Box<str>") || need.contains("into_boxed_str") {

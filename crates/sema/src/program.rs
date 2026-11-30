@@ -955,6 +955,9 @@ pub struct AssocDef {
     /// they resolve: a qualified path with the trait's arguments chooses the impl by them
     pub trait_name: String,
     pub trait_args: Option<Vec<Ty>>,
+    /// a blanket impl's Fn bound of its self parameter, `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`
+    /// (syn): its parameters and result, which solve the impl's other parameters from a fn type
+    pub fn_bound: Option<(Vec<Ty>, Ty)>,
 }
 
 /// t with `Self::X` (the impl's self type's X) replaced by the impl's own definition of X (own), recursively
@@ -1018,6 +1021,20 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
 
 /// The trait of the impl whose member item ii is (its own name) and the trait's type arguments resolved over the impl's
 /// parameters gn (None when one does not resolve)
+/// The Fn bound of a blanket impl's self parameter (AssocDef::fn_bound), resolved with the impl's parameters gn
+fn impl_self_fn_bound(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str], self_ty: Ty) -> Option<(Vec<Ty>, Ty)> {
+    let Ty::Param(k) = self_ty else { return None };
+    let h = match items.get(ii).map(|it| it.kind) {
+        Some(crate::lexer::ItemKind::ImplMember(h)) => h as usize,
+        _ => ii,
+    };
+    let name = gn.get(k as usize)?;
+    let (_, bs) = sums.get(h)?.impl_generics.iter().find(|g| g.0 == *name)?;
+    let (_, ps, r) = bs.iter().find_map(|b| parse_fn_bound(b))?;
+    let ps = ps.iter().map(|t| p.resolve_g(t, gn).ok()).collect::<Option<Vec<Ty>>>()?;
+    Some((ps, p.resolve_g(&r, gn).ok()?))
+}
+
 fn impl_trait_of(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str]) -> (String, Option<Vec<Ty>>) {
     let h = match items.get(ii).map(|it| it.kind) {
         Some(crate::lexer::ItemKind::ImplMember(h)) => h as usize,
@@ -2281,7 +2298,8 @@ impl Program {
                     if syn_has_assoc(&a.value) {
                         reread.push((p.assocs.len(), ii, k));
                     }
-                    p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args });
+                    let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
+                    p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args, fn_bound });
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -2319,7 +2337,8 @@ impl Program {
                     if syn_has_assoc(&a.value) {
                         reread.push((p.assocs.len(), ii, k));
                     }
-                    p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args });
+                    let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
+                    p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args, fn_bound });
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -2478,6 +2497,7 @@ impl Program {
                 if syn_has_assoc(&a.value) {
                     reread.push((p.assocs.len(), ii, k));
                 }
+                let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
                 p.assocs.push(AssocDef {
                     name: a.name.clone(),
                     self_ty,
@@ -2486,6 +2506,7 @@ impl Program {
                     ngat,
                     trait_name,
                     trait_args,
+                    fn_bound,
                 });
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
@@ -4316,6 +4337,12 @@ impl Program {
         // (`t: Into<X>` for a type X of the program's: std's `impl<T, U: From<T>> Into<U> for T`, so X's `From<t>`, X
         // itself, or the program's `impl Into<X> for t`; anything else as before)
         if let Some(x) = tr.strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(str::trim) {
+            // (t itself, compared without lifetimes: `Range<Cursor>: Into<Range<Cursor<'a>>>` (syn's Error::new_range),
+            // by std's `impl<T> From<T> for T`)
+            let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
+            if !self.has_param(t) && plain(x) == plain(&self.tn(t)) {
+                return true;
+            }
             if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
                 let xt = Ty::Struct(xs);
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
@@ -8221,6 +8248,13 @@ impl Program {
             }
             let mut sol = vec![None; a.ngen];
             if if ex { self.match_ty_exact(a.self_ty, t, &mut sol) } else { self.match_ty(a.self_ty, t, &mut sol) } {
+                // (a blanket impl for an Fn-bounded self, `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`, of
+                // a fn type: its other parameters from the fn's parameters and result)
+                if let (Some((bps, bret)), Ty::Fn(f)) = (&a.fn_bound, t) {
+                    if bps.len() == f.params.len() && bps.iter().zip(&f.params).all(|(&b, &x)| self.match_ty(b, x, &mut sol)) {
+                        self.match_ty(*bret, f.ret, &mut sol);
+                    }
+                }
                 let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
                     continue;
                 };
