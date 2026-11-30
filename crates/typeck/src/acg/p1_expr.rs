@@ -2459,9 +2459,10 @@ impl Cx<'_> {
             Expr::Unary(op, x, _) => op == "-" && self.const_pure(x, depth),
             Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| self.const_pure(&f.1, depth)),
             Expr::Tuple(t) | Expr::Array(t) => t.iter().all(|x| self.const_pure(x, depth)),
-            // (`[0xff; 8]`, of a length that evaluates: an overflow in it (`[0; (i8::MAX + 1) as usize]`, E0080) is the
-            // lowering's error)
-            Expr::Repeat(x, n) => self.array_len(n).is_ok() && self.const_pure(x, depth),
+            // (`[Tag::EMPTY; 16]`, hashbrown's `static_empty` (`&ALIGNED_TAGS.tags`, borrowed out of the constant): a
+            // constant length that evaluates. An overflow in it (`[0; (i8::MAX + 1) as usize]`, E0080) is the lowering's
+            // error)
+            Expr::Repeat(x, n) => super::const_len(self, n) && self.array_len(n).is_ok() && self.const_pure(x, depth),
             Expr::Ref(false, x) => self.const_pure(x, depth),
             // (a field or an element of such a constant, `&O.s.tags`: borrowed out of the promoted constant, as
             // reference rewrites it, one projection at a time)

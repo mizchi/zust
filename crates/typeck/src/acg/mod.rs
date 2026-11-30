@@ -1534,8 +1534,8 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| is_promotable(cx, &f.1)),
         Expr::Tuple(t) => t.iter().all(|x| is_promotable(cx, x)),
         Expr::Array(a) => a.iter().all(|x| is_promotable(cx, x)),
-        // (`[0xff; 8]`: its length is a constant)
-        Expr::Repeat(x, _) => is_promotable(cx, x),
+        // (`[x; N]` of a promotable x and a constant length: `&[Tag::EMPTY; 16]`, as rustc promotes it)
+        Expr::Repeat(x, len) => is_promotable(cx, x) && const_len(cx, len),
         // (a shared borrow of a constant, `&[&[1, 2], &[3]]`: what it points to is static data too)
         Expr::Ref(false, x) => is_promotable(cx, x),
         // (a tuple struct's constructor, not a fn of the same name (`fn AddFlags(..) -> AddFlags` with a braced
@@ -1550,6 +1550,15 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         Expr::Path(_, p) => {
             cx.const_of(e).is_some() || (cx.prog.variant_by_p(&PPath::of(p), cx.self_sid).is_some() && ident_of(p).is_none_or(|i| cx.lookup(i).is_none()))
         }
+        _ => false,
+    }
+}
+
+/// A repeat expression's length that is a constant: a literal or a constant's name (`[0; 16]`, `[0; Group::WIDTH]`)
+pub(crate) fn const_len(cx: &Cx, len: &Expr) -> bool {
+    match strip_paren(len) {
+        Expr::Lit(l, _) => matches!(lit::lit(l), Some(Lit::Int(_))),
+        e @ Expr::Path(..) => cx.const_of(e).is_some(),
         _ => false,
     }
 }
