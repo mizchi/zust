@@ -1,0 +1,6 @@
+64
+[10, 20, 30, 40] 3 ["/etc/ssl", "/usr/lib/ssl", "/usr/local/ssl"]
+[[1, 2], [3]] [("one", 1), ("two", 2)] Some("opt")
+["x", "yy", "zzz"] yy [7, 7, 7]
+/usr/lib/ssl
+/usr/local/ssl

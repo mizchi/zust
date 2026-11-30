@@ -3022,21 +3022,32 @@ impl Cx<'_> {
             found.push(ci);
         }
         // (the trait's arguments the path writes, as an impl's: `<() as Pick<u16>>::C`)
+        // (a const argument as the impl's summary keeps it, `[(); 3]` of `PickN<(), 3>`: `PickN<(), 4>` is not `impl<T>
+        // PickN<T, 3> for T`'s)
         let want: Option<Vec<crate::types::TySyn>> = args.and_then(|a| {
             a.iter()
-                .filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None })
+                .filter_map(|a| match a {
+                    crate::parse::GArg::Ty(t) => Some(crate::ast_types::tysyn(t, None).ok()),
+                    crate::parse::GArg::Const(e) => Some(crate::ast_types::const_arg_syn(e).ok()),
+                    _ => None,
+                })
                 .collect()
         });
-        // (an impl's arguments that name its parameter tell nothing here)
+        // (argument by argument: one of the impl's that names its parameter tells nothing here (`impl<T> Pick<T, u8> for
+        // T`), the others are the path's (`<() as Pick<(), u16>>::C` is not that impl's))
+        // (the arguments both write, by place: those one of them leaves to the trait's defaults are not compared;
+        // others by the types they resolve to (`Byte` for `u8`), when both do)
         let fits = |ci: &u32| {
             let (_, g, bargs) = &self.prog.blanket_consts[ci];
-            want.as_ref().is_none_or(|w| bargs.is_empty() || w == bargs || format!("{bargs:?}").contains(&format!("Named({g:?})")))
+            let names_g = |b: &crate::types::TySyn| format!("{b:?}").contains(&format!("Named({g:?})"));
+            let differ = |w: &crate::types::TySyn, b: &crate::types::TySyn| matches!((self.prog.resolve_g(w, &[]), self.prog.resolve_g(b, &[])), (Ok(x), Ok(y)) if x != y);
+            want.as_ref().is_none_or(|w| w.iter().zip(bargs).all(|(w, b)| w == b || names_g(b) || !differ(w, b)))
         };
         if found.len() > 1 {
             if tr.is_none() {
                 return None;
             }
-            found.retain(|ci| want.as_ref().is_some_and(|w| &self.prog.blanket_consts[ci].2 == w));
+            found.retain(|ci| want.is_some() && fits(ci));
             if found.len() != 1 {
                 return Some(Err(()));
             }
@@ -3258,13 +3269,58 @@ impl Cx<'_> {
 
     /// Adds anonymous data and returns its address (the same contents give the same data)
     pub(crate) fn data_addr(&mut self, bytes: Vec<u8>) -> Value {
-        let k = match self.datas.iter().position(|d| *d == bytes) {
-            Some(k) => k,
+        let k = self.data_index(bytes);
+        self.symbol_addr(NS_DATA, k)
+    }
+
+    /// The index of anonymous data of these bytes, which points to nothing (a new one if there is none)
+    fn data_index(&mut self, bytes: Vec<u8>) -> u32 {
+        let rels = &self.data_relocs;
+        match self.datas.iter().enumerate().position(|(k, d)| *d == bytes && (rels.is_empty() || !rels.iter().any(|r| r.0 == k as u32))) {
+            Some(k) => k as u32,
             None => {
                 self.datas.push(bytes);
-                self.datas.len() - 1
+                self.datas.len() as u32 - 1
             }
-        };
-        self.symbol_addr(NS_DATA, k as u32)
+        }
     }
+
+    /// Adds a constant's value as anonymous data, with the anonymous data it points to (a promoted `&["a", "b"]`: the
+    /// array, and the strings' bytes), and returns its address. None when it points to a static or a fn, which a
+    /// function's data cannot name
+    pub(crate) fn data_addr_val(&mut self, dv: crate::ast_consteval::DataVal) -> Option<Value> {
+        if !anon_only(&dv) {
+            return None;
+        }
+        let k = self.data_index_val(dv);
+        Some(self.symbol_addr(NS_DATA, k))
+    }
+
+    /// data_addr_val's data (only anonymous data in it): what it points to first, so that data points only to data
+    /// before it
+    fn data_index_val(&mut self, dv: crate::ast_consteval::DataVal) -> u32 {
+        if dv.relocs.is_empty() {
+            return self.data_index(dv.bytes);
+        }
+        let mut to: Vec<(u32, u32)> = vec![];
+        for (off, r) in dv.relocs {
+            if let crate::ast_consteval::DRef::Anon(i) = r {
+                to.push((off, self.data_index_val(i)));
+            }
+        }
+        to.sort_unstable();
+        let points = |rels: &[(u32, u32, u32)], k: u32| -> Vec<(u32, u32)> { rels.iter().filter(|r| r.0 == k).map(|r| (r.1, r.2)).collect() };
+        if let Some(k) = (0..self.datas.len() as u32).find(|&k| self.datas[k as usize] == dv.bytes && points(&self.data_relocs, k) == to) {
+            return k;
+        }
+        self.datas.push(dv.bytes);
+        let k = self.datas.len() as u32 - 1;
+        self.data_relocs.extend(to.into_iter().map(|(off, t)| (k, off, t)));
+        k
+    }
+}
+
+/// dv points only to anonymous data (no static, no fn), which a function's data can hold (Cx::data_addr_val)
+pub(crate) fn anon_only(dv: &crate::ast_consteval::DataVal) -> bool {
+    dv.relocs.iter().all(|(_, r)| matches!(r, crate::ast_consteval::DRef::Anon(i) if anon_only(i)))
 }
