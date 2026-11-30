@@ -7098,3 +7098,22 @@ fn part65_adt_fn_pointer_items_and_ambiguous_qpaths() {
     errors_at("fn f<S>(_: <Vec<S>>::Item) {}\nfn main() {}\n", &[(1, "(E0223)")], "in a signature");
     errors_at("pub trait Foo {}\nfn f<S: Iterator>(_: <S>::Item) where S::Item: Foo {}\nfn g<S>() where for<'a> &'a S: IntoIterator, for<'a> <&'a S as IntoIterator>::Item: Foo {}\nfn main() {}\n", &[], "a type parameter's, and with the trait");
 }
+
+#[test]
+fn part65_review_cases() {
+    // (from the review of #480, each checked with rustc 1.97)
+    let fr = "struct Frame<'a>(&'a ());\n";
+    // (a type parameter that takes a struct's name is the parameter's)
+    errors_at(&format!("{fr}fn f<Frame>(_: fn(&Frame) -> &u8) {{}}\nfn main() {{}}\n"), &[], "a type parameter of the struct's name");
+    // (fn types nested in an `Fn(..)`'s parameters, a `fn (..)` spaced, and the bounds of a fn's parameters)
+    errors_at(&format!("{fr}struct Holder<'a>(&'a dyn Fn(fn(&Frame) -> &u8));\nfn main() {{}}\n"), &[(2, "(E0106)")], "nested in Fn sugar");
+    errors_at(&format!("{fr}fn f(_: fn (&Frame) -> &u8) {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "spaced");
+    errors_at(&format!("{fr}fn f<F: Fn(&Frame) -> &u8>(_: F) {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "a parameter's bound");
+    errors_at(&format!("{fr}fn f<F>(_: F) where F: Fn(&Frame) -> &u8 {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "a where clause's bound");
+    // (an impl with parameters that has the item may be the path's)
+    errors_at("struct B<T>(T);\ntrait Tr { fn method(self); }\nimpl<T> B<T> { fn method(self) {} }\nimpl Tr for B<fn(&'static ())> { fn method(self) {} }\nfn foo(y: B<fn(&())>) {\n    B::<fn(&())>::method(y);\n}\nfn main() {}\n", &[], "a generic inherent impl");
+    // (E0223 in a trait object's bound and in a where clause's bounds)
+    errors_at("struct S;\nfn f() where Box<dyn Fn(<&'static S>::Item)>: Sized {}\nfn main() {}\n", &[(2, "(E0223)")], "in a trait object");
+    errors_at("struct S;\ntrait Marker<X> {}\nfn f<T>() where T: Marker<<&'static S>::Item> {}\nfn main() {}\n", &[(3, "(E0223)")], "in a bound");
+    errors_at("struct S;\ntrait Marker<X> {}\ntrait Tr { type Item; }\nimpl Tr for S { type Item = u8; }\nfn f<T>() where T: Marker<<S as Tr>::Item> {}\nfn g<T: Marker<<S as Tr>::Item>>() {}\nfn main() {}\n", &[], "with the trait");
+}

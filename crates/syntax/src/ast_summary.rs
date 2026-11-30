@@ -3242,23 +3242,40 @@ fn where_qpath_err(item: &Item) -> Option<String> {
                         return Some(m);
                     }
                 }
-                p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| match a {
-                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => walk(t),
-                    _ => None,
-                })
+                path_walk(p)
             }
             PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i),
             PTy::Tuple(ts) => ts.iter().find_map(walk),
             PTy::Fn(ps, r) => ps.iter().find_map(walk).or_else(|| walk(r)),
+            PTy::Dyn(bs) | PTy::Impl(bs) => bounds_walk(bs),
             _ => None,
         }
+    }
+    // (a path's arguments, its `Fn(..) -> R` sugar's too)
+    fn path_walk(p: &Path) -> Option<String> {
+        p.segs.iter().find_map(|sg| {
+            sg.args
+                .iter()
+                .find_map(|a| match a {
+                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => walk(t),
+                    _ => None,
+                })
+                .or_else(|| sg.fn_args.as_ref().and_then(|(ps, r)| ps.iter().find_map(walk).or_else(|| r.as_deref().and_then(walk))))
+        })
+    }
+    fn bounds_walk(bs: &[Bound]) -> Option<String> {
+        bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { path_walk(p) } else { None })
     }
     let g = match &item.kind {
         ItemKind::Fn(fs, _) => &fs.generics,
         ItemKind::Struct(_, g, _) | ItemKind::Enum(_, g, _) | ItemKind::Union(_, g, _) | ItemKind::Impl(g, ..) | ItemKind::Trait(_, g, ..) | ItemKind::Type(_, g, _, _) => g,
         _ => return None,
     };
-    g.preds.iter().find_map(|(t, _)| walk(t))
+    // (the where clauses' types and bounds, and the parameters' bounds: `T: Marker<<&'static S>::Item>`)
+    g.preds
+        .iter()
+        .find_map(|(t, bs)| walk(t).or_else(|| bounds_walk(bs)))
+        .or_else(|| g.params.iter().find_map(|p| if let GParam::Ty(_, bs, _) = p { bounds_walk(bs) } else { None }))
 }
 
 /// The summary of one item (front.rs's summarize)

@@ -14938,16 +14938,21 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
         return None;
     }
     // (the lifetimes a type writes or hides: (named, elided, hidden ADT ones), a nested fn pointer or trait object
-    // binding its own)
-    fn count(t: &PTy, adts: &crate::fxhash::FxMap<&str, usize>, named: &mut Vec<String>, elided: &mut usize, hidden: &mut usize) {
+    // binding its own. A name the item's type parameters take is theirs, not the struct's: `fn f<Frame>(..)`)
+    struct Lts {
+        named: Vec<String>,
+        elided: usize,
+        hidden: usize,
+    }
+    fn count(t: &PTy, adts: &crate::fxhash::FxMap<&str, usize>, tparams: &[String], c: &mut Lts) {
         match t {
             PTy::Ref(l, _, i) => {
                 match l.as_deref() {
-                    None | Some("'_") => *elided += 1,
-                    Some(l) if !named.iter().any(|x| x == l) => named.push(l.to_string()),
+                    None | Some("'_") => c.elided += 1,
+                    Some(l) if !c.named.iter().any(|x| x == l) => c.named.push(l.to_string()),
                     _ => {}
                 }
-                count(i, adts, named, elided, hidden);
+                count(i, adts, tparams, c);
             }
             PTy::Path(None, p) => {
                 let mut lts = 0;
@@ -14957,40 +14962,43 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
                             GArg::Lifetime(l) => {
                                 lts += 1;
                                 if l == "'_" {
-                                    *elided += 1;
-                                } else if !named.iter().any(|x| x == l) {
-                                    named.push(l.clone());
+                                    c.elided += 1;
+                                } else if !c.named.iter().any(|x| x == l) {
+                                    c.named.push(l.clone());
                                 }
                             }
-                            GArg::Ty(t) => count(t, adts, named, elided, hidden),
+                            GArg::Ty(t) => count(t, adts, tparams, c),
                             _ => {}
                         }
                     }
                 }
-                if lts == 0 && p.segs.len() == 1 {
+                if lts == 0 && p.segs.len() == 1 && !tparams.contains(&p.segs[0].name) {
                     if let Some(&n) = adts.get(p.segs[0].name.as_str()) {
-                        *hidden += n;
+                        c.hidden += n;
                     }
                 }
             }
-            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => count(i, adts, named, elided, hidden),
-            PTy::Tuple(ts) => ts.iter().for_each(|t| count(t, adts, named, elided, hidden)),
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => count(i, adts, tparams, c),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| count(t, adts, tparams, c)),
             _ => {}
         }
     }
     // (inputs and result of one fn type: an error where the result elides and the inputs' lifetimes are not one,
     // and an ADT's hidden ones take part)
-    let bad = |ps: &[PTy], r: &PTy| {
-        let (mut rn, mut re, mut rh) = (vec![], 0, 0);
-        count(r, &adts, &mut rn, &mut re, &mut rh);
-        if re + rh == 0 {
+    let bad = |ps: &[PTy], r: &PTy, tparams: &[String]| {
+        let mut rc = Lts { named: vec![], elided: 0, hidden: 0 };
+        count(r, &adts, tparams, &mut rc);
+        if rc.elided + rc.hidden == 0 {
             return false;
         }
-        let (mut n, mut e, mut h) = (vec![], 0, 0);
-        ps.iter().for_each(|p| count(p, &adts, &mut n, &mut e, &mut h));
-        (h > 0 || rh > 0) && n.len() + e + h != 1
+        let mut c = Lts { named: vec![], elided: 0, hidden: 0 };
+        ps.iter().for_each(|p| count(p, &adts, tparams, &mut c));
+        (c.hidden > 0 || rc.hidden > 0) && c.named.len() + c.elided + c.hidden != 1
     };
-    fn walk(t: &PTy, bad: &dyn Fn(&[PTy], &PTy) -> bool, found: &mut Option<crate::parse::Pos>, at: crate::parse::Pos) {
+    type Bad<'b> = &'b dyn Fn(&[PTy], &PTy) -> bool;
+    // (every fn type in t, each signature on its own: a fn pointer type's, an `Fn(..) -> R`'s, in a trait object's
+    // or `impl Trait`'s bounds, and those nested in their parameters and results)
+    fn walk(t: &PTy, bad: Bad, found: &mut Option<crate::parse::Pos>, at: crate::parse::Pos) {
         if found.is_some() {
             return;
         }
@@ -15010,11 +15018,15 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
                     walk(q, bad, found, at);
                 }
                 for sg in &p.segs {
-                    if let Some((ps, Some(r))) = &sg.fn_args {
-                        if bad(ps, r) {
-                            *found = Some(p.pos);
-                            return;
+                    if let Some((ps, r)) = &sg.fn_args {
+                        if let Some(r) = r {
+                            if bad(ps, r) {
+                                *found = Some(p.pos);
+                                return;
+                            }
+                            walk(r, bad, found, p.pos);
                         }
+                        ps.iter().for_each(|x| walk(x, bad, found, p.pos));
                     }
                     for a in &sg.args {
                         if let GArg::Ty(t) | GArg::Bind(_, t) = a {
@@ -15035,29 +15047,47 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
     }
     for it in &items[..user.min(items.len())] {
         let text = src.get(it.start..it.end).unwrap_or("");
-        if !text.contains("->") || !(text.contains("fn(") || text.contains("Fn(") || text.contains("FnMut(") || text.contains("FnOnce(")) || text.contains("#[cfg") {
-            continue;
-        }
-        // (only an item that names one of those structs and enums is parsed)
-        if !text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| adts.contains_key(w)) {
+        // (an item with a result type and a fn type, `fn (..)` spaced too, that names one of those structs and
+        // enums: only it is parsed)
+        if !text.contains("->") || !(text.contains("fn") || text.contains("Fn")) || text.contains("#[cfg") || !adts.keys().any(|n| text.contains(n)) {
             continue;
         }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         let mut tys: Vec<&PTy> = vec![];
+        let mut bounds: Vec<PTy> = vec![];
+        let mut tparams: Vec<String> = vec![];
+        // (a generics' own type parameters, and their bounds and where clauses' as types to walk)
+        let mut generics = |g: &crate::parse::Generics, bounds: &mut Vec<PTy>| {
+            for p in &g.params {
+                if let crate::parse::GParam::Ty(n, bs, _) = p {
+                    tparams.push(n.clone());
+                    bounds.push(PTy::Impl(bs.clone()));
+                }
+            }
+            for (_, bs) in &g.preds {
+                bounds.push(PTy::Impl(bs.clone()));
+            }
+        };
         for item in &file.items {
             match &item.kind {
                 crate::parse::ItemKind::Fn(fs, _) => {
+                    generics(&fs.generics, &mut bounds);
                     tys.extend(fs.params.iter().map(|p| &p.1));
                     tys.extend(fs.ret.iter());
                 }
-                crate::parse::ItemKind::Struct(_, _, fields) => match fields {
-                    crate::parse::Fields::Tuple(v) => tys.extend(v.iter()),
-                    crate::parse::Fields::Named(v) => tys.extend(v.iter().map(|x| &x.1)),
-                    crate::parse::Fields::Unit => {}
-                },
+                crate::parse::ItemKind::Struct(_, g, fields) => {
+                    generics(g, &mut bounds);
+                    match fields {
+                        crate::parse::Fields::Tuple(v) => tys.extend(v.iter()),
+                        crate::parse::Fields::Named(v) => tys.extend(v.iter().map(|x| &x.1)),
+                        crate::parse::Fields::Unit => {}
+                    }
+                }
                 _ => {}
             }
         }
+        tys.extend(bounds.iter());
+        let bad = |ps: &[PTy], r: &PTy| bad(ps, r, &tparams);
         let mut found = None;
         for t in tys {
             walk(t, &bad, &mut found, crate::parse::Pos::default());
@@ -15089,20 +15119,26 @@ fn adt_fnptr_item_error(prog: &Program, sums: &[Summary], src: &str, items: &[Sr
     if !in_fn {
         return None;
     }
-    let mut any = false;
-    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
-        if sm.impl_self.as_deref() != Some(adt.as_str()) || sm.impl_self_ty.as_ref() != Some(&want_ty) {
-            continue;
-        }
-        // (an impl that has the item: an inherent impl's own (the items after its header, `B::method`), or a
-        // trait's that declares it)
+    // (an impl that has the item: an inherent impl's own (the items after its header, `B::method`), or a trait's
+    // that declares it)
+    let has_item = |ii: usize, sm: &Summary| {
         let own = sm.impl_trait.is_none()
             && sums[ii + 1..user.min(sums.len())]
                 .iter()
                 .take_while(|m| m.impl_self.is_none() && m.fns.first().is_some_and(|f| f.0.strip_prefix(adt.as_str()).is_some_and(|r| r.starts_with("::"))))
                 .any(|m| m.fns.iter().any(|f| f.0.rsplit("::").next() == Some(name)));
-        let declares = sm.impl_trait.as_deref().and_then(|tr| prog.traits.get(tr)).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(name)));
-        if !own && !declares {
+        own || sm.impl_trait.as_deref().and_then(|tr| prog.traits.get(tr)).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(name)))
+    };
+    // (an impl of the type with parameters (`impl<T> B<T>`) that has the item may be the path's: none is told)
+    if sums[..user.min(sums.len())].iter().enumerate().any(|(ii, sm)| sm.impl_self.as_deref() == Some(adt.as_str()) && sm.impl_self_ty.as_ref() != Some(&want_ty) && !sm.impl_generics.is_empty() && has_item(ii, sm)) {
+        return None;
+    }
+    let mut any = false;
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        if sm.impl_self.as_deref() != Some(adt.as_str()) || sm.impl_self_ty.as_ref() != Some(&want_ty) {
+            continue;
+        }
+        if !has_item(ii, sm) {
             continue;
         }
         let text = src.get(items.get(ii)?.start..items.get(ii)?.end)?;
