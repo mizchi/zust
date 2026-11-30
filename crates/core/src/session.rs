@@ -2586,6 +2586,9 @@ impl Session {
         if let Some(e) = global_clause_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = fnptr_lub_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -15078,6 +15081,220 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     None
 }
 
+/// E0308 of a `match`'s arms or an `if`'s branches that are a fn's parameters of fn pointer types which bind their
+/// lifetimes differently (`fn(&u8, &u8)`, `for<'a> fn(&'a u8, &'a u8)`), the value of a `let` with no type: each is
+/// a subtype of the other, but rustc finds no type that both are (no least upper bound), lub-glb/old-lub-glb-hr-eq.rs.
+/// With a type to coerce to (`let z: T = ..`, a cast of an arm) there is none
+fn fnptr_lub_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Expr, ItemKind, Pat, Stmt};
+    let user_items = &items[..user.min(items.len())];
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        let Some((_, sig)) = sm.fns.first() else { continue };
+        let Some(r) = sig.regions.as_deref() else { continue };
+        // (the parameters' binder patterns: each region a fn pointer type binds by its class, renumbered by its first
+        // place; those of no fn pointer type left out)
+        let pattern = |cs: &[u8]| -> Option<Vec<i32>> {
+            if !cs.contains(&crate::types::R_FN) {
+                return None;
+            }
+            let mut classes: Vec<u8> = vec![];
+            let mut out = vec![];
+            for &c in cs.iter().filter(|&&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS) {
+                out.push(if c == crate::types::R_BOUND {
+                    classes.push(c);
+                    classes.len() as i32 - 1
+                } else if crate::types::is_bound_code(c) {
+                    match classes.iter().position(|&x| x == c && x != crate::types::R_BOUND) {
+                        Some(k) => k as i32,
+                        None => {
+                            classes.push(c);
+                            classes.len() as i32 - 1
+                        }
+                    }
+                } else {
+                    -1 - c as i32
+                });
+            }
+            Some(out)
+        };
+        let pats: Vec<Option<Vec<i32>>> = r.slots.iter().map(|cs| pattern(cs)).collect();
+        if pats.iter().filter(|p| p.is_some()).count() < 2 {
+            continue;
+        }
+        let Some(it) = user_items.get(ii) else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !(text.contains("match") || text.contains("if")) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let Some(ItemKind::Fn(fs, Some(body))) = file.items.first().map(|i| &i.kind) else { continue };
+        if fs.recv.is_some() {
+            continue;
+        }
+        // (a parameter's name, unless a pattern of the body binds it again: `let x = y;` shadows `x`)
+        let rebound = |n: &str| {
+            body.stmts.iter().any(|s| match s {
+                Stmt::Let(p, _, init, els, ..) => crate::ast_closure::pat_binds_name_pub(p, n) || els.is_some() || init.as_ref().is_some_and(|x| crate::ast_closure::binds_name(x, n, 0)),
+                Stmt::Expr(x, _) => crate::ast_closure::binds_name(x, n, 0),
+                _ => true,
+            })
+        };
+        let names: Vec<Option<&str>> = fs.params.iter().map(|p| if let Pat::Ident(_, _, n, None) = &p.0 { Some(n.as_str()).filter(|n| !rebound(n)) } else { None }).collect();
+        // (the patterns of the parameters' types as written, their elided regions linked as elision links them:
+        // `fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`)
+        let lts: Vec<String> = fs.generics.params.iter().filter_map(|g| if let crate::parse::GParam::Lifetime(l) = g { Some(l.clone()) } else { None }).collect();
+        let pats: Vec<Option<Vec<i32>>> = fs
+            .params
+            .iter()
+            .enumerate()
+            .map(|(k, (_, t))| {
+                pats.get(k)?.as_ref()?;
+                let mut t = t.clone();
+                link_elided(&mut t, &mut 0);
+                let mut s = crate::regions::Slots { lts: lts.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                let mut codes = vec![];
+                s.slots(&t, false, &mut codes);
+                pattern(&codes)
+            })
+            .collect();
+        let pat_of = |e: &Expr| -> Option<&Vec<i32>> {
+            let Expr::Path(None, p) = e else { return None };
+            let [seg] = p.segs.as_slice() else { return None };
+            let k = names.iter().position(|n| *n == Some(seg.name.as_str()))?;
+            pats.get(k)?.as_ref()
+        };
+        // (the branches' values: a block's tail)
+        fn tail(e: &Expr) -> Option<&Expr> {
+            match e {
+                Expr::Block(None, _, b) => match b.stmts.last() {
+                    Some(Stmt::Expr(t, false)) => tail(t),
+                    _ => None,
+                },
+                _ => Some(e),
+            }
+        }
+        for st in &body.stmts {
+            let Stmt::Let(_, None, Some(init), ..) = st else { continue };
+            let (branches, what): (Vec<&Expr>, &str) = match init {
+                Expr::Match(_, arms) => (arms.iter().filter_map(|a| tail(&a.body)).collect(), "`match` arms have incompatible types"),
+                Expr::If(_, b, Some(els)) => {
+                    let mut v = vec![];
+                    if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                        v.extend(tail(t));
+                    }
+                    v.extend(tail(els));
+                    (v, "`if` and `else` have incompatible types")
+                }
+                _ => continue,
+            };
+            let Some(first) = branches.first().and_then(|e| pat_of(e)) else { continue };
+            for e in &branches[1..] {
+                if let Some(p) = pat_of(e) {
+                    if p.len() == first.len() && p != first {
+                        let pos = crate::parse::expr_pos(e);
+                        return Some(format!("{}:{}: {what} (E0308)", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A fn pointer type whose inputs have exactly one lifetime gives it to its result's elided ones, as elision does
+/// (`fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`); one elided there too is a fresh name (`'__elidedN`) in both.
+/// Nested fn pointer types on their own; inputs with a trait object or `impl Trait` are left as written
+fn link_elided(t: &mut crate::parse::Ty, n: &mut usize) {
+    use crate::parse::{GArg, Ty as PTy};
+    fn input_lts(t: &PTy, out: &mut Vec<Option<String>>) -> bool {
+        match t {
+            PTy::Ref(l, _, i) => {
+                out.push(l.clone().filter(|l| l != "'_"));
+                input_lts(i, out)
+            }
+            PTy::Path(q, p) => {
+                let mut ok = q.as_deref().is_none_or(|q| input_lts(q, out));
+                for sg in &p.segs {
+                    ok &= sg.fn_args.is_none();
+                    for a in &sg.args {
+                        match a {
+                            GArg::Lifetime(l) => out.push(Some(l.clone()).filter(|l| l != "'_")),
+                            GArg::Ty(t) | GArg::Bind(_, t) => ok &= input_lts(t, out),
+                            GArg::Const(_) => {}
+                        }
+                    }
+                }
+                ok
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => input_lts(i, out),
+            PTy::Tuple(ts) => ts.iter().fold(true, |ok, t| input_lts(t, out) && ok),
+            PTy::Fn(..) | PTy::Never => true,
+            _ => false,
+        }
+    }
+    fn fill(t: &mut PTy, name: &str) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                if l.as_deref().is_none_or(|l| l == "'_") {
+                    *l = Some(name.to_string());
+                }
+                fill(i, name);
+            }
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    fill(q, name);
+                }
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        match a {
+                            GArg::Lifetime(l) if l == "'_" => *l = name.to_string(),
+                            GArg::Ty(t) | GArg::Bind(_, t) => fill(t, name),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fill(i, name),
+            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| fill(t, name)),
+            _ => {}
+        }
+    }
+    match t {
+        PTy::Fn(ps, r) => {
+            ps.iter_mut().for_each(|p| link_elided(p, n));
+            link_elided(r, n);
+            let mut lts = vec![];
+            if ps.iter().fold(true, |ok, p| input_lts(p, &mut lts) && ok) && lts.len() == 1 {
+                let name = match lts.pop().flatten() {
+                    Some(l) => l,
+                    None => {
+                        *n += 1;
+                        let name = format!("'__elided{n}");
+                        ps.iter_mut().for_each(|p| fill(p, &name));
+                        name
+                    }
+                };
+                fill(r, &name);
+            }
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => link_elided(i, n),
+        PTy::Tuple(ts) => ts.iter_mut().for_each(|t| link_elided(t, n)),
+        PTy::Path(q, p) => {
+            if let Some(q) = q {
+                link_elided(q, n);
+            }
+            for sg in &mut p.segs {
+                for a in &mut sg.args {
+                    if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                        link_elided(t, n);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// E0277 of a trait's or a struct's where clause on a concrete type (`trait StackContext where Ctx<()>: for<'a>
 /// BufferUdpStateContext<&'a ()>`) that the trait solver finds does not hold (the blanket impl's `B: BufferMut` of
 /// `&'a ()`): rustc proves it where the trait bounds a type parameter (`C: StackContext`), or where an impl is of the
@@ -16187,99 +16404,8 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
     }
     // (each region of the impl's self type, as written, the markers of fn pointer types left out: a region the fn
     // pointer type binds by its class (renumbered by its first place: `for<'a, 'b> fn(&'a u8, &'b u8)` and `fn(&u8,
-    // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart)
-    // (a fn pointer type whose inputs have one lifetime gives it to its result's elided ones: `fn(&u8) -> &u8` is
-    // `for<'a> fn(&'a u8) -> &'a u8`. Nested fn pointer types bind their own; an input with a trait object or
-    // `impl Trait` is left as written)
-    fn link_elided(t: &mut PTy, n: &mut usize) {
-        fn input_lts(t: &PTy, out: &mut Vec<Option<String>>) -> bool {
-            match t {
-                PTy::Ref(l, _, i) => {
-                    out.push(l.clone().filter(|l| l != "'_"));
-                    input_lts(i, out)
-                }
-                PTy::Path(q, p) => {
-                    let mut ok = q.as_deref().is_none_or(|q| input_lts(q, out));
-                    for sg in &p.segs {
-                        ok &= sg.fn_args.is_none();
-                        for a in &sg.args {
-                            match a {
-                                GArg::Lifetime(l) => out.push(Some(l.clone()).filter(|l| l != "'_")),
-                                GArg::Ty(t) | GArg::Bind(_, t) => ok &= input_lts(t, out),
-                                GArg::Const(_) => {}
-                            }
-                        }
-                    }
-                    ok
-                }
-                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => input_lts(i, out),
-                PTy::Tuple(ts) => ts.iter().fold(true, |ok, t| input_lts(t, out) && ok),
-                PTy::Fn(..) | PTy::Never => true,
-                _ => false,
-            }
-        }
-        fn fill(t: &mut PTy, name: &str) {
-            match t {
-                PTy::Ref(l, _, i) => {
-                    if l.as_deref().is_none_or(|l| l == "'_") {
-                        *l = Some(name.to_string());
-                    }
-                    fill(i, name);
-                }
-                PTy::Path(q, p) => {
-                    if let Some(q) = q {
-                        fill(q, name);
-                    }
-                    for sg in &mut p.segs {
-                        for a in &mut sg.args {
-                            match a {
-                                GArg::Lifetime(l) if l == "'_" => *l = name.to_string(),
-                                GArg::Ty(t) | GArg::Bind(_, t) => fill(t, name),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fill(i, name),
-                PTy::Tuple(ts) => ts.iter_mut().for_each(|t| fill(t, name)),
-                _ => {}
-            }
-        }
-        match t {
-            PTy::Fn(ps, r) => {
-                ps.iter_mut().for_each(|p| link_elided(p, n));
-                link_elided(r, n);
-                let mut lts = vec![];
-                if ps.iter().fold(true, |ok, p| input_lts(p, &mut lts) && ok) && lts.len() == 1 {
-                    let name = match lts.pop().flatten() {
-                        Some(l) => l,
-                        None => {
-                            *n += 1;
-                            let name = format!("'__elided{n}");
-                            ps.iter_mut().for_each(|p| fill(p, &name));
-                            name
-                        }
-                    };
-                    fill(r, &name);
-                }
-            }
-            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => link_elided(i, n),
-            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| link_elided(t, n)),
-            PTy::Path(q, p) => {
-                if let Some(q) = q {
-                    link_elided(q, n);
-                }
-                for sg in &mut p.segs {
-                    for a in &mut sg.args {
-                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
-                            link_elided(t, n);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart; elided regions
+    // linked first, link_elided)
     // (the qualifiers of the fn pointer types an impl's header writes, which its parsed type does not keep:
     // `unsafe fn(&u8)` and `extern "C" fn(&u8)` are not `fn(&u8)`. `extern` alone is `extern "C"`)
     fn qualifiers(head: &str) -> String {
