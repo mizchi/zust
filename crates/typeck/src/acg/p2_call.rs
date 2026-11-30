@@ -4562,6 +4562,32 @@ impl Cx<'_> {
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
         let mut sol = self.turbofish_sol(&sig0, turbofish)?;
+        // (a callee's where clause that a binder's lifetime outlives, `for<'a> &'a T: 'a` (SigSyn::hr_outlives, marked
+        // `?`): it holds of a type that outlives every region, and rustc proves it from no where clause of the caller's,
+        // its own included: of one of the caller's type parameters not bounded by 'static, "`T` does not live long
+        // enough" (regions/forall-wf-ref-reflexive.rs). Of the type arguments a turbofish gives)
+        if turbofish.is_some() && !self.prog.hr_outlives.is_empty() && self.user_code {
+            let hs = self.prog.item_of.get(id as usize).copied().flatten().and_then(|i| self.prog.hr_outlives.get(&i));
+            for h in hs.into_iter().flatten().filter_map(|h| h.strip_prefix('?')) {
+                let ty = h.split_once("> ").map_or(h, |x| x.1).rsplit_once(':').map_or("", |x| x.0);
+                let named = |g: &str| ty.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == g);
+                for (k, (g, _)) in sig0.generics.iter().enumerate() {
+                    let Some(t) = sol.get(k).copied().flatten().filter(|_| named(g)) else { continue };
+                    // (a placeholder not bounded by 'static. Of a fn with such a clause on the parameter itself, by its
+                    // written bounds only: the clause reads as one, `&'a T: 'static`, which proves nothing here)
+                    let Ty::Struct(ph) = t else { continue };
+                    let Some((f, j)) = self.prog.is_placeholder(ph).then(|| self.prog.placeholder_of(ph)).flatten() else { continue };
+                    let Some((n, bs)) = self.prog.sigs[f as usize].generics.get(j as usize) else { continue };
+                    let own = self.prog.item_of.get(f as usize).copied().flatten().and_then(|i| self.prog.hr_outlives.get(&i)).is_some_and(|hs| {
+                        hs.iter().filter_map(|h| h.strip_prefix('?')).any(|h| h.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n))
+                    });
+                    let stat = if own { bs.iter().any(|b| b == "'static") } else { self.placeholder_static(ph) };
+                    if !stat {
+                        return err(span, format!("`{n}` does not live long enough"));
+                    }
+                }
+            }
+        }
         // 期待型が戻り値と同じ型の (具体的な) インスタンスなら、そこから型パラメータを解いておく
         // (`let r: RefCell<Vec<String>> = RefCell::new(vec![]);` の空の vec![] の要素型)
         if let (Some(Ty::Struct(es)), Ty::Struct(rs)) = (expected, sig0.ret) {

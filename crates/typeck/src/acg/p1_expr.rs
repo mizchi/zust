@@ -5055,6 +5055,71 @@ impl Cx<'_> {
         }
     }
 
+    /// The call `<Q as B>::m(..)` for `Q::m(..)` or `<Q>::m(..)` with Q a type parameter of the fn's or one of the
+    /// trait's associated types (`Self::U` in a default method), where exactly one of Q's bounds is of a std trait that
+    /// declares m (`T: Clone` for `T::clone(x)`; `type U: Clone` or `where Self::U: Clone` for `Self::U`). None
+    /// otherwise: a user trait's are found as before
+    fn bound_path_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
+        use crate::parse::Ty as PTy;
+        let Expr::Path(q, p) = strip_paren(func) else { return None };
+        let sig = &self.prog.sigs[self.root as usize];
+        let assoc = |a: &str| -> Option<Vec<String>> { self.prog.assoc_bounds.get(&(sig.trait_of.clone()?, a.to_string())).cloned() };
+        let param = |t: &str| -> Option<Vec<String>> { sig.generics.iter().find(|g| g.0 == t).map(|g| g.1.clone()) };
+        let plain = |s: &crate::parse::Seg| s.args.is_empty() && s.fn_args.is_none();
+        let (qty, m, bounds): (String, &crate::parse::Seg, Vec<String>) = match (q, p.segs.as_slice()) {
+            (None, [t, m]) if plain(t) && t.name != "Self" => (t.name.clone(), m, param(&t.name)?),
+            (None, [s, a, m]) if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
+            (Some(qt), [m]) => match &**qt {
+                PTy::Path(None, qp) => match qp.segs.as_slice() {
+                    [t] if plain(t) && t.name != "Self" => (t.name.clone(), m, param(&t.name)?),
+                    [s, a] if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // (the bounds whose traits declare m: one, of std's, as `Trait::m(x)` calls know them)
+        let std_trait = |m: &str| -> &[&str] {
+            match m {
+                "clone" | "clone_from" => &["Clone"],
+                "default" => &["Default"],
+                "eq" | "ne" => &["PartialEq"],
+                "partial_cmp" | "lt" | "le" | "gt" | "ge" => &["PartialOrd"],
+                "cmp" | "max" | "min" | "clamp" => &["Ord"],
+                "from" => &["From"],
+                "into" => &["Into"],
+                "hash" => &["Hash"],
+                "to_string" => &["ToString"],
+                "to_owned" => &["ToOwned"],
+                "as_ref" => &["AsRef"],
+                "as_mut" => &["AsMut"],
+                "next" => &["Iterator"],
+                "into_iter" => &["IntoIterator"],
+                _ => &[],
+            }
+        };
+        let declares = |b: &&String| {
+            let head = b.split('<').next().unwrap_or(b).trim();
+            let tr = head.rsplit("::").next().unwrap_or(head);
+            !self.prog.tdb.user.contains(tr) && std_trait(&m.name).contains(&tr)
+        };
+        let mut hits = bounds.iter().filter(declares);
+        let b = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        let turbofish = if m.args.is_empty() { String::new() } else { format!("::<{}>", m.args.iter().map(|a| match a {
+            crate::parse::GArg::Ty(t) => crate::parse::ty_text(t),
+            crate::parse::GArg::Lifetime(l) => l.clone(),
+            _ => "_".to_string(),
+        }).collect::<Vec<_>>().join(", ")) };
+        let text = format!("<{qty} as {b}>::{}{turbofish}", m.name);
+        let Ok(Expr::Path(nq, mut np)) = crate::parse::parse_expr(&text) else { return None };
+        np.pos = p.pos;
+        Some(Expr::Call(Box::new(Expr::Path(nq, np)), cargs.to_vec()))
+    }
+
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         // (`<S as Tr>::m(..)`: Tr's impl among the overloads of `S::m`, as a call that named its trait; any other call
         // names none, also inside the arguments of one that did)
@@ -5084,6 +5149,17 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
+        // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
+        if self.user_code {
+            if let Some(ne) = self.bound_path_call(func, cargs) {
+                let ne: &Expr = self.keep_expr(ne);
+                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                return self.call(ne, expected);
+            }
+        }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
         if let Expr::Path(None, p) = &**func {
             if let Some(np) = self.prog.prim_alias_path(p, &self.env) {

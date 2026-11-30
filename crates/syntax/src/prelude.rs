@@ -1288,8 +1288,6 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
     Some(out)
 }
 
-/// Whether the source has a path `Box::from` in any spelling the parser takes: spaces around `::`, a turbofish
-/// (`Box::<[u8]>::from`). Comments are not told apart (a match there only selects a few names more)
 /// The source calls `.get(..)` with a range, `s.get(2..)`: a `..` before the call's `)`
 fn get_of_range(src: &str) -> bool {
     src.match_indices(".get(").any(|(i, _)| {
@@ -1317,6 +1315,8 @@ fn box_fn_value(src: &str) -> bool {
     })
 }
 
+/// Whether the source has a path `Box::from` in any spelling the parser takes: spaces around `::`, a turbofish
+/// (`Box::<[u8]>::from`). Comments are not told apart (a match there only selects a few names more)
 fn box_from_path(src: &str) -> bool {
     let b = src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
