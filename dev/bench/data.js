@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796017232692,
+  "lastUpdate": 1796019108012,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -82361,6 +82361,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.342,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c84f7a82d065aa8e0c152464909e810f93ba25b4",
+          "message": "syn: unsizing through ManuallyDrop, supertrait bindings through dyn, Index bounds of slices (#476)\n\n* syn: split-namespace imports, blanket-bound coherence, impls chosen by bounds\n\nsyn 3.0.10 (full, extra-traits) now gets past zago check's item-level\nstage; these are the blockers it hit on the way:\n\n- Module renamer (lexer.rs): a `use` of a name that is a fn in one\n  namespace and an imported struct in the other (syn's `mod ident {\n  pub use proc_macro2::Ident; pub fn Ident(..) }`) now records both:\n  the other namespace's import is resolved once the module's own `use`\n  is read. A where clause's bounded name (`where Ident: PartialEq<I>`)\n  is a type's place, and an unclassified place that is no value's (a\n  tuple's element, `Option<(Ident, Token![:])>`) takes the type.\n- Coherence (program.rs): a blanket impl's bounds are followed through\n  other blanket impls (`impl<T: CustomToken> Token for T` is no Token\n  for Label), and `impl Tr for Box<Pat>` overlaps `impl<T: Parse> Tr\n  for T` only if Box<Pat> can be Parse.\n- Generic Box impls (`impl<T: Parse> Parse for Box<T>`) are recorded\n  as self-type patterns, so `Box<Label>: Parse` holds.\n- Static trait calls with Self = Box<..> find `impl Tr for Box<S>`'s\n  method; among impls for one self type the one whose parameters'\n  bounds hold is chosen (`impl Parse for Option<Label>` over `impl<T:\n  Parse + Token> Parse for Option<T>`), for `Tr::m`, `T::m` and\n  `<Q as Tr>::m`.\n- `-> impl Trait` that is no `impl Fn` (syn's `-> impl Parser<Output =\n  ()>`) returns its tail closure opaquely instead of failing summary.\n- `a == b` of placeholders compares through a PartialEq bound of the\n  parameter or of the fn's where clause.\n\nTests: acg split_ns_import, blanket_bound_impls, impl_by_bounds (rustc\noutput), regionck placeholder_comparisons_and_opaque_trait_returns.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* WIP syn batch 2\n\n* syn: token peeks by fn item, hash state reborrow, Vec slice trait methods\n\nThe next batch of syn 3.0.10 blockers under zago check (262 errors\nafter the first batch, 68 now):\n\n- A generic fn passed by name where a bound's trait has a blanket impl\n  for `F: FnOnce(X) -> T` (syn's `input.peek(Token![#])`, which hands\n  `Peek` the fn `Pound<S: IntoSpans<..>>`): X gives the fn's type\n  arguments. The argument may be a block of the path alone, `({ Pound\n  })`, as `Token![#]` expands. The blanket impl's Fn bound is kept on\n  its associated types (AssocDef::fn_bound), so `T::Token` of a fn type\n  is the fn's result.\n- The built-in hash of an Option / a tuple reborrows `state` instead of\n  moving it: `self.a.hash(state); self.b.hash(state);` (gen/hash.rs).\n- A Vec receiver of an `impl Tr for &[T]` method (`self.attrs.outer()`)\n  goes through the slice.\n- `Box::new` / `Box::as_ref` / `Box::as_mut` as values (`.map(Box::new)`)\n  through prelude fns that call them.\n- `t: Into<X>` holds for X = t compared without lifetimes\n  (`Range<Cursor>: Into<Range<Cursor<'a>>>`, Error::new_range).\n- `option::IntoIter<T>` / `option::Iter<'a, T>` are the prelude's\n  OptIter.\n\nTests: acg hash_state_reborrow, vec_slice_trait_method,\nfn_item_blanket_peek, box_fn_values, into_reflexive_lifetime (rustc\noutput).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn batch 2: ask the bound before looking the fn item up\n\nThe blanket-impl check of a fn item argument looks at the parameter's\nbounds first: most arguments have no such bound, and fn_item resolves\nthe path.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: slice starts/ends_with, str get(range), String::split_off, ptr::eq of raw pointers\n\nThe third batch of syn 3.0.10 blockers under zago check (68 errors\nafter the second batch, 49 now):\n\n- A slice's (an array's, a Vec's) `starts_with` / `ends_with`, by the\n  elements' PartialEq (bigint.rs's `self.digits.ends_with(&[0, 0])`).\n- `s.get(a..b)` / `s.get(a..)` / `s.get(..=b)` of a str (lit.rs): the\n  prelude's `__exr_str_get_sub`, None past the end or off a char\n  boundary; kept only for a `.get(` of a range.\n- `String::split_off`, and `String::from(b)` of a `Box<str>` (its bytes\n  back as a String).\n- `ptr::eq` takes raw pointers (buffer.rs's `ptr::eq(ptr, scope)`);\n  references still coerce to them.\n- A trait's default `next` makes a type an iterator only with `&mut\n  self`: quote's `RepToTokensExt::next(&self)`, which its blanket impl\n  gives every ToTokens, made `vec.extend(other_vec)` pass the Vec as\n  the iterator. And an `extend` argument of a type inference did not\n  know goes through `into_iter()` once lowered.\n- A trait's default constant through a struct's own name,\n  `Ident::peek_any` (syn's IdentExt for proc_macro2's Ident).\n\nTests: acg std_small_gaps_syn, extend_beside_default_next,\ntrait_default_const_by_type (rustc output).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: unsizing through ManuallyDrop, supertrait bindings through dyn, Index bounds of slices\n\nThe fourth batch of syn 3.0.10 blockers under zago check:\n\n- A struct whose last field is a `ManuallyDrop<T>` unsizes through it,\n  `Box<NoDrop<Iter>>` to `Box<NoDrop<dyn IterTrait>>` (syn's drops.rs /\n  punctuated.rs): the prelude's ManuallyDrop takes `T: ?Sized` (its deref\n  in an impl of its own), a constructor wanted as an instance with an\n  unsized argument takes its arguments from the fields, a Sized\n  parameter takes no unsized type from the expected result\n  (`ManuallyDrop::new(5u8)` where a `ManuallyDrop<dyn Tr>` is wanted),\n  and `&ManuallyDrop<dyn Tr>` derefs to `&dyn Tr`.\n- A supertrait's method through the trait's object reads what the\n  supertrait binds: `next` of `dyn IterTrait<'a, T>` with `trait\n  IterTrait<'a, T>: Iterator<Item = &'a T>` (Summary's `#supers_binds`,\n  Program::trait_super_binds), and `Self::Item` is substituted inside\n  other types (`Option<Self::Item>`).\n- std's Index / IndexMut of slices, arrays, Vec, str and String by a\n  `usize` or a range of them hold as bounds (`S: Index<RangeFrom<usize>,\n  Output = S>` with S = [u8] / str, lit.rs's backslash_x).\n- `&Box<T>` == / != compares the values (gen/eq.rs).\n- An associated type's placeholder takes the owning fn's where clause on\n  it, `where N::Err: Display` (lit.rs's base10_parse).\n- `s.get(a..b)` of a str is an `Option<&str>` to inference too.\n\nTests: acg unsize_manually_drop_tail, dyn_supertrait_item_binding,\nindex_bound_slice_str, box_ref_eq, where_assoc_display_and_str_get\n(rustc output).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: unsized bindings from the expected result by declared ?Sized parameters\n\nThe batch's Sized check on what an expected result binds read `?Sized`\nfrom the signature's bounds, which an impl's parameters do not carry, and\nits constructor skip took any unsized argument. Three rust UI tests\nregressed (consts/promotion-drop-type-static-lifetime-86672.rs,\nunsized/maybe-bounds-where-cpass.rs, unsized/nonnull-unsized-slice.rs):\n\n- Program::fn_maybe_unsized records each fn's parameters declared\n  `?Sized`, the impl's included and the prelude's fns too (and goes into\n  the fn's hash); an expected result binds only those to an unsized type.\n- A constructor wanted as an instance with an unsized argument takes its\n  arguments from the fields only when the last field holds it inline, not\n  behind a pointer (`Foo<[Bar]>` of `struct Foo<'a, B: ?Sized>(&'a B)`).\n- The prelude's `From<&T>` / `From<&mut T>` for NonNull take `T: ?Sized`,\n  as std's do (`NonNull::from(&mut a)` where a `NonNull<[u8]>` is wanted).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T15:05:30+09:00",
+          "tree_id": "f6a23e63cde73610c0fa62473151fbeac87abfd8",
+          "url": "https://github.com/mizchi/zust/commit/c84f7a82d065aa8e0c152464909e810f93ba25b4"
+        },
+        "date": 1796019107375,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 130.848,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.684,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.218,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 41.71,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 24.242,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.667,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 800.989,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 587.973,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.655,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 66.335,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 184.464,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 57.016,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 633.844,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3945.232,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.214,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.264,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.255,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.411,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 92.096,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 138.998,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.141,
             "unit": "ms"
           }
         ]
