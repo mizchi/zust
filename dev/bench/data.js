@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796062016941,
+  "lastUpdate": 1796062021275,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -161099,6 +161099,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 91.458,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a4f2411386ae21d4e3f136286e5a2f9c317964bf",
+          "message": "Region check part 67: anonymous lifetimes through projections in fn types (E0582, E0581), lifetimes of generic associated types' bindings (E0261) (higher-ranked bounds, 25) (#482)\n\nRegion check part 67: anonymous lifetimes through projections in fn types (E0582, E0581), lifetimes of generic associated types' bindings (E0261) (higher-ranked bounds, 25)",
+          "timestamp": "2026-12-01T03:00:31+09:00",
+          "tree_id": "463bdaa8f9c9dba3f252a2818ccd71aad9e9ba5b",
+          "url": "https://github.com/mizchi/zust/commit/a4f2411386ae21d4e3f136286e5a2f9c317964bf"
+        },
+        "date": 1796062020553,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 72.727,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 82.609,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.087,
             "unit": "%"
           }
         ]
