@@ -3872,6 +3872,9 @@ impl Cx<'_> {
                     Ty::Array(e, _) => Some(Ty::Ref(m, intern(Ty::Slice(e)))),
                     Ty::Ref(_, Ty::Slice(e)) => Some(Ty::Ref(m, intern(Ty::Slice(e)))),
                     Ty::Ref(_, Ty::Str) => Some(Ty::Ref(m, intern(Ty::Str))),
+                    // (a range of a range, `v[a..][..n]`: the inner one is the slice)
+                    Ty::Slice(e) => Some(Ty::Ref(m, intern(Ty::Slice(e)))),
+                    Ty::Str => Some(Ty::Ref(m, intern(Ty::Str))),
                     Ty::Struct(sid) => match self.vec_fields(sid) {
                         Some((_, _, e)) => Some(Ty::Ref(m, intern(Ty::Slice(intern(e))))),
                         None if self.prog.structs[sid as usize].name == "String" => Some(Ty::Ref(m, intern(Ty::Str))),
