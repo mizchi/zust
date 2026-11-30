@@ -14870,7 +14870,7 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
     let marker = |c: &&u8| **c != crate::types::R_FN && **c != crate::types::R_DYN_ARGS;
     let want: Vec<bool> = codes.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect();
     let mut any = false;
-    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+    for sm in &sums[..user.min(sums.len())] {
         if sm.impl_self.as_deref() != Some("__fnptr") || sm.impl_self_ty.as_ref() != Some(&want_ty) {
             continue;
         }
@@ -14881,7 +14881,6 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
         if !declares && !gives {
             continue;
         }
-        let _ = ii;
         any = true;
         let got: Vec<bool> = match sm.hdr_regions.as_deref() {
             Some(r) => r.self_slots.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect(),

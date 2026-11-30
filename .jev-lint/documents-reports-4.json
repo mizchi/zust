@@ -272,6 +272,14 @@
     "docs_reports_2026-11-30-02-region-check-61.ja": {
       "path": "docs/ja/reports/2026-11-30-02-region-check-61.md",
       "role": "historical"
+    },
+    "docs_reports_2026-11-30-03-region-check-62.en": {
+      "path": "docs/reports/2026-11-30-03-region-check-62.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-11-30-03-region-check-62.ja": {
+      "path": "docs/ja/reports/2026-11-30-03-region-check-62.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -647,6 +655,17 @@
       },
       "target": {
         "source": "docs_reports_2026-11-30-02-region-check-61.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-11-30-03-region-check-62",
+      "topic": "The Japanese file docs/ja/reports/2026-11-30-03-region-check-62.md is a faithful translation of docs/reports/2026-11-30-03-region-check-62.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-11-30-03-region-check-62.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-11-30-03-region-check-62.ja"
       }
     }
   ]
