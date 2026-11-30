@@ -7202,3 +7202,29 @@ fn part67_gat_binding_lifetimes() {
     errors_at(&format!("{t}fn f<'b, T>() where T: for<'a> X<Y<'b> = &'b u8> {{}}\nfn g<T>() where T: for<'a> X<Y<'a> = &'a u8> {{}}\nstruct S<'b, T>(T, &'b u8) where T: for<'a> X<Y<'b> = &'b u8>;\nfn main() {{}}\n"), &[], "declared");
     errors_at("fn f(a: u8, b: char) -> bool { let _g: Box<dyn for<'q> Fn(&'q u8)>; g(a, b < 'c', 1 >= 2) }\nfn g(_: u8, _: bool, _: bool) -> bool { true }\nfn main() {}\n", &[], "a body's comparisons");
 }
+
+#[test]
+fn part68_named_binder_lifetimes_through_projections() {
+    // (a binder's lifetime that the inputs name only inside a qualified projection is no input's: E0582 of `Fn(..)`
+    // sugar, E0581 of a fn pointer type. Each checked with rustc 1.97)
+    let h = "struct S {}\ntrait T<'a> {\n    type A;\n}\nimpl T<'_> for S {\n    type A = u32;\n}\n";
+    errors_at(&format!("{h}fn foo(x: impl for<'a> Fn(<S as T<'a>>::A) -> &'a u8) {{}}\nfn main() {{}}\n"), &[(8, "binding for associated type `Output` references lifetime `'a`, which does not appear in the trait input types (E0582)")], "impl Fn");
+    errors_at(&format!("{h}fn foo(x: for<'a> fn(<S as T<'a>>::A) -> &'a u8) {{}}\nfn main() {{}}\n"), &[(8, "return type references lifetime `'a`, which is not constrained by the fn input types (E0581)")], "fn pointer");
+    errors_at(&format!("{h}fn foo<F>(f: F) where F: for<'a> Fn(<S as T<'a>>::A) -> <S as T<'a>>::A {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "a projection's result");
+    errors_at(&format!("{h}fn foo(x: impl for<'a> Fn(<S as T<'a>>::A, &'a u8) -> &'a u8) {{}}\nfn main() {{}}\n"), &[], "a reference constrains it");
+}
+
+#[test]
+fn part68_where_clauses_on_the_programs_types() {
+    // (a free fn's where clause on a type of the program's whose trait has no impl for it: a higher-ranked one at the
+    // first call, another at the fn. Each checked with rustc 1.97)
+    errors_at("struct Foo;\nfn f()\nwhere\n    for<'a> Foo: From<&'a String>,\n{\n}\nfn main() {\n    f();\n}\n", &[(8, "the trait bound `for<'a> Foo: From<&'a String>` is not satisfied (E0277)")], "From at the call");
+    errors_at("struct Foo;\ntrait Tr<X> {}\nfn f()\nwhere\n    for<'a> Foo: Tr<&'a u8>,\n{\n}\nfn g() { let _ = 1; }\nfn main() {\n    g();\n    f();\n}\n", &[(11, "(E0277)")], "a trait of the program's at the call");
+    errors_at("struct Foo;\ntrait Tr {}\nfn f() where Foo: Tr {}\nfn main() {}\n", &[(3, "the trait bound `Foo: Tr` is not satisfied (E0277)")], "at the fn");
+    errors_at("struct Foo;\ntrait Tr {}\nimpl<T> Tr for T {}\nfn f() where Foo: Tr {}\nfn main() { f(); }\n", &[], "a blanket impl");
+    errors_at("struct Foo;\nimpl From<&String> for Foo { fn from(_: &String) -> Foo { Foo } }\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { f(); }\n", &[], "an impl");
+    errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a Foo> {}\nfn main() {}\n", &[], "not called");
+    // (from the review of #483: an alias of the type is the type; a call is a call expression, not a string's text)
+    errors_at("struct Foo;\ntype Alias = Foo;\nfn f() where Foo: From<Alias> {}\nfn main() { f(); }\n", &[], "From of an alias of the type");
+    errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { let _ = \"f(\"; }\n", &[], "a string's text");
+}
