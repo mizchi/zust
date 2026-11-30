@@ -1712,6 +1712,37 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             }
         }
     }
+    // (a generic item's own parameters, `fn f<X>(x: X) -> X { .. }`: from its name to the end of its body; and the
+    // input of `stringify!` / `concat!`, which is text: (first token, last token, the name or None for any))
+    let mut kept: Vec<(usize, usize, Option<&[u8]>)> = vec![];
+    for k in 0..toks.len().saturating_sub(2) {
+        if (is_id(k, b"stringify") || is_id(k, b"concat")) && is_sym(k + 1, b'!') && matches!(s[toks[k + 2].1], b'(' | b'[' | b'{') && close[k + 2] != usize::MAX {
+            kept.push((k + 2, close[k + 2], None));
+        }
+        if [&b"fn"[..], b"struct", b"enum", b"impl", b"trait", b"type"].iter().any(|w| is_id(k, w)) {
+            let lt = if is_sym(k + 1, b'<') { k + 1 } else if toks[k + 1].0 == 0 && k + 2 < toks.len() && is_sym(k + 2, b'<') { k + 2 } else { continue };
+            // (the generics' `>`, and the item's end: its body's `}` or its `;`)
+            let (mut q, mut d) = (lt, 0i32);
+            while q < toks.len() {
+                if is_sym(q, b'<') {
+                    d += 1;
+                } else if is_sym(q, b'>') && !(q >= 1 && is_sym(q - 1, b'-')) {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+                q += 1;
+            }
+            let Some(end) = (q..toks.len()).find(|&e| is_sym(e, b'{') || is_sym(e, b';')) else { continue };
+            let end = if is_sym(end, b'{') && close[end] != usize::MAX { close[end] } else { end };
+            for g in lt + 1..q {
+                if toks[g].0 == 0 && (is_sym(g - 1, b'<') || is_sym(g - 1, b',')) {
+                    kept.push((k, end, Some(tok(g))));
+                }
+            }
+        }
+    }
     // (outer blocks first: an inner block's glob of the name wins)
     globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
     let mut path_of: LMap<usize, &[u8]> = LMap::default();
@@ -1725,6 +1756,10 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             let def = k >= 1 && [&b"enum"[..], b"struct", b"fn", b"const", b"static", b"type", b"trait", b"mod", b"union"].iter().any(|w| is_id(k - 1, w));
             let next_colon = k + 1 < toks.len() && (is_sym(k + 1, b':') || is_sym(k + 1, b'!'));
             if after_path || def || next_colon || (k >= 1 && is_sym(k - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
+                continue;
+            }
+            if kept.iter().any(|&(a, b, n)| a < k && k <= b && n.is_none_or(|n| n == tok(k))) {
+                path_of.remove(&k);
                 continue;
             }
             // (an explicit import of the name in the glob's block or one inside it around k: that one's)
