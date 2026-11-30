@@ -13945,6 +13945,19 @@ impl<T: Debug> Debug for Saturating<T> {
         Ok(())
     }
 }
+// (`{}` of a Wrapping / Saturating: the value's, as std's)
+impl<T: Display> Display for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_display(&self.0, f);
+        Ok(())
+    }
+}
+impl<T: Display> Display for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_display(&self.0, f);
+        Ok(())
+    }
+}
 
 // (their arithmetic: wrapping / saturating, through the integers' own methods; `q += 1` too, std's
 // `AddAssign<u8> for Saturating<u8>` (toml_writer, #304))
