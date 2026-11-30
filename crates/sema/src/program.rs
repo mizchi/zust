@@ -7021,6 +7021,28 @@ impl Program {
 
     /// sized_wf with may_unsized saying which types may be unsized (a definition's `?Sized` parameters too)
     pub fn sized_wf_with(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, depth: u32) -> Option<Ty> {
+        self.sized_wf_in(t, may_unsized, false, depth)
+    }
+
+    /// [`Program::sized_wf_with`], binder: t is inside a fn pointer type. There rustc leaves the obligations that name
+    /// the binder's regions (`fn(&[dyn Send])`, `fn(&[[&u8]])` are accepted): only an unsized type that can name no
+    /// region is one (`fn(&[str])`, `fn([[u8]])`, `fn(&[Tail])` with `struct Tail(str)`, `fn(&[W<str>])`)
+    fn sized_wf_in(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, binder: bool, depth: u32) -> Option<Ty> {
+        // (a type that names no region: of the program's structs, one with no lifetime parameter whose arguments name
+        // none)
+        fn plain(p: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Str | Ty::Bool | Ty::Char | Ty::Unit => true,
+                    Ty::Slice(e) | Ty::Array(e, _) => plain(p, *e, depth + 1),
+                    Ty::Struct(sid) => {
+                        let b = p.base_of(sid);
+                        p.adt_regions.get(&b).is_none_or(|r| r.lts.is_empty()) && p.structs[sid as usize].args.iter().all(|&a| plain(p, a, depth + 1))
+                    }
+                    t => t.is_int() || t.is_float(),
+                }
+        }
+        let bad = |a: Ty| may_unsized(a) && (!binder || plain(self, a, 0));
         if depth > 16 {
             return None;
         }
@@ -7040,23 +7062,23 @@ impl Program {
                     } else {
                         !std_sized
                     };
-                    if !may && may_unsized(a) {
+                    if !may && bad(a) {
                         return Some(a);
                     }
-                    if let Some(x) = self.sized_wf_with(a, may_unsized, depth + 1) {
+                    if let Some(x) = self.sized_wf_in(a, may_unsized, binder, depth + 1) {
                         return Some(x);
                     }
                 }
                 None
             }
             Ty::Slice(e) | Ty::Array(e, _) => {
-                if may_unsized(*e) {
+                if bad(*e) {
                     return Some(*e);
                 }
-                self.sized_wf_with(*e, may_unsized, depth + 1)
+                self.sized_wf_in(*e, may_unsized, binder, depth + 1)
             }
-            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) => self.sized_wf_with(*i, may_unsized, depth + 1),
-            Ty::Fn(f) => f.params.iter().chain([&f.ret]).find_map(|&x| self.sized_wf_with(x, may_unsized, depth + 1)),
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) => self.sized_wf_in(*i, may_unsized, binder, depth + 1),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).find_map(|&x| self.sized_wf_in(x, may_unsized, true, depth + 1)),
             _ => None,
         }
     }

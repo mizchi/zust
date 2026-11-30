@@ -15054,6 +15054,15 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if let Some(b) = body {
             in_block(b, &mut f);
         }
+        // (`<fn(&'a ()) as Trait>::Assoc` in the signature: a trait of the program's impls give only for the type with
+        // other binders)
+        if found.is_none() && fn_qself && !["<for<", "< for<", "(for<"].iter().any(|w| text.contains(w)) {
+            for t in fsig.params.iter().map(|p| &p.1).chain(fsig.ret.iter()) {
+                if found.is_none() {
+                    found = fnptr_qself_error(sums, user, t, 0);
+                }
+            }
+        }
         // (`<fn(&())>::make_g()`: an item of a fn pointer type's impls, which bind its lifetimes as the type does)
         if found.is_none() && fn_qself {
             if let Some(b) = body {
@@ -16409,6 +16418,125 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
         return None;
     }
     Some(format!("no function or associated item named `{name}` found for fn pointer `{}` in the current scope (E0599)", crate::parse::ty_text(q)))
+}
+
+/// A qualified path in t whose self type is a fn pointer type of which the program's impls of the trait give the trait
+/// only with other binders (`<fn(&'a ()) as Trait>::Assoc` with `impl Trait for fn(&())`, which is for `for<'r>
+/// fn(&'r ())`): rustc's "implementation of `Trait` is not general enough" (higher-ranked/do-not-blame-outlives-static-ice.rs).
+/// The parsed type keeps no binder: called where the item writes none at a qualified path's self type (`<for<'a>
+/// fn(..) as Tr>`), so the lifetimes the self type names are the fn's or an enclosing fn pointer type's (`for<'a>
+/// fn(<fn(&'a ()) as Trait>::Assoc)`), not bound by it; its elided ones are
+fn fnptr_qself_error(sums: &[Summary], user: usize, t: &crate::parse::Ty, depth: u32) -> Option<(crate::parse::Pos, String)> {
+    use crate::parse::{GArg, Ty as PTy};
+    if depth > 8 {
+        return None;
+    }
+    let go = |x: &PTy| fnptr_qself_error(sums, user, x, depth + 1);
+    match t {
+        PTy::Path(q, p) => {
+            if let (Some(q @ PTy::Fn(..)), Some(tr)) = (q.as_deref(), p.segs.len().checked_sub(2).map(|i| &p.segs[i])) {
+                if let Some(m) = fnptr_trait_error(sums, user, q, tr) {
+                    return Some((crate::wf::pos_of(t).unwrap_or(p.pos), m));
+                }
+            }
+            if let Some(x) = q.as_deref().and_then(go) {
+                return Some(x);
+            }
+            p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| match a {
+                GArg::Ty(x) | GArg::Bind(_, x) => go(x),
+                _ => None,
+            })
+        }
+        PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => go(x),
+        PTy::Tuple(v) => v.iter().find_map(go),
+        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(go),
+        _ => None,
+    }
+}
+
+/// fnptr_qself_error of one qualified path's self type q (a fn pointer type) and trait tr, with its arguments. As
+/// fnptr_item_error: only where an impl of the trait is for that type but for its lifetimes, and none binds them as the
+/// written type does. Only the impls whose trait arguments are the path's count (`impl Tr<u8> for fn(&())` does not
+/// answer `<fn(&'a ()) as Tr<u16>>`), and one for a type parameter (`impl<T> Tr<u16> for T`) or for a fn pointer type
+/// with parameters may give it: then nothing is reported
+fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &crate::parse::Seg) -> Option<String> {
+    use crate::parse::Ty as PTy;
+    let crate::parse::Ty::Fn(ps, r) = q else { return None };
+    // (the lifetimes q names, none of a fn pointer type inside it, whose binder is not known either)
+    fn nested_fn(t: &PTy, depth: u32) -> bool {
+        depth > 8
+            || match t {
+                PTy::Fn(..) | PTy::Dyn(_) | PTy::Impl(_) => true,
+                PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => nested_fn(i, depth + 1),
+                PTy::Tuple(ts) => ts.iter().any(|t| nested_fn(t, depth + 1)),
+                PTy::Path(q, p) => q.as_deref().is_some_and(|q| nested_fn(q, depth + 1)) || p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, crate::parse::GArg::Ty(x) | crate::parse::GArg::Bind(_, x) if nested_fn(x, depth + 1))),
+                _ => false,
+            }
+    }
+    let parts: Vec<&PTy> = ps.iter().chain(std::iter::once(&**r)).collect();
+    if parts.iter().any(|t| nested_fn(t, 0)) {
+        return None;
+    }
+    // (an impl's trait argument that names one of its parameters: it may be any)
+    fn names_param(t: &crate::types::TySyn, gens: &[(String, Vec<String>)], depth: u32) -> bool {
+        use crate::types::TySyn;
+        depth > 8
+            || match t {
+                TySyn::Named(n) => gens.iter().any(|g| g.0 == *n),
+                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| names_param(x, gens, depth + 1)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => names_param(i, gens, depth + 1),
+                TySyn::Infer => true,
+                _ => false,
+            }
+    }
+    let want_args: Option<Vec<crate::types::TySyn>> = tr.args.iter().filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None }).collect();
+    let mut named = vec![];
+    for t in &parts {
+        crate::regions::lifetimes_in(t, &mut named);
+    }
+    let want_ty = crate::ast_types::tysyn(q, None).ok()?;
+    let mut s = crate::regions::Slots { lts: named, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+    let mut codes = vec![];
+    s.slots(q, false, &mut codes);
+    let marker = |c: &&u8| **c != crate::types::R_FN && **c != crate::types::R_DYN_ARGS;
+    let want: Vec<bool> = codes.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect();
+    let mut any = false;
+    for sm in &sums[..user.min(sums.len())] {
+        let Some(it) = sm.impl_trait.as_deref() else { continue };
+        if it.split('<').next().unwrap_or(it).trim() != tr.name {
+            continue;
+        }
+        // (the impl's trait arguments against the path's, lifetimes left out: one that names the impl's parameters, or
+        // that either leaves to the trait's defaults, may be the path's)
+        if let Some(w) = &want_args {
+            if sm.impl_trait_args.len() == w.len() && sm.impl_trait_args.iter().zip(w).any(|(g, w)| g != w && !names_param(g, &sm.impl_generics, 0)) {
+                continue;
+            }
+        }
+        // (an impl for a type parameter may give the trait for q)
+        if sm.impl_self.as_deref().is_some_and(|n| sm.impl_generics.iter().any(|g| g.0 == n)) {
+            return None;
+        }
+        if sm.impl_self.as_deref() != Some("__fnptr") {
+            continue;
+        }
+        // (an impl for another fn pointer type, or a generic one: it may give the trait)
+        if sm.impl_self_ty.as_ref() != Some(&want_ty) {
+            if !sm.impl_generics.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        any = true;
+        let got: Vec<bool> = match sm.hdr_regions.as_deref() {
+            Some(r) => r.self_slots.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect(),
+            None => vec![true; want.len()],
+        };
+        if got.len() != want.len() || got == want {
+            return None;
+        }
+    }
+    any.then(|| format!("implementation of `{}` is not general enough", tr.name))
 }
 
 /// coherence_leak_check, where it is denied: two impls of one trait for fn pointer types that are one type but for

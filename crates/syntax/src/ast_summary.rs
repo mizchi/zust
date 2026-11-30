@@ -812,6 +812,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             });
         }
     }
+    // (and a slice's unsized element inside a fn pointer type or a qualified path's arguments, also in a trait's
+    // declaration or an extern fn)
+    if let Some(u) = sig.params.iter().map(|(_, t)| t).chain(sig.ret.as_ref()).find_map(|t| unsized_elem_hidden(t, false, false, 0)) {
+        return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
+    }
     let mut lifted_params: Vec<(usize, PTy)> = vec![];
     for (k, (_, t)) in sig.params.iter().enumerate() {
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
@@ -1225,6 +1230,60 @@ fn ty_text(t: &PTy) -> String {
     match t {
         PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => p.segs[0].name.clone(),
         _ => "..".to_string(),
+    }
+}
+
+/// E0277 in a signature where the check of the lowered types (session's sized_wf_error) does not look: a slice's or an
+/// array's unsized element inside a fn pointer type or `Fn(..)` sugar (`for<'a> fn(&'a [str])`), or in a qualified
+/// path's arguments (`<T as Tr>::Gat<&[str]>`). Under a fn pointer's binder only an element that names no lifetime is
+/// checked (`[str]`, `[[u8]]`): rustc leaves the obligations that name the binder's regions (`fn(&[dyn Send])` is
+/// accepted). hidden: t is inside such a type
+fn unsized_elem_hidden(t: &PTy, binder: bool, hidden: bool, depth: u32) -> Option<String> {
+    fn plain(t: &PTy) -> bool {
+        match t {
+            PTy::Path(None, p) => p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && (crate::types::Ty::prim(&p.segs[0].name).is_some() || p.segs[0].name == "str"),
+            PTy::Slice(e) | PTy::Array(e, _) => plain(e),
+            PTy::Tuple(xs) => xs.iter().all(plain),
+            _ => false,
+        }
+    }
+    if depth > 12 {
+        return None;
+    }
+    let go = |t: &PTy, b: bool, h: bool| unsized_elem_hidden(t, b, h, depth + 1);
+    match t {
+        PTy::Slice(e) | PTy::Array(e, _) => {
+            let unsized_e = matches!(&**e, PTy::Slice(_) | PTy::Dyn(_)) || matches!(&**e, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "str" && p.segs[0].args.is_empty());
+            if hidden && unsized_e && (!binder || plain(e)) {
+                return Some(match &**e {
+                    PTy::Slice(_) => "[..]".to_string(),
+                    PTy::Dyn(_) => "dyn ..".to_string(),
+                    _ => "str".to_string(),
+                });
+            }
+            go(e, binder, hidden)
+        }
+        PTy::Ref(_, _, e) | PTy::Ptr(_, e) => go(e, binder, hidden),
+        PTy::Tuple(xs) => xs.iter().find_map(|x| go(x, binder, hidden)),
+        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(|x| go(x, true, true)),
+        // (a trait object's `Fn(..)` sugar, `Box<dyn Fn(&[[u8]])>`: an `impl Fn(&[str])` parameter is a type parameter's
+        // bound, which rustc accepts)
+        PTy::Dyn(bs) => bs.iter().find_map(|b| match b {
+            crate::parse::Bound::Trait(_, p) => go(&PTy::Path(None, p.clone()), binder, hidden),
+            _ => None,
+        }),
+        PTy::Path(q, p) => {
+            let in_q = q.is_some() || hidden;
+            q.as_deref().and_then(|q| go(q, binder, true)).or_else(|| {
+                p.segs.iter().find_map(|s| {
+                    s.args.iter().find_map(|a| match a {
+                        crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => go(t, binder, in_q),
+                        _ => None,
+                    }).or_else(|| s.fn_args.as_ref().and_then(|(ps, r)| ps.iter().chain(r.as_deref()).find_map(|x| go(x, true, true))))
+                })
+            })
+        }
+        _ => None,
     }
 }
 
