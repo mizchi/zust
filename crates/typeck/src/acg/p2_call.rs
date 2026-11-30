@@ -191,10 +191,11 @@ impl Cx<'_> {
         // mutable place, the method's `self` does)
         let pm = std::mem::replace(&mut self.bk.place_mut, false);
         let took0 = self.rg.last_took.take();
+        let kept0 = self.keep.len();
         let r = self.method_call_inner(e, expected);
         self.bk.place_mut = pm;
         // (lowered as another method call (`(&*x).m()`): its tree is this one's)
-        self.rg_alias_lowered(e, took0, r.as_ref().ok().map(|v| v.1));
+        self.rg_alias_lowered(e, took0, kept0, r.as_ref().ok().map(|v| v.1));
         if let Some(u) = copy_out {
             let srcs = self.bk.frames.pop().unwrap_or_default();
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)

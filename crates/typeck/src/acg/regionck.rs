@@ -749,9 +749,9 @@ fn refs_placeholder(prog: &Program, t: Ty, under: bool, depth: u32) -> bool {
 }
 
 /// Every impl of the program's trait `tr` asks 'static of its self type: blanket impls only, each bounding its
-/// parameter by 'static (`impl<T: 'static> Tr for T`), and no impl for a type
+/// parameter by 'static (`impl<T: 'static> Tr for T`; Program::static_blankets)
 fn proj_needs_static(prog: &Program, tr: &str) -> bool {
-    prog.static_blankets.get(tr).copied().unwrap_or(false) && !prog.impls.iter().any(|(_, t)| t == tr)
+    prog.static_blankets.get(tr).copied().unwrap_or(false)
 }
 
 pub(crate) fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
@@ -4803,7 +4803,7 @@ impl Cx<'_> {
             // with `impl<T: 'static> Tr for T`): the call proves its self type's regions outlive it, as rustc proves
             // the projection well formed (implied-bounds/assoc-ty-wf-used-to-get-assoc-ty.rs))
             for (paths, a, b) in &r.derived {
-                let Some(tr) = paths.strip_prefix("#proj:") else { continue };
+                let Some(tr) = paths.strip_prefix("#proj:").map(|r| r.split('#').next().unwrap_or(r)) else { continue };
                 if proj_needs_static(prog, tr) {
                     if let (Some(x), Some(y)) = (m(*a), m(*b)) {
                         rg.edge(x, y, sp);
@@ -6003,12 +6003,15 @@ impl Cx<'_> {
     }
 
     /// After `e` was lowered as another expression (`(&*x).m()`, `<u8 as X>::m(x)`), evaluated at this depth: the
-    /// tree of the call that was taken last, of the type of e's value, is e's too. took0: rg.last_took before e (taken)
-    pub(crate) fn rg_alias_lowered(&mut self, e: &Expr, took0: Option<(usize, u32)>, ty: Option<Ty>) {
+    /// tree of the call that was taken last, of the type of e's value, is e's too, where that call is an expression
+    /// the lowering made (kept since kept0), not one that e holds (a receiver `id(x)`). took0: rg.last_took before e
+    /// (taken)
+    pub(crate) fn rg_alias_lowered(&mut self, e: &Expr, took0: Option<(usize, u32)>, kept0: usize, ty: Option<Ty>) {
         let ek = e as *const Expr as usize;
         match self.rg.last_took {
             Some((k, d)) if k != ek && d == self.rg.depth && self.rg.on => {
-                if let Some(x) = self.rg.calls.get(&k).cloned().filter(|x| ty == Some(x.0)) {
+                let lowered = self.keep.get(kept0..).is_some_and(|ks| ks.iter().any(|b| &**b as *const Expr as usize == k));
+                if let Some(x) = self.rg.calls.get(&k).cloned().filter(|x| lowered && ty == Some(x.0)) {
                     self.rg.calls.entry(ek).or_insert(x);
                     self.rg.last_took = Some((ek, d));
                 }

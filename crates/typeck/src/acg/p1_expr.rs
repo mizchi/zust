@@ -5324,11 +5324,12 @@ impl Cx<'_> {
             }
         }
         let took0 = self.rg.last_took.take();
+        let kept0 = self.keep.len();
         let r = self.call_inner(c, expected);
         self.caller_locs.truncate(n);
         self.explicit_trait = prev;
         // (lowered as another call or a method call (`X::m(x)` as `(x).m()`): its tree is this one's)
-        self.rg_alias_lowered(c, took0, r.as_ref().ok().map(|v| v.1));
+        self.rg_alias_lowered(c, took0, kept0, r.as_ref().ok().map(|v| v.1));
         r
     }
 

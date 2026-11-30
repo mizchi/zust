@@ -7372,3 +7372,12 @@ fn part74_projection_self_types_and_receivers_of_impls_for_primitives() {
     errors_at("trait X { fn m(&mut self) -> &mut u8; }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } }\nfn h(x: &mut u8) -> &'static mut u8 { x.m() }\nfn k() -> &'static mut u8 { let mut v = 1u8; v.m() }\nfn main() {}\n", &[(3, "lifetime may not live long enough"), (4, "cannot return value referencing local variable `v`")], "&mut self of an impl for u8");
     errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn a<'a>(x: &'a u8) -> &'a u8 { x.m() }\nfn b(x: &u8) -> &u8 { x.m() }\nfn d() -> u8 { let v = 1u8; *v.m() }\nfn e(v: Vec<u8>) -> u8 { *v[0].m() }\nfn main() { let s = String::new(); let _ = s.len(); }\n", &[], "borrows that live long enough");
 }
+
+#[test]
+fn part74_review_cases() {
+    // (each accepted by rustc 1.97)
+    errors_at("type Erased<'a> = ();\ntrait Tr { type Ty; }\nimpl<T: 'static> Tr for T { type Ty = (); }\nfn take<'a>(_: &'a u8, _: <Erased<'a> as Tr>::Ty) {}\nfn main() { let x = 1u8; take(&x, ()); }\n", &[], "an alias that erases the lifetime");
+    errors_at("trait Tr<X> { type Ty; }\nimpl<T: 'static> Tr<u8> for T { type Ty = (); }\nimpl<'a> Tr<u16> for &'a u8 { type Ty = (); }\nfn take<'a>(_: &'a u8, _: <&'a u8 as Tr<u16>>::Ty) {}\nfn main() { let x = 1u8; take(&x, ()); }\n", &[], "an impl for a reference too");
+    errors_at("trait X { fn m(&self) -> &'static u8; }\nimpl X for u8 {\n    fn m(&self) -> &'static u8 { &3 }\n}\nfn id(x: &u8) -> &u8 { x }\nfn h(x: &u8) -> &'static u8 { id(x).m() }\nfn main() {}\n", &[], "a 'static result of a method of an impl for u8 on a call's value");
+    errors_at("trait X { fn m(self) -> &'static u8; }\nimpl X for &u8 { fn m(self) -> &'static u8 { &3 } }\nfn id(x: &u8) -> &u8 { x }\nfn h(x: &u8) -> &'static u8 { id(x).m() }\nfn main() {}\n", &[], "a 'static result of a method of an impl for &u8 on a call's value");
+}
