@@ -2315,6 +2315,33 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+        // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
+        // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
+        // x's own type)
+        if let (Expr::Path(None, p), [x]) = (f, args) {
+            let n = p.segs.len();
+            if n >= 2
+                && p.segs.iter().all(|s| s.args.is_empty())
+                && p.segs[n - 2].name == "From"
+                && p.segs[n - 1].name == "from"
+                && (n == 2 || matches!(p.segs[0].name.as_str(), "std" | "core"))
+                && !self.prog.user_traits.contains("From")
+            {
+                let xv = self.expr(x);
+                // (an unsuffixed number's, `From::from(1.0)` with `let _: f32 = r` later: its own type, which the use
+                // decides for both, as the identity From of a number)
+                let unsuffixed = |t: &str| t.starts_with(|c: char| c.is_ascii_digit()) && !t.starts_with("0x") && !t.contains(['i', 'u', 'f']);
+                let num_lit = |e: &Expr| match e {
+                    Expr::Lit(l, _) => unsuffixed(l),
+                    Expr::Unary(op, y, _) => op == "-" && matches!(&**y, Expr::Lit(l, _) if unsuffixed(l)),
+                    _ => false,
+                };
+                if num_lit(x) {
+                    return xv;
+                }
+                return self.var();
+            }
+        }
         // (`(u64::pow)(x, n)`: the call of the path, as the acg reads it)
         if let Expr::Paren(_) = f {
             let mut inner: &Expr = f;

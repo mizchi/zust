@@ -485,7 +485,8 @@ fn unsafe_std_apis() {
                     let res = if r.status.success() || !rs.lines().any(|l| l.contains(":4:") && l.contains("E0133")) {
                         Err(format!("rustc does not reject it with E0133 at the expression (fix the table): {}", rs.lines().next().unwrap_or("")))
                     } else {
-                        let z = Command::new(zustc).arg("--no-cache").arg(&path).arg("-o").arg(dir.0.join(name.as_str())).output().unwrap();
+                        // (in edition 2024, as rustc above: `env::set_var` is unsafe from it)
+                        let z = Command::new(zustc).arg("--no-cache").arg("--edition=2024").arg(&path).arg("-o").arg(dir.0.join(name.as_str())).output().unwrap();
                         let zs = String::from_utf8_lossy(&z.stderr);
                         if z.status.success() {
                             Err("zustc accepts it in safe code".to_string())

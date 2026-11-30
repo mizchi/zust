@@ -2447,6 +2447,23 @@ impl Session {
         });
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
+        // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
+        // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
+        // comment, which the blanked copy keeps the positions of)
+        // (the copy only for a source that names one: this runs on every check)
+        let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
+        let named = lints.iter().any(|l| src.contains(l));
+        let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
+        prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
+            code.match_indices(lint).any(|(i, _)| {
+                let Some(open) = code[..i].rfind('(') else { return false };
+                if code[open..i].contains(')') {
+                    return false;
+                }
+                let head = code[code[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open].trim();
+                (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
+            })
+        });
         // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
@@ -15864,6 +15881,7 @@ fn lint_bits(p: &Program) -> u16 {
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
+        | (p.deny_deprecated_safe as u16) << 11
 }
 
 /// The attributes behind a feature gate, and the feature

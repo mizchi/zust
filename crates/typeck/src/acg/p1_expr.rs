@@ -5507,7 +5507,10 @@ impl Cx<'_> {
                         let simple = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none());
                         // (`<T as From<_>>::from(x)`, which takes From's impl beside an inherent `from`; T's `from` with no
                         // From impl at all (the prelude's `String::from` and the like stand for From): `T::from(x)`)
-                        if let Some(t) = expected.filter(|&t| simple(t) && !self.prog.has_param(t)) {
+                        // (or, with nothing expected here, the type inference gave the call from a later use: `let r =
+                        // From::from(v); Ok(r)` in a fn returning `Result<Input, ()>` (untrusted's read_bytes, #316))
+                        let target = expected.or_else(|| self.peek(c).filter(|&t| Some(t) != self.peek(x)));
+                        if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
                             let n = format!("{}::from", self.ty_key(t));
                             let src = if self.trait_candidate(&n, "From").is_some() {
                                 Some(format!("<{} as From>::from", self.prog.tn(t)))

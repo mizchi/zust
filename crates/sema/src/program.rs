@@ -705,6 +705,9 @@ pub struct Program {
     /// `#![deny(late_bound_lifetime_arguments)]`: a method call's lifetime arguments of a method with late-bound
     /// lifetimes (`S.late::<'static>(&0)`) are an error, not only a warning
     pub deny_late_bound_args: bool,
+    /// `#![deny(deprecated_safe_2024)]`: before edition 2024, a safe call of `env::set_var` / `env::remove_var` is the
+    /// lint's error
+    pub deny_deprecated_safe: bool,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -1848,6 +1851,7 @@ impl Program {
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
             deny_late_bound_args: false,
+            deny_deprecated_safe: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             opt: false,
@@ -9891,7 +9895,7 @@ impl Program {
         stack.extend(self.index.get("__core_process_exit").copied());
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
-            "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var",
+            "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
             "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_path_new", "__exr_ptr_eq",
             "__core_ptr_swap",
         ] {
@@ -10829,6 +10833,8 @@ impl Program {
                 ("fs", "write") => Some("__exr_fs_write"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
+                ("env", "set_var") => Some("__exr_env_set_var"),
+                ("env", "remove_var") => Some("__exr_env_remove_var"),
                 ("env", "var_os") => Some("__exr_env_var_os"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),

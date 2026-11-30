@@ -1979,6 +1979,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Cow") {
         need.extend(["Cow", "__CowStr", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
     }
+    // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
+    // conversions, #303)
+    if sc.has("from_utf8_lossy") {
+        need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr"]
         .iter()
@@ -2016,9 +2021,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("HashMap") {
         need.extend(["__exr_hash", "__exr_hash_bytes"]);
+        // (a `Cow<str>` key hashes by its text)
+        if need.contains("__CowStr") {
+            need.insert("__cow_str_hash");
+        }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
+        // (a `Cow<str>` key orders by its text)
+        if need.contains("__CowStr") {
+            need.insert("__cow_str_cmp");
+        }
     }
     if need.contains("VecDeque") {
         need.extend(["next", "Drop", "index", "index_mut"]);
@@ -2210,6 +2223,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (what Vec::drain gives, the prelude's IntoIter, is iterated: `v.drain(..).next()`. `vec::Drain<'a, T>` is that
     // IntoIter, whose name does not appear)
+    // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
+    if need.contains("Vec") && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|m| need.contains(*m)) {
+        // (which clones each element: `__exr_clone` for a key that needs dropping)
+        need.extend(["__exr_slice_to_vec", "to_vec", "__exr_clone"]);
+    }
     if need.contains("drain") {
         need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
     }
@@ -2346,6 +2364,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
+        if sc.has("set_var") || sc.has("remove_var") {
+            // (and the formatting of their panics' messages, the key and the value by `{:?}`)
+            need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
+            need.extend(FMT_NAMES.iter().copied());
+        }
     }
     if sc.has("process::exit") {
         need.insert("process_exit");
@@ -2601,7 +2624,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
         op_impls.push("From");
     }
-    if need.contains("Cow") || need.contains("Mutex") || need.contains("RwLock") {
+    if need.contains("Cow") || need.contains("__CowStr") || need.contains("Mutex") || need.contains("RwLock") {
         op_impls.push("Deref");
     }
     // (the prelude's TryLockError impls From<PoisonError<T>>)
@@ -2609,7 +2632,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         op_impls.push("From");
     }
     // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`; NonNull's: `NonNull::from(&x)`)
-    if need.contains("Cow") || need.contains("NonNull") {
+    if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
     if need.contains("Mutex") {
@@ -2873,6 +2896,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                             need.insert("__exr_clone");
                         }
                     }
+                }
+            }
+            // (methods of common names that std's types have and the prelude's own items name for another type (a
+            // Vec's `reserve`): only when the program writes the name, #256)
+            if let (ItemKind::ImplMember(h), Some(n)) = (it.kind, name.as_deref()) {
+                let user_only = match owner(h as usize) {
+                    Some("String") => matches!(n, "reserve" | "reserve_exact" | "shrink_to_fit"),
+                    Some("Vec") => matches!(n, "shrink_to_fit" | "shrink_to" | "set_len"),
+                    _ => false,
+                };
+                if user_only && !sc.has(n) {
+                    continue;
                 }
             }
             // (io::Error's `kind`, and with it ErrorKind: only when the program writes `kind`, not when another prelude

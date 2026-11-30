@@ -669,6 +669,18 @@ impl Cx<'_> {
                     r = f;
                     rt = ft;
                 }
+            } else if let (Ty::Struct(a), Ty::Struct(b)) = (lt, rt) {
+                // (`Cow<str> == String` and `String == Cow<str>`: both as their text)
+                let cow = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "__CowStr";
+                let string = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "String";
+                if (cow(a) && string(b)) || (string(a) && cow(b)) {
+                    if let (Some((f, ft)), Some((g, gt))) = (self.deref_to_slice(l, a, false), self.deref_to_slice(r, b, false)) {
+                        l = f;
+                        lt = ft;
+                        r = g;
+                        rt = gt;
+                    }
+                }
             }
         }
         // (fat raw pointers `*const [T]` / `*const dyn Tr`: their values, the data word then the metadata word, not the

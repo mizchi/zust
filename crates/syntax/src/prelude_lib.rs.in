@@ -889,6 +889,14 @@ impl<T> Vec<T> {
     pub fn capacity(&self) -> usize {
         self.cap
     }
+    // (std's leaves the capacity at least the length; here it stays as it is, which std allows: aho-corasick,
+    // regex-automata, #256)
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    // (`v.set_len(n)`: the length as given; the caller promises the first n are initialized, n <= capacity: semver)
+    pub unsafe fn set_len(&mut self, n: usize) {
+        self.len = n;
+    }
     pub fn truncate(&mut self, n: usize) {
         // (the elements past n, first to last, as std's `drop_in_place` of the slice: a Vec's drop and clear too. With
         // elements that need no drop (`Vec<u8>`), only the length changes)
@@ -2563,10 +2571,16 @@ impl String {
     pub fn split_off(&mut self, at: usize) -> String {
         String { vec: self.vec.split_off(at) }
     }
-    // UTF-8 として正しければ、そのバイト列を持つ String
-    // (std は Cow<str> を返す。ここでは String: 読むだけなら同じように使える)
+    // (std's `Cow<str>`, the prelude's __CowStr: the bytes borrowed when they are UTF-8, a String with U+FFFD in place
+    // of each broken sequence otherwise, #303)
+    pub fn from_utf8_lossy(v: &[u8]) -> __CowStr {
+        if __exr_utf8_check::<()>(v).is_ok() {
+            return __CowStr::Borrowed(unsafe { core::str::from_utf8_unchecked(v) });
+        }
+        __CowStr::Owned(String::__from_utf8_lossy_owned(v))
+    }
     // 不正な部分は std と同じく、壊れた列ごとに U+FFFD 1 つにする (末尾の途中で切れた列も 1 つ)
-    pub fn from_utf8_lossy(v: &[u8]) -> String {
+    pub fn __from_utf8_lossy_owned(v: &[u8]) -> String {
         let mut out = String::new();
         let mut rest = v;
         loop {
@@ -2623,6 +2637,14 @@ impl String {
     pub fn capacity(&self) -> usize {
         self.vec.capacity()
     }
+    // (`s.reserve(n)` / `s.reserve_exact(n)` / `s.shrink_to_fit()`: the bytes' Vec's, regex-syntax, #256)
+    pub fn reserve(&mut self, extra: usize) {
+        self.vec.reserve(extra);
+    }
+    pub fn reserve_exact(&mut self, extra: usize) {
+        self.vec.reserve(extra);
+    }
+    pub fn shrink_to_fit(&mut self) {}
     pub fn clear(&mut self) {
         self.vec.clear();
     }
@@ -2727,7 +2749,7 @@ impl String {
     pub fn add_assign<G>(&mut self, t: &str) {
         self.push_str(t);
     }
-    // (`String::from_utf8_lossy(..)` は String を返すので、Cow の into_owned / to_mut はそのまま)
+    // (a String's own into_owned: itself)
     pub fn into_owned(self) -> String {
         self
     }
@@ -7192,7 +7214,7 @@ pub fn __exr_env_args() -> Args {
         let mut i = 0;
         while i < b.len() {
             if b[i] == 0 {
-                v.push(String::from_utf8_lossy(&b[st..i]));
+                v.push(String::__from_utf8_lossy_owned(&b[st..i]));
                 st = i + 1;
             }
             i += 1;
@@ -7224,6 +7246,47 @@ impl Display for VarError {
     }
 }
 
+unsafe extern "C" {
+    #[link_name = "setenv"]
+    fn __exr_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+}
+
+unsafe extern "C" {
+    #[link_name = "unsetenv"]
+    fn __exr_unsetenv(name: *const u8) -> i32;
+}
+
+// (`env::set_var(k, v)` / `env::remove_var(k)`: libc's setenv / unsetenv, as std's on unix. A NUL in the key or the
+// value, and a key libc refuses (empty, or with a `=`), panic as std's do, not a prefix set or removed)
+pub fn __exr_env_set_var<K, V>(key: K, value: V) {
+    let (kb, vb) = (key.__as_bytes(), value.__as_bytes());
+    let (ks, vs) = unsafe { (core::str::from_utf8_unchecked(kb), core::str::from_utf8_unchecked(vb)) };
+    if __exr_has_nul::<()>(kb) || __exr_has_nul::<()>(vb) {
+        let m = format!("failed to set environment variable `{:?}` to `{:?}`: file name contained an unexpected NUL byte", ks, vs);
+        panic!("{}", m);
+    }
+    let k = __exr_c_path::<()>(kb);
+    let v = __exr_c_path::<()>(vb);
+    if unsafe { __exr_setenv(k.as_ptr(), v.as_ptr(), 1) } != 0 {
+        let m = format!("failed to set environment variable `{:?}` to `{:?}`: Invalid argument (os error 22)", ks, vs);
+        panic!("{}", m);
+    }
+}
+
+pub fn __exr_env_remove_var<K>(key: K) {
+    let kb = key.__as_bytes();
+    let ks = unsafe { core::str::from_utf8_unchecked(kb) };
+    if __exr_has_nul::<()>(kb) {
+        let m = format!("failed to remove environment variable `{:?}`: file name contained an unexpected NUL byte", ks);
+        panic!("{}", m);
+    }
+    let k = __exr_c_path::<()>(kb);
+    if unsafe { __exr_unsetenv(k.as_ptr()) } != 0 {
+        let m = format!("failed to remove environment variable `{:?}`: Invalid argument (os error 22)", ks);
+        panic!("{}", m);
+    }
+}
+
 pub fn __exr_env_var<K>(key: K) -> Result<String, VarError> {
     let c = __exr_c_path::<()>(key.__as_bytes());
     let p = unsafe { __exr_getenv(c.as_ptr()) };
@@ -7238,6 +7301,32 @@ pub fn __exr_env_var<K>(key: K) -> Result<String, VarError> {
 pub enum Cow<T> {
     Borrowed(&[T]),
     Owned(Vec<T>),
+}
+
+// (`Cow<[T]>` shows as its slice, as std's: `{:?}` of `Cow::Borrowed(b"hi")` is `[104, 105]`)
+impl<T> Debug for Cow<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let s: &[T] = match self {
+            Cow::Borrowed(s) => *s,
+            Cow::Owned(v) => v.as_slice(),
+        };
+        __exr_dbg_begin::<()>(f, "", 2);
+        let mut i = 0;
+        while i < s.len() {
+            __exr_dbg_item::<()>(f, i, "");
+            __exr_debug(&s[i], f);
+            __exr_dbg_item_end::<()>(f);
+            i += 1;
+        }
+        if s.len() == 0 && f.alt {
+            f.indent -= 1;
+            f.buf.pop_byte();
+            f.buf.push(']');
+            return Ok(());
+        }
+        __exr_dbg_end::<()>(f, s.len(), 2, false);
+        Ok(())
+    }
 }
 
 impl<T: Clone> Cow<T> {
@@ -7306,6 +7395,46 @@ impl __CowStr {
             __CowStr::Owned(v) => v,
         }
     }
+}
+
+// (`Cow<str>`s equal by their text, Owned or Borrowed: two from_utf8_lossy results of one text; `==` calls it, as a
+// String's inherent `eq`)
+impl __CowStr {
+    pub fn eq(&self, other: &__CowStr) -> bool {
+        let a: &str = match self {
+            __CowStr::Borrowed(s) => *s,
+            __CowStr::Owned(v) => v.as_str(),
+        };
+        let b: &str = match other {
+            __CowStr::Borrowed(s) => *s,
+            __CowStr::Owned(v) => v.as_str(),
+        };
+        a.as_bytes() == b.as_bytes()
+    }
+}
+
+// (and hash by it, as a String hashes its bytes: a map's Owned key is found by a Borrowed one of the same text;
+// hash_at calls it for a __CowStr)
+fn __cow_str_hash(c: &__CowStr) -> u64 {
+    let s: &str = match c {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    __exr_hash_bytes::<()>(s.as_bytes())
+}
+
+// (and order by it, as a String does: a BTreeMap's Owned key is found by a Borrowed one of the same text; cmp_at
+// calls it for a __CowStr)
+fn __cow_str_cmp(a: &__CowStr, b: &__CowStr) -> i32 {
+    let x: &str = match a {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    let y: &str = match b {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    __exr_str_cmp::<()>(x, y)
 }
 
 impl Deref for __CowStr {
@@ -8323,7 +8452,7 @@ impl CStr {
         str::from_utf8(__exr_cstr_body(&self.b))
     }
     pub fn to_string_lossy(&self) -> String {
-        String::from_utf8_lossy(__exr_cstr_body(&self.b)).to_string()
+        String::__from_utf8_lossy_owned(__exr_cstr_body(&self.b))
     }
     pub fn to_owned(&self) -> CString {
         CString { b: self.b.clone() }
