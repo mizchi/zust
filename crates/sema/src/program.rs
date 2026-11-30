@@ -639,6 +639,9 @@ pub struct Program {
     /// E0277 when unsized) and those declared `?Sized` (its placeholder may be unsized). The program's fns only
     pub fn_sized_gens: FxMap<u32, Vec<usize>>,
     pub fn_unsized_gens: FxMap<u32, Vec<usize>>,
+    /// A fn's type parameters declared `?Sized`, the impl's included and the prelude's fns too, by their index in its
+    /// generics: a call's expected result may bind only those to an unsized type
+    pub fn_maybe_unsized: FxMap<u32, Vec<usize>>,
     /// A struct's parameter names and its last field's type as written (base ids, the structs with `?Sized`
     /// parameters): whether an instance's tail is unsized, asked before the definition's fields are resolved
     /// (`struct Holder<T> { p: *const Tail<[u8]> }` laid out before `struct Tail<T: ?Sized>(T)`)
@@ -1879,6 +1882,7 @@ impl Program {
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
+            fn_maybe_unsized: FxMap::default(),
             tail_syn: FxMap::default(),
             has_mods: false,
             field_priv: None,
@@ -2746,6 +2750,22 @@ impl Program {
                 // (closure `call`s take their parent's parameters: not their own)
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
                     pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
+                }
+                // (those declared `?Sized` of any fn's, the impl's included: `impl<T: ?Sized> From<&T> for NonNull<T>`)
+                if !ss.generics.is_empty() && !cnames.contains(name) {
+                    let ig: &[String] = match it.kind {
+                        crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(&[], |h| &h.adt_unsized),
+                        _ => &[],
+                    };
+                    let n_impl = match it.kind {
+                        crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(0, |h| h.impl_generics.len()),
+                        _ => 0,
+                    };
+                    let mut un: Vec<usize> = ig.iter().filter_map(|n| ss.generics[..n_impl.min(ss.generics.len())].iter().position(|g| &g.0 == n)).collect();
+                    un.extend(ss.own_unsized.iter().filter_map(|n| ss.generics.iter().rposition(|g| &g.0 == n)));
+                    if !un.is_empty() {
+                        p.fn_maybe_unsized.insert(p.sigs.len() as u32, un);
+                    }
                 }
                 if ss.track_caller {
                     p.track_caller.insert(p.sigs.len() as u32);
@@ -9654,6 +9674,9 @@ impl Program {
         }
         if let Some(v) = self.fn_unsized_gens.get(&id) {
             h.add(&("unsized", v));
+        }
+        if let Some(v) = self.fn_maybe_unsized.get(&id) {
+            h.add(&("maybe_unsized", v));
         }
         if let Some(t) = s.self_ty {
             self.hash_ty(t, h);

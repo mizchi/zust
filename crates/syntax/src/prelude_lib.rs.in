@@ -12268,12 +12268,12 @@ impl<T> NonNull<T> {
 }
 
 // (`NonNull::from(&x)` / `NonNull::from(&mut x)`) (#265)
-impl<T> From<&T> for NonNull<T> {
+impl<T: ?Sized> From<&T> for NonNull<T> {
     fn from(r: &T) -> NonNull<T> {
         NonNull { p: r as *const T as *mut T }
     }
 }
-impl<T> From<&mut T> for NonNull<T> {
+impl<T: ?Sized> From<&mut T> for NonNull<T> {
     fn from(r: &mut T) -> NonNull<T> {
         NonNull { p: r as *mut T }
     }

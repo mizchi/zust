@@ -1621,8 +1621,11 @@ impl Cx<'_> {
                         && !self.prog.has_param(Ty::Struct(e))
                         && !Ty::Struct(e).is_dst_struct()
                         // (nor one with an unsized argument deeper in its last field, `NoDrop<dyn Tr>` of `struct
-                        // NoDrop<T: ?Sized>(ManuallyDrop<T>)` (syn): the fields decide, and the value is coerced)
-                        && !self.prog.structs[e as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) =>
+                        // NoDrop<T: ?Sized>(ManuallyDrop<T>)` (syn): the fields decide, and the value is coerced. Not
+                        // behind a pointer, `Foo<[Bar]>` of `struct Foo<'a, B: ?Sized>(&'a B)`, which is sized)
+                        && !(vi.is_none()
+                            && self.prog.structs[e as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))
+                            && fields_of(self, e).last().is_some_and(|f| matches!(f.1, Ty::Struct(_) | Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))) =>
                 {
                     Some(e)
                 }

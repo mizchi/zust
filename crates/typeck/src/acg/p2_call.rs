@@ -4597,7 +4597,7 @@ impl Cx<'_> {
                 let mut by_ret = sol.clone();
                 self.prog.match_ty(sig0.ret, Ty::Struct(es), &mut by_ret);
                 for (i, x) in by_ret.into_iter().enumerate() {
-                    let unsized_ok = |t: Ty| !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || sig0.generics.get(i).is_some_and(|g| g.1.iter().any(|b| b.trim() == "?Sized"));
+                    let unsized_ok = |t: Ty| !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || self.prog.fn_maybe_unsized.get(&id).is_some_and(|v| v.contains(&i));
                     if let (None, Some(t)) = (sol[i], x) {
                         if unsized_ok(t) {
                             sol[i] = Some(t);
