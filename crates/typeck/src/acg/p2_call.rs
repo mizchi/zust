@@ -1207,7 +1207,9 @@ impl Cx<'_> {
         // `x.hash(state)` (x: タプル / Option で Hash の impl がない): std と同じく要素を順に (Option は判別子 (isize) と中身)
         if method == "hash" && margs.len() == 1 {
             if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
-                let st = &margs[0];
+                // (the state reborrowed, `&mut *state`: a `&mut H` passed on is not moved, `self.a.hash(state);
+                //  self.b.hash(state);` (syn's gen/hash.rs))
+                let st = &Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(paren(margs[0].clone())), crate::parse::Span::default())));
                 // (参照ならそのまま使う: ローカル変数の参照を新たに取らない)
                 let rv: Expr = if matches!(self.peek(recv), Some(Ty::Ref(..))) {
                     recv.clone()
@@ -3140,6 +3142,15 @@ impl Cx<'_> {
                 return Ok(Some(r));
             }
         }
+        // (a Vec's receiver for an `impl Tr for &[T]` method the Vec has none of, syn's `self.attrs.outer()`: through its
+        // deref to the slice, `recv.as_slice().m()`)
+        if let Ty::Struct(vs) = self.strip_refs(t) {
+            let vec = self.prog.structs[self.prog.base_of(vs) as usize].name == "Vec";
+            if vec && gargs.is_empty() && self.prog.method(vs, method).is_none() && self.prog.index.contains_key(&format!("__slice::__ref_{method}")) {
+                let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
+                return self.expr(&c, expected).map(Some);
+            }
+        }
         // `impl Tr for &[T]` のメソッド (`__slice::__ref_m`、self は &[T]): 受け手の型が &[T] のとき
         // (not one of a name the slice has a `&self` method of its own: `s.iter()` is the slice's, as rustc picks it
         // first. One with `&mut self`, `s.reverse()`, is reached only by the `&mut` autoref, after the trait's method,
@@ -4849,6 +4860,18 @@ impl Cx<'_> {
                 // (the return type may be still open (`map(drop)`: B): the parameters decide the instance)
                 if !ft.params.iter().any(|&t| self.prog.has_param(t)) {
                     exp = Some(Ty::Fn(crate::types::intern_fn(ft)));
+                }
+            }
+            // (or a bound whose trait has a blanket impl for `F: FnOnce(X) -> T`, syn's `Peek` of `input.peek(Token![#])`
+            // with the generic fn `Pound<S: IntoSpans<..>>` passed by name: X decides the fn's type arguments. Its result
+            // is the blanket's to solve)
+            // (also written as a block of the path alone, `({ syn__token__Pound })`: syn's `Token![#]`)
+            let a_path = tail_only(strip_paren(a));
+            if let (None, None, Expr::Path(..)) = (&fb, exp, a_path) {
+                if self.fn_item(a_path).is_some_and(|f| self.prog.sigs[f as usize].is_generic()) {
+                    if let Some(ps) = self.blanket_fn_params(&sig0, pt) {
+                        exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: ps, ret: Ty::Param(0) })));
+                    }
                 }
             }
             if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, strip_paren(a)) {
@@ -6710,6 +6733,17 @@ pub(crate) fn blanket_bounds_hold(prog: &crate::program::Program, t: Ty, bs: &[S
             _ => prog.implements(t, b),
         }
     })
+}
+
+/// The expression of a block that is its tail alone, `{ x }` (through parentheses), or e itself
+fn tail_only(e: &Expr) -> &Expr {
+    match e {
+        Expr::Block(None, false, b) if b.stmts.len() == 1 => match &b.stmts[0] {
+            Stmt::Expr(x, false) => tail_only(strip_paren(x)),
+            _ => e,
+        },
+        e => e,
+    }
 }
 
 /// t names the type parameter k (an associated type or a `dyn` with parameters may: counted as naming it)

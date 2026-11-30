@@ -4084,6 +4084,21 @@ impl Cx<'_> {
         hit.then(|| seg.name.clone())
     }
 
+    /// The parameters of the Fn bound of a blanket impl of a bound's trait of parameter type pt: `T: Peek` with
+    /// `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` gives `[TokenMarker]` (concrete ones only)
+    pub(crate) fn blanket_fn_params(&self, sig: &FnSig, pt: Ty) -> Option<Vec<Ty>> {
+        let Ty::Param(g) = pt else { return None };
+        let (_, bounds) = sig.generics.get(g as usize)?;
+        bounds.iter().find_map(|b| {
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            self.prog.blanket_bounds.get(tr)?.iter().flatten().find_map(|x| {
+                let (_, ps, _) = crate::ast_summary::parse_fn_bound(x)?;
+                let ps = ps.iter().map(|t| self.prog.resolve_g(t, &[]).ok()).collect::<Option<Vec<Ty>>>()?;
+                (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
+            })
+        })
+    }
+
     pub(crate) fn fn_bound_with_text<'s>(&self, sig: &'s FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty, &'s str)> {
         let pt = match pt {
             Ty::Ref(_, i) => *i,
