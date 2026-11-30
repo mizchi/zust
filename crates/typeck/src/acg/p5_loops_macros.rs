@@ -2894,6 +2894,14 @@ impl Cx<'_> {
                 return self.expr(ne, _expected);
             }
         }
+        // (`V::Half::BYTES` / `Self::Guard::new` (aho-corasick, parking_lot, #265): the instance's associated type's item,
+        // `V16::BYTES`)
+        if q.is_none() {
+            if let Some(np) = self.assoc_type_path(p) {
+                let e: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.expr(e, _expected);
+            }
+        }
         // `std::time::UNIX_EPOCH` / `std::time::SystemTime::UNIX_EPOCH` / `core::time::Duration::MAX`: the prelude's item
         // by the path past std's modules (the lowercase segments), a type's constant with its type (#265); after the
         // unit structs' reading above, which maps std's own names (`std::fmt::Error`, the prelude's __FmtError)
@@ -3298,6 +3306,23 @@ impl Cx<'_> {
             NS_VTABLE => self.vtable_sym(index),
             _ => unreachable!("unknown symbol namespace {ns}"),
         }
+    }
+
+    /// `T::Assoc::rest` with T a type parameter of this instance or Self, and Assoc an associated type T's impls give
+    /// (`V::Half::BYTES`, `Self::Guard::new`): the path from that type, `V16::BYTES`. None for another path
+    pub(crate) fn assoc_type_path(&self, p: &Path) -> Option<Path> {
+        if p.segs.len() < 3 || p.global || !p.segs[..2].iter().all(|s| s.args.is_empty()) || !p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let head = p.segs[0].name.as_str();
+        let base = if head == "Self" { self.env.self_ty? } else { self.env.params.iter().find(|(g, _)| g == head).map(|g| g.1)? };
+        if self.prog.has_param(base) {
+            return None;
+        }
+        let a = self.prog.assoc_of(base, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))?;
+        let rest: Vec<String> = p.segs[2..].iter().map(|s| s.text.clone()).collect();
+        let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{}::{}", self.prog.tn(a), rest.join("::"))) else { return None };
+        Some(Path { pos: p.pos, ..np })
     }
 
     /// Adds anonymous data and returns its address (the same contents give the same data)
