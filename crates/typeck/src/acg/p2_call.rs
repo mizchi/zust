@@ -4463,6 +4463,17 @@ impl Cx<'_> {
             };
             return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
         }
+        // (`env::set_var` / `env::remove_var`: unsafe from edition 2024, safe before it, as std's)
+        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && self.prog.edition >= 2024 {
+            let n = self.prog.names[id as usize].as_str();
+            if let Some(shown) = match n {
+                "__exr_env_set_var" => Some("set_var"),
+                "__exr_env_remove_var" => Some("remove_var"),
+                _ => None,
+            } {
+                return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
+            }
+        }
         Ok(())
     }
 
