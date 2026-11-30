@@ -1703,6 +1703,15 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     if globs.is_empty() {
         return None;
     }
+    // (an item a block declares, `const X: u8 = 7;` / `fn X()` / `struct X`, shadows a glob's name as an import does)
+    for k in 1..toks.len() {
+        if toks[k].0 == 0 && [&b"const"[..], b"static", b"fn", b"struct", b"enum", b"union", b"type"].iter().any(|w| is_id(k - 1, w)) {
+            let o = brace_of[k];
+            if o != usize::MAX && !(o >= 2 && is_id(o - 2, b"mod")) && close[o] != usize::MAX {
+                explicit.push((o, tok(k)));
+            }
+        }
+    }
     // (outer blocks first: an inner block's glob of the name wins)
     globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
     let mut path_of: LMap<usize, &[u8]> = LMap::default();
