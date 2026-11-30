@@ -6978,6 +6978,10 @@ fn part61_qualified_projections_review_cases() {
     errors_at("trait Pick<A, B = u8> { type Out; }\nfn h<T: Pick<u16, u8>>(_: Option<<T as Pick<u16>>::Out>) {}\nfn main() {}\n", &[], "defaults on the path");
     errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<T>>::Output>) {}\nfn main() {}\n", &[], "Self default");
     errors_at("trait Add2<Rhs = Self> { type Output; }\nfn g<T: Add2>(_: Option<<T as Add2<u8>>::Output>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Add2<u8>` is not satisfied (E0277)")], "Self default differs");
+    // (a default that names the trait's parameters, with the arguments in their places: `B = A`, `B = Vec<A>`)
+    errors_at("trait Pick<A, B = A> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u32>>::Out>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Pick<u16, u32>` is not satisfied (E0277)")], "default of a parameter differs");
+    errors_at("trait Wrap<A, B = Vec<A>> { type Out; }\nfn g<T: Wrap<u8>>(_: Option<<T as Wrap<u8, Vec<u16>>>::Out>) {}\nfn main() {}\n", &[(2, "the trait bound `T: Wrap<u8, Vec<u16>>` is not satisfied (E0277)")], "default naming a parameter differs");
+    errors_at("trait Pick<A, B = A> { type Out; }\ntrait Wrap<A, B = Vec<A>> { type Out; }\nfn f<T: Pick<u16>>(_: Option<<T as Pick<u16, u16>>::Out>) {}\nfn g<T: Wrap<u8>>(_: Option<<T as Wrap<u8, Vec<u8>>>::Out>) {}\nfn k<T: Pick<u16, u16>>(_: Option<<T as Pick<u16>>::Out>) {}\nfn main() {}\n", &[], "defaults naming parameters match");
     // (a supertrait's arguments with the bound's in place of its trait's parameters: `T: Sub<u8>` with `trait Sub<A>:
     // Get<A>` gives `Get<u8>`, not `Get<u16>`)
     errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\nfn f<T: Sub<u8>>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(3, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "supertrait args differ");

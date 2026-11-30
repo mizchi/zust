@@ -14673,22 +14673,33 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         // (the arguments a bound gives against the path's)
         let same = |got: Vec<String>| -> bool {
             // (arguments one writes that the other leaves to the trait's defaults: those of its header, `Self` the self
-            // type (`T: Pick<u16>` gives `<T as Pick<u16, u8>>` with `trait Pick<A, B = u8>`, not `<T as Pick<u16,
-            // u32>>`); taken to give it where a default names the trait's parameters, or the trait has a const
-            // parameter or is not the program's)
+            // type and the trait's parameters before it the arguments in their places (`T: Pick<u16>` gives `<T as
+            // Pick<u16, u8>>` with `trait Pick<A, B = u8>`, not `<T as Pick<u16, u32>>`; with `B = A`, `<T as
+            // Pick<u16, u16>>`); taken to give it where the trait has a const parameter or is not the program's)
             let fill = |v: &[String], n: usize| -> Option<Vec<String>> {
                 let ps = defaults(&tr.name)?;
                 let mut v = v.to_vec();
                 while v.len() < n {
                     let d = ps.get(v.len())?.1.as_deref()?;
-                    if d == "Self" {
-                        v.push(s.name.clone());
-                        continue;
+                    // (word by word: `Vec<A>` with A the first argument)
+                    let mut out = String::new();
+                    let mut word = String::new();
+                    for c in d.chars().chain(std::iter::once(' ')) {
+                        if c.is_alphanumeric() || c == '_' {
+                            word.push(c);
+                            continue;
+                        }
+                        if !word.is_empty() {
+                            match ps.iter().position(|p| p.0 == word) {
+                                Some(j) => out.push_str(v.get(j)?),
+                                None if word == "Self" => out.push_str(&s.name),
+                                None => out.push_str(&word),
+                            }
+                            word.clear();
+                        }
+                        out.push(c);
                     }
-                    if d.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self" || ps.iter().any(|p| p.0 == w)) {
-                        return None;
-                    }
-                    v.push(bare(d));
+                    v.push(bare(&out));
                 }
                 Some(v)
             };
