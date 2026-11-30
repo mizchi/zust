@@ -2780,15 +2780,37 @@ impl Cx<'_> {
             Some(Ty::Ptr(_, i)) if !matches!(i, Ty::Ptr(..) | Ty::Ref(..)) => Some(*i),
             _ => None,
         };
-        // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`)
-        if !m && is_promotable(self, rexpr) {
-            if let Some(r) = self.promote(rexpr, inner_exp) {
-                return Ok(r);
+        // (a tuple of literals where zustc expects a struct of as many fields, `r.partial_cmp(&(1, 4))` of an `impl
+        // PartialOrd<(i32, i32)> for Ver`: written as that struct, each literal checked against its field's type, as
+        // main does (probes ord_cross, promote_tuple_const_for_struct); the lowering would reject it against that
+        // struct)
+        if !m {
+            if let (Expr::Tuple(xs), Some(Ty::Struct(s))) = (strip_paren(rexpr), inner_exp) {
+                let sd = &self.prog.structs[s as usize];
+                let lit = |x: &Expr| match strip_paren(x) {
+                    Expr::Lit(..) => true,
+                    Expr::Unary(op, y, _) => op == "-" && matches!(strip_paren(y), Expr::Lit(..)),
+                    _ => false,
+                };
+                if !sd.is_enum && !self.prog.is_tuple(s) && sd.fields.len() == xs.len() && xs.iter().all(lit) {
+                    if let Some(r) = self.promote(rexpr, inner_exp) {
+                        return Ok(r);
+                    }
+                }
             }
         }
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
             return Ok((None, Ty::Never));
+        }
+        // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
+        // Only after the expression is lowered as any other: its errors are the lowering's (a part of another type
+        // than the one expected, a missing field, `&` where `&mut` is expected ..), and its value is written at the
+        // type the lowering gave it. What was lowered is not used
+        if !m && is_promotable(self, rexpr) {
+            if let Some(r) = self.promote(rexpr, Some(t)) {
+                return Ok(r);
+            }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
             self.rg_temp(rexpr, t);
