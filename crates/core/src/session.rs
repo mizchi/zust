@@ -14924,6 +14924,56 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
 /// counting those a struct or an enum of the program's has and an input writes it without (`&X` of `struct X<'a>`
 /// is two: `dyn Fn(&X) -> &X`, suggestions/missing-lt-for-hrtb.rs). Those of plain references are the summaries'
 /// (fn_elision_err); only where an ADT's hidden lifetimes are among the inputs or the result
+/// `fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(` (spaces between too): a fn pointer type or an `Fn` bound's
+/// sugar, not a fn item's `fn name(`
+fn has_fn_type(text: &str) -> bool {
+    let b = text.as_bytes();
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for pat in ["fn", "Fn"] {
+        for (start, _) in text.match_indices(pat) {
+            let mut j = start + 2;
+            if pat == "Fn" {
+                for suffix in [&b"Mut"[..], &b"Once"[..]] {
+                    if b[j..].starts_with(suffix) {
+                        j += suffix.len();
+                        break;
+                    }
+                }
+            }
+            if (start > 0 && id(b[start - 1])) || b.get(j).is_some_and(|&c| id(c)) {
+                continue;
+            }
+            while b.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'(') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One of these names as a word in text
+fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if names.contains_key(&text[s..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{GArg, Ty as PTy};
     let adts: crate::fxhash::FxMap<&str, usize> = sums[..user.min(sums.len())]
@@ -15048,8 +15098,8 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
     for it in &items[..user.min(items.len())] {
         let text = src.get(it.start..it.end).unwrap_or("");
         // (an item with a result type and a fn type, `fn (..)` spaced too, that names one of those structs and
-        // enums: only it is parsed)
-        if !text.contains("->") || !(text.contains("fn") || text.contains("Fn")) || text.contains("#[cfg") || !adts.keys().any(|n| text.contains(n)) {
+        // enums as a word: only it is parsed)
+        if !text.contains("->") || text.contains("#[cfg") || !has_fn_type(text) || !names_any_word(text, &adts) {
             continue;
         }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
