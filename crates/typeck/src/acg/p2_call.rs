@@ -5191,6 +5191,22 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (`m.get(k)` with `k: &[u8]` of a map keyed by `Vec<u8>` (regex-automata, #304): std's `Vec<T>: Borrow<[T]>`,
+            // the slice's elements in a Vec to look up with, dropped after the call)
+            if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, Ty::Slice(se)), Some(val)) = (want, t, v) {
+                let base = self.prog.base_of(*ws);
+                if self.prog.structs[base as usize].name == "Vec"
+                    && self.prog.structs[*ws as usize].args.first() == Some(se)
+                    && self.prog.index.contains_key("__exr_slice_to_vec")
+                {
+                    let (sv, st) = self.call_named("__exr_slice_to_vec", vec![**se], &[(val, t)], SP)?;
+                    if let Some(sv) = sv {
+                        self.own_temp(sv, st);
+                        v = Some(sv);
+                        t = Ty::Ref(false, intern(st));
+                    }
+                }
+            }
             // `set.get(&t)` (要素が `&T` の HashSet / HashMap: std の Borrow 相当): `&T` を `&&T` にする
             if let (Ty::Ref(_, Ty::Ref(wm, wx)), Ty::Ref(tm, tx), Some(val)) = (want, t, v) {
                 if **wx == *tx && !tx.is_fat() && !self.prog.has_param(want) && (!*wm || tm) {
