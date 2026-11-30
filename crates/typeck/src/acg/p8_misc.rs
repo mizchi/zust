@@ -14,7 +14,12 @@ impl Cx<'_> {
     /// Whether type t is an iterator (a struct with next)
     pub(crate) fn is_iterator_ty(&self, t: Ty) -> bool {
         match t {
-            Ty::Struct(sid) => self.prog.method(sid, "next").is_some() || self.prog.default_method(sid, "next").is_some(),
+            // (a trait's default `next` only with `&mut self`, as Iterator's: not quote's `RepToTokensExt::next(&self)`,
+            // which its blanket impl gives every ToTokens, a Vec too)
+            Ty::Struct(sid) => {
+                self.prog.method(sid, "next").is_some()
+                    || self.prog.default_method(sid, "next").is_some_and(|d| matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(true, _))))
+            }
             _ => false,
         }
     }
@@ -89,10 +94,20 @@ impl Cx<'_> {
             None => self.expr(arg, None),
         };
         let srcs = self.bk_frame_end();
-        let (v, t) = r?;
+        let (mut v, mut t) = r?;
         if t == Ty::Never {
             self.scopes.pop();
             return Ok(Some((None, Ty::Never)));
+        }
+        // (an argument whose type the inference did not know, syn's `self.messages.extend(another.messages)`: once
+        // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
+        if at.is_none() && iter_e.is_none() && !self.is_iterator_ty(t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
+            self.bind("__exr_ext0".into(), t, v);
+            let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
+            let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
+            let (v2, t2) = self.expr(e, None)?;
+            v = v2;
+            t = t2;
         }
         let item = self.prog.assoc_of(t, "Item");
         let by_ref = is_vec && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);

@@ -639,6 +639,9 @@ pub struct Program {
     /// E0277 when unsized) and those declared `?Sized` (its placeholder may be unsized). The program's fns only
     pub fn_sized_gens: FxMap<u32, Vec<usize>>,
     pub fn_unsized_gens: FxMap<u32, Vec<usize>>,
+    /// A fn's type parameters declared `?Sized`, the impl's included and the prelude's fns too, by their index in its
+    /// generics: a call's expected result may bind only those to an unsized type
+    pub fn_maybe_unsized: FxMap<u32, Vec<usize>>,
     /// A struct's parameter names and its last field's type as written (base ids, the structs with `?Sized`
     /// parameters): whether an instance's tail is unsized, asked before the definition's fields are resolved
     /// (`struct Holder<T> { p: *const Tail<[u8]> }` laid out before `struct Tail<T: ?Sized>(T)`)
@@ -812,6 +815,9 @@ pub struct Program {
     /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
     /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
     pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
+    /// A trait's supertraits that only bind associated types, as written, with the trait's type parameters first:
+    /// `trait IterTrait<'a, T>: Iterator<Item = &'a T>` (syn), which a call of `next` through `dyn IterTrait` reads
+    pub trait_super_binds: FxMap<String, (Vec<String>, Vec<String>)>,
     /// A trait's lifetime parameters and its supertraits as written, with their lifetimes (crate::types::LT_SUPERS)
     pub trait_lt_supers: FxMap<String, (Vec<String>, Vec<String>)>,
     /// What a trait's `Self` must outlive (`trait Tr<'a>: 'a`): "static", or the index of the trait's lifetime parameter
@@ -1802,6 +1808,7 @@ impl Program {
             trait_marker_supers: FxMap::default(),
             trait_lt_supers: FxMap::default(),
             trait_super_args: FxMap::default(),
+            trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
             any_immutable_static: false,
@@ -1884,6 +1891,7 @@ impl Program {
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
+            fn_maybe_unsized: FxMap::default(),
             tail_syn: FxMap::default(),
             has_mods: false,
             field_priv: None,
@@ -2753,6 +2761,22 @@ impl Program {
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
                     pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
                 }
+                // (those declared `?Sized` of any fn's, the impl's included: `impl<T: ?Sized> From<&T> for NonNull<T>`)
+                if !ss.generics.is_empty() && !cnames.contains(name) {
+                    let ig: &[String] = match it.kind {
+                        crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(&[], |h| &h.adt_unsized),
+                        _ => &[],
+                    };
+                    let n_impl = match it.kind {
+                        crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(0, |h| h.impl_generics.len()),
+                        _ => 0,
+                    };
+                    let mut un: Vec<usize> = ig.iter().filter_map(|n| ss.generics[..n_impl.min(ss.generics.len())].iter().position(|g| &g.0 == n)).collect();
+                    un.extend(ss.own_unsized.iter().filter_map(|n| ss.generics.iter().rposition(|g| &g.0 == n)));
+                    if !un.is_empty() {
+                        p.fn_maybe_unsized.insert(p.sigs.len() as u32, un);
+                    }
+                }
                 if ss.track_caller {
                     // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
                     // (not under `--test`, whose entry is the harness's: the crate's main is a fn there, as rustc's)
@@ -2851,6 +2875,10 @@ impl Program {
                 }
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
+                }
+                if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_binds").and_then(|g| g.1.split_first()) {
+                    let tps: Vec<String> = tps.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+                    p.trait_super_binds.insert(tr.clone(), (tps, sups.to_vec()));
                 }
                 if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_args").and_then(|g| g.1.split_first()) {
                     let tps: Vec<String> = tps.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
@@ -3771,6 +3799,20 @@ impl Program {
             // (only a conversion std has answers here; the rest goes to the impls, a program's own `From` among them)
             if arg("From").is_some_and(|a| prim_from(a, t)) || arg("Into").is_some_and(|a| prim_from(t, a)) {
                 return Some(true);
+            }
+        }
+        // (std's Index / IndexMut of slices, arrays, Vec, str and String, which zustc indexes itself: by a `usize` (not a
+        // text) or a range of them, syn's `S: Index<RangeFrom<usize>, Output = S>` with S = [u8] / str)
+        if let Some(rest) = tr.strip_prefix("IndexMut").or_else(|| tr.strip_prefix("Index")).map(str::trim_start).and_then(|r| r.strip_prefix('<')) {
+            let text = matches!(t, Ty::Str) || base_name(t) == Some("String");
+            let seq = matches!(t, Ty::Slice(_) | Ty::Array(..)) || base_name(t) == Some("Vec");
+            if text || seq {
+                let arg: String = rest.split([',', '>']).next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+                let arg = if arg.starts_with("Range") && !arg.contains('<') && arg != "RangeFull" { format!("{arg}<usize>") } else { arg };
+                let range = matches!(arg.as_str(), "RangeFull") || ["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive"].iter().any(|r| arg.starts_with(&format!("{r}<usize")));
+                if range || (seq && arg == "usize") {
+                    return Some(true);
+                }
             }
         }
         match (t, tr) {
@@ -7168,7 +7210,21 @@ impl Program {
         // (the bound as written, its tokens joined: `MyTrait < 'a >` shown `MyTrait<'a>`)
         let shown = b.replace(" <", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",");
         let mut d = StructDef::blank(format!("<{base} as {shown}>::{name}#"), false);
-        d.placeholder = Some(decl.iter().filter(|x| !x.starts_with('\'')).cloned().collect());
+        let mut bounds: Vec<String> = decl.iter().filter(|x| !x.starts_with('\'')).cloned().collect();
+        // (and what the owning fn's where clause asks of it: `where N::Err: Display` (syn's `base10_parse<N: FromStr>`))
+        if !self.fn_preds.is_empty() {
+            if let Some((id, k)) = self.placeholder_owner(sid) {
+                let gname = self.sigs.get(id as usize).and_then(|s| s.generics.get(k as usize)).map(|g| g.0.clone());
+                if let (Some(ps), Some(gname)) = (self.fn_preds.get(&id), gname) {
+                    for (t, _, bs) in ps {
+                        if matches!(t, crate::types::TySyn::Assoc(b, a) if a == name && matches!(&**b, crate::types::TySyn::Named(x) if *x == gname)) {
+                            bounds.extend(bs.iter().filter(|x| !x.starts_with('\'')).cloned());
+                        }
+                    }
+                }
+            }
+        }
+        d.placeholder = Some(bounds);
         let mut h = KeyHasher::new();
         h.add(&("assoc placeholder", self.structs[sid as usize].deep, name));
         d.deep = h.finish();
@@ -9678,6 +9734,9 @@ impl Program {
         }
         if let Some(v) = self.fn_unsized_gens.get(&id) {
             h.add(&("unsized", v));
+        }
+        if let Some(v) = self.fn_maybe_unsized.get(&id) {
+            h.add(&("maybe_unsized", v));
         }
         if let Some(t) = s.self_ty {
             self.hash_ty(t, h);

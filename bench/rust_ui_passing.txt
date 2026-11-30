@@ -8359,6 +8359,7 @@ run-pass	traits/default-method/macro.rs
 check-pass	traits/default-method/mut.rs
 check-pass	traits/default-method/nested-supertrait-method-in-default-body.rs
 run-pass	traits/default-method/self.rs
+run-pass	traits/default-method/skip-default-method-if-normalization-fails.rs
 run-pass	traits/default-method/supertrait-method-in-default-body.rs
 run-pass	traits/default-method/supervtable.rs
 run-pass	traits/default-method/trait-object-lifetime-bound.rs
