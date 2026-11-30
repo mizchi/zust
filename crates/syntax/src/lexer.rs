@@ -2648,10 +2648,22 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             }
             m
         };
+        // (and a type's path to such a member, `Self::len()` / `L::len(&l)`: the member, as its declaration keeps its
+        // name. A module's `inner::len` is the nested item still)
+        let members: Vec<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
+        let member_ref = |k: usize| {
+            !members.is_empty()
+                && members.contains(&tok(k))
+                && k >= 3
+                && tok(k - 1) == b":"
+                && tok(k - 2) == b":"
+                && toks[k - 3].0 == 0
+                && (tok(k - 3) == b"Self" || tok(k - 3).first().is_some_and(|c| c.is_ascii_uppercase()))
+        };
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
+                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && !member_ref(k) && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
                     at.push((k, ri));
                 }
                 k += 1;

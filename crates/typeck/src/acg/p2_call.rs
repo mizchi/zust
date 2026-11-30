@@ -5848,8 +5848,9 @@ impl Cx<'_> {
             Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
                 let gens = &self.prog.sigs.get(self.root as usize)?.generics;
                 let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
-                // (only a constant of Self's type, `const ZERO: Self`; not `const N: u32`)
-                self.prog.const_is_self_typed(&p.segs[1].name).then_some(Ty::Param(i as u8))
+                // (only a constant a trait of T's bounds declares of Self's type, `const ZERO: Self`; not `const N:
+                // u32`, nor another trait's)
+                self.prog.bound_const_is_self(&gens[i].1, &p.segs[1].name).then_some(Ty::Param(i as u8))
             }
             Expr::Path(None, p) => {
                 let n = ident_of(p)?;

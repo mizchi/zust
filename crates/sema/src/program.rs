@@ -724,8 +724,8 @@ pub struct Program {
     /// checked_mul(&self, ..) }`, rustls-pki-types'): on a value of a type parameter, the bound's, not the number's own
     /// (#306). With ref_dispatch, what turns on the generic types of a body's values (gen_tracked)
     pub num_trait_methods: FxSet<String>,
-    /// The associated consts a program trait declares of type Self (`trait H { const ZERO: Self; }`): `T::ZERO` of a
-    /// `T: H` is a value of T (gen_ty), not a `const N: u32`'s
+    /// The associated consts a program trait declares of type Self, as `Trait::NAME` (`trait H { const ZERO: Self; }`):
+    /// `T::ZERO` of a `T: H` is a value of T (gen_ty), not a `const N: u32`'s
     pub self_consts: FxSet<String>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
@@ -5430,21 +5430,22 @@ impl Program {
         !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty()
     }
 
-    /// Whether the associated consts named n are each of its impl's own type, as a trait's `const ZERO: Self` gives
-    /// them (`impl H for u8 { const ZERO: Self = 0; }`): `T::ZERO` is then a value of T. Not a `const N: u32` that
-    /// every impl gives one type
-    pub fn const_is_self_typed(&self, n: &str) -> bool {
-        // (declared `const ZERO: Self` in a trait of the program's: by the declaration, not only by the impls' types,
-        // which agree with Self by chance where the one impl is for the type a `const N: u32` names)
-        if !self.self_consts.contains(n) {
-            return false;
+    /// Whether a trait among `bounds` (a type parameter's, with their supertraits) declares `const n: Self`, as
+    /// `trait H { const ZERO: Self; }` does: `T::ZERO` of a `T: H` is then a value of T. Not a `const N: u32`, nor
+    /// another trait's `const N: Self` that the bounds do not name
+    pub fn bound_const_is_self(&self, bounds: &[String], n: &str) -> bool {
+        let mut trs: Vec<String> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim().to_string()).collect();
+        let mut k = 0;
+        while k < trs.len() && trs.len() < 32 {
+            for sup in self.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                if !trs.contains(&sup) {
+                    trs.push(sup);
+                }
+            }
+            k += 1;
         }
-        let Some(cs) = self.const_by_last.get(n) else { return false };
-        !cs.is_empty()
-            && cs.iter().all(|&c| {
-                let cd = &self.consts[c as usize];
-                cd.name.rsplit_once("::").is_some_and(|(owner, _)| owner == self.tn(cd.ty))
-            })
+        trs.iter().any(|tr| self.self_consts.contains(&format!("{tr}::{n}")))
     }
 
     pub fn std_inherent(t: Ty, name: &str) -> bool {

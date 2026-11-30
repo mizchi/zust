@@ -549,7 +549,7 @@ def git_head():
 def kind_of(msg):
     """an error's kind: its text without the place, names and numbers (`no method `…` on type `…``)"""
     # (a panic's envelope first, `zago panicked at crates/x.rs:12:5: msg`: its kind is the message's, wherever it was)
-    m = re.sub(r"^zago panicked at [^ ]*?\.rs:\d+:\d+(: |$)", "zago panicked: ", msg)
+    m = re.sub(r"^zago panicked at .*?\.rs:\d+:\d+(: |$)", "zago panicked: ", msg)
     m = re.sub(r"^[^ ]*?\.rs:\d+:\d+: ", "", m)
     m = re.sub(r"^in [a-z]+ `[^`]*`: ", "", m)
     m = re.sub(r"`[^`]*`", "`…`", m)

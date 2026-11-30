@@ -2793,12 +2793,14 @@ impl String {
         if hi < n && (b[hi] & 0xC0) == 0x80 {
             panic!("assertion failed: self.is_char_boundary(end)");
         }
+        // (the range's bytes out, the rest moved down in the string's own buffer, as std's: no copy of what stays)
         let mut out: Vec<u8> = Vec::with_capacity(hi - lo);
         out.extend_from_slice(&b[lo..hi]);
-        let mut v: Vec<u8> = Vec::with_capacity(n - (hi - lo));
-        v.extend_from_slice(&b[..lo]);
-        v.extend_from_slice(&b[hi..]);
-        self.vec = v;
+        unsafe {
+            let p = self.vec.ptr;
+            core::ptr::copy(p.add(hi), p.add(lo), n - hi);
+        }
+        self.vec.len = n - (hi - lo);
         StrDrain { s: String { vec: out }, front: 0, back: hi - lo }
     }
     pub fn as_str(&self) -> &str {
