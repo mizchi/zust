@@ -332,7 +332,8 @@ impl Cx<'_> {
 impl Cx<'_> {
     /// A Range / RangeFrom / RangeTo / RangeInclusive / RangeToInclusive value written as a path or a field (`b.get(r)` with `r: Range<usize>`, #304): the
     /// range expression of its fields, `r.start..r.end`, which `get` / `get_mut` read as a written range
-    pub(crate) fn range_of_value(&self, e: &Expr) -> Option<Expr> {
+    pub(crate) fn range_of_value(&self, e0: &Expr) -> Option<Expr> {
+        let e = e0;
         // (a place read again for each field: a path, a field, a deref of one (`(*r).clone()` with `r: &Range<usize>`))
         fn plain(e: &Expr) -> bool {
             match strip_paren(e) {
@@ -352,7 +353,10 @@ impl Cx<'_> {
         if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let Some(Ty::Struct(sid)) = self.peek(e) else { return None };
+        // (`r.clone()` of `r: &Range<usize>`: the Range behind the reference, which the clone copies; a bare `&Range` is
+        // no index)
+        let cloned = !std::ptr::eq(e, strip_paren(e0));
+        let Some(Ty::Struct(sid)) = self.peek(e).map(|t| if cloned { self.strip_refs(t) } else { t }) else { return None };
         let b = self.prog.base_of(sid) as usize;
         if !self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from) {
             return None;

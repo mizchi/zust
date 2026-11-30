@@ -20,4 +20,8 @@ fn more() {
     println!("{:?}", s.get(r));
     let v: Vec<&str> = "a,b,c".splitn(count(), |c: char| c == ',').collect();
     println!("{:?}", v);
+    // (a clone of a reference to a range: the range behind it)
+    let b = [1u8, 2, 3];
+    let rr = &(0usize..2);
+    println!("{:?} {:?}", b.get(rr.clone()), &b[rr.clone()]);
 }
