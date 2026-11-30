@@ -261,12 +261,14 @@ run-pass	associated-types/associated-types-in-fn.rs
 run-pass	associated-types/associated-types-in-impl-generics.rs
 run-pass	associated-types/associated-types-in-inherent-method.rs
 compile-fail	associated-types/associated-types-incomplete-object.rs
+compile-fail	associated-types/associated-types-invalid-trait-ref-issue-18865.rs
 run-pass	associated-types/associated-types-issue-20220.rs
 check-pass	associated-types/associated-types-issue-20371.rs
 run-pass	associated-types/associated-types-issue-21212.rs
 run-pass	associated-types/associated-types-iterator-binding.rs
 run-pass	associated-types/associated-types-method.rs
 run-pass	associated-types/associated-types-nested-projections.rs
+compile-fail	associated-types/associated-types-no-suitable-bound.rs
 compile-fail	associated-types/associated-types-no-suitable-supertrait-2.rs
 compile-fail	associated-types/associated-types-no-suitable-supertrait.rs
 run-pass	associated-types/associated-types-normalize-in-bounds-binding.rs
@@ -2205,6 +2207,7 @@ compile-fail	consts/recursive-const-stack-overflow.rs
 check-pass	consts/recursive-type.rs
 run-pass	consts/references.rs
 run-pass	consts/repeat_match.rs
+run-pass	consts/rvalue-static-promotion.rs
 check-pass	consts/self_normalization.rs
 check-pass	consts/self_normalization2.rs
 run-pass	consts/short-circuit-or-with-const-bool.rs
@@ -3521,6 +3524,7 @@ compile-fail	higher-ranked/trait-bounds/issue-59311.rs
 check-pass	higher-ranked/trait-bounds/issue-60283.rs
 check-pass	higher-ranked/trait-bounds/issue-88586-hr-self-outlives-in-trait-def.rs
 check-pass	higher-ranked/trait-bounds/issue-90177.rs
+compile-fail	higher-ranked/trait-bounds/normalize-under-binder/assoc-type-projection-in-dyn-and-fn.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-44005.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-56556.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-4.rs
@@ -6919,6 +6923,7 @@ compile-fail	regions/regions-implied-bounds-projection-gap-1.rs
 check-pass	regions/regions-implied-bounds-projection-gap-2.rs
 check-pass	regions/regions-implied-bounds-projection-gap-3.rs
 check-pass	regions/regions-implied-bounds-projection-gap-4.rs
+compile-fail	regions/regions-implied-bounds-projection-gap-hr-1.rs
 compile-fail	regions/regions-in-enums-anon.rs
 compile-fail	regions/regions-in-enums.rs
 compile-fail	regions/regions-in-structs-anon.rs
@@ -7367,6 +7372,7 @@ check-pass	rfcs/rfc-2497-if-let-chains/issue-92145.rs
 check-pass	rfcs/rfc-2497-if-let-chains/no-double-assigments.rs
 run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
+run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
 run-pass	runtime/deep_recursion.rs
 check-pass	rust-2018/edition-lint-inter-outlives/explicit-outlives-recursive-119228.rs
 check-pass	rust-2018/issue-51008-1.rs
@@ -7846,6 +7852,7 @@ compile-fail	suggestions/as-mut-closure.rs
 compile-fail	suggestions/as-ref-2.rs
 compile-fail	suggestions/as-ref.rs
 compile-fail	suggestions/assoc-const-as-field.rs
+compile-fail	suggestions/assoc-const-as-fn.rs
 compile-fail	suggestions/assoc-const-without-self.rs
 compile-fail	suggestions/assoc-ct-for-assoc-method.rs
 compile-fail	suggestions/assoc-type-in-method-return.rs
@@ -7992,6 +7999,7 @@ compile-fail	suggestions/js-style-comparison-op-separate-eq-token.rs
 compile-fail	suggestions/js-style-comparison-op.rs
 compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
+compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs
 compile-fail	suggestions/lifetimes/suggest-using-tick-underscore-lifetime-in-return-trait-object.rs
@@ -8095,6 +8103,7 @@ compile-fail	suggestions/suggest-field-through-deref.rs
 compile-fail	suggestions/suggest-fn-ptr-for-fn-item-in-fn-ret.rs
 compile-fail	suggestions/suggest-full-enum-variant-for-local-module.rs
 compile-fail	suggestions/suggest-imm-mut-trait-implementations.rs
+compile-fail	suggestions/suggest-impl-trait-lifetime.rs
 compile-fail	suggestions/suggest-labels.rs
 compile-fail	suggestions/suggest-let-and-typo-issue-132483.rs
 compile-fail	suggestions/suggest-let-for-assignment.rs

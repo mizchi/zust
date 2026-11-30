@@ -3665,6 +3665,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // (a module imported by `use`, under its own name or another: `use util as u;` with the crate `util`, or
     // `use crate::geom::shape;`. (scope, the name used) → the module, so `u::calls()` is `util::calls()`)
     let mut mod_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
+    // (the names each scope's `use`s bring in, by name: (scope, the name used))
+    let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
     // (those written `pub use`: a glob of the module brings them)
     let mut alias_pub: Vec<(usize, Vec<u8>)> = vec![];
     // (a `use` in a block (a fn body) names the module in that block only: (its `{`, its `}`, the name, the module))
@@ -3702,6 +3704,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let lead = use_lead(k);
         for (path, local) in items {
             if local.as_slice() != b"*" && local.as_slice() != b"_" && !path.is_empty() {
+                use_names_of.insert((sc, local.clone()));
                 if let Some(m) = (if lead { resolve_lead(sc, &path) } else { resolve_mod(sc, &path) }).filter(|&m| m != usize::MAX) {
                     match close_at.get(&block) {
                         // (and its module: a `mod` declared in the block does not see it)
@@ -4011,8 +4014,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     //  `struct sigaction` a glob brings, under `name#t` / `name#v`, which a lookup of that namespace reads)
                     //  (not for a `self` entry: the module only)
                     let second = if want == NS_ANY { other_ns_item(&use_names, m, &name[0], ns, &nn) } else { None };
+                    // (or what m's own `use` of the name brings, which is read later: syn's `mod ident { pub use
+                    //  proc_macro2::Ident; pub fn Ident(..) }`, whose `crate::ident::Ident` is the struct in a type's
+                    //  place and the fn in a call)
+                    let later = second.is_none() && want == NS_ANY && (ns == NS_TYPE || ns == NS_VALUE) && use_names_of.contains(&(m, name[0].clone()));
                     if let Some((n2, other)) = second {
                         add(ns_key(&local, other), n2, other);
+                    } else if later {
+                        let other = NS_ANY ^ ns;
+                        let key = if in_block.is_some() { local.clone() } else { ns_key(&local, other) };
+                        pending.push((sc, key, m, name[0].clone(), in_block, other));
                     }
                     add(local, nn, ns);
                 } else if !def_set.contains(&(m, name[0].clone())) {
@@ -4791,6 +4802,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         NS_TYPE
                     } else if macro_ns[j] {
                         NS_MACRO
+                    } else if want == NS_ANY && names.split_ns(m, &segs[cut]) {
+                        NS_TYPE
                     } else {
                         want
                     };
@@ -4897,7 +4910,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // (a block's own import first: `fn f() { use b::g; g() }` beside a module-level `g`; for a primitive's name,
             //  one in the type namespace, `use crate::Byte as u8;`, as it shadows the primitive)
             // (the first segment of a path that goes on is a type or module: `E::V(..)`)
-            let w = if j > k { NS_TYPE } else { want };
+            // (and so is a `where` clause's bounded name, `where Ident: PartialEq<I>`: a type)
+            let w = if j > k || (want == NS_ANY && next_colon && !is_def && in_where()) { NS_TYPE } else { want };
+            let w = if w == NS_ANY && !is_def && names.split_ns(sc, n) && !(k >= 1 && (value_place() || call_arg())) { NS_TYPE } else { w };
             // (in the place's namespaces: a block's `use crate::a::E::{self};` is the type, not the call `E()` nor the
             //  value of `let f = E;` (a value's place, as for a primitive's name above). A type's place that finds none
             //  takes any, as `lookup` does, but not for a primitive's name)
@@ -5714,6 +5729,17 @@ impl<'a> Names<'a> {
     /// type's place that finds no type takes any item (an item zustc does not classify)
     fn lookup(&self, m: usize, n: &[u8], want: u8) -> Option<Vec<u8>> {
         self.lookup_from(m, m, n, want)
+    }
+
+    /// Whether module m's name n is two items, a value and a type: a fn beside the struct an import brings (syn's `mod
+    /// ident { pub use proc_macro2::Ident; pub fn Ident(..) }`), or imports of both (`Ident` and `Ident#t`). A place that
+    /// may be either (a tuple's element, `Option<(Ident, Token![:])>`) and is no value's is then the type's
+    fn split_ns(&self, m: usize, n: &[u8]) -> bool {
+        let key = (m, n.to_vec());
+        let def = self.def_ns.get(&key).copied().unwrap_or(0);
+        let imp = self.imports.get(&key).map_or(0, |i| i.1);
+        let both = |a: u8, b: u8| (a == NS_TYPE && b == NS_VALUE) || (a == NS_VALUE && b == NS_TYPE);
+        both(def, imp) || (self.ns_imports && imp != 0 && (self.imports.contains_key(&(m, ns_key(n, NS_TYPE))) || self.imports.contains_key(&(m, ns_key(n, NS_VALUE)))))
     }
 
     /// The new name of n as module m sees it, a type only (a primitive's name: a value of that name does not shadow it)

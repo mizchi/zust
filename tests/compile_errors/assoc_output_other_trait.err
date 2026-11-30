@@ -1,1 +1,1 @@
-5:5: cannot find associated type `Output` for `i32`
+5:13: the trait bound `i32: Local` is not satisfied (E0277)

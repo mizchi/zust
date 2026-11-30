@@ -3863,20 +3863,35 @@ impl Cx<'_> {
                 // (the impl of the trait the call named: through `T: A`, S's `foo` from `impl B for S` is not A's,
                 // and A's default is the one when S's `impl A` does not override it)
                 // (an impl for the receiver's instance: `impl A for W<u8>`'s `foo` is not W<u16>'s)
-                Ty::Struct(sid) => self
-                    .trait_candidate_where(&format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name), tr0.unwrap_or(""), |i| self.self_fits(i, args[0]))
-                    // (an inherent method answers it only for the prelude's types, which write std's traits' methods so:
-                    // never the program's own, `C::baz(&w)` beside `impl<T> W<T> { fn baz(&self) }` is C's)
-                    .or_else(|| self.prog.method(sid, &m).filter(|&i| {
-                        let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-                        let user = self.prog.item_of.get(i as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
-                        (it == tr0 && self.self_fits(i, args[0])) || (it.is_none() && !user)
-                    })),
+                // (one whose parameters' bounds hold of Self first: `impl Parse for Option<Label>` over `impl<T: Parse +
+                // Token> Parse for Option<T>`)
+                Ty::Struct(sid) => {
+                    let f = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0]))
+                        .or_else(|| self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0])))
+                        // (an inherent method answers it only for the prelude's types, which write std's traits' methods so:
+                        // never the program's own, `C::baz(&w)` beside `impl<T> W<T> { fn baz(&self) }` is C's)
+                        .or_else(|| self.prog.method(sid, &m).filter(|&i| {
+                            let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+                            let user = self.prog.item_of.get(i as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
+                            (it == tr0 && self.self_fits(i, args[0])) || (it.is_none() && !user)
+                        }))
+                }
                 // (only an impl of the trait the call named: `A::m(&0.0f32)` is not B's `f32::m`)
                 t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) => self.prog.index.get(&format!("{}::{m}", self.prog.tn(t))).copied().filter(|&i| {
                     let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
                     it.is_none() || it == sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim())
                 }),
+                // (an impl of the trait for a Box type, `impl ParseQuote for Box<Pat>` (syn): `Box::m`, the one of the
+                // trait whose self type is the call's)
+                t @ Ty::Box(_) => {
+                    let f = format!("Box::{m}");
+                    self.prog.index.get(&f).copied().into_iter().chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).find(|&i| {
+                        let sg = &self.prog.sigs[i as usize];
+                        sg.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) == tr0
+                            && sg.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sg.generics.len()]))
+                    })
+                }
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
                 // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this

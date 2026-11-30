@@ -2875,7 +2875,9 @@ impl Program {
         let mut ref_blankets: HashSet<(String, bool)> = Default::default();
         let mut bare_blankets: HashSet<String> = Default::default();
         // (impls for Box: (trait, line), checked against blanket impls of the same trait after the loop)
-        let mut box_impls: Vec<(String, usize)> = vec![];
+        let mut box_impls: Vec<(String, usize, Option<TySyn>)> = vec![];
+        // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
+        let mut blanket_bounds: FxMap<String, Vec<Vec<String>>> = Default::default();
         let mut ref_box_impls: Vec<(String, usize, Ty)> = vec![];
         // (unbounded blanket impls (trait, line), and every impl of the program's (trait, line))
         let mut unbounded_blankets: Vec<(String, usize)> = vec![];
@@ -3069,7 +3071,10 @@ impl Program {
                 // (one for a reference to a Box, `impl Tr for &Box<str>`, is a reference's, which a blanket impl of
                 // `T` can also cover only when the reference meets its bounds)
                 if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
-                    box_impls.push((tr.clone(), it.line as usize));
+                    // (its self type when it has no parameters, `impl Tr for Box<Pat>`: a type the blankets' bounds are
+                    //  asked of)
+                    let st = sm.impl_self_ty.clone().filter(|_| sm.impl_generics.is_empty());
+                    box_impls.push((tr.clone(), it.line as usize, st));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
                     p.prim_impls.insert((t, tr.clone()));
@@ -3077,6 +3082,13 @@ impl Program {
                     if matches!(t, Ty::Ref(..)) {
                         p.ref_impls.insert((t, tr.clone()));
                         ref_box_impls.push((tr.clone(), it.line as usize, t));
+                    }
+                } else if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
+                    // (one with the impl's parameters, `impl<T: Parse> Parse for Box<T>` (syn): its self type as a
+                    //  pattern, matched against a type for bounds, as a reference's)
+                    let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    if let Some(t @ Ty::Box(_)) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
+                        p.ref_impl_pats.push((t, tr.clone(), gn.len(), sm.impl_generics.iter().map(|g| g.1.clone()).collect()));
                     }
                 }
                 continue;
@@ -3107,6 +3119,8 @@ impl Program {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&_` (E0119)", it.line));
                 }
                 bare_blankets.insert(tr.clone());
+                let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
+                blanket_bounds.entry(tr.clone()).or_default().push(if sm.where_types.is_empty() { bs } else { vec![] });
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
@@ -3184,7 +3198,13 @@ impl Program {
         }
         // (`impl<T> Tr for T` and `impl Tr for Box<U>` overlap: Box<U> is one of the T, E0119)
         // (not one for `&T` / `&mut T`: a Box is no reference)
-        if let Some((tr, line)) = box_impls.iter().find(|(tr, _)| bare_blankets.contains(tr)) {
+        // (not when each blanket has a bound that Box type cannot meet: syn's `impl<T: Parse> ParseQuote for T` beside
+        // `impl ParseQuote for Box<Pat>`, with Pat no Parse)
+        let box_meets = |tr: &String, st: &Option<TySyn>| {
+            let Some(st) = st else { return true };
+            blanket_bounds.get(tr).is_none_or(|bl| bl.iter().any(|bs| !bs.iter().any(|b| bound_unmet_syn(b, st, sums, user))))
+        };
+        if let Some((tr, line, _)) = box_impls.iter().find(|(tr, _, st)| bare_blankets.contains(tr) && box_meets(tr, st)) {
             return Err(format!("{line}:1: conflicting implementations of trait `{tr}` for type `Box<_>`"));
         }
         // (and `impl Tr for &Box<S>` when the reference meets the blanket impl's bounds, or may: `impl<T: Marker> Tr for
@@ -4115,7 +4135,7 @@ impl Program {
         if matches!(t, Ty::Ref(..)) && !self.ref_impls.is_empty() && self.ref_impls.contains(&(t, tr.to_string())) {
             return true;
         }
-        if matches!(t, Ty::Ref(..)) && self.ref_impl_pat_holds(t, tr) {
+        if matches!(t, Ty::Ref(..) | Ty::Box(_)) && self.ref_impl_pat_holds(t, tr) {
             return true;
         }
         if let Some(r) = self.implements_std(t, tr) {
@@ -7293,7 +7313,21 @@ impl Program {
         self.structs[sid as usize].base.unwrap_or(sid)
     }
 
-    /// A generic impl for references is for t (`impl<T: Marker> Flag for &W<T>`): t is its self type as it is, not
+    /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
+    /// Option<Label>` and `impl<T: Parse + Token> Parse for Option<T>` (syn), only the first is Option<Label>'s
+    pub fn impl_bounds_hold(&self, i: u32, t: Ty) -> bool {
+        let sg = &self.sigs[i as usize];
+        let Some(st) = sg.self_ty else { return true };
+        let mut sol = vec![None; sg.generics.len().max(1)];
+        self.match_ty(st, t, &mut sol)
+            && sg.generics.iter().zip(&sol).all(|(g, a)| match a {
+                Some(a) if !self.has_param(*a) => g.1.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
+                _ => true,
+            })
+    }
+
+    /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for
+    /// &W<T>`): t is its self type as it is, not
     /// through a coercion (`&mut W<u8>` is not `&W<T>`), and its parameters' bounds hold of what they matched
     pub fn ref_impl_pat_holds(&self, t: Ty, tr: &str) -> bool {
         self.ref_impl_pats.iter().any(|(pt, ptr, n, bs)| {
@@ -9850,6 +9884,12 @@ fn impl_overlaps<'a>(seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[S
 /// program defines with no `impl From<c> for X` (nor an `Into<X>` that could be c's), or a trait the program
 /// declares with no impl that could be c's. Only for c `()`, a number, a tuple or a named type
 fn bound_unmet_syn(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
+    bound_unmet_at(b, c, sums, user, 0)
+}
+
+/// bound_unmet_syn, d impls deep: an impl of the bound's trait for a parameter, `impl<T: CustomToken> Token for T`
+/// (syn), is one for c only when its own bounds can hold for c
+fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> bool {
     // (a type alias is the type it names, `impl Tr for W<Alias>` with `type Alias = S;`: S's impls decide. A generic
     // one, or a chain that does not end, decides nothing)
     let mut c = c;
@@ -9864,13 +9904,19 @@ fn bound_unmet_syn(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
-    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_)) {
+    // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for)
+    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..)) {
         return false;
     }
     let user = user.min(sums.len());
     let applies = |s: &Summary, st: &TySyn| {
         let gs: Vec<String> = s.impl_generics.iter().map(|g| g.0.clone()).collect();
-        syn_unify(st, &gs, c, &[], &mut vec![])
+        let mut sub = vec![];
+        syn_unify(st, &gs, c, &[], &mut sub)
+            && (d >= 3
+                || !sub.iter().any(|((side, n), (_, t))| {
+                    !*side && s.impl_generics.iter().find(|g| g.0 == *n).is_some_and(|g| g.1.iter().any(|b2| bound_unmet_at(b2, t, sums, user, d + 1)))
+                }))
     };
     // (the bound as written, `Into < JsValue >`)
     let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
@@ -10460,6 +10506,59 @@ impl Program {
                 }
             }
             todo.extend(self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')).map(|x| x.as_str()));
+        }
+        None
+    }
+
+    /// The type arguments of the supertrait dn of trait tr given args (written as text, by place of tr's type
+    /// parameters), through supertraits of supertraits, each one's parameters replaced by the arguments it is given:
+    /// `Vec<u8>` of `Get` for `Top<u8>` with `trait Top<C>: Mid<Vec<C>>`, `trait Mid<B>: Sub<B>` and `trait Sub<A>:
+    /// Get<A>`; none of a supertrait written without arguments (`trait Sub: Get`). None where dn is not reached, or a
+    /// trait on the way names one trait twice (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`)
+    pub fn super_args(&self, tr: &str, args: &[String], dn: &str, depth: u32) -> Option<Vec<String>> {
+        if depth > 16 {
+            return None;
+        }
+        let name_of = |s: &str| s.split('<').next().unwrap_or(s).trim().rsplit("::").next().unwrap_or("").trim().to_string();
+        let (tps, sups): (&[String], &[String]) = self.trait_super_args.get(tr).map_or((&[], &[]), |(a, b)| (a.as_slice(), b.as_slice()));
+        let plain: Vec<&String> = self.trait_supers.get(tr).into_iter().flatten().filter(|x| !x.starts_with('#')).collect();
+        let mut names: Vec<String> = sups.iter().map(|s| name_of(s)).collect();
+        names.extend(plain.iter().map(|x| name_of(x)).filter(|n| !sups.iter().any(|s| name_of(s) == *n)));
+        let mut sorted = names.clone();
+        sorted.sort();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        for s in sups {
+            let mut out: Vec<&str> = vec![];
+            for tok in s.split(' ') {
+                match tps.iter().position(|p| p == tok) {
+                    Some(i) => out.push(args.get(i)?.as_str()),
+                    None => out.push(tok),
+                }
+            }
+            let text = out.join(" ");
+            let inner = text.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
+            let a: Vec<String> = written_type_args(inner).iter().map(|x| x.to_string()).collect();
+            let n = name_of(s);
+            if n == dn {
+                return Some(a);
+            }
+            if let Some(r) = self.super_args(&n, &a, dn, depth + 1) {
+                return Some(r);
+            }
+        }
+        for p in plain {
+            let n = name_of(p);
+            if sups.iter().any(|s| name_of(s) == n) {
+                continue;
+            }
+            if n == dn {
+                return Some(vec![]);
+            }
+            if let Some(r) = self.super_args(&n, &[], dn, depth + 1) {
+                return Some(r);
+            }
         }
         None
     }

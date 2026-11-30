@@ -253,6 +253,9 @@ pub struct Blob {
     pub code: Vec<u8>,
     pub relocs: Vec<BlobReloc>,
     pub datas: Vec<Vec<u8>>,
+    /// The pointers in the anonymous data (a promoted `&["a"]`'s array to the string's bytes): (data, offset, the data
+    /// it points to, which is before it)
+    pub data_relocs: Vec<(u32, u32, u32)>,
     pub vtables: Vec<Vec<u32>>,
     pub traps: Vec<(u32, u32, u32)>,
     pub line_base: Option<u32>,
@@ -415,7 +418,7 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
     drop(g);
     Ok(match r {
         Ok((c, req)) => (c, req),
-        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]),
+        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]),
     })
 }
 
@@ -647,6 +650,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         insts,
         requested: vec![],
         datas: vec![],
+        data_relocs: vec![],
         vtables: vec![],
         cmp_depth: 0,
         pending_label: None,
@@ -722,7 +726,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
             return Err(e.replace("#`", "`"));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
     }
     // (a placeholder's mismatch holds, unless a bound equates its parameter with another type (`Tr<X = T>`))
     let mut bound_eqs: Vec<&str> = vec![];
@@ -814,7 +818,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     let r = if placeholder { r.map_err(|e| e.replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
@@ -830,11 +834,12 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
     let late = std::mem::take(&mut cx.late_flags);
     let requested = std::mem::take(&mut cx.requested);
     let datas = std::mem::take(&mut cx.datas);
+    let data_relocs = std::mem::take(&mut cx.data_relocs);
     let vtables = std::mem::take(&mut cx.vtables);
     let infos = std::mem::take(&mut cx.traps);
     let loc_used = cx.loc_used;
     let b = cx.b;
-    Ok((Compiled { rec: b.m, late, datas, vtables, infos, loc_used, line_base }, requested))
+    Ok((Compiled { rec: b.m, late, datas, data_relocs, vtables, infos, loc_used, line_base }, requested))
 }
 
 /// コード生成の結果: 記録した命令の列と、Blob を作るのに要るもの。機械語にするのはバックエンド
@@ -844,6 +849,8 @@ pub struct Compiled {
     /// 入口で 0 にする drop フラグのスロット
     pub late: Vec<StackSlot>,
     pub datas: Vec<Vec<u8>>,
+    /// Blob::data_relocs
+    pub data_relocs: Vec<(u32, u32, u32)>,
     pub vtables: Vec<Vec<u32>>,
     infos: Vec<(u32, u32)>,
     loc_used: bool,
@@ -853,12 +860,12 @@ pub struct Compiled {
 impl Compiled {
     /// 機械語なしの Blob (check の検査済みの印)
     pub fn empty_blob() -> Blob {
-        Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts: vec![] }
+        Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts: vec![] }
     }
 
     /// バックエンドが作った (機械語, 再配置, trap) から Blob を作る
     pub fn into_blob(self, code: Vec<u8>, relocs: Vec<crate::ir::Reloc>, traps_raw: Vec<(u32, u8)>) -> Blob {
-        let Compiled { datas, vtables, infos, loc_used, line_base, .. } = self;
+        let Compiled { datas, data_relocs, vtables, infos, loc_used, line_base, .. } = self;
         let mut out = vec![];
         for r in relocs {
             let target = target_of(&r.name).unwrap_or_else(|| Target::Sym(r.name.clone()));
@@ -879,7 +886,7 @@ impl Compiled {
                 traps.push((off, info, msg));
             }
         }
-        Blob { align: 16, code, relocs: out, datas, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] }
+        Blob { align: 16, code, relocs: out, datas, data_relocs, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] }
     }
 }
 
@@ -1386,6 +1393,8 @@ pub struct Cx<'p> {
     pub insts: &'p Mutex<Insts>,
     pub requested: Vec<u32>,
     pub datas: Vec<Vec<u8>>,
+    /// Blob::data_relocs
+    pub data_relocs: Vec<(u32, u32, u32)>,
     pub vtables: Vec<Vec<u32>>,
     pub cmp_depth: u32,
     pub caps: Vec<(String, Ty, bool, u32)>,
@@ -1518,7 +1527,8 @@ pub enum Indirect {
 /// 静的データに昇格できる定数式か
 pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
     match e {
-        Expr::Lit(l, _) => !matches!(lit::lit(l), Some(Lit::Str(_) | Lit::ByteStr(_))),
+        // (a string literal too: its data and the pointer to it are both static data, `&["a", "b"]`)
+        Expr::Lit(..) => true,
         Expr::Paren(p) => is_promotable(cx, p),
         Expr::Unary(op, x, _) => op == "-" && is_promotable(cx, x),
         Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| is_promotable(cx, &f.1)),
@@ -1526,6 +1536,8 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         Expr::Array(a) => a.iter().all(|x| is_promotable(cx, x)),
         // (`[x; N]` of a promotable x and a constant length: `&[Tag::EMPTY; 16]`, as rustc promotes it)
         Expr::Repeat(x, len) => is_promotable(cx, x) && const_len(cx, len),
+        // (a shared borrow of a constant, `&[&[1, 2], &[3]]`: what it points to is static data too)
+        Expr::Ref(false, x) => is_promotable(cx, x),
         // (a tuple struct's constructor, not a fn of the same name (`fn AddFlags(..) -> AddFlags` with a braced
         // `struct AddFlags`), which is called when it runs, as the call's lowering decides)
         Expr::Call(f, args) => {
