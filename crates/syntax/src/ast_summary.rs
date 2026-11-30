@@ -3576,6 +3576,23 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
         sm.trait_generics.push(("#supers_args".to_string(), std::iter::once(tps.join(",")).chain(sargs).collect()));
     }
+    // (and those that only bind associated types, `trait IterTrait<'a, T>: Iterator<Item = &'a T>` (syn), as written:
+    // a call of the supertrait's method through the trait's object takes the bound types (Program::trait_super_binds))
+    let sbinds: Vec<String> = supers
+        .iter()
+        .filter_map(|b| match b {
+            Bound::Trait(false, p) => p
+                .segs
+                .last()
+                .filter(|s| s.fn_args.is_none() && s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) && !s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_))))
+                .map(|s| s.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if !sbinds.is_empty() {
+        let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        sm.trait_generics.push(("#supers_binds".to_string(), std::iter::once(tps.join(",")).chain(sbinds).collect()));
+    }
     if !self_outlives.is_empty() {
         sm.trait_generics.push((crate::types::SELF_OUTLIVES.to_string(), self_outlives));
     }

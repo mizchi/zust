@@ -3903,6 +3903,11 @@ impl Inf<'_> {
                 "as_ptr" => self.known(Ty::Ptr(false, intern(Ty::U8))),
                 "trim" | "trim_start" | "trim_end" => self.known(Ty::Ref(false, intern(Ty::Str))),
                 "starts_with" | "ends_with" | "contains" => self.known(Ty::Bool),
+                // (`s.get(a..b)`: a str's sub-slice, if it is one (acg lowers it to `__exr_str_get_sub`))
+                "get" if matches!(args.first(), Some(Expr::Range(..))) => {
+                    let sub = self.known(Ty::Ref(false, intern(Ty::Str)));
+                    self.option_of(sub)
+                }
                 "to_string" | "to_owned" => match self.prog.struct_index.get("String") {
                     Some(&s) => self.known(Ty::Struct(s)),
                     None => self.var(),

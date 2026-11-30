@@ -4592,7 +4592,18 @@ impl Cx<'_> {
         // (`let r: RefCell<Vec<String>> = RefCell::new(vec![]);` の空の vec![] の要素型)
         if let (Some(Ty::Struct(es)), Ty::Struct(rs)) = (expected, sig0.ret) {
             if !self.prog.has_param(Ty::Struct(es)) && self.prog.has_param(sig0.ret) && self.prog.base_of(es) == self.prog.base_of(rs) {
-                self.prog.match_ty(sig0.ret, Ty::Struct(es), &mut sol);
+                // (not an unsized type for a parameter that is Sized: `W(ManuallyDrop::new(5u8))` where a `W<dyn Tr>` is
+                // wanted (syn's `NoDrop<dyn IterTrait>`) is a ManuallyDrop<u8>, unsized after)
+                let mut by_ret = sol.clone();
+                self.prog.match_ty(sig0.ret, Ty::Struct(es), &mut by_ret);
+                for (i, x) in by_ret.into_iter().enumerate() {
+                    let unsized_ok = |t: Ty| !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || sig0.generics.get(i).is_some_and(|g| g.1.iter().any(|b| b.trim() == "?Sized"));
+                    if let (None, Some(t)) = (sol[i], x) {
+                        if unsized_ok(t) {
+                            sol[i] = Some(t);
+                        }
+                    }
+                }
             }
         }
         // (a parameter that is a fn pointer over the type parameters, `f: fn(T)`, and an argument of a fn type (a fn

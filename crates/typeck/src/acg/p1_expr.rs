@@ -1084,6 +1084,17 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // (`&ManuallyDrop<dyn Tr>` → `&dyn Tr`, unsized already: its deref, not an unsizing (syn's `NoDrop<dyn
+        // IterTrait>`'s `&self.0`))
+        if let (Some(want @ Ty::Ref(m2, wi @ Ty::Dyn(_))), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
+            let base = self.prog.base_of(*sid0);
+            let md = self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+            if md && Ty::Struct(*sid0).is_dst_struct() && (m1 || !m2) && self.prog.method(*sid0, "deref").is_some() {
+                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
+                    return Ok((Some(r), want));
+                }
+            }
+        }
         // `&T` → `&dyn Trait` (data pointer + vtable)
         if let (Some(want @ Ty::Ref(m2, Ty::Dyn(tr))), Some(v), Ty::Ref(m1, inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) && (m1 || !m2) {
@@ -4235,6 +4246,35 @@ impl Cx<'_> {
         }
         // (a supertrait's method: the arguments the supertrait is written with)
         let targs = self.dyn_decl_targs(decls[idx], tr, tr_full, &targs);
+        // (and what that supertrait binds as the object's trait writes it, `trait IterTrait<'a, T>: Iterator<Item = &'a
+        // T>` (syn's punctuated.rs): `next`'s `Self::Item` through a `dyn IterTrait<'a, T>`)
+        let mut binds = binds;
+        if let (Some(dt), false) = (self.prog.sigs[decls[idx] as usize].trait_of.clone(), self.prog.trait_super_binds.is_empty()) {
+            let dn = dt.rsplit("::").next().unwrap_or(&dt).to_string();
+            let trn = tr.rsplit("::").next().unwrap_or(tr).to_string();
+            if trn != dn {
+                if let Some((tps, sups)) = self.prog.trait_super_binds.get(tr).or_else(|| self.prog.trait_super_binds.get(&trn)).cloned() {
+                    let obj = crate::types::dyn_autos(tr_full).0;
+                    let inner = obj.split_once('<').map(|x| x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).unwrap_or("");
+                    // (the object's type arguments, its lifetimes left out: the trait's type parameters' order)
+                    let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
+                    let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn.as_str());
+                    if let Some(s) = sups.iter().find(named) {
+                        let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
+                            Some(i) => oargs.get(i).copied(),
+                            None => Some(tok),
+                        }).collect();
+                        if let Some(text) = text {
+                            for b in self.dyn_bindings(&text.join(" ")) {
+                                if !binds.iter().any(|x| x.0 == b.0) {
+                                    binds.push(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let ds = &self.prog.sigs[decls[idx] as usize];
         // (a method the vtable has no entry for: `self` by value / no `self` / generics of its own)
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
@@ -4263,12 +4303,23 @@ impl Cx<'_> {
         }
         let ps: Vec<Ty> = ds.params[1..].iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
         let ret = self.prog.partial_subst(ds.ret, &sol);
-        // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type)
-        let bound = |t: Ty| match t {
-            Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| b.1).unwrap_or(t),
-            Ty::Ref(m, Ty::Assoc(a)) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| Ty::Ref(m, intern(b.1))).unwrap_or(t),
-            t => t,
-        };
+        // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type, also inside another, `Option<Self::Item>`)
+        fn bound_in(p: &crate::program::Program, binds: &[(String, Ty)], t: Ty, depth: u32) -> Ty {
+            match t {
+                Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| b.1).unwrap_or(t),
+                _ if depth > 8 || binds.is_empty() => t,
+                Ty::Ref(m, i) => Ty::Ref(m, intern(bound_in(p, binds, *i, depth + 1))),
+                Ty::Struct(sid) if p.structs[sid as usize].base.is_some() => {
+                    let args: Vec<Ty> = p.structs[sid as usize].args.iter().map(|&a| bound_in(p, binds, a, depth + 1)).collect();
+                    if args == p.structs[sid as usize].args {
+                        return t;
+                    }
+                    p.instantiate(p.base_of(sid), args).map(Ty::Struct).unwrap_or(t)
+                }
+                t => t,
+            }
+        }
+        let bound = |t: Ty| bound_in(self.prog, &binds, t, 0);
         let ps: Vec<Ty> = ps.into_iter().map(bound).collect();
         let ret = bound(ret);
         if ps.iter().chain([&ret]).any(|&t| self.prog.has_param(t)) {
