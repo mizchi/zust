@@ -7230,6 +7230,32 @@ impl Display for VarError {
     }
 }
 
+unsafe extern "C" {
+    #[link_name = "setenv"]
+    fn __exr_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+}
+
+unsafe extern "C" {
+    #[link_name = "unsetenv"]
+    fn __exr_unsetenv(name: *const u8) -> i32;
+}
+
+// (`env::set_var(k, v)` / `env::remove_var(k)`: libc's setenv / unsetenv, as std's on unix)
+pub fn __exr_env_set_var<K, V>(key: K, value: V) {
+    let k = __exr_c_path::<()>(key.__as_bytes());
+    let v = __exr_c_path::<()>(value.__as_bytes());
+    unsafe {
+        __exr_setenv(k.as_ptr(), v.as_ptr(), 1);
+    }
+}
+
+pub fn __exr_env_remove_var<K>(key: K) {
+    let k = __exr_c_path::<()>(key.__as_bytes());
+    unsafe {
+        __exr_unsetenv(k.as_ptr());
+    }
+}
+
 pub fn __exr_env_var<K>(key: K) -> Result<String, VarError> {
     let c = __exr_c_path::<()>(key.__as_bytes());
     let p = unsafe { __exr_getenv(c.as_ptr()) };
