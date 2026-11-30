@@ -101,6 +101,18 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
+        if let Expr::MethodCall(r, m, g, a, sp) = e {
+            if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
+                if let Some(nr) = self.range_value_index(strip_paren(r)) {
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
+                    if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.method_call(ne, expected);
+                }
+            }
+        }
         // (a method may take its receiver `&mut`: what a match knew of the local's variant is forgotten)
         if let (Expr::MethodCall(r, ..), false) = (e, self.known_var.is_empty()) {
             self.forget_variant(r);
@@ -1086,11 +1098,19 @@ impl Cx<'_> {
         // trees.into_iter().collect()`: `<C>::from_iter(it)`, as std's collect is. The prelude's collect goes through its
         // own __FromIter, which no program implements; of several impls (`FromIterator<TokenTree>` /
         // `FromIterator<TokenStream>`), pick_overload takes the one of the iterator's Item)
-        if method == "collect" && margs.is_empty() {
-            if let Some((id, target)) = self.user_from_iter(e, recv, gargs, expected) {
+        // (`it.sum::<S>()` / `product` likewise, S a type of the program's with an impl of Sum / Product: `S::sum(it)`
+        // (writeable's `lens.iter().copied().sum::<LengthHint>()`); a number's sum is the prelude's own, #250)
+        let via = match method {
+            "collect" => Some(("from_iter", "FromIterator")),
+            "sum" => Some(("sum", "Sum")),
+            "product" => Some(("product", "Product")),
+            _ => None,
+        };
+        if let (Some((via_fn, via_tr)), true) = (via, margs.is_empty()) {
+            if let Some((id, target)) = self.user_from_iter(e, recv, gargs, expected, method, via_fn, via_tr) {
                 // (among the target's FromIterator impls only, by the iterator's Item: not an inherent `from_iter` of the
                 // type, which collect does not call; the choice is kept for the call)
-                let prev = std::mem::replace(&mut self.explicit_trait, Some(("from_iter".to_string(), "FromIterator".to_string())));
+                let prev = std::mem::replace(&mut self.explicit_trait, Some((via_fn.to_string(), via_tr.to_string())));
                 let chosen = self.pick_overload(id, None, &[&*recv], Some(target));
                 self.explicit_trait = prev;
                 self.keep_overload.set(Some(chosen));
@@ -1276,7 +1296,7 @@ impl Cx<'_> {
         }
         // `v.get(a..b)` (Vec): スライスにしてから (`(&v[..]).get(a..b)`)
         if (method == "get" || method == "get_mut")
-            && matches!(margs.first(), Some(Expr::Range(..)))
+            && (matches!(margs.first(), Some(Expr::Range(..))) || margs.first().is_some_and(|a| self.range_of_value(a).is_some()))
             && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_some())
         {
             let r: Expr = if matches!(self.peek(recv), Some(Ty::Ref(..))) {
@@ -1660,6 +1680,18 @@ impl Cx<'_> {
         }
         // `x.clamp(lo, hi)` (整数も Ord な型も): prelude の __exr_clamp
         if method == "clamp" && margs.len() == 2 && self.prog.index.contains_key("__exr_clamp") {
+            // (`rhs.clamp(0.0, 1.0)` with `rhs: &f32` (nu-ansi-term, #320): the float's own clamp, through `*rhs`, as
+            // rustc's probe reaches it (a float has no Ord, whose clamp a reference to an integer takes))
+            if let Some(Ty::Ref(_, i)) = self.peek(recv) {
+                if self.strip_refs(*i).is_float() {
+                    let d = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(recv.clone()), Default::default())));
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), vec![], margs.clone(), Default::default()));
+                    if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.expr(ne, expected);
+                }
+            }
             let own = match self.peek(recv).map(|t| self.strip_refs(t)) {
                 Some(Ty::Struct(sid)) => self.prog.method(sid, "clamp").is_some(),
                 Some(_) => false,
@@ -2841,23 +2873,26 @@ impl Cx<'_> {
     /// else the type expected of it or inferred for it), and that type: what the call is then (method_call_inner).
     /// One for that instance (`impl FromIterator<u16> for Bucket<u16>`, not `Bucket<u8>`'s), never an inherent
     /// `from_iter` of the type; none where the receiver has a `collect` of its own, which the call is
-    fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>) -> Option<(u32, Ty)> {
+    /// (`m` the iterator's method, `via` / `tr` the fn and trait it goes through: collect / from_iter / FromIterator,
+    /// sum / sum / Sum, product / product / Product)
+    #[allow(clippy::too_many_arguments)]
+    fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>, m: &str, via: &str, tr: &str) -> Option<(u32, Ty)> {
         let target = match gargs {
             [GArg::Ty(t)] => self.parse_ty(t).ok(),
             [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
             _ => None,
         }?;
         let Ty::Struct(sid) = target else { return None };
-        if self.prog.has_param(target) || self.own_collect(recv) {
+        if self.prog.has_param(target) || self.own_collect(recv, m) {
             return None;
         }
         let prog = self.prog;
-        let first = prog.method(sid, "from_iter")?;
+        let first = prog.method(sid, via)?;
         let name = &prog.names[first as usize];
         let group = prog.overloads.get(name).or_else(|| prog.overloads.get(name.split('#').next().unwrap_or(name)));
         let fits = |c: u32| {
             let sig = &prog.sigs[c as usize];
-            let of_from_iter = sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some("FromIterator"));
+            let of_from_iter = sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr));
             let own = prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
             let of_target = sig.self_ty.is_some_and(|st| prog.match_ty_exact(st, target, &mut vec![None; sig.generics.len()]));
             !sig.has_self && of_from_iter && own && of_target
@@ -2871,10 +2906,10 @@ impl Cx<'_> {
 
     /// The receiver of a `collect()` has a method `collect` of the program's: an inherent one of its type, or a trait's
     /// of the program's for it (or for any type), which the call takes before std's Iterator::collect
-    fn own_collect(&self, recv: &Expr) -> bool {
+    fn own_collect(&self, recv: &Expr, m: &str) -> bool {
         let Some(base) = self.peek(recv).map(|t| self.strip_refs(t)) else { return false };
         let prog = self.prog;
-        prog.fns_named("collect").is_some_and(|fs| {
+        prog.fns_named(m).is_some_and(|fs| {
             fs.iter().any(|&c| {
                 let s = &prog.sigs[c as usize];
                 s.has_self
@@ -4614,6 +4649,61 @@ impl Cx<'_> {
                 self.prog.match_ty(pt, ft, &mut sol);
             }
         }
+        let mut deref_args: Vec<(usize, Expr)> = vec![];
+        // (an argument `&Box<X>` / `&mut Box<X>` for a `&T`-shaped parameter (regex-syntax's `mem::replace(&mut x.ast,
+        // ..)` with `x.ast: Box<Ast>`, `slice::from_ref(sub)` with `sub: &Box<Hir>`, miniz_oxide's `read_u16_le(&dict,
+        // ..)` with `dict: Box<[u8; N]>`, #302): as rustc, the parameter is solved from the expected result (a bare `&T`)
+        // or from X (`&[u8; N]`), and the argument is then deref-coerced to it)
+        {
+            let boxed = |t: Option<Ty>| match t {
+                Some(Ty::Ref(_, Ty::Box(x))) => Some(*x),
+                _ => None,
+            };
+            let mut by_ret = false;
+            for (i, (a, &pt)) in args.iter().zip(&sig0.params[skip.min(sig0.params.len())..]).enumerate() {
+                // (the parameter's shape first: most are not a reference to a type parameter or an array)
+                if !matches!(pt, Ty::Ref(_, Ty::Param(_) | Ty::Array(..) | Ty::Slice(_))) || !(self.prog.has_param(pt) || matches!(pt, Ty::Ref(_, Ty::Array(..)))) {
+                    continue;
+                }
+                // (a written `&b`: by b's own type, which inference may have recorded as the parameter's)
+                let bt = match strip_paren(a) {
+                    Expr::Ref(_, e) => match self.peek(e) {
+                        Some(Ty::Box(x)) => Some(*x),
+                        _ => None,
+                    },
+                    _ => boxed(self.peek(a)).copied(),
+                };
+                let (Ty::Ref(m, inner), Some(x)) = (pt, bt) else { continue };
+                // (not `&Box<T>` itself; an array's length parameter is no type parameter has_param sees)
+                if matches!(inner, Ty::Box(_)) || !(self.prog.has_param(pt) || matches!(inner, Ty::Array(..))) {
+                    continue;
+                }
+                if matches!(inner, Ty::Param(_)) {
+                    by_ret = true;
+                    continue;
+                }
+                // (the shape of the box's content: the argument written as its deref, `&*b`, which the parameter
+                // then solves from as it does for any reference)
+                let mut s2 = sol.clone();
+                if !self.prog.match_ty(*inner, x, &mut s2) {
+                    continue;
+                }
+                let unary = |e: Expr| Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(e))), Default::default());
+                let ne = match strip_paren(a) {
+                    Expr::Ref(rm, inner_e) => Expr::Ref(*rm, Box::new(unary((**inner_e).clone()))),
+                    other => Expr::Ref(m, Box::new(unary(unary(other.clone())))),
+                };
+                deref_args.push((i, ne));
+            }
+            if by_ret {
+                if let Some(et) = expected.filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) {
+                    let mut s2 = sol.clone();
+                    if self.prog.match_ty(sig0.ret, et, &mut s2) {
+                        sol = s2;
+                    }
+                }
+            }
+        }
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
         if let Some((r, rt)) = recv {
             self.prog.match_ty(sig0.params[0], rt, &mut sol);
@@ -4623,6 +4713,13 @@ impl Cx<'_> {
         // `Iterator` を受ける引数に Vec / &Vec / スライス / 配列を渡したら (IntoIterator 相当) イテレータにする
         // (a prelude fn's only, whose `I: Iterator` stands for std's `I: IntoIterator` (`zip`, `extend`, `entries`): a
         // program's own `fn f<I: Iterator>` given a Vec is rustc's E0277, "`Vec<u8>` is not an iterator")
+        let deref_refs: Vec<&Expr> = if deref_args.is_empty() {
+            vec![]
+        } else {
+            let kept: Vec<(usize, &Expr)> = deref_args.into_iter().map(|(i, e)| (i, &*self.keep_expr(e))).collect();
+            args.iter().enumerate().map(|(i, a)| kept.iter().find(|k| k.0 == i).map(|k| k.1).unwrap_or(*a)).collect()
+        };
+        let args: &[&Expr] = if deref_refs.is_empty() { args } else { &deref_refs };
         let prelude_callee = self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from);
         let conv: Vec<Option<Expr>> = args
             .iter()

@@ -2744,6 +2744,11 @@ impl Program {
                     pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
                 }
                 if ss.track_caller {
+                    // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
+                    // (not under `--test`, whose entry is the harness's: the crate's main is a fn there, as rustc's)
+                    if need_main && ii < user && name == "main" && ss.is_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY)) {
+                        return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
+                    }
                     p.track_caller.insert(p.sigs.len() as u32);
                 }
                 p.sigs.push(FnSig {
@@ -9980,6 +9985,19 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     }
     if b.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(b)) {
         return !sums.iter().any(|s| s.impl_trait.as_deref() == Some(b) && s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st)));
+    }
+    // (std's Error, by the names a crate gives it (`use std::error::Error as StdError;`), for a type of the program's
+    // with no impl of it: anyhow's `impl<C, E: StdError> StdError for ContextError<C, E>` beside `impl<C> StdError for
+    // ContextError<C, Error>`, its own Error implementing none (#254). Only a struct or enum the program defines, which
+    // no std blanket impl reaches)
+    let std_error = matches!(b, "Error" | "StdError") || b.ends_with("::Error") && b.rsplit("::").nth(1) == Some("error");
+    if std_error && !sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(b.rsplit("::").next().unwrap_or(b))) {
+        let TySyn::Named(n) = c else { return false };
+        let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n));
+        return local
+            && !sums.iter().any(|s| {
+                matches!(s.impl_trait.as_deref(), Some("Error" | "StdError")) && s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st))
+            });
     }
     false
 }

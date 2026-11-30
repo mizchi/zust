@@ -166,7 +166,7 @@ obligations, dyn coercions and auto traits (reports: [part 1](docs/reports/2026-
 These cannot happen today. Each case fails as soon as zustc gets the API, and must then become a test of the CVE's
 behavior: `cve_2020_36323_join_borrow` (join over a `Borrow<str>` of the program's), `cve_2021_28875_read_to_end`
 (a `Read` impl of the program's), `cve_2021_28876_28878_zip_both_ends` (`Zip::next_back`), `cve_2021_29922_ip_octal`
-(`std::net`), `cve_2022_21658_remove_dir_all` and `rt_char_boundary_get` (`str::get`). The full table is
+(`std::net`) and `cve_2022_21658_remove_dir_all`. The full table is
 [tests/security/cves.txt](tests/security/cves.txt).
 
 ## wasm32-unknown-unknown (`crates/wasm`, `tests/wasm/`)

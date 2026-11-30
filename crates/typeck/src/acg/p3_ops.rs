@@ -206,6 +206,22 @@ impl Cx<'_> {
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
             _ => unreachable!(),
         };
+        // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
+        // sees the slices the type inference saw)
+        if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            let (nl, nr) = (self.range_value_index(left), self.range_value_index(right));
+            if nl.is_some() || nr.is_some() {
+                let l = Box::new(nl.unwrap_or_else(|| left.clone()));
+                let r = Box::new(nr.unwrap_or_else(|| right.clone()));
+                let ne = match e {
+                    Expr::Binary(op, _, _, sp) => Expr::Binary(op.clone(), l, r, *sp),
+                    Expr::AssignOp(op, _, _, sp) => Expr::AssignOp(op.clone(), l, r, *sp),
+                    _ => unreachable!(),
+                };
+                let ne: &Expr = self.keep_expr(ne);
+                return self.binary(ne, expected);
+            }
+        }
         // (a fn item has no `==`: only fn pointers compare, `f as fn() == g as fn()`)
         if !assign && self.user_code && is_cmp(op) && self.fn_item(strip_paren(left)).is_some() {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };

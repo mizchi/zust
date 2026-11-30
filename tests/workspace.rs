@@ -238,6 +238,13 @@ fn macro_use_modules_and_check_lines() {
     let o = Command::new(zustc).arg("--no-cache").arg(dir.join("r.rs")).arg("-o").arg(&exe).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(run(&exe, &dir, 0).0, "4\n");
+    // (`mod r#ref;` in a macro's body: ref.rs, as for a plain name (#464 review))
+    put("ref.rs", "pub fn f() -> i32 {\n    42\n}\n");
+    put("raw.rs", "macro_rules! declare {\n    () => {\n        mod r#ref;\n    };\n}\ndeclare!();\nfn main() {\n    println!(\"{}\", r#ref::f());\n}\n");
+    let exe = dir.join("raw");
+    let o = Command::new(zustc).arg("--no-cache").arg(dir.join("raw.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(run(&exe, &dir, 0).0, "42\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

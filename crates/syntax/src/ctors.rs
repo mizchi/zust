@@ -183,7 +183,28 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
         }
         // After: `)` / `,` / `;` (not a continuation of `::`)
         let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';')) && !(is_sym(last + 1, b':'));
-        if !next_ok || !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        // (a std trait's method or a number's conversion as a value, `.map(From::from)` / `.map(u64::from)` /
+        // `.map(ToString::to_string)` (untrusted, #316): a closure of one argument calling the path, which the impls
+        // the types choose then answer as a call does)
+        if next_ok
+            && last == k + 3
+            && matches!(name.as_str(), "from" | "into" | "to_string" | "to_owned" | "clone" | "as_ref" | "as_mut" | "try_from" | "try_into" | "borrow")
+            && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
+        {
+            let owner = matches!(ty.as_str(), "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow")
+                || crate::types::Ty::prim(&ty).is_some();
+            if owner {
+                repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
+                k = last + 1;
+                continue;
+            }
+        }
+        // (the name's own part: a crate's item, flattened, is `a__Handle` (same-file's `.map(Handle)`, #254))
+        // (an uppercase name first; a flattened one only when it has a `_`: most names are neither)
+        let upper = |n: &str| n.starts_with(|c: char| c.is_ascii_uppercase());
+        let ctor_name = upper(&name)
+            || (name.as_bytes().contains(&b'_') && name.as_bytes().windows(2).rposition(|w| w == b"__").is_some_and(|i| upper(&name[i + 2..])));
+        if !next_ok || !ctor_name {
             k += 1;
             continue;
         }
