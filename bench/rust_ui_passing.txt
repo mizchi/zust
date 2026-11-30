@@ -3556,6 +3556,7 @@ check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-90950.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/norm-before-method-resolution.rs
 compile-fail	higher-ranked/trait-bounds/trivial-does-not-hold.rs
 compile-fail	higher-ranked/unbound-hrtb-lifetime.rs
+compile-fail	higher-ranked/well-formed-aliases.rs
 compile-fail	hygiene/expansion-info-reset.rs
 compile-fail	hygiene/fields-numeric-borrowck.rs
 compile-fail	hygiene/for-loop.rs
