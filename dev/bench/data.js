@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796002749100,
+  "lastUpdate": 1796003380352,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -80930,6 +80930,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 41.881,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f015f507158ff6ee7bc28dcacd3ad857dd461b42",
+          "message": "allocator-api2, parts 2 and 3: hashbrown runs with its default features (#468)\n\n* allocator-api2, part 2: raw pointer coercions, ManuallyDrop's deref, From::from, overloads across impls\n\nFour of the five errors left in allocator-api2 0.2.22 under `zago check`:\n\n- `if .. { begin.cast::<u8>().wrapping_add(n).cast() } else { begin.add(n) as *const T }`: arms of `*mut T` and\n  `*const T` are both `*const T` (finish_arm), and the type inference no longer makes a `*mut T` local and a\n  `*const T` it is stored in one type (`ptr: begin` with `buf: NonNull::new_unchecked(begin)` after it): their pointees\n  are (solver's unify).\n- `fn allocator(&self) -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`: the prelude's ManuallyDrop deref-coerces,\n  `&` and `&mut`, as a program's own Deref does.\n- `impl<T: ?Sized> Copy for Unique<T> {}`: a written Copy impl holds by its own bounds, not by every argument being\n  Copy as a derived one (implements_std; and the E0507 of `self.as_ptr()` through `&self`, a by-value receiver).\n- `From::from(s.as_bytes())` where a `Vec<u8>` is expected: the struct's own `from`, as `x.into()` takes it (the\n  prelude's `From` names no argument, so Self came from x). And the overloads of `from` in a generic impl and in one\n  for an instance (`impl<T: Clone> From<&[T]> for Vec<T>`, `impl From<&str> for Vec<u8>`) are one group, told apart by\n  the argument (a literal by its own type: the inference may have unified `\"yo\"` with the generic one's `&[T]`) and by\n  the result wanted, with the impl's parameters solved from the argument and the result (`A` of `impl<T: Copy, A>\n  From<&[T]> for Box<[T], A>` beside `impl<T> From<T> for Box<T>`).\n\nLeft: boxed.rs:1370 `let buf: Box<[u8]> = self.as_bytes().into()`, where the type inference takes `self.as_bytes()`\nthrough a generic `Deref<Target = T>` for a bool.\n\nTests: tests/acg/allocator_api2_shapes.rs (== rustc, with and without -O, `zustc check` clean, valgrind clean);\ntests/security/bound_written_copy_impl_bounds.rs (`impl<T: Copy> Copy for W<T>` is not `W<String>`'s, E0277).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* allocator-api2, part 3: a scalar method's name on a struct that derefs (hashbrown runs with its default features)\n\nThe type inference takes a method of std's scalars and strs by its name (`as_bytes`, `len`, `is_empty` ..) before\nthe deref steps: on a struct of the program without one of its own, that derefs to the str (allocator-api2's\n`self.as_bytes().into()` in `impl Clone for Box<str>`, with `impl<T: ?Sized> Deref for Box<T>`), it took the\nscalar's for the struct itself, a bool, and the `into()` after it picked `impl<T> From<T> for Box<T>`. A struct\nthat lacks the method and has a `deref` is followed to its target first, up to four steps.\n\nallocator-api2 0.2.22: no errors under `zago check`. hashbrown 0.17.2 with its default features (allocator-api2,\ndefault-hasher, equivalent, inline-more, raw-entry): the probe program's `zago run` prints what `cargo run` prints,\ndebug and release, valgrind clean.\n\nTest: tests/acg/scalar_method_through_deref.rs (== rustc, with and without -O, `zustc check` clean).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T10:43:14+09:00",
+          "tree_id": "6bb84d4306ddb6d9d3f6b702334bf875ab6ffc84",
+          "url": "https://github.com/mizchi/zust/commit/f015f507158ff6ee7bc28dcacd3ad857dd461b42"
+        },
+        "date": 1796003379941,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 131.374,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.726,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.637,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 42.851,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 23.914,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.078,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 799.497,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 589.761,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.725,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 67.254,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 191.131,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 56.852,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.498,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3939.494,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.387,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.378,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.339,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.365,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 92.801,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 152.986,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.112,
             "unit": "ms"
           }
         ]
