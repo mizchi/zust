@@ -13995,6 +13995,23 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         .collect();
     static_adts.sort_unstable();
     static_adts.dedup();
+    // (and the names of the program's own fns that bound a type parameter by 'static (`fn bar(d: impl Debug +
+    // 'static)`): a body that calls one may pass it a parameter of its own, which its instances' fresh regions do not
+    // tell (suggestions/suggest-impl-trait-lifetime.rs))
+    let mut static_fns: Vec<&str> = (0..p.names.len())
+        .filter(|&i| {
+            let sig = &p.sigs[i];
+            (sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)) || sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "'static")))
+                && p.item_of[i].is_some_and(|ii| ii < p.prelude_from)
+        })
+        .map(|i| {
+            let n = p.names[i].as_str();
+            let n = n.split('#').next().unwrap_or(n);
+            n.rsplit("::").next().unwrap_or(n)
+        })
+        .collect();
+    static_fns.sort_unstable();
+    static_fns.dedup();
     for id in 0..p.names.len() {
         let sig = &p.sigs[id];
         // (one that zustc check leaves out, made only for the table: one of a file the table is wanted of, by its line)
@@ -14013,9 +14030,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 let moves = insts.iter().all(hides);
                 // (and one whose body names a struct or an enum that bounds a type parameter by 'static, while one of
                 // its type parameters is not bounded by 'static)
-                let statics = !static_adts.is_empty()
+                // (or whose signature requires 'static of what it returns, `-> Box<dyn Foo>` (the object's default
+                // lifetime), or whose body calls a fn of the program's that bounds a parameter by 'static)
+                let sig_static = sig.regions.as_deref().is_some_and(|r| r.slots.last().is_some_and(|ret| ret.contains(&crate::types::R_STATIC)))
+                    || matches!(sig.ret, Ty::Box(Ty::Dyn(d)) if !d.contains('\''));
+                let statics = (!static_adts.is_empty() || !static_fns.is_empty() || sig_static)
                     && sig.generics.iter().any(|(_, bs)| !bs.iter().any(|b| b == "'static"))
-                    && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| static_adts.iter().any(|n| names_word(body, n)));
+                    && (sig_static
+                        || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
+                            static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| body.contains(&format!("{n}(")) && names_word(body, n))
+                        }));
                 if !moves && !statics {
                     if !wanted() {
                         continue;

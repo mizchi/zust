@@ -6941,3 +6941,16 @@ fn part61_qualified_projections_need_their_trait() {
     errors_at("trait Tr { type X; }\nenum E { A }\nimpl Tr for E { type X = u8; }\nstruct G<T>(T);\nimpl<T> Tr for G<T> { type X = T; }\nimpl Tr for [u8] { type X = u32; }\nfn f(_: <E as Tr>::X, _: <G<u8> as Tr>::X, _: <[u8] as Tr>::X) {}\nfn main() {}\n", &[], "concrete types with impls");
     errors_at("trait Get { type V; const C: u8; fn g(&self) -> Self::V; }\ntrait Sub: Get {}\ntrait Pair<A> { type O; }\nstruct S<T>(T);\nimpl<T: Get> S<T> { fn f(_: Option<<T as Get>::V>) -> u8 { <T as Get>::C } }\nimpl<T> S<T> where T: Sub { fn h(x: &T) -> <T as Get>::V { x.g() } }\nfn p<T: Pair<u8>>(_: Option<<T as Pair<u8>>::O>) {}\nfn r<T: Iterator>(_: Option<<T as Iterator>::Item>) {}\nfn v<'a, T>(_: &'a T) where for<'x> T: Pair<&'x u8> { let _o: Option<<T as Pair<&'a u8>>::O> = None; }\nfn main() {}\n", &[], "ok");
 }
+
+#[test]
+fn part61_generic_fns_rechecked_with_placeholders_for_static() {
+    // (each checked with rustc 1.97. A generic fn of which an instance is made, `bb(&a)`, is checked with
+    // placeholders too when its signature requires 'static of what it returns (`-> Box<dyn Foo>`, the object's default
+    // lifetime) or its body calls a fn of the program's that bounds a parameter by 'static: the instance's fresh
+    // regions do not tell (suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs,
+    // suggestions/suggest-impl-trait-lifetime.rs))
+    errors_at("trait Foo {}\nstruct Bar<R>(R);\nimpl<R> Foo for Bar<R> {}\nfn bb<R>(r: R) -> Box<dyn Foo> {\n    Box::new(Bar(r))\n}\nfn main() { let a = 1; let _b = bb(&a); }\n", &[(5, "may not live long enough")], "Box<dyn>");
+    errors_at("fn foo<T>(d: T) {\n    bar(d);\n}\nfn bar<T: 'static>(_d: T) {}\nfn main() { foo(1u8); }\n", &[(2, "may not live long enough")], "a 'static callee");
+    errors_at("use std::fmt::Debug;\nfn foo(d: impl Debug) {\n    bar(d);\n}\nfn bar(d: impl Debug + 'static) { println!(\"{:?}\", d) }\nfn main() { foo(\"hi\"); }\n", &[(3, "may not live long enough")], "impl Debug + 'static");
+    errors_at("trait Foo {}\nimpl<R> Foo for R {}\nfn ok<R: 'static>(r: R) -> Box<dyn Foo> { Box::new(r) }\nfn ok3<'a, R: Foo + 'a>(r: R) -> Box<dyn Foo + 'a> { Box::new(r) }\nfn ok4<R: Clone>(_r: &R) -> Box<dyn Fn() -> usize> { let n = 3; Box::new(move || n) }\nfn main() { let _ = ok(1u8); let _ = ok3(3u8); let _ = ok4(&1u8); }\n", &[], "ok");
+}
