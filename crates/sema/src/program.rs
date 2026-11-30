@@ -8531,7 +8531,9 @@ impl Program {
             Ty::Ref(m, i) => Ty::Ref(m, intern(self.subst(*i, args))),
             Ty::Ptr(m, i) => Ty::Ptr(m, intern(self.subst(*i, args))),
             Ty::Array(i, n) => {
-                let n = match n.checked_sub(CONST_LEN_BASE).map(|k| args[k as usize]) {
+                // (a const parameter with no argument stays, as a type parameter does above: block-buffer's
+                // `[u8; N]` substituted with fewer arguments panicked here)
+                let n = match n.checked_sub(CONST_LEN_BASE).and_then(|k| args.get(k as usize).copied()) {
                     Some(Ty::Array(_, m)) => m,
                     _ => n,
                 };
@@ -11180,3 +11182,20 @@ const BUILTIN_SLICE: &[&str] = &[
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];
+
+#[cfg(test)]
+mod subst_tests {
+    use super::*;
+
+    /// `[u8; N]` substituted with no argument for N keeps its length, as a type parameter with none keeps itself
+    /// (block-buffer and the crates that use it panicked here, index out of bounds)
+    #[test]
+    fn const_len_without_its_argument_stays() {
+        let p = Program::build_with(&[], &mut [], false, 0).unwrap();
+        let t = Ty::Array(intern(Ty::U8), CONST_LEN_BASE);
+        assert_eq!(p.subst(t, &[]), t);
+        let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
+        assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
+        assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+}
