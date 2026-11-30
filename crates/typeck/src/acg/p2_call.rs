@@ -2160,8 +2160,10 @@ impl Cx<'_> {
         // (`r.take()` with `fn take(self)` and r: &S, S not Copy: moving out of what r points to (E0507))
         if through_ref && !via_deref && self.user_code {
             let p0 = self.prog.sigs[id as usize].params.first().copied();
-            // (a derived Copy of a generic type holds only when its arguments are Copy: `Option<String>` is not)
-            let copy = self.prog.implements(st, "Copy") && self.prog.structs[sid as usize].args.iter().all(|&a| self.prog.implements(a, "Copy"));
+            // (a derived Copy of a generic type holds only when its arguments are Copy: `Option<String>` is not. A
+            // written one holds by its own bounds: `impl<T: ?Sized> Copy for Unique<T> {}` of `Unique<str>`)
+            let derived = self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Copy"));
+            let copy = self.prog.implements(st, "Copy") && (!derived || self.prog.structs[sid as usize].args.iter().all(|&a| self.prog.implements(a, "Copy")));
             if matches!(p0, Some(Ty::Struct(_) | Ty::Param(_))) && self.prog.sigs[id as usize].has_self && !copy {
                 let sname = self.prog.tn(st);
                 return err(SP, format!("cannot move out of a shared reference: `{name}` takes `self` by value and `{sname}` is not `Copy` (E0507)"));
@@ -4018,7 +4020,23 @@ impl Cx<'_> {
         } else if own.has_self || cands.iter().all(|&c| self.prog.sigs[c as usize].self_ty == own.self_ty) {
             cands
         } else {
-            same_self = cands.iter().copied().filter(|&c| self.prog.sigs[c as usize].self_ty == own.self_ty).collect();
+            // (also an impl for an instance of the generic one's self type, or the other way round: `impl<T: Clone>
+            // From<&[T]> for Vec<T>` beside `impl From<&str> for Vec<u8>` (allocator-api2's), told apart by the argument
+            // below. Not two instances (`W<u8>` / `W<u16>`): the caller chose by the self type)
+            let unify = |c: u32| {
+                let cs = &self.prog.sigs[c as usize];
+                match (own.self_ty, cs.self_ty) {
+                    (Some(x @ Ty::Struct(a)), Some(y @ Ty::Struct(b))) if self.prog.base_of(a) == self.prog.base_of(b) => {
+                        self.prog.match_ty(x, y, &mut vec![None; own.generics.len()])
+                            || self.prog.match_ty(y, x, &mut vec![None; cs.generics.len()])
+                            // (or one whose self type is the result expected, `Box<[u8]>` of `impl<T: Copy, A> From<&[T]>
+                            // for Box<[T], A>` beside `impl<T> From<T> for Box<T>`, both with parameters)
+                            || expected.is_some_and(|w| !self.prog.has_param(w) && self.prog.match_ty(y, w, &mut vec![None; cs.generics.len()]))
+                    }
+                    _ => false,
+                }
+            };
+            same_self = cands.iter().copied().filter(|&c| self.prog.sigs[c as usize].self_ty == own.self_ty || unify(c)).collect();
             if same_self.len() <= 1 {
                 return id;
             }
@@ -4064,7 +4082,10 @@ impl Cx<'_> {
                 return one;
             }
         }
-        let Some(at) = recv.or_else(|| args.first().and_then(|a| self.peek(a))) else {
+        // (a literal's own type first: the type inference may have unified it with one overload's parameter, `"yo"` as
+        // the `&[u8]` of `impl<T> From<&[T]> for MyVec<T>` where a `MyVec<u8>` is expected, beside `From<&str>`)
+        let lit_own = |a: &Expr| if matches!(strip_paren(a), Expr::Lit(..)) { self.peek_syn(a) } else { None };
+        let Some(at) = recv.or_else(|| args.first().and_then(|a| lit_own(a).or_else(|| self.peek(a)))) else {
             return id;
         };
         // (an inherent method of an impl for one instance of the type (`impl<T> W<&T>` beside `impl<T> W<&mut T>`):
@@ -4103,7 +4124,19 @@ impl Cx<'_> {
             }
             let one_trait = fit.windows(2).all(|w| base(w[0]) == base(w[1]));
             if fit.len() > 1 && one_trait && !inherent {
-                let by_ret: Vec<u32> = fit.iter().copied().filter(|&c| self.prog.sigs[c as usize].ret == want).collect();
+                // (a generic impl's result with its parameters as the argument solves them: `impl<T> From<T> for
+                // Box<T>` gives `Box<&[u8]>` of a `&[u8]`, `impl<T: Copy> From<&[T]> for Box<[T]>` the `Box<[u8]>`
+                // wanted (allocator-api2's `let buf: Box<[u8]> = self.as_bytes().into()`))
+                // (the impl's other parameters by the result itself: `A` of `impl<T: Copy, A> From<&[T]> for Box<[T], A>`)
+                let ret_fits = |c: u32| {
+                    let sig = &self.prog.sigs[c as usize];
+                    if !sig.is_generic() {
+                        return sig.ret == want;
+                    }
+                    let mut sol = vec![None; sig.generics.len()];
+                    sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) && self.prog.match_ty(sig.ret, want, &mut sol)
+                };
+                let by_ret: Vec<u32> = fit.iter().copied().filter(|&c| ret_fits(c)).collect();
                 if by_ret.len() == 1 {
                     return by_ret[0];
                 }

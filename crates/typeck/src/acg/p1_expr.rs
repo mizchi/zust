@@ -1103,7 +1103,10 @@ impl Cx<'_> {
             // (and a CString's to a `&CStr`, quote's `Literal::c_string(self)` with `self: &CString`)
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
                 || (!m2 && self.prog.is_prelude_rc(base))
-                || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"));
+                || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"))
+                // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
+                // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
+                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
@@ -5094,6 +5097,18 @@ impl Cx<'_> {
                 let tail = Expr::Path(None, crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
                 return self.expr(ne, expected);
+            }
+        }
+        // (`From::from(x)` where a struct with `from`s of its own is expected (allocator-api2's `From::from(s.as_bytes())`
+        // in `impl From<&str> for Vec<u8>`): that struct's, as `x.into()` takes it. Self is the result: the prelude's
+        // `From` names no argument, so its own signature would take it from x)
+        if let (Expr::Path(None, p), [arg], Some(want @ Ty::Struct(sid))) = (strip_paren(func), cargs.as_slice(), expected) {
+            let from = p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty());
+            if from && !self.prog.tdb.user.contains("From") {
+                if let Some(id) = self.prog.method(sid, "from") {
+                    let args: [&Expr; 1] = [arg];
+                    return self.call_fn(id, None, &args, None, Some(want), SP);
+                }
             }
         }
         // (`f1(x)` after `let f1 = f;` (f generic): `f(x)`)
