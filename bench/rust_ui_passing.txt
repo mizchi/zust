@@ -4718,6 +4718,7 @@ compile-fail	lowering/issue-121108.rs
 check-pass	lub-glb/empty-binder-future-compat.rs
 compile-fail	lub-glb/empty-binders-err.rs
 check-pass	lub-glb/empty-binders.rs
+compile-fail	lub-glb/old-lub-glb-hr-eq.rs
 compile-fail	lub-glb/old-lub-glb-object.rs
 run-pass	macros/assert-eq-macro-success.rs
 run-pass	macros/assert-eq-macro-unsized.rs

@@ -167,3 +167,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-11-30 | [Region (lifetime) checking, part 67: anonymous lifetimes through projections in fn types (E0582, E0581), lifetimes of generic associated types' bindings (E0261) (higher-ranked bounds, 25)](2026-11-30-08-region-check-67.md) |
 | 2026-11-30 | [Region (lifetime) checking, part 68: a binder's lifetime named only in projections among the inputs (E0582, E0581), where clauses on the program's types (E0277) (higher-ranked bounds, 26)](2026-11-30-09-region-check-68.md) |
 | 2026-11-30 | [Region (lifetime) checking, part 69: where clauses of traits and structs on concrete types that no impl can meet (E0277) (higher-ranked bounds, 27)](2026-11-30-10-region-check-69.md) |
+| 2026-11-30 | [Region (lifetime) checking, part 70: branches of fn pointer types that bind their lifetimes differently, with no least upper bound (E0308) (higher-ranked bounds, 28)](2026-11-30-11-region-check-70.md) |

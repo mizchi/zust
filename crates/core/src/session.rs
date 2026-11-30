@@ -2586,6 +2586,9 @@ impl Session {
         if let Some(e) = global_clause_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = fnptr_lub_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -15073,6 +15076,99 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
         if let Some((pos, m)) = found {
             return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+        }
+    }
+    None
+}
+
+/// E0308 of a `match`'s arms or an `if`'s branches that are a fn's parameters of fn pointer types which bind their
+/// lifetimes differently (`fn(&u8, &u8)`, `for<'a> fn(&'a u8, &'a u8)`), the value of a `let` with no type: each is
+/// a subtype of the other, but rustc finds no type that both are (no least upper bound), lub-glb/old-lub-glb-hr-eq.rs.
+/// With a type to coerce to (`let z: T = ..`, a cast of an arm) there is none
+fn fnptr_lub_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Expr, ItemKind, Pat, Stmt};
+    let user_items = &items[..user.min(items.len())];
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        let Some((_, sig)) = sm.fns.first() else { continue };
+        let Some(r) = sig.regions.as_deref() else { continue };
+        // (the parameters' binder patterns: each region a fn pointer type binds by its class, renumbered by its first
+        // place; those of no fn pointer type left out)
+        let pattern = |cs: &[u8]| -> Option<Vec<i32>> {
+            if !cs.contains(&crate::types::R_FN) {
+                return None;
+            }
+            let mut classes: Vec<u8> = vec![];
+            let mut out = vec![];
+            for &c in cs.iter().filter(|&&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS) {
+                out.push(if c == crate::types::R_BOUND {
+                    classes.push(c);
+                    classes.len() as i32 - 1
+                } else if crate::types::is_bound_code(c) {
+                    match classes.iter().position(|&x| x == c && x != crate::types::R_BOUND) {
+                        Some(k) => k as i32,
+                        None => {
+                            classes.push(c);
+                            classes.len() as i32 - 1
+                        }
+                    }
+                } else {
+                    -1 - c as i32
+                });
+            }
+            Some(out)
+        };
+        let pats: Vec<Option<Vec<i32>>> = r.slots.iter().map(|cs| pattern(cs)).collect();
+        if pats.iter().filter(|p| p.is_some()).count() < 2 {
+            continue;
+        }
+        let Some(it) = user_items.get(ii) else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !(text.contains("match") || text.contains("if")) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let Some(ItemKind::Fn(fs, Some(body))) = file.items.first().map(|i| &i.kind) else { continue };
+        let names: Vec<Option<&str>> = fs.params.iter().map(|p| if let Pat::Ident(_, _, n, None) = &p.0 { Some(n.as_str()) } else { None }).collect();
+        let offset = usize::from(fs.recv.is_some());
+        let pat_of = |e: &Expr| -> Option<&Vec<i32>> {
+            let Expr::Path(None, p) = e else { return None };
+            let [seg] = p.segs.as_slice() else { return None };
+            let k = names.iter().position(|n| *n == Some(seg.name.as_str()))?;
+            pats.get(k + offset)?.as_ref()
+        };
+        // (the branches' values: a block's tail)
+        fn tail(e: &Expr) -> Option<&Expr> {
+            match e {
+                Expr::Block(None, _, b) => match b.stmts.last() {
+                    Some(Stmt::Expr(t, false)) => tail(t),
+                    _ => None,
+                },
+                _ => Some(e),
+            }
+        }
+        for st in &body.stmts {
+            let Stmt::Let(_, None, Some(init), ..) = st else { continue };
+            let (branches, what): (Vec<&Expr>, &str) = match init {
+                Expr::Match(_, arms) => (arms.iter().filter_map(|a| tail(&a.body)).collect(), "`match` arms have incompatible types"),
+                Expr::If(_, b, Some(els)) => {
+                    let mut v = vec![];
+                    if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                        v.extend(tail(t));
+                    }
+                    v.extend(tail(els));
+                    (v, "`if` and `else` have incompatible types")
+                }
+                _ => continue,
+            };
+            let Some(first) = branches.first().and_then(|e| pat_of(e)) else { continue };
+            for e in &branches[1..] {
+                if let Some(p) = pat_of(e) {
+                    if p.len() == first.len() && p != first {
+                        let pos = crate::parse::expr_pos(e);
+                        return Some(format!("{}:{}: {what} (E0308)", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                    }
+                }
+            }
         }
     }
     None

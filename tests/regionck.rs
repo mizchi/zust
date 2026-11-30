@@ -7240,3 +7240,14 @@ fn part69_concrete_where_clauses_of_traits_and_structs() {
     errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{}}\nfn main() {{}}\n"), &[], "not used");
     errors_at("trait BufferMut {}\nimpl BufferMut for &() {}\nstruct Ctx<D>(D);\ntrait Buf<B> {}\nimpl<B: BufferMut, C> Buf<B> for C {}\ntrait Stack where Ctx<()>: for<'a> Buf<&'a ()> {}\nfn f<C: Stack>() {}\nfn main() {}\n", &[], "an impl gives it");
 }
+
+#[test]
+fn part70_fn_pointer_branches_without_a_common_type() {
+    // (a `match`'s arms or an `if`'s branches of fn pointer types that bind their lifetimes differently, the value
+    // of a `let` with no type: no least upper bound (E0308). Each checked with rustc 1.97)
+    let f = "fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n";
+    errors_at(&format!("{f}    let z = match 22 {{\n        0 => x,\n        _ => y,\n    }};\n}}\nfn main() {{}}\n"), &[(4, "`match` arms have incompatible types (E0308)")], "match");
+    errors_at(&format!("{f}    let z = if true {{ x }} else {{ y }};\n}}\nfn main() {{}}\n"), &[(2, "`if` and `else` have incompatible types (E0308)")], "if");
+    errors_at(&format!("{f}    let z: fn(&u8, &u8) = y;\n    let w: for<'a> fn(&'a u8, &'a u8) = x;\n}}\nfn main() {{}}\n"), &[], "subtypes both ways");
+    errors_at("fn foo(x: fn(&u8, &u8), y: for<'a, 'b> fn(&'a u8, &'b u8), w: for<'a> fn(&'a u8, &'a u8)) {\n    let z = match 22 {\n        0 => x,\n        _ => y,\n    };\n    let v = match 22 {\n        0 => x as for<'a> fn(&'a u8, &'a u8),\n        _ => w,\n    };\n    let u: fn(&u8, &u8) = if true { x } else { w };\n}\nfn main() {}\n", &[], "one pattern, a cast, a type");
+}
