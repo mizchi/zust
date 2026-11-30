@@ -2574,6 +2574,9 @@ impl Session {
         if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
             return Err(e);
         }
@@ -14852,7 +14855,147 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         });
         m.get(n).cloned().flatten()
     };
+    // (the names of the program's type aliases to an associated type, by the summaries)
+    let alias_names: Vec<&str> = prog.aliases.iter().filter(|(_, (_, t))| matches!(t, crate::types::TySyn::Assoc(..))).map(|(n, _)| n.as_str()).collect();
+    // (the program's type aliases to a qualified projection, `type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;`: their
+    // lifetime and type parameters and their type, read from their items when an impl's header names one)
+    let proj_aliases: std::cell::OnceCell<Vec<(String, Vec<String>, Vec<String>, PTy)>> = std::cell::OnceCell::new();
+    let proj_aliases = || {
+        proj_aliases.get_or_init(|| {
+            let mut out = vec![];
+            for it in &items[..user.min(items.len())] {
+                let text = src.get(it.start..it.end).unwrap_or("");
+                let t0 = text.trim_start().trim_start_matches("pub ").trim_start_matches("pub(crate) ");
+                if !t0.starts_with("type ") || !text.contains(">::") {
+                    continue;
+                }
+                let Ok(file) = crate::parse::parse_file(text) else { continue };
+                let Some(crate::parse::ItemKind::Type(n, g, _, Some(t))) = file.items.first().map(|i| &i.kind) else { continue };
+                let lts = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+                let tps = g.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+                out.push((n.clone(), lts, tps, t.clone()));
+            }
+            out
+        })
+    };
+    // (an alias's type for the arguments a use gives it)
+    fn subst(t: &PTy, lts: &[(&str, &str)], tys: &[(&str, &PTy)]) -> PTy {
+        let lt = |l: &str| lts.iter().find(|x| x.0 == l).map_or(l.to_string(), |x| x.1.to_string());
+        match t {
+            PTy::Ref(l, m, i) => PTy::Ref(l.as_deref().map(lt), *m, Box::new(subst(i, lts, tys))),
+            PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && tys.iter().any(|x| x.0 == p.segs[0].name) => {
+                tys.iter().find(|x| x.0 == p.segs[0].name).map(|x| x.1.clone()).unwrap_or_else(|| t.clone())
+            }
+            PTy::Path(q, p) => {
+                let mut p = p.clone();
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        *a = match a {
+                            GArg::Lifetime(l) => GArg::Lifetime(lt(l)),
+                            GArg::Ty(t) => GArg::Ty(subst(t, lts, tys)),
+                            GArg::Bind(n, t) => GArg::Bind(n.clone(), subst(t, lts, tys)),
+                            GArg::Const(e) => GArg::Const(e.clone()),
+                        };
+                    }
+                }
+                PTy::Path(q.as_ref().map(|q| Box::new(subst(q, lts, tys))), p)
+            }
+            PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(subst(i, lts, tys))),
+            PTy::Slice(i) => PTy::Slice(Box::new(subst(i, lts, tys))),
+            PTy::Array(i, n) => PTy::Array(Box::new(subst(i, lts, tys)), n.clone()),
+            PTy::Tuple(ts) => PTy::Tuple(ts.iter().map(|t| subst(t, lts, tys)).collect()),
+            PTy::Fn(ps, r) => PTy::Fn(ps.iter().map(|t| subst(t, lts, tys)).collect(), Box::new(subst(r, lts, tys))),
+            _ => t.clone(),
+        }
+    }
+    // (the paths of one segment a type writes, which may name an alias)
+    fn one_seg_paths<'t>(t: &'t PTy, out: &mut Vec<&'t crate::parse::Path>) {
+        match t {
+            PTy::Path(q, p) => {
+                if q.is_none() && p.segs.len() == 1 {
+                    out.push(p);
+                }
+                if let Some(q) = q {
+                    one_seg_paths(q, out);
+                }
+                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                    if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                        one_seg_paths(x, out);
+                    }
+                }
+            }
+            PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => one_seg_paths(x, out),
+            PTy::Tuple(v) => v.iter().for_each(|x| one_seg_paths(x, out)),
+            PTy::Fn(ps, r) => {
+                ps.iter().for_each(|x| one_seg_paths(x, out));
+                one_seg_paths(r, out);
+            }
+            _ => {}
+        }
+    }
     for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
+        // (an impl's header: its trait's arguments and its self type, with the impl's parameters and their bounds,
+        // and the aliases to qualified projections it names expanded: `impl<T> Overlap<for<'a> fn(&'a (), Assoc<'a,
+        // T>)> for T` needs `for<'a> T: ToUnit<'a>` (higher-ranked/structually-relate-aliases.rs))
+        if sm.impl_self.is_some() && !sm.impl_generics.is_empty() {
+            let text = src.get(it.start..it.end).unwrap_or("");
+            let head = text.split('{').next().unwrap_or(text);
+            // (`as` as a word and `>::` with any spaces: a header written over lines)
+            let qpath = head.contains("as") && names_word(head, "as") && head.contains("::") && {
+                let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.contains(">::")
+            };
+            // (an alias to a projection by its name as a word in the header, the summaries' aliases asked first: the
+            // items of the aliases are parsed only then)
+            let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
+            if (qpath || aliased) && !text.contains("#[cfg") {
+                let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+                let Some(crate::parse::ItemKind::Impl(_, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+                let mut tys: Vec<&PTy> = vec![st];
+                if let Some((_, tp)) = tr {
+                    for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
+                        if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                            tys.push(x);
+                        }
+                    }
+                }
+                let mut found: Option<(Pos, String)> = None;
+                for t in &tys {
+                    let mut f = |q: &PTy, trs: &Seg, pos: Pos| {
+                        if found.is_none() {
+                            found = check(prog, &sm.impl_generics, &where_traits, &defaults, q, trs).map(|m| (pos, m));
+                        }
+                    };
+                    in_ty(t, &mut f);
+                    if !proj_aliases().is_empty() {
+                        let mut uses = vec![];
+                        one_seg_paths(t, &mut uses);
+                        for u in uses {
+                            let sg = &u.segs[0];
+                            let Some((_, alts, atps, at)) = proj_aliases().iter().find(|a| a.0 == sg.name) else { continue };
+                            let largs: Vec<&str> = sg.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+                            let targs: Vec<&PTy> = sg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+                            if largs.len() != alts.len() || targs.len() != atps.len() {
+                                continue;
+                            }
+                            let lts: Vec<(&str, &str)> = alts.iter().map(String::as_str).zip(largs).collect();
+                            let tps: Vec<(&str, &PTy)> = atps.iter().map(String::as_str).zip(targs).collect();
+                            let e = subst(at, &lts, &tps);
+                            let mut g = |q: &PTy, trs: &Seg, _: Pos| {
+                                if found.is_none() {
+                                    found = check(prog, &sm.impl_generics, &where_traits, &defaults, q, trs).map(|m| (u.pos, m));
+                                }
+                            };
+                            in_ty(&e, &mut g);
+                        }
+                    }
+                }
+                if let Some((pos, m)) = found {
+                    return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+            }
+            continue;
+        }
         let Some((_, sig)) = sm.fns.first() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
         let fn_qself = fnptr_impls && (text.contains("<fn") || text.contains("<for<"));
@@ -14920,9 +15063,10 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     None
 }
 
-/// `fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(` (spaces between too): a fn pointer type or an `Fn` bound's
-/// sugar, not a fn item's `fn name(`
-fn has_fn_type(text: &str) -> bool {
+/// A fn type (`fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(`, spaces between too: not a fn item's
+/// `fn name(`) whose parameters or result name one of these as a word: its parentheses, and after `->` the text to
+/// the end of the type (`,`, `)`, `>` or `{` outside brackets, or `;`)
+fn fn_type_names(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool {
     let b = text.as_bytes();
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     for pat in ["fn", "Fn"] {
@@ -14942,8 +15086,47 @@ fn has_fn_type(text: &str) -> bool {
             while b.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
                 j += 1;
             }
-            if b.get(j) == Some(&b'(') {
+            if b.get(j) != Some(&b'(') {
+                continue;
+            }
+            // (the parameters, to the matching `)`)
+            let (open, mut depth, mut k) = (j, 0i32, j);
+            while k < b.len() {
+                match b[k] {
+                    b'(' | b'[' | b'<' => depth += 1,
+                    b')' | b']' => depth -= 1,
+                    b'>' if k > 0 && b[k - 1] != b'-' => depth -= 1,
+                    _ => {}
+                }
+                k += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if names_any_word(&text[open..k.min(text.len())], names) {
                 return true;
+            }
+            // (the result)
+            let mut r = k;
+            while b.get(r).is_some_and(|c| c.is_ascii_whitespace()) {
+                r += 1;
+            }
+            if b[r.min(b.len())..].starts_with(b"->") {
+                let (from, mut depth, mut e) = (r + 2, 0i32, r + 2);
+                while e < b.len() {
+                    match b[e] {
+                        b'(' | b'[' | b'<' => depth += 1,
+                        b')' | b']' | b'>' | b',' | b'{' if depth == 0 => break,
+                        b')' | b']' => depth -= 1,
+                        b'>' if b[e - 1] != b'-' => depth -= 1,
+                        b';' if depth == 0 => break,
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                if names_any_word(&text[from..e.min(text.len())], names) {
+                    return true;
+                }
             }
         }
     }
@@ -14968,6 +15151,164 @@ fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool
         }
     }
     false
+}
+
+/// E0277 of a bound `T: Foo` of a fn's or an impl's whose trait's where clause asks something of a type that names
+/// `Self` other than `Self` itself (`trait Foo where for<'a> &'a Self: Bar`): rustc does not take such a clause as the
+/// bound's consequence but as its requirement, which the item's own where clauses must give (`where for<'a> &'a T:
+/// Bar`), suggestions/correct-binder-for-arbitrary-bound-sugg.rs. Of the program's traits whose impls are none for
+/// a type of an impl's parameter (`impl<T> Bar for &T` would give it)
+fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    // (the clauses: trait, the type with `Self` in it, the bound's trait)
+    // (the clauses: trait, the type with `Self` in it, the bound's trait, the trait's type parameters)
+    let mut clauses: Vec<(String, PTy, String, Vec<String>)> = vec![];
+    for (it, sm) in user_items.iter().zip(sums) {
+        let Some(tn) = sm.trait_decl.as_deref() else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        if !head.contains("where") || !head.contains("Self") {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+        let Some(ItemKind::Trait(_, g, _, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let tparams: Vec<String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+        let tlts: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        for (t, bs) in &g.preds {
+            // (`Self` itself is a supertrait; `Self::U`, `Self::Gat<'a>` and `<Self as N>::U` are bounds of its
+            // associated types, which a bound of the trait gives (part 63's))
+            let is_ref_like = matches!(t, PTy::Ref(..) | PTy::Tuple(_) | PTy::Slice(_) | PTy::Array(..))
+                || matches!(t, PTy::Path(None, p) if p.segs.first().is_some_and(|s| s.name != "Self") && p.segs.last().is_some_and(|s| !s.args.is_empty()));
+            let text = crate::parse::ty_text(t);
+            let names_self = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self");
+            // (a clause on the trait's own lifetimes is left out: what a bound gives them is not read)
+            if !is_ref_like || !names_self || tlts.iter().any(|l| names_word(&text, &l[1..])) {
+                continue;
+            }
+            for b in bs {
+                if let Bound::Trait(false, bp) = b {
+                    if let Some(last) = bp.segs.last() {
+                        if prog.user_traits.contains(&last.name) && last.args.is_empty() {
+                            clauses.push((tn.to_string(), t.clone(), last.name.clone(), tparams.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    // (a type's text with its words replaced (`Self` by the parameter, the trait's parameters by the bound's
+    // arguments), before the spaces go: `&'a mut Self`)
+    fn subst_words(t: &str, map: &[(&str, String)]) -> String {
+        t.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+            .map(|w| {
+                let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(w.len()));
+                match map.iter().find(|(k, _)| *k == word) {
+                    Some((_, v)) => format!("{v}{rest}"),
+                    None => w.to_string(),
+                }
+            })
+            .collect()
+    }
+    // (a type's text with no spaces, and its lifetimes as what they are: `'static`, one the item declares (`'p`),
+    // or one a binder declares (`'_`): `&'static T` does not give `for<'a> &'a T`)
+    let norm = |t: &str, own: &[&str]| {
+        let mut out = String::new();
+        let b = t.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                let l = &t[i..j];
+                out.push_str(if l == "'static" { "'static" } else if own.contains(&l) { "'p" } else { "'_" });
+                i = j;
+            } else {
+                if !b[i].is_ascii_whitespace() {
+                    out.push(b[i] as char);
+                }
+                i += 1;
+            }
+        }
+        out
+    };
+    // (an impl of the bound's trait for a type that names one of the impl's parameters: it may give the clause)
+    let generic_impl = |tr: &str| {
+        user_items.iter().zip(sums).any(|(it, sm)| {
+            if sm.impl_trait.as_deref() != Some(tr) {
+                return false;
+            }
+            let text = src.get(it.start..it.end).unwrap_or("");
+            text.trim_start().starts_with("impl<") && !text.trim_start().starts_with("impl<'")
+                || sm.impl_generics.iter().any(|g| !g.0.starts_with('\''))
+        })
+    };
+    for (it, sm) in user_items.iter().zip(sums) {
+        let fn_or_impl = sm.fns.first().is_some() || sm.impl_self.is_some();
+        if !fn_or_impl || sm.trait_decl.is_some() {
+            continue;
+        }
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        if !clauses.iter().any(|c| head.contains(c.0.as_str())) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))) else { continue };
+        let g = match file.items.first().map(|i| &i.kind) {
+            Some(ItemKind::Fn(fs, _)) => &fs.generics,
+            Some(ItemKind::Impl(g, ..)) => g,
+            _ => continue,
+        };
+        let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        // (each type parameter's bounds, written on it or in the where clause)
+        for p in &g.params {
+            let GParam::Ty(tp, bs, _) = p else { continue };
+            let wh = g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, x) if x.segs.len() == 1 && x.segs[0].name == *tp && x.segs[0].args.is_empty())).flat_map(|(_, bs)| bs.iter());
+            for b in bs.iter().chain(wh) {
+                let Bound::Trait(_, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                for (_, ct, cb, tparams) in clauses.iter().filter(|c| c.0 == last.name) {
+                    if generic_impl(cb) {
+                        continue;
+                    }
+                    // (`Self` the parameter, the trait's parameters the bound's arguments: `T: Foo<u8>` asks `(T, u8):
+                    // Bar` of `trait Foo<A> where (Self, A): Bar`. Arguments left to defaults are not read)
+                    let targs: Vec<String> = last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(crate::parse::ty_text(t)) } else { None }).collect();
+                    if targs.len() != tparams.len() {
+                        continue;
+                    }
+                    let mut map: Vec<(&str, String)> = vec![("Self", tp.clone())];
+                    map.extend(tparams.iter().map(String::as_str).zip(targs));
+                    // (the clause for this parameter, `&'a T`, in the item's where clause with the bound)
+                    let shown = subst_words(&crate::parse::ty_text(ct), &map);
+                    let want = norm(&shown, &[]);
+                    let given = g.preds.iter().any(|(t, bs)| {
+                        norm(&crate::parse::ty_text(t), &own) == want && bs.iter().any(|b| matches!(b, Bound::Trait(_, x) if x.segs.last().is_some_and(|s| s.name == *cb)))
+                    });
+                    if !given {
+                        // (the lifetimes the clause's binder declares: those the trait does not)
+                        let ctext = crate::parse::ty_text(ct);
+                        let mut hr: Vec<&str> = vec![];
+                        for (i, _) in ctext.match_indices('\'') {
+                            let l = &ctext[i..i + 1 + ctext[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(ctext.len() - i - 1)];
+                            if l != "'static" && !hr.contains(&l) {
+                                hr.push(l);
+                            }
+                        }
+                        let binder = if hr.is_empty() { String::new() } else { format!("for<{}> ", hr.join(", ")) };
+                        let line = it.line + (bp.pos.line as usize).max(1) - 1;
+                        return Some(format!("{line}:{}: the trait bound `{binder}{shown}: {cb}` is not satisfied (E0277)", bp.pos.col + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where the inputs' elided lifetimes are not one,
@@ -15095,11 +15436,40 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
             _ => {}
         }
     }
-    for it in &items[..user.min(items.len())] {
+    // (the items whose summaries have a fn type: a fn pointer type, a trait object or a bound of `Fn`'s, in a fn's
+    // signature and bounds or a struct's fields and bounds. Only their texts are looked at)
+    fn tysyn_fn(t: &crate::types::TySyn) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::FnPtr(_) => true,
+            TySyn::Dyn(s) | TySyn::Named(s) => s.contains("Fn"),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => tysyn_fn(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(tysyn_fn),
+            _ => false,
+        }
+    }
+    let user_items = &items[..user.min(items.len())];
+    let with_fn: Vec<usize> = sums[..user.min(sums.len())]
+        .iter()
+        .enumerate()
+        .filter(|(_, sm)| {
+            sm.fns.iter().any(|(_, sig)| {
+                sig.params.iter().chain([&sig.ret]).any(tysyn_fn)
+                    || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn")))
+                    || sig.preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains("Fn")))
+            })
+                || sm.structs.iter().any(|(_, fs)| fs.iter().any(|(_, t)| tysyn_fn(t)))
+                || sm.adt_bounds.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn")))
+        })
+        .map(|(ii, _)| ii)
+        .filter(|&ii| ii < user_items.len())
+        .collect();
+    for &ii in &with_fn {
+        let it = &user_items[ii];
         let text = src.get(it.start..it.end).unwrap_or("");
-        // (an item with a result type and a fn type, `fn (..)` spaced too, that names one of those structs and
-        // enums as a word: only it is parsed)
-        if !text.contains("->") || text.contains("#[cfg") || !has_fn_type(text) || !names_any_word(text, &adts) {
+        // (an item with a result type whose fn types name one of those structs and enums as a word: only it is
+        // parsed)
+        if !text.contains("->") || text.contains("#[cfg") || !fn_type_names(text, &adts) {
             continue;
         }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
@@ -16107,6 +16477,31 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             return Some(format!("{}:1: {m}", items[ii].line));
         }
     }
+    // (the names of the program's structs and enums with a bounded parameter)
+    let bounded_names: Vec<String> = sums[..user.min(sums.len())]
+        .iter()
+        .filter(|sm| !sm.adt_bounds.is_empty())
+        .filter_map(|sm| sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone())))
+        .collect();
+    // (a type that writes a lifetime the fn does not declare, or an elided reference: a bound's binder's)
+    fn binder_lt(t: &crate::parse::Ty, own: &[&str]) -> bool {
+        use crate::parse::{GArg, Ty as PTy};
+        match t {
+            PTy::Ref(l, _, i) => l.as_deref().is_none_or(|l| l == "'_" || (l != "'static" && !own.contains(&l))) || binder_lt(i, own),
+            PTy::Path(q, p) => {
+                q.as_deref().is_some_and(|q| binder_lt(q, own))
+                    || p.segs.iter().flat_map(|s| s.args.iter()).any(|a| match a {
+                        GArg::Lifetime(l) => l == "'_" || (l != "'static" && !own.contains(&l.as_str())),
+                        GArg::Ty(t) | GArg::Bind(_, t) => binder_lt(t, own),
+                        _ => false,
+                    })
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => binder_lt(i, own),
+            PTy::Tuple(ts) => ts.iter().any(|t| binder_lt(t, own)),
+            // (a nested fn pointer type or trait object binds its own)
+            _ => false,
+        }
+    }
     // (the signatures of the program's free fns: `fn explode(x: Foo<u32>)` with `struct Foo<T: Trait>`)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(items[ii].kind, ItemKind::Normal) {
@@ -16123,14 +16518,50 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     needs(prog, sums, user, t, &mut ns, 0);
                 }
             }
+            // (the signature only: a bound written in the body is no bound of the fn's)
+            let raw_head = src.get(items[ii].start..items[ii].end).unwrap_or("").split('{').next().unwrap_or("");
+            let names_bounded = bounded_names.iter().any(|n| raw_head.contains(n.as_str()));
+            if ns.is_empty() && !names_bounded {
+                continue;
+            }
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            let head = text.split('{').next().unwrap_or("").to_string();
+            // (and the types the fn's bounds write, `F: FnOnce(NeedsBound<T>)`, `F: Tr<NeedsBound<T>>`, where the
+            // head names a bounded struct: those under no binder, as rustc checks them at the fn; a bound that
+            // declares a lifetime, `for<'a>` or an elided one of `Fn(&X)`, is left to its uses)
+            if names_bounded {
+                if let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end())) {
+                    if let Some(crate::parse::ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) {
+                        let own: Vec<&str> = fs.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+                        let bound_tys = fs.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(fs.generics.preds.iter().map(|(_, bs)| bs.as_slice()));
+                        for bs in bound_tys {
+                            for b in bs {
+                                let crate::parse::Bound::Trait(_, bp) = b else { continue };
+                                let Some(sg) = bp.segs.last() else { continue };
+                                let mut tys: Vec<&crate::parse::Ty> = sg.args.iter().filter_map(|a| if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a { Some(t) } else { None }).collect();
+                                if let Some((ps, r)) = &sg.fn_args {
+                                    tys.extend(ps.iter());
+                                    tys.extend(r.iter().map(|r| &**r));
+                                }
+                                let binds = tys.iter().any(|t| binder_lt(t, &own));
+                                if binds {
+                                    continue;
+                                }
+                                for t in tys {
+                                    if let Some(t) = crate::ast_types::tysyn(t, None).ok().and_then(|t| prog.resolve_g(&t, &gn).ok()) {
+                                        needs(prog, sums, user, t, &mut ns, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if ns.is_empty() {
                 continue;
             }
             let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
             let bounds = |n: &str| sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
-            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
-            // (the signature only: a bound written in the body is no bound of the fn's)
-            let head = text.split('{').next().unwrap_or("").to_string();
             if let Some(m) = failing(&ns, &gens, &bounds, &head) {
                 return Some(format!("{}:1: {m}", items[ii].line));
             }

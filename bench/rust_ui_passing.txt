@@ -3482,6 +3482,7 @@ compile-fail	higher-ranked/hrtb-with-assoc-type-projection.rs
 check-pass	higher-ranked/leak-check/leak-check-in-selection-7-coherence.rs
 compile-fail	higher-ranked/nested-binder-cmp-fn-sig-print.rs
 check-pass	higher-ranked/region-leak-rc-and-mut-ptr.rs
+compile-fail	higher-ranked/structually-relate-aliases.rs
 compile-fail	higher-ranked/subtype/placeholder-pattern-fail.rs
 check-pass	higher-ranked/subtype/placeholder-pattern.rs
 check-pass	higher-ranked/subtyping-fn-ptr-coercion.rs
@@ -7895,6 +7896,7 @@ compile-fail	suggestions/const-no-type.rs
 compile-fail	suggestions/const-pat-non-exaustive-let-new-var.rs
 compile-fail	suggestions/constrain-suggest-ice.rs
 compile-fail	suggestions/copied-and-cloned.rs
+compile-fail	suggestions/correct-binder-for-arbitrary-bound-sugg.rs
 compile-fail	suggestions/count2len.rs
 compile-fail	suggestions/crate-or-module-typo.rs
 compile-fail	suggestions/derive-clone-already-present-issue-146515.rs
