@@ -919,7 +919,9 @@ pub struct Program {
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
     /// generic fns returning `impl Trait`: (parameters, body, has self), to type each instance's body
-    pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool)>>,
+    /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
+    /// `impl` itself: what the body's type is merged into)
+    pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool, Option<crate::parse::Ty>)>>,
     /// Comparison impls' eq for a right-hand type (`Vec::<PartialEq<[T;N]>>::eq`): tried when `a == b`'s types differ
     pub peq: Vec<u32>,
     /// Type aliases: name → (type parameters, body)
@@ -1438,7 +1440,8 @@ impl Insts {
                 params: b.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
                 self_ty: sig.self_ty,
             };
-            let (_, r, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], None, Some((base, 0)));
+            let decl = body.3.as_ref().and_then(|t| prog.opaque_decl(t, &env));
+            let (_, r, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], decl, Some((base, 0)));
             match r.filter(|&t| !prog.has_param(t)) {
                 Some(t) => sig.ret = t,
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
@@ -6082,6 +6085,27 @@ impl Program {
         prim
     }
 
+    /// `Word::from_ne_bytes(..)` with `type Word = u64;`: the path through the primitive, `u64::from_ne_bytes`, for a
+    /// call whose first segment is an alias of one (#265); not a type parameter of env's of that name
+    /// (`fn make<Word: Default>() -> Word { Word::default() }`), which is the instance's type
+    pub fn prim_alias_path(&self, p: &crate::parse::Path, env: &TyEnv) -> Option<crate::parse::Path> {
+        let [ty, _] = &p.segs[..] else { return None };
+        // (one lookup for a path that names no alias: this is asked of every two-segment call)
+        if p.global || !ty.args.is_empty() || !self.aliases.contains_key(ty.name.as_str()) {
+            return None;
+        }
+        if env.params.iter().any(|(n, _)| *n == ty.name) {
+            return None;
+        }
+        let prim = self.prim_of_name(&ty.name);
+        if prim == ty.name || crate::types::Ty::prim(&prim).is_none() {
+            return None;
+        }
+        let mut np = p.clone();
+        np.segs[0].name = prim;
+        Some(np)
+    }
+
     /// The name of a cast's target type, through aliases of it (`type Lane = i32` -> "i32"); "" for another type
     fn cast_prim(&self, t: &crate::parse::Ty) -> String {
         match t {
@@ -8833,6 +8857,14 @@ impl Program {
 
     pub fn resolve(&self, t: &TySyn) -> R<Ty> {
         self.resolve_with(t, &|_| None)
+    }
+
+    /// The declared type of a generic fn's `impl` return with its holes (Program::opaque_generic), as this instance's
+    /// env resolves it: `Self` the impl's self type
+    pub fn opaque_decl(&self, t: &crate::parse::Ty, env: &TyEnv) -> Option<Ty> {
+        let me = TySyn::Named("Self".into());
+        let ts = crate::ast_types::tysyn(t, Some(&me)).ok()?;
+        self.resolve_env(&ts, env).ok()
     }
 
     pub fn resolve_env(&self, t: &TySyn, env: &TyEnv) -> R<Ty> {

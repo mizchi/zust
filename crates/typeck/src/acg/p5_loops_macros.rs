@@ -443,6 +443,16 @@ impl Cx<'_> {
                     _ => break,
                 }
             }
+            // (not a program's own `iter` whose result the signature says borrows nothing of its receiver
+            // (hashbrown's `fn iter(&self) -> RawIter<T>`, of raw pointers): its loan ends with the call, and
+            // `for item in self.table.iter() { self.table.erase(item) }` is fine)
+            let own_iter_free = |cx: &Self, inner: &Expr, m: bool| -> bool {
+                let Some(Ty::Struct(sid)) = cx.peek(inner).map(|t| cx.strip_refs(t)) else { return false };
+                let base = cx.prog.base_of(sid);
+                let user = cx.prog.struct_item.get(base as usize).is_some_and(|&i| i < cx.prog.prelude_from);
+                user && cx.prog.method(sid, if m { "iter_mut" } else { "iter" }).is_some_and(|id| !cx.bk_ret_from(id, 0))
+            };
+            let by_iter = by_iter.filter(|&(inner, m)| !own_iter_free(self, inner, m));
             if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0))) {
                 let t0 = self.bk.call_temps.len();
                 self.bk.recv_deref = true;
@@ -2827,8 +2837,8 @@ impl Cx<'_> {
             let p = self.place(e)?;
             return Ok(self.read(p));
         }
-        // `core::...::NAME` (const / static) by its last segment
-        if segs.len() >= 2 && matches!(segs[0].as_str(), "core" | "crate" | "self") {
+        // `crate::...::NAME` (const / static) by its last segment
+        if segs.len() >= 2 && matches!(segs[0].as_str(), "crate" | "self") {
             let e: &Expr = self.keep_expr(path_expr(&p.segs.last().unwrap().name));
             return self.expr(e, _expected);
         }
@@ -2851,6 +2861,32 @@ impl Cx<'_> {
                 }
                 return self.expr(ne, _expected);
             }
+        }
+        // `std::time::UNIX_EPOCH` / `std::time::SystemTime::UNIX_EPOCH` / `core::time::Duration::MAX`: the prelude's item
+        // by the path past std's modules (the lowercase segments), a type's constant with its type (#265); after the
+        // unit structs' reading above, which maps std's own names (`std::fmt::Error`, the prelude's __FmtError)
+        if q.is_none() && segs.len() >= 2 && matches!(segs[0].as_str(), "std" | "core" | "alloc") {
+            let k = (1..segs.len()).find(|&k| segs[k].starts_with(|c: char| c.is_ascii_uppercase())).unwrap_or(segs.len() - 1);
+            let np = Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+            // (a constant by its own name, `std::time::UNIX_EPOCH`: the prelude's, never a local of that name, which
+            // the shorter path alone would read)
+            if let [one] = &np.segs[..] {
+                if let Some(&ci) = self.prog.const_index.get(one.name.as_str()) {
+                    let e: &Expr = self.keep_expr(Expr::Path(None, np));
+                    return self.const_value(e, ci);
+                }
+                // (nor a local of the name, `let yield_now = ..; std::thread::yield_now`: what the path names is not
+                // one, and is reported as written)
+                if self.lookup(one.name.as_str()).is_some() {
+                    return unsupported_path(q.as_deref(), p);
+                }
+            }
+            let e: &Expr = self.keep_expr(Expr::Path(None, np));
+            // (a path the shorter one does not answer either is reported as written)
+            return match self.expr(e, _expected) {
+                Err(er) if er.ends_with("(unsupported path)") => unsupported_path(q.as_deref(), p),
+                r => r,
+            };
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)
         if q.is_some() {

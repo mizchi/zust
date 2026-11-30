@@ -565,6 +565,22 @@ impl Cx<'_> {
                             Ok(Place::Mem(a, o + foff as i32, ft))
                         }
                     }
+                    // (a type the inference did not give the base, so the Deref above was not tried: an instance's
+                    // `impl Trait` (hashbrown's `let mut new_table = self.prepare_resize(..)?;`, a ScopeGuard, then
+                    // `new_table.growth_left`): its Deref's target's field, the base read again (a place without effects)
+                    None if self.deref_depth < 128 && self.pure_place(base) && self.user_deref_sid(base, sid).is_some() => {
+                        let d = self.user_deref_sid(base, sid).unwrap();
+                        let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), crate::parse::Span::default()));
+                        if let Expr::Field(p, _, _) = f2 {
+                            if let Expr::Paren(u) = &**p {
+                                self.deref_shared(u);
+                            }
+                        }
+                        self.deref_depth += 1;
+                        let r = self.place(f2);
+                        self.deref_depth -= 1;
+                        r
+                    }
                     None => err(SP, format!("no field `{fname}` on type `{}`", self.prog.structs[sid as usize].name)),
                 }
             }
@@ -2290,10 +2306,10 @@ impl Cx<'_> {
         Some((Some(a), Ty::Ref(false, intern(t))))
     }
 
-    /// A borrow guard (`Ref<T>` / `RefMut<T>` / `MutexGuard<T>`): (its struct, T, whether it derefs mutably)
+    /// A borrow guard (`Ref<T>` / `RefMut<T>` / `MutexGuard<T>` / RwLock's): (its struct, T, whether it derefs mutably)
     pub(crate) fn guard_of(&self, t: Ty) -> Option<(u32, Ty, bool)> {
         let Ty::Struct(sid) = t else { return None };
-        if !matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "PeekMut") {
+        if !matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut") {
             return None;
         }
         let target = *self.prog.structs[sid as usize].args.first()?;
@@ -4724,6 +4740,16 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
+        if let Expr::Path(None, p) = &**func {
+            if let Some(np) = self.prog.prim_alias_path(p, &self.env) {
+                let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
+                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                return self.call(ne, expected);
+            }
+        }
         // (`u32::max_value()` / `i8::min_value()`: the integer type's `MAX` / `MIN`, as `u32::MAX` (#265))
         if let Some((t, k)) = crate::parse::int_bound_call(func, cargs) {
             let v = crate::program::prim_assoc_const(t, k).unwrap_or(0);
@@ -4974,6 +5000,22 @@ impl Cx<'_> {
                         return self.expr(m, expected);
                     }
                 }
+            }
+        }
+        // (`<[u8] as PartialOrd<[u8]>>::partial_cmp(a, b)` / `<str as fmt::Display>::fmt(s, f)`: a std trait's method
+        // of a type with no impl of it in the program (a builtin one): the method call on the first argument as a
+        // `&Q` (`let __q: &Q = a; __q.m(b)`), so it is Q's, not that of a type the argument derefs from (bytes' `Bytes`
+        // calls `[u8]`'s in its own `partial_cmp`) (#265)
+        if let (Expr::Path(Some(q), p), Some(first)) = (&**func, cargs.first()) {
+            if let Some(e) = self.builtin_ufcs(q, p, first, &cargs[1..]) {
+                let e = self.keep_expr(e);
+                return self.expr(e, expected);
+            }
+        }
+        if let (Expr::Path(None, p), Some(first)) = (&**func, cargs.first()) {
+            if let Some(e) = self.derived_ufcs(func, p, first, &cargs[1..]) {
+                let e = self.keep_expr(e);
+                return self.expr(e, expected);
             }
         }
         // `Trait::method(x, args)` (`Clone::clone(&s)`, `Add::add(a, b)`): the method call `x.method(args)`

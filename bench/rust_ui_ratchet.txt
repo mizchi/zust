@@ -4,3 +4,7 @@ run-pass	1998
 check-pass	1608
 build-pass	105
 compile-fail	5514
+run-pass	2002
+check-pass	1609
+build-pass	105
+compile-fail	5512

@@ -643,7 +643,7 @@ const SHADOWABLE: &[&str] = &[
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
-    "LockResult", "TryLockResult", "TryLockError", "ErrorKind",
+    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment",
 ];
 
 /// Whether the prelude's item of the name is renamed when the program defines one (SHADOWABLE, hashed: asked for each
@@ -1133,6 +1133,9 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 
 /// The mark in need of a path `Vec::from` (no prelude item has the name)
 const VEC_FROM: &str = "#Vec::from";
+
+/// The mark in need of `align` written as a Formatter's (`.align()`, `fmt::Formatter::align(f)`): its member is wanted
+const FMT_ALIGN: &str = "#Formatter::align";
 
 /// The mark in need of a call of `bytes` (`r.bytes()`, `Read::bytes(r)`), not a field or a local of the name: Read's
 /// `bytes()` and the IoBytes it makes only with one
@@ -1691,9 +1694,21 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (a local variable `count` or `sum` does not add Iterator)
                 // (the last segment of a path such as `mem::take(..)` counts)
                 let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
-                // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing)
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !method_call_at(bytes, a as usize, b as usize) {
+                // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
+                // or as Formatter's path, `fmt::Formatter::align(f)`)
+                let fmt_member = method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member {
                     continue;
+                }
+                // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
+                // the name alone, for that type's)
+                if *n == "align" {
+                    if fmt_member && !names.contains(&FMT_ALIGN) {
+                        names.push(FMT_ALIGN);
+                    }
+                    if !fmt_member && !after_path {
+                        continue;
+                    }
                 }
                 if *n != "Iterator" && ITER_NAMES.contains(n) && !method_call_at(bytes, a as usize, b as usize) && !after_path {
                     continue;
@@ -1729,6 +1744,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         chain |= c;
         cache.map.insert(it.hash, (names, c));
     }
+    // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
+    // IoError's and Formatter's members below): the names so far are the program's alone)
+    let user_kind = need.contains("kind");
+    // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
+    // own name)
+    let user_io_new = need.contains("ErrorKind") || need.contains("other") || user_kind;
+    let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
     let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
     // gives it. Asked of the program's names alone, before any rule adds the formatting names, Formatter among them)
@@ -1777,6 +1799,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
         .iter()
         .any(|n| need.contains(n))
+        // (`io::Error::new` / `other`, which format their payload's Display and Debug)
+        || user_io_new && (need.contains("IoError") || sc.has("io::Error"))
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         || sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args)
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)
@@ -2082,8 +2106,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("collect") && need.contains("String") {
         need.extend(["push_str", "as_str"]);
     }
-    // Rc calls the methods of its deref target
-    if need.contains("Rc") {
+    // Rc and Arc call the methods (and reach the fields: `arc.field`) of their deref target
+    if need.contains("Rc") || need.contains("Arc") {
         need.insert("deref");
     }
     // `char::is_ascii_digit` as a function value
@@ -2410,8 +2434,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("TryLockError") {
         op_impls.push("From");
     }
-    // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`)
-    if need.contains("Cow") {
+    // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`; NonNull's: `NonNull::from(&x)`)
+    if need.contains("Cow") || need.contains("NonNull") {
         op_impls.push("From");
     }
     if need.contains("Mutex") {
@@ -2535,7 +2559,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut layout_text: Option<bool> = None;
     // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
-    let mut io_kind_text: Option<bool> = None;
     loop {
         let mut changed = false;
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
@@ -2669,9 +2692,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 }
             }
             // (io::Error's `kind`, and with it ErrorKind: only when the program writes `kind`, not when another prelude
-            // item does (ParseIntError's), so that a program with io errors does not take the enum for nothing)
-            if let (ItemKind::ImplMember(h), Some("kind")) = (it.kind, name.as_deref()) {
-                if owner(h as usize) == Some("IoError") && !*io_kind_text.get_or_insert_with(|| sc.has("kind")) {
+            // item does (ParseIntError's), so that a program with io errors does not take the enum for nothing; its
+            // `new` / `other` likewise, with `ErrorKind` or `other` written)
+            if let (ItemKind::ImplMember(h), Some(n @ ("kind" | "new" | "other"))) = (it.kind, name.as_deref()) {
+                if owner(h as usize) == Some("IoError") {
+                    if !(if n == "kind" { user_kind } else { user_io_new }) {
+                        continue;
+                    }
+                }
+            }
+            // (Formatter's `align`, and with it fmt::Alignment: only with `.align()` or `Alignment` written, not with a
+            // Layout's `align` another prelude item names)
+            if let (ItemKind::ImplMember(h), Some("align")) = (it.kind, name.as_deref()) {
+                let fmt_impl = all[h as usize].0.idents.get(1).is_some_and(|&(a, b)| &PRELUDE[a as usize..b as usize] == "Formatter");
+                if fmt_impl && !user_align {
                     continue;
                 }
             }
