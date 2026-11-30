@@ -1972,7 +1972,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (`s.get(1..3)` / `s.get(r)` with a range type the program names: a get of a range, looked for only once
         // the program has strings)
         if n == "get" {
-            return (need.contains("String") || sc.has("\".get("))
+            return (need.contains("String") || sc.has("\".get(") || sc.has("&str") || sc.has(" str") || sc.has("'static str"))
                 && (["Range", "RangeFrom", "RangeTo", "RangeInclusive", "RangeToInclusive"].iter().any(|r| need.contains(*r))
                     || sc.any_pre("get_range", &[".get("], &|s| {
                         s.match_indices(".get(").any(|(i, _)| {
@@ -2002,7 +2002,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             s.match_indices("splitn(").any(|(i, _)| {
                 let rest = &s[i + 7..];
                 let arg = &rest[..rest.find(')').unwrap_or(rest.len())];
-                arg.contains('|') || arg.contains("char::") || arg.contains("::is_")
+                // (or a predicate by name: a second argument that is not a string or char literal)
+                let pat = arg.split_once(',').map_or("", |(_, p)| p.trim_start());
+                arg.contains('|') || arg.contains("char::") || arg.contains("::is_") || pat.starts_with(|c: char| c.is_alphabetic() || c == '_')
             })
         }) {
         found.into_iter().filter(|f| *f != "__exr_str_splitn_fn").collect()

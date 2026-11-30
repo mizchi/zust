@@ -680,7 +680,11 @@ impl Cx<'_> {
             // Vec<T>` (aho-corasick, #259): `*v.index_mut(sid)` / `*v.index(sid)` through a shared reference, not the
             // builtin indexing by usize)
             Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
-                let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)));
+                // (index_mut only where the program has one for this index type: a read needs only Index)
+                let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)))
+                    || !self.peek(k).is_some_and(|kt| {
+                        self.prog.fns_named("index_mut").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&kt)))
+                    });
                 let e = self.keep_expr(mcall(Expr::Paren(b.clone()), if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
                 self.bk.shared_recv = e as *const Expr as usize;
                 let raw = std::mem::take(&mut self.raw_ref);
