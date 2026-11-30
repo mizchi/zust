@@ -3529,6 +3529,33 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         }
     }
     collect_generics(g, &mut sm.trait_generics)?;
+    // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
+    // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
+    for (t, bs) in &g.preds {
+        let assoc = match t {
+            PTy::Path(Some(q), p) if matches!(&**q, PTy::Path(None, qp) if qp.segs.len() == 1 && qp.segs[0].name == "Self" && qp.segs[0].args.is_empty()) => {
+                match p.segs.as_slice() {
+                    [tr, a] if tr.name == *n && a.args.is_empty() => Some(a.name.clone()),
+                    _ => None,
+                }
+            }
+            PTy::Path(None, p) => match p.segs.as_slice() {
+                [s0, a] if s0.name == "Self" && s0.args.is_empty() && a.args.is_empty() => Some(a.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(a) = assoc else { continue };
+        let tbs: Vec<Bound> = bs.iter().filter(|b| matches!(b, Bound::Trait(false, _))).cloned().collect();
+        if tbs.is_empty() {
+            continue;
+        }
+        let names = bound_names(&tbs)?;
+        if !names.is_empty() {
+            // (marked: taken where the trait declares the associated type, not of a supertrait's (`Self::Item`))
+            sm.assoc_bounds.push((n.clone(), a, std::iter::once("#where".to_string()).chain(names).collect()));
+        }
+    }
     if !sup.is_empty() {
         sm.trait_generics.push(("#supers".to_string(), sup));
     }

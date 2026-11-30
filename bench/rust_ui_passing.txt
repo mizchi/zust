@@ -310,7 +310,9 @@ compile-fail	associated-types/constraint-on-bogus-type-param-in-where-clause.rs
 compile-fail	associated-types/dyn-impl-missing-assoc-type-ice-152668.rs
 check-pass	associated-types/enum-variant-with-assoc-type-and-lifetimes.rs
 compile-fail	associated-types/fn-ptr-coercion-normalize-ice-132767.rs
+compile-fail	associated-types/hr-associated-type-bound-1.rs
 compile-fail	associated-types/hr-associated-type-bound-object.rs
+compile-fail	associated-types/hr-associated-type-bound-param-1.rs
 compile-fail	associated-types/hr-associated-type-bound-param-2.rs
 compile-fail	associated-types/hr-associated-type-bound-param-3.rs
 compile-fail	associated-types/hr-associated-type-bound-param-4.rs
