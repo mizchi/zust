@@ -1547,6 +1547,7 @@ compile-fail	closures/old-closure-expression-remove-semicolon.rs
 run-pass	closures/old-closure-fn-coerce.rs
 run-pass	closures/old-closure-iter-1.rs
 run-pass	closures/old-closure-iter-2.rs
+run-pass	closures/once-move-out-on-heap.rs
 check-pass	closures/or-patterns-issue-137467.rs
 run-pass	closures/pass-lifetime-fn-to-generic-fnonce.rs
 compile-fail	closures/print/closure-print-generic-2.rs
@@ -4675,6 +4676,7 @@ compile-fail	liveness/liveness-use-after-move.rs
 compile-fail	liveness/liveness-use-after-send.rs
 run-pass	liveness/unused-assignments-diverging-branch-issue-156416.rs
 check-pass	liveness/unused-assignments-match-guard-issue-80954.rs
+run-pass	liveness/var-defined-after-early-return.rs
 compile-fail	loops/dont-suggest-break-thru-item.rs
 build-pass	loops/infinite-loop-simplify-cfg-75704.rs
 run-pass	loops/issue-1974.rs
@@ -8664,6 +8666,7 @@ compile-fail	type-alias-impl-trait/issue-60371.rs
 check-pass	type-alias-impl-trait/issue-87455-static-lifetime-ice.rs
 check-pass	type-alias-impl-trait/multiple_definitions.rs
 check-pass	type-alias-impl-trait/nested-rpit-with-lifetimes.rs
+check-pass	type-alias-impl-trait/split-paths-may-dangle.rs
 check-pass	type-alias-impl-trait/wf-check-rpit-lifetimes.rs
 check-pass	type-alias/issue-14933.rs
 check-pass	type-alias/issue-37515.rs
@@ -8992,6 +8995,8 @@ compile-fail	underscore-lifetime/where-clause-inherent-impl-ampersand-rust2018.r
 compile-fail	underscore-lifetime/where-clause-trait-impl-region-2015.rs
 compile-fail	underscore-lifetime/where-clause-trait-impl-region-2018.rs
 compile-fail	underscore-lifetime/where-clauses.rs
+run-pass	uniform-paths/basic.rs
+run-pass	uniform-paths/macros.rs
 run-pass	uniform-paths/same-crate.rs
 check-pass	uninhabited/diverging-guard.rs
 check-pass	uninhabited/exhaustive-wo-nevertype-issue-51221.rs
@@ -9090,6 +9095,7 @@ build-pass	unsized/issue-23649-3.rs
 compile-fail	unsized/issue-75707.rs
 compile-fail	unsized/issue-91803.rs
 check-pass	unsized/maybe-bounds-where-cpass.rs
+run-pass	unsized/nonnull-unsized-slice.rs
 compile-fail	unsized/param-mentioned-by-different-field.rs
 compile-fail	unsized/relaxed-bounds-invalid-places.rs
 compile-fail	unsized/thin-ptr-to-unsized-projection.rs

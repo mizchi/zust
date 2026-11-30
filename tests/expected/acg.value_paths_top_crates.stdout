@@ -1,0 +1,42 @@
+Some(Less) Some(Equal) true
+Some(Less) Equal false
+[hi] true -4
+false false
+"a\"b" ff Err(Error)
+Ok(-255) Ok(255)
+Ok(-170141183460469231731687303715884105728) true
+true 0ns 18446744073709551615
+boom | Custom { kind: Other, error: "boom" } | Other | None
+my error 7 | Custom { kind: Unsupported, error: MyErr { n: 7 } } | Custom { kind: Other, error: "no 3" }
+err: bad input
+5 7
+1 2 2
+1 true
+[ab] [ab    ] [    ab] [**ab***] Center
+1 256 9 Ok(255)
+Data { v: [1, 2] } true
+Some(Less)
+false 1
+false [true]
+Err(ParseIntError { kind: PosOverflow }) Err(ParseIntError { kind: PosOverflow })
+observe
+consume 7 2
+drop 7
+drop 7
+end
+observe
+take 7 2
+drop loud 7
+drop loud 7
+observe
+take 3 2
+drop loud 3
+left
+right
+true
+true
+drop loud 4
+drop loud 4
+drop loud 3
+8
+Ok(3) [99, 98, 97] [98, 97]
