@@ -7032,5 +7032,19 @@ fn part63_trait_where_clauses_on_associated_types() {
     errors_at("trait X<'a> where for<'b> <Self as X<'b>>::U: Clone { type U: ?Sized; }\nimpl X<'_> for i32 { type U = str; }\nimpl X<'_> for u8 { type U = u8; }\nfn main() {}\n", &[(2, "the trait bound `str: Clone` is not satisfied (E0277)")], "higher-ranked");
     // (one that holds, a supertrait's associated type (`Self::Item` of `Iterator`, not the trait's own: not taken),
     // a default method that uses the bound, and a trait object binding the type)
-    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");
+    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");}
+
+#[test]
+fn part64_fn_pointer_binders_e0581_and_coherence() {
+    // (E0581: a lifetime a fn pointer type's binder declares that its result names but none of its parameters, in
+    // a signature or a field. Each checked with rustc 1.97)
+    errors_at("fn f(_x: for<'a> fn() -> &'a u32) {}\nfn main() {}\n", &[(1, "return type references lifetime `'a`, which is not constrained by the fn input types (E0581)")], "E0581 param");
+    errors_at("struct S {\n    a: for<'a> fn(&'a u32) -> &'a u32,\n    d: for<'a> fn() -> &'a u32,\n}\nfn main() {}\n", &[(3, "(E0581)")], "E0581 field");
+    errors_at("struct S {\n    a: for<'a> fn(&'a u32) -> &'a u32,\n    b: for<'a, 'b> fn(&'a u32, &'b u32) -> &'b u32,\n}\nfn main() {}\n", &[], "E0581 none");
+    // (impls of one trait for fn pointer types of one shape: E0119 where they are one type, and where the lint is
+    // denied, a conflict where they differ by what their types bind)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8, &u8) {}\nimpl Tr for for<'a, 'b> fn(&'a u8, &'b u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "one type");
+    errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a, 'b> fn(&'a u8, &'b u8) {}\nimpl Tr for for<'a> fn(&'a u8, &'a u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "binders differ");
+    errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "bound against 'static");
+    errors_at("trait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nimpl Tr for fn(&u16) {}\nfn main() {}\n", &[], "lint not denied");
 }

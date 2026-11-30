@@ -1677,6 +1677,7 @@ compile-fail	coherence/coherence-blanket-conflicts-with-specific-trait.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-specific.rs
 compile-fail	coherence/coherence-error-suppression.rs
 check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs
+compile-fail	coherence/coherence-fn-implied-bounds.rs
 check-pass	coherence/coherence-fn-inputs.rs
 compile-fail	coherence/coherence-free-vs-bound-region.rs
 compile-fail	coherence/coherence-impl-trait-for-trait-dyn-compatible.rs
@@ -7518,6 +7519,7 @@ compile-fail	share-trait/share-trait-no-feature.rs
 build-pass	simd/wasm-simd-indirect.rs
 compile-fail	single-use-lifetime/dedup.rs
 check-pass	single-use-lifetime/derive-eq.rs
+compile-fail	single-use-lifetime/fn-types.rs
 compile-fail	single-use-lifetime/issue-107998.rs
 compile-fail	single-use-lifetime/lifetime-bounds.rs
 compile-fail	single-use-lifetime/one-use-in-fn-argument.rs

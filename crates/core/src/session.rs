@@ -2553,10 +2553,8 @@ impl Session {
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
-        if deny_coherence_leak {
-            if let Some(e) = coherence_leak_error(&sums, &items, user) {
-                return Err(e);
-            }
+        if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
+            return Err(e);
         }
         if let Some(e) = deferred_unused {
             return Err(e);
@@ -14901,38 +14899,74 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
 /// of the impl (`impl<'a> Tr for fn(&'a u8)`): rustc's "conflicting implementations of trait" at the later
 /// (coherence/coherence-free-vs-bound-region.rs). Only where the two differ in that alone: a `'static` against a
 /// parameter is another matter
-fn coherence_leak_error(sums: &[Summary], items: &[SrcItem], user: usize) -> Option<String> {
+fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, deny_leak: bool) -> Option<String> {
     use crate::types::TySyn;
-    let mut seen: Vec<(&str, &TySyn, Option<Vec<u8>>)> = vec![];
+    if !sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr") && sm.impl_trait.is_some()) {
+        return None;
+    }
+    // (each region of the impl's self type, as written, the markers of fn pointer types left out: a region the fn
+    // pointer type binds by its class (renumbered by its first place: `for<'a, 'b> fn(&'a u8, &'b u8)` and `fn(&u8,
+    // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart)
+    let pattern = |ii: usize| -> Option<Vec<i32>> {
+        let text = src.get(items.get(ii)?.start..items.get(ii)?.end)?;
+        let head = text.split('{').next().unwrap_or(text);
+        let file = crate::parse::parse_file(&format!("{head} {{}}")).ok()?;
+        let crate::parse::ItemKind::Impl(g, _, st, _) = &file.items.first()?.kind else { return None };
+        let lts: Vec<String> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+        let mut s = crate::regions::Slots { lts: lts.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        s.slots(st, false, &mut codes);
+        let mut classes: Vec<u8> = vec![];
+        let mut out = vec![];
+        for c in codes.into_iter().filter(|&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS) {
+            out.push(if c == crate::types::R_BOUND {
+                // (an elided one: a class of its own)
+                classes.push(c);
+                classes.len() as i32 - 1
+            } else if crate::types::is_bound_code(c) {
+                match classes.iter().position(|&x| x == c && x != crate::types::R_BOUND) {
+                    Some(k) => k as i32,
+                    None => {
+                        classes.push(c);
+                        classes.len() as i32 - 1
+                    }
+                }
+            } else if (c as usize) < lts.len() {
+                -100 - c as i32
+            } else if c == crate::types::R_STATIC {
+                -1
+            } else {
+                -2
+            });
+        }
+        Some(out)
+    };
+    let mut seen: Vec<(&str, &TySyn, Vec<i32>)> = vec![];
     for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
         if sm.impl_self.as_deref() != Some("__fnptr") {
             continue;
         }
         let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
-        // (each region of the self type, the markers of fn pointer types left out: 0 the impl's parameter, 1 bound by
-        // the fn pointer type, 2 another ('static). An impl with no lifetime parameters has no regions kept: its fn
-        // pointer types' elided lifetimes are bound, None)
-        let kind: Option<Vec<u8>> = sm.hdr_regions.as_deref().map(|r| {
-            r.self_slots
-                .iter()
-                .filter(|&&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS)
-                .map(|&c| if crate::types::is_bound_code(c) { 1 } else if (c as usize) < r.lts.len() { 0 } else { 2 })
-                .collect()
-        });
-        for (tr2, st2, k2) in &seen {
-            let all_bound = |k: &Vec<u8>| vec![1u8; k.len()];
-            let (a, b) = match (k2, &kind) {
-                (Some(a), Some(b)) => (a.clone(), b.clone()),
-                (Some(a), None) => (a.clone(), all_bound(a)),
-                (None, Some(b)) => (all_bound(b), b.clone()),
-                (None, None) => continue,
-            };
-            let leak = a.len() == b.len() && a != b && a.iter().zip(&b).all(|(x, y)| x == y || (*x < 2 && *y < 2));
-            if *tr2 == tr && *st2 == st && leak {
-                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type that binds a lifetime the other impl takes as its parameter (coherence_leak_check)", items.get(ii)?.line));
+        let Some(pat) = pattern(ii) else { continue };
+        // (two impls of one trait for fn pointer types of one shape whose regions differ where one of them is bound
+        // by the type: rustc's leak check tells them apart, which the lint denies (`for<'a, 'b> fn(&'a u8, &'b u8)`
+        // and `for<'a> fn(&'a u8, &'a u8)`, `for<'a> fn(&'a u8)` and `fn(&'static u8)`, `impl<'a> .. for fn(&'a u8)`
+        // and `fn(&u8)`). Ones with no region bound are not of the lint: equal, or overlapping, or not)
+        for (tr2, st2, p2) in &seen {
+            let bound = |p: &Vec<i32>| p.iter().any(|&x| x >= 0);
+            if *tr2 != tr || *st2 != st || p2.len() != pat.len() {
+                continue;
+            }
+            // (one type, its lifetimes named or bound alike (`for<'a> fn(&'a u8)` and `for<'b> fn(&'b u8)`): E0119,
+            // whatever the lint)
+            if *p2 == pat {
+                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type (E0119)", items.get(ii)?.line));
+            }
+            if deny_leak && (bound(p2) || bound(&pat)) {
+                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type that binds a lifetime the other impl does not (coherence_leak_check)", items.get(ii)?.line));
             }
         }
-        seen.push((tr, st, kind));
+        seen.push((tr, st, pat));
     }
     None
 }
