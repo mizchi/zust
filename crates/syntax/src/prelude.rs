@@ -2818,6 +2818,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
+                    // (and its `source`, std's default of None, where the program calls or defines one)
+                    && !(name.as_deref() == Some("source") && need.contains("Error") && need.contains("source"))
                 {
                     continue;
                 }

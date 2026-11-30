@@ -13468,6 +13468,10 @@ pub trait Rem {
 // std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
 pub trait Error {
     fn __err_mark(&self) {}
+    /// (the lower-level error, none unless the impl says: std's default)
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        None
+    }
     /// (the TypeId of the implementing type, for `dyn Error`'s `is`: each impl's instance of the default)
     fn __err_type_id(&self) -> TypeId {
         TypeId::of::<Self>()
