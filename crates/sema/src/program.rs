@@ -5502,6 +5502,11 @@ impl Program {
         if segs.len() < 2 || !segs[..segs.len() - 1].iter().all(|s| s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) {
             return None;
         }
+        // (not a primitive type's constant, `usize::BITS` beside the program's `const BITS`, nor std's
+        // (`core::u32::MAX`): those are theirs, not a module's)
+        if segs[..segs.len() - 1].iter().any(|s| matches!(*s, "std" | "core" | "alloc") || Ty::prim(s).is_some()) {
+            return None;
+        }
         let flat = segs.join("__");
         if self.const_index.contains_key(&flat) {
             return Some(flat);

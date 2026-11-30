@@ -1659,7 +1659,11 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     }
     let shared = |v: &[u8], e: &[u8]| variants.iter().any(|&(e2, v2)| v2 == v && e2 != e) && variants.iter().any(|&(e2, v2)| v2 == v && e2 == e);
     // (a block's `use path::E::*;`: (its `{`, the path as written up to the `*`, E))
-    let mut globs: Vec<(usize, &[u8], &[u8])> = vec![];
+    // (an explicit import of a shared variant, `use B::X;`, is one too, of that name only: hoisting moves it as well)
+    let mut globs: Vec<(usize, &[u8], &[u8], Option<&[u8]>)> = vec![];
+    // (and a block's explicit imports, `use B::X;` / `use m::{X, Y as Z};`: (its `{`, the name), which shadow a glob's
+    // name in that block and the blocks inside it)
+    let mut explicit: Vec<(usize, &[u8])> = vec![];
     for k in 0..toks.len() {
         if !is_id(k, b"use") || (k >= 1 && is_sym(k - 1, b'.')) {
             continue;
@@ -1667,6 +1671,13 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
         let o = brace_of[k];
         if o == usize::MAX || (o >= 2 && is_id(o - 2, b"mod")) || close[o] == usize::MAX {
             continue;
+        }
+        let mut q = k + 1;
+        while q < toks.len() && !is_sym(q, b';') {
+            if toks[q].0 == 0 && !is_id(q, b"self") && q + 1 < toks.len() && (is_sym(q + 1, b',') || is_sym(q + 1, b'}') || is_sym(q + 1, b';')) {
+                explicit.push((o, tok(q)));
+            }
+            q += 1;
         }
         // (`seg::seg::*;`, with a leading `::` or not)
         let mut q = k + 1;
@@ -1680,10 +1691,14 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             q += 3;
         }
         let Some(e) = last else { continue };
-        if !(is_sym(q, b'*') && q + 1 < toks.len() && is_sym(q + 1, b';')) {
+        if !(q + 1 < toks.len() && is_sym(q + 1, b';')) {
             continue;
         }
-        globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e)));
+        if is_sym(q, b'*') {
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), None));
+        } else if toks[q].0 == 0 && shared(tok(q), tok(e)) {
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), Some(tok(q))));
+        }
     }
     if globs.is_empty() {
         return None;
@@ -1691,9 +1706,9 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     // (outer blocks first: an inner block's glob of the name wins)
     globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
     let mut path_of: LMap<usize, &[u8]> = LMap::default();
-    for &(o, path, e) in &globs {
+    for &(o, path, e, only) in &globs {
         for k in o + 1..close[o] {
-            if toks[k].0 != 0 || !s[toks[k].1].is_ascii_uppercase() || !shared(tok(k), e) {
+            if toks[k].0 != 0 || !s[toks[k].1].is_ascii_uppercase() || !shared(tok(k), e) || only.is_some_and(|n| n != tok(k)) {
                 continue;
             }
             // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
@@ -1701,6 +1716,11 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             let def = k >= 1 && [&b"enum"[..], b"struct", b"fn", b"const", b"static", b"type", b"trait", b"mod", b"union"].iter().any(|w| is_id(k - 1, w));
             let next_colon = k + 1 < toks.len() && (is_sym(k + 1, b':') || is_sym(k + 1, b'!'));
             if after_path || def || next_colon || (k >= 1 && is_sym(k - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
+                continue;
+            }
+            // (an explicit import of the name in the glob's block or one inside it around k: that one's)
+            if only.is_none() && explicit.iter().any(|&(o2, n)| n == tok(k) && o <= o2 && o2 < k && k < close[o2]) {
+                path_of.remove(&k);
                 continue;
             }
             path_of.insert(k, path);
