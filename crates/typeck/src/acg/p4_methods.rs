@@ -31,6 +31,15 @@ impl Cx<'_> {
         matches!(args.get(1).map(strip_paren), Some(Expr::Closure(..))) && !text(t) && !base_text
     }
 
+    /// The receiver is known to be a slice, an array or a Vec (through references): no str
+    fn slice_recv(&self, recv: &Expr) -> bool {
+        match self.peek(recv).map(|t| self.strip_refs(t)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
@@ -72,6 +81,9 @@ impl Cx<'_> {
             "fill" => Some(("__exr_slice_fill", true)),
             "rotate_left" => Some(("__exr_slice_rotate_left", true)),
             "rotate_right" => Some(("__exr_slice_rotate_right", true)),
+            // (a slice's: not a str's, which has its own (a receiver known to be no text))
+            "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),
+            "ends_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_ends_with", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -698,6 +710,24 @@ impl Cx<'_> {
                     return Ok(Some((Some(some), Ty::Bool)));
                 }
                 return Ok(Some(r));
+            }
+            // `s.get(a..b)` / `s.get(a..)` / `s.get(..=b)` (syn's lit.rs): the prelude's `__exr_str_get_sub(s, a, b)`, None
+            // past the end or off a char boundary (b `usize::MAX` for an open end)
+            "get" if mc_args.len() == 1 && matches!(strip_paren(&mc_args[0]), Expr::Range(..)) && self.prog.index.contains_key("__exr_str_get_sub") => {
+                let Expr::Range(a, b, inclusive) = strip_paren(&mc_args[0]) else { unreachable!() };
+                let mut bound = |x: &Option<Box<Expr>>, open: i64| -> R<Option<Value>> {
+                    match x {
+                        Some(x) => Ok(self.expr(x, Some(Ty::Usize))?.0),
+                        None => Ok(Some(self.b.ins().iconst(PTR, open))),
+                    }
+                };
+                let Some(av) = bound(a, 0)? else { return Ok(Some((None, Ty::Never))) };
+                let Some(mut bv) = bound(b, -1)? else { return Ok(Some((None, Ty::Never))) };
+                if *inclusive && b.is_some() {
+                    bv = self.b.ins().iadd_imm(bv, 1);
+                }
+                let sref = Ty::Ref(false, intern(Ty::Str));
+                return self.call_named("__exr_str_get_sub", vec![Ty::Unit], &[(fat, sref), (av, Ty::Usize), (bv, Ty::Usize)], SP).map(Some);
             }
             // `s.chars()` / `s.bytes()`
             "chars" => {

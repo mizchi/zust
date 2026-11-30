@@ -3139,7 +3139,9 @@ impl Cx<'_> {
             if let Some(&ci) = ty.and_then(|t| crate::program::vector_names(t).iter().filter(|v| !self.prog.struct_index.contains_key(**v)).find_map(|v| self.prog.const_index.get(&format!("{v}::{n}")))) {
                 return Some(ci);
             }
-            // Trait default: `Tr::N` of a trait the type implements
+            // Trait default: `Tr::N` of a trait the type implements (also a struct by its name, `Ident::peek_any` of
+            // syn's `IdentExt` for proc_macro2's Ident)
+            let ty = ty.or_else(|| self.prog.struct_index.get(&a).map(|&s| Ty::Struct(s)).filter(|_| self.lookup(&a).is_none()));
             if let Some(Ty::Struct(sid)) = ty {
                 let b = self.prog.base_of(sid);
                 for (s2, tr) in &self.prog.impls {

@@ -5680,6 +5680,14 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`String::from(b)` of a `Box<str>` (syn's lit.rs): its bytes back as a String, the prelude's
+        // `__exr_boxstr_into_string`, as `b.into_string()` is)
+        if let (Expr::Path(None, p), [arg]) = (&**func, cargs.as_slice()) {
+            if p.segs.len() == 2 && p.segs[0].name == "String" && p.segs[1].name == "from" && matches!(self.peek(arg), Some(Ty::Box(Ty::Str))) && self.prog.index.contains_key("__exr_boxstr_into_string") {
+                let e: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_boxstr_into_string")), vec![arg.clone()]));
+                return self.expr(e, expected);
+            }
+        }
         if let Some(r) = self.intrinsic_call(c, expected)? {
             return Ok(r);
         }

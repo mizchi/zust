@@ -1295,8 +1295,15 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
     Some(out)
 }
 
-/// Whether the source has a path `Box::from` in any spelling the parser takes: spaces around `::`, a turbofish
-/// (`Box::<[u8]>::from`). Comments are not told apart (a match there only selects a few names more)
+/// The source calls `.get(..)` with a range, `s.get(2..)`: a `..` before the call's `)`
+fn get_of_range(src: &str) -> bool {
+    src.match_indices(".get(").any(|(i, _)| {
+        let rest = &src[i + 5..];
+        let end = rest.find(')').unwrap_or(rest.len()).min(80);
+        rest.get(..end).is_some_and(|a| a.contains(".."))
+    })
+}
+
 /// The source names `Box::new` / `Box::as_ref` / `Box::as_mut` as a value: no `(` (nor a turbofish) after it
 fn box_fn_value(src: &str) -> bool {
     let b = src.as_bytes();
@@ -1315,6 +1322,8 @@ fn box_fn_value(src: &str) -> bool {
     })
 }
 
+/// Whether the source has a path `Box::from` in any spelling the parser takes: spaces around `::`, a turbofish
+/// (`Box::<[u8]>::from`). Comments are not told apart (a match there only selects a few names more)
 fn box_from_path(src: &str) -> bool {
     let b = src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
@@ -1925,6 +1934,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
     }
+    // (`s.get(a..b)` of a str: the prelude's `__exr_str_get_sub`, kept only for a `.get(` of a range)
+    if sc.has(".get(") && get_of_range(sc.src) {
+        need.extend(["__exr_str_get_sub", "__exr_str_is_char_boundary", "__exr_sub"]);
+    }
     // (`option::IntoIter<T>` / `option::Iter<'a, T>` as types: the prelude's OptIter, what Option's iterators are)
     if sc.has("option::") && (sc.has("IntoIter") || sc.has("Iter<")) {
         need.extend(["OptIter", "Option", "Iterator", "next"]);
@@ -2203,6 +2216,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_at", "__exr_slice_split_at"),
         ("split_at_mut", "__exr_slice_split_at_mut"),
         ("splitn", "__exr_slice_splitn"),
+        ("starts_with", "__exr_slice_starts_with"),
+        ("ends_with", "__exr_slice_ends_with"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
