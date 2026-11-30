@@ -1108,6 +1108,10 @@ impl Cx<'_> {
                         .ok_or("internal: bad String")?;
                     return Ok(self.call_named("__exr_hash_bytes", vec![Ty::Unit], &[(fat, u8s)], span)?.0.unwrap());
                 }
+                // A `Cow<str>` by its text, as it compares (Owned or Borrowed), the same as a String's hash
+                if bname == "__CowStr" && self.prog.index.contains_key("__cow_str_hash") {
+                    return Ok(self.call_named("__cow_str_hash", vec![], &[(x, Ty::Ref(false, intern(t)))], span)?.0.unwrap());
+                }
                 // A Vec by its length and elements (not by the buffer's address)
                 if let Some((po, lo, et)) = self.vec_fields(sid) {
                     let (es, _) = self.prog.size_align(et);

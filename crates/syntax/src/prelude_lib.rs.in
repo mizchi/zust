@@ -7413,6 +7413,16 @@ impl __CowStr {
     }
 }
 
+// (and hash by it, as a String hashes its bytes: a map's Owned key is found by a Borrowed one of the same text;
+// hash_at calls it for a __CowStr)
+fn __cow_str_hash(c: &__CowStr) -> u64 {
+    let s: &str = match c {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    };
+    __exr_hash_bytes::<()>(s.as_bytes())
+}
+
 impl Deref for __CowStr {
     type Target = str;
     fn deref(&self) -> &str {

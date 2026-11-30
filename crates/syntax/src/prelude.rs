@@ -2021,6 +2021,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("HashMap") {
         need.extend(["__exr_hash", "__exr_hash_bytes"]);
+        // (a `Cow<str>` key hashes by its text)
+        if need.contains("__CowStr") {
+            need.insert("__cow_str_hash");
+        }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
