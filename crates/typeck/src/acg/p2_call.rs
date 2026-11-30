@@ -1907,7 +1907,9 @@ impl Cx<'_> {
                 // regions checked as theirs: a `&self` result does not outlive the statement)
                 // (and a raw pointer's, `L::LUT.as_ptr().cast()` of an associated const of a type parameter: its builtin
                 // methods (#256))
-                (Some(v), t @ (Ty::Vec(_) | Ty::Ptr(..))) => {
+                // (and a fn item's or pointer's, `Parser::parse_str(Num::parse, s)` of syn's `impl<F: FnOnce(ParseStream)
+                // -> Result<T>> Parser for F`: the method its type has, through the local)
+                (Some(v), t @ (Ty::Vec(_) | Ty::Ptr(..) | Ty::Fn(_))) => {
                     // (the temporary's loan, as prim_trait_method records it: a `&self` result does not outlive it)
                     if let Some(id) = self.prog.prim_self_method(t, method) {
                         if let (Some(Ty::Ref(m, _)), true) = (self.prog.sigs[id as usize].params.first().copied(), self.bk_on()) {
@@ -2225,6 +2227,19 @@ impl Cx<'_> {
             let derived = self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Copy"));
             let copy = self.prog.implements(st, "Copy") && (!derived || self.prog.structs[sid as usize].args.iter().all(|&a| self.prog.implements(a, "Copy")));
             if matches!(p0, Some(Ty::Struct(_) | Ty::Param(_))) && self.prog.sigs[id as usize].has_self && !copy {
+                // (the reference itself as Self, by an impl of the method's trait for references: `self.into_token_stream()`
+                // with `self: &T` of quote's `impl<T: ?Sized + ToTokens> ToTokens for &T`, rustc's by-value step on the
+                // receiver's type (quote's spanned.rs))
+                let sg = &self.prog.sigs[id as usize];
+                let tr = sg.trait_of.clone().or_else(|| sg.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim().to_string()));
+                let rt = Ty::Ref(false, intern(st));
+                if let Some(tr) = tr {
+                    let by_ref = self.ref_blanket_fn(rt, &name, Some(&tr)).or_else(|| self.prog.ref_impl_default(rt, &name).filter(|&d| self.prog.sigs[d as usize].trait_of.as_deref() == Some(tr.as_str())));
+                    if let Some(rid) = by_ref {
+                        self.check_unsafe_call(rid, msp.start)?;
+                        return self.call_fn(rid, Some((recv_v, rt)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    }
+                }
                 let sname = self.prog.tn(st);
                 return err(SP, format!("cannot move out of a shared reference: `{name}` takes `self` by value and `{sname}` is not `Copy` (E0507)"));
             }

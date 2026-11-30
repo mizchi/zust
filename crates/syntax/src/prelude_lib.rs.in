@@ -225,6 +225,33 @@ impl<T> OptIter<T> {
     }
 }
 
+// (`o.as_deref()` / `o.as_deref_mut()` of an `Option<Box<T>>`: what the box holds (syn's punctuated.rs
+// `self.last.as_deref()`), the overload for this instance beside an `Option<String>`'s)
+impl<T: ?Sized> Option<Box<T>> {
+    pub fn as_deref<G>(&self) -> Option<&T> {
+        match self {
+            Some(b) => Some(&**b),
+            None => None,
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Option<&mut T> {
+        match self {
+            Some(b) => Some(&mut **b),
+            None => None,
+        }
+    }
+}
+
+// (an `Option<String>`'s: its `&str`)
+impl Option<String> {
+    pub fn as_deref<G>(&self) -> Option<&str> {
+        match self {
+            Some(x) => Some(x.as_str()),
+            None => None,
+        }
+    }
+}
+
 impl<T> Option<T> {
     pub fn iter(&self) -> OptIter<&T> {
         OptIter { v: self.as_ref() }
@@ -236,15 +263,6 @@ impl<T> Option<T> {
         match self {
             Some(x) => x,
             None => __exr_default::<T>(),
-        }
-    }
-    pub fn as_deref<G>(&self) -> Option<&str>
-    where
-        T: __AsStr,
-    {
-        match self {
-            Some(x) => Some(x.__as_str()),
-            None => None,
         }
     }
     pub fn expect(self, msg: &str) -> T {

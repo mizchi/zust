@@ -5876,9 +5876,14 @@ impl Cx<'_> {
         // by the argument, `W::<u32>::from(1u16)`)
         let mut kept = false;
         let group = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or(""));
+        // (of its kind, inherent or a trait impl's: an inherent fn beside one trait impl's of the name for that type, or
+        // that impl's, which callee took through T's bound (`T::parse(self)` with T = syn's ReturnType beside its own
+        // `parse(input, allow_plus)`). Two traits' impls for the type (`It::iter` / `Both::iter` of `[u8]`) and one
+        // trait's with other arguments are still told apart after)
+        let inherent = |c: u32| self.prog.sigs[c as usize].impl_trait.is_none();
         let one_for = |st: Ty| {
             let exact = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty_exact(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
-            exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c)).count() == 1)
+            exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c) && inherent(c) == inherent(id)).count() == 1)
         };
         // (else the one of the impls for that self type whose parameters' bounds hold of it: `<Option<Label> as
         //  Parse>::parse` (or `T::parse` with T that type) beside `impl<T: Parse + Token> Parse for Option<T>` (syn))
@@ -5892,7 +5897,15 @@ impl Cx<'_> {
             }
         };
         let mut chosen = id;
-        if let (Some(st), Expr::Path(None, _)) = (self.seg_self, &**func) {
+        // (or the instance's type of a type parameter the path starts with, `T::parse(self)`: what callee took through
+        // T's bounds)
+        let seg_self = self.seg_self.or_else(|| match &**func {
+            Expr::Path(None, fp) if fp.segs.len() == 2 && fp.segs[0].args.is_empty() && self.env.params.iter().any(|(n, _)| *n == fp.segs[0].name) => {
+                self.parse_ty(&crate::parse::Ty::Path(None, path_of(&fp.segs[0].name))).ok().filter(|&t| !self.prog.has_param(t))
+            }
+            _ => None,
+        });
+        if let (Some(st), Expr::Path(None, _)) = (seg_self, &**func) {
             if one_for(st) {
                 self.keep_overload.set(Some(id));
                 kept = true;
