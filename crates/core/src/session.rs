@@ -2447,6 +2447,10 @@ impl Session {
         });
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
+        prog.deny_deprecated_safe = src.match_indices("deprecated_safe_2024").any(|(i, _)| {
+            let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
+            ["deny", "forbid"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
+        });
         // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
@@ -15864,6 +15868,7 @@ fn lint_bits(p: &Program) -> u16 {
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
+        | (p.deny_deprecated_safe as u16) << 11
 }
 
 /// The attributes behind a feature gate, and the feature

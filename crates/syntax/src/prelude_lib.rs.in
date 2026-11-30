@@ -889,6 +889,14 @@ impl<T> Vec<T> {
     pub fn capacity(&self) -> usize {
         self.cap
     }
+    // (std's leaves the capacity at least the length; here it stays as it is, which std allows: aho-corasick,
+    // regex-automata, #256)
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    // (`v.set_len(n)`: the length as given; the caller promises the first n are initialized, n <= capacity: semver)
+    pub unsafe fn set_len(&mut self, n: usize) {
+        self.len = n;
+    }
     pub fn truncate(&mut self, n: usize) {
         // (the elements past n, first to last, as std's `drop_in_place` of the slice: a Vec's drop and clear too. With
         // elements that need no drop (`Vec<u8>`), only the length changes)
@@ -2629,6 +2637,14 @@ impl String {
     pub fn capacity(&self) -> usize {
         self.vec.capacity()
     }
+    // (`s.reserve(n)` / `s.reserve_exact(n)` / `s.shrink_to_fit()`: the bytes' Vec's, regex-syntax, #256)
+    pub fn reserve(&mut self, extra: usize) {
+        self.vec.reserve(extra);
+    }
+    pub fn reserve_exact(&mut self, extra: usize) {
+        self.vec.reserve(extra);
+    }
+    pub fn shrink_to_fit(&mut self) {}
     pub fn clear(&mut self) {
         self.vec.clear();
     }
