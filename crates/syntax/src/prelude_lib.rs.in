@@ -2552,6 +2552,10 @@ impl String {
         r.push_str(s);
         r
     }
+    // (the bytes from `at` on, as a String of their own: `at` a char boundary, as std asks)
+    pub fn split_off(&mut self, at: usize) -> String {
+        String { vec: self.vec.split_off(at) }
+    }
     // UTF-8 として正しければ、そのバイト列を持つ String
     // (std は Cow<str> を返す。ここでは String: 読むだけなら同じように使える)
     // 不正な部分は std と同じく、壊れた列ごとに U+FFFD 1 つにする (末尾の途中で切れた列も 1 つ)
@@ -12521,9 +12525,9 @@ pub struct Cell<T> {
     val: T,
 }
 
-// `std::ptr::eq(a, b)`: 同じアドレスか
-pub fn __exr_ptr_eq<T>(a: &T, b: &T) -> bool {
-    a as *const T == b as *const T
+// `std::ptr::eq(a, b)`: whether they are one address (raw pointers, or references coerced to them)
+pub fn __exr_ptr_eq<T>(a: *const T, b: *const T) -> bool {
+    a == b
 }
 
 // `std::sync::Mutex`: std's futex mutex. The state is 0 unlocked, 1 locked, 2 locked with waiters: `lock` takes it
@@ -16421,6 +16425,44 @@ fn __exr_str_matches_count<G>(s: &str, t: &str) -> usize {
         }
     }
     n
+}
+
+// (`s.get(a..b)`: zustc lowers it to this, b `usize::MAX` for an open end; None past the end or off a char boundary)
+fn __exr_str_get_sub<G>(s: &str, a: usize, b: usize) -> Option<&str> {
+    let b = if b == usize::MAX { s.len() } else { b };
+    if a > b || b > s.len() || !__exr_str_is_char_boundary::<()>(s, a) || !__exr_str_is_char_boundary::<()>(s, b) {
+        return None;
+    }
+    Some(__exr_sub::<()>(unsafe { s.as_ptr().add(a) }, b - a))
+}
+
+// (a slice's `starts_with` / `ends_with`: by the elements' PartialEq)
+fn __exr_slice_starts_with<T: PartialEq>(s: &[T], p: &[T]) -> bool {
+    if p.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < p.len() {
+        if s[i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn __exr_slice_ends_with<T: PartialEq>(s: &[T], p: &[T]) -> bool {
+    if p.len() > s.len() {
+        return false;
+    }
+    let k = s.len() - p.len();
+    let mut i = 0;
+    while i < p.len() {
+        if s[k + i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn __exr_str_is_char_boundary<G>(s: &str, i: usize) -> bool {
