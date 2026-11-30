@@ -8359,6 +8359,7 @@ run-pass	traits/default-method/macro.rs
 check-pass	traits/default-method/mut.rs
 check-pass	traits/default-method/nested-supertrait-method-in-default-body.rs
 run-pass	traits/default-method/self.rs
+run-pass	traits/default-method/skip-default-method-if-normalization-fails.rs
 run-pass	traits/default-method/supertrait-method-in-default-body.rs
 run-pass	traits/default-method/supervtable.rs
 run-pass	traits/default-method/trait-object-lifetime-bound.rs
@@ -8648,6 +8649,7 @@ compile-fail	try-trait/option-to-result.rs
 compile-fail	try-trait/try-on-option-diagnostics.rs
 compile-fail	try-trait/try-on-option.rs
 run-pass	try-trait/try-operator-expansion-hygiene.rs
+run-pass	try-trait/try-operator-various-contexts.rs
 compile-fail	tuple/add-tuple-within-arguments.rs
 compile-fail	tuple/array-diagnostics.rs
 check-pass	tuple/coercion-never.rs

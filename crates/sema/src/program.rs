@@ -723,6 +723,13 @@ pub struct Program {
     /// By method name, the methods of `impl<T> Tr for &T` / `&mut T` that a call on a reference dispatches to (#144,
     /// RefImplFn): empty in most programs (the prelude's such impl only forwards), so the method lookup asks only then
     pub ref_dispatch: FxMap<String, Vec<RefImplFn>>,
+    /// The methods of the program's trait impls for a number whose names a number has too (`impl Helper for u8 { fn
+    /// checked_mul(&self, ..) }`, rustls-pki-types'): on a value of a type parameter, the bound's, not the number's own
+    /// (#306). With ref_dispatch, what turns on the generic types of a body's values (gen_tracked)
+    pub num_trait_methods: FxSet<String>,
+    /// The associated consts a program trait declares of type Self, as `Trait::NAME` (`trait H { const ZERO: Self; }`):
+    /// `T::ZERO` of a `T: H` is a value of T (gen_ty), not a `const N: u32`'s
+    pub self_consts: FxSet<String>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -1849,6 +1856,8 @@ impl Program {
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),
             ref_dispatch: FxMap::default(),
+            num_trait_methods: FxSet::default(),
+            self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             prim_picks: Default::default(),
@@ -2201,6 +2210,7 @@ impl Program {
         }
         // 1. Register the struct / enum names
         p.trait_decls = sums.iter().filter_map(|sm| sm.trait_decl.clone()).collect();
+        p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let adts = sm
@@ -3255,6 +3265,7 @@ impl Program {
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
         }
+
         // (an unbounded blanket impl and any other impl of its trait in the program)
         for (tr, bl) in &unbounded_blankets {
             if let Some(line) = other_impls.iter().filter(|(t, l)| t == tr && l != bl).map(|(_, l)| *l).min() {
@@ -5435,6 +5446,50 @@ impl Program {
     /// Whether name is a method std's `[T]` or `str` has of its own, which a receiver `&[T]` / `&str` (t, through
     /// references) takes before a trait's method of the name: inherent methods come first in rustc's probe, and a
     /// trait impl for `[T]` may call it (`impl It for [T] { fn iter(&self) -> .. { self.iter() } }`)
+    /// num_trait_methods, once prelude_from tells the program's own items from the prelude's (the prelude's impls for
+    /// numbers are of std's traits)
+    pub fn note_num_trait_methods(&mut self) {
+        let mut out = FxSet::default();
+        for (i, sig) in self.sigs.iter().enumerate() {
+            let own = self.item_of.get(i).copied().flatten().is_some_and(|it| it < self.prelude_from);
+            if let (Some(t), Some(_), true, true) = (sig.self_ty, sig.impl_trait.as_ref(), sig.has_self, own) {
+                if t.is_int() || t.is_float() {
+                    // (a later overload's name has a `#N` suffix, `u8::checked_mul#1`: the method's name without it)
+                    let n = self.names[i].rsplit("::").next().unwrap_or("");
+                    let n = n.split('#').next().unwrap_or(n);
+                    if crate::ast_infer::is_builtin_scalar_method(n) {
+                        out.insert(n.to_string());
+                    }
+                }
+            }
+        }
+        self.num_trait_methods = out;
+    }
+
+    /// Whether the generic types of a body's values are followed (the code generator's gen_ty, inference's gen_vars):
+    /// for impls for references (ref_dispatch) and number-named trait methods (num_trait_methods)
+    pub fn gen_tracked(&self) -> bool {
+        !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty()
+    }
+
+    /// Whether a trait among `bounds` (a type parameter's, with their supertraits) declares `const n: Self`, as
+    /// `trait H { const ZERO: Self; }` does: `T::ZERO` of a `T: H` is then a value of T. Not a `const N: u32`, nor
+    /// another trait's `const N: Self` that the bounds do not name
+    pub fn bound_const_is_self(&self, bounds: &[String], n: &str) -> bool {
+        let mut trs: Vec<String> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim().to_string()).collect();
+        let mut k = 0;
+        while k < trs.len() && trs.len() < 32 {
+            for sup in self.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                if !trs.contains(&sup) {
+                    trs.push(sup);
+                }
+            }
+            k += 1;
+        }
+        trs.iter().any(|tr| self.self_consts.contains(&format!("{tr}::{n}")))
+    }
+
     pub fn std_inherent(t: Ty, name: &str) -> bool {
         let mut t = t;
         while let Ty::Ref(_, i) = t {
@@ -10693,6 +10748,16 @@ impl Program {
             todo.extend(self.trait_supers.get(&s).cloned().unwrap_or_default());
         }
         out
+    }
+
+    /// Whether `ty::from(x)` of a number type is std's `From::from` though the program has a `from` for ty: none of the
+    /// program's `ty::from` is a `From` impl's (num-traits' `impl NumCast for u32 { fn from(n: T) }`). rustc reports
+    /// E0034 for `u32::from(..)` wherever such a trait is in scope, beside the prelude's From, so a path that compiles
+    /// is From's (#318)
+    pub fn prim_from_is_std(&self, ty: &str) -> bool {
+        let key = format!("{ty}::from");
+        let of_from = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == "From");
+        !(self.index.get(key.as_str()).is_some_and(|&i| of_from(i)) || self.overloads.get(key.as_str()).is_some_and(|cs| cs.iter().any(|&c| of_from(c))))
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {

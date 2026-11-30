@@ -520,6 +520,11 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("IntoIter".into(), vec![tysyn(a, self_ty)?]));
     }
+    // `std::string::Drain<'a>` / `alloc::string::Drain<'a>`: what `String::drain` gives, the prelude's StrDrain. Not a
+    // `Drain` of the program's own `mod string`
+    if n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "string" && last.name == "Drain" {
+        return Ok(TySyn::Named("StrDrain".into()));
+    }
     // `option::IntoIter<T>` / `option::Iter<'a, T>` (syn's `last: option::IntoIter<&'a T>`): what Option's `into_iter()`
     // / `iter()` give, the prelude's OptIter of T / of `&'a T`. Not a type of the program's own `mod option`
     if n >= 2 && p.segs[n - 2].name == "option" && (n == 2 || std_root(n - 3)) && matches!(last.name.as_str(), "IntoIter" | "Iter" | "IterMut") {

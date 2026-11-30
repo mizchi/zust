@@ -2930,7 +2930,7 @@ impl Cx<'_> {
                         }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
-                    if !self.prog.ref_dispatch.is_empty() {
+                    if self.prog.gen_tracked() {
                         let g = match ann_ty {
                             Some(t) => self.gen_ann(t),
                             None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
@@ -4110,7 +4110,7 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// Param, for the method lookup of #144 (Cx::gen_params): only when the program has such impls, and not of a closure's
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
-    if prog.ref_dispatch.is_empty() {
+    if !prog.gen_tracked() {
         return vec![];
     }
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };

@@ -2563,10 +2563,107 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
         let no_item = macro_ns_toks(&toks, s);
+        // (nor a primitive type's associated item or a method / field: `$i::MIN` beside a nested `const MIN`
+        // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
+        // is the nested item, and a range's `..MIN` too)
+        let after_path = |k: usize| {
+            let b = s[..toks[k].1].trim_ascii_end();
+            if let Some(p) = b.strip_suffix(b"::") {
+                let p = p.trim_ascii_end();
+                let st = p.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |i| i + 1);
+                return matches!(
+                    &p[st..],
+                    b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"f32"
+                        | b"f64" | b"bool" | b"char" | b"str"
+                );
+            }
+            b.ends_with(b".") && !b.ends_with(b"..")
+        };
+        // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
+        // method the `.len()` calls keep their name for)
+        let member_decl = {
+            let mut m = vec![false; toks.len()];
+            // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
+            // `impl L<{ 1 + 1 }> {`, after which the header goes on)
+            let mut stack: Vec<u8> = vec![];
+            let mut start = 0usize;
+            for k in 0..toks.len() {
+                let t = tok(k);
+                if toks[k].0 == 1 && t == b"{" {
+                    // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
+                    // `fn f() -> impl Tr {`)
+                    let mut j = start;
+                    while j < k {
+                        if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
+                            let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
+                            let mut d = 0i32;
+                            j += usize::from(tok(j) == b"#");
+                            while j < k {
+                                if tok(j) == open {
+                                    d += 1;
+                                } else if tok(j) == close {
+                                    d -= 1;
+                                    if d <= 0 {
+                                        break;
+                                    }
+                                }
+                                j += 1;
+                            }
+                            j += 1;
+                        } else if toks[j].0 == 1 && tok(j) == b"!" {
+                            j += 1;
+                        } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
+                    let angle = (start..k).fold(0i32, |d, j| {
+                        if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
+                            d
+                        } else if tok(j) == b"<" {
+                            d + 1
+                        } else if tok(j) == b">" {
+                            d - 1
+                        } else {
+                            d
+                        }
+                    });
+                    if block && angle > 0 {
+                        stack.push(2);
+                        continue;
+                    }
+                    stack.push(u8::from(block));
+                    start = k + 1;
+                } else if toks[k].0 == 1 && t == b"}" {
+                    if stack.pop() != Some(2) {
+                        start = k + 1;
+                    }
+                } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
+                    start = k + 1;
+                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
+                    m[k] = true;
+                }
+            }
+            m
+        };
+        // (and a type's path to such a member, `Self::len()` / `L::len(&l)`: the member, as its declaration keeps its
+        // name. A module's `inner::len` is the nested item still)
+        let members: Vec<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
+        let member_ref = |k: usize| {
+            !members.is_empty()
+                && members.contains(&tok(k))
+                && k >= 3
+                && tok(k - 1) == b":"
+                && tok(k - 2) == b":"
+                && toks[k - 3].0 == 0
+                && (tok(k - 3) == b"Self" || tok(k - 3).first().is_some_and(|c| c.is_ascii_uppercase()))
+        };
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) {
+                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && !member_ref(k) && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
                     at.push((k, ri));
                 }
                 k += 1;

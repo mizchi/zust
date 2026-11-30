@@ -2328,6 +2328,7 @@ impl Session {
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
+        prog.note_num_trait_methods();
         if !prog.variant_shadowed.is_empty() {
             imported_prelude_variants(&mut prog, &src, &items[..user]);
         }

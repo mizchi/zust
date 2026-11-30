@@ -23,7 +23,7 @@ fn full_range() -> Expr {
 }
 
 /// `e as T` の T (名前だけの型)
-fn ty_named(n: &str) -> Box<crate::parse::Ty> {
+pub(crate) fn ty_named(n: &str) -> Box<crate::parse::Ty> {
     Box::new(crate::parse::Ty::Path(None, path_of(n)))
 }
 
@@ -5850,11 +5850,19 @@ impl Cx<'_> {
     /// probe's steps are the same either way (ref_impl_walk). None for any other expression, or where the program has
     /// no impls for references to dispatch to
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
-        if self.prog.ref_dispatch.is_empty() || depth > 8 {
+        if !self.prog.gen_tracked() || depth > 8 {
             return None;
         }
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
+            // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the bound's `const ZERO: Self`)
+            Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                let gens = &self.prog.sigs.get(self.root as usize)?.generics;
+                let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
+                // (only a constant a trait of T's bounds declares of Self's type, `const ZERO: Self`; not `const N:
+                // u32`, nor another trait's)
+                self.prog.bound_const_is_self(&gens[i].1, &p.segs[1].name).then_some(Ty::Param(i as u8))
+            }
             Expr::Path(None, p) => {
                 let n = ident_of(p)?;
                 // (the innermost binding of the name: a `let` gen_lets has, or the parameter itself, the first binding of
@@ -6191,18 +6199,31 @@ impl Cx<'_> {
     /// The rewrite of `x.m(..)` when x's type is a primitive that a type parameter of this fn stands for, and a trait
     /// of that parameter's bounds has an impl of m for it: `<T as Tr>::m(&x, ..)` (or `x` for a `self` method)
     pub(crate) fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
-        if self.env.params.is_empty() || self.generic_args.is_empty() {
+        if self.env.params.is_empty() || (self.generic_args.is_empty() && !self.prog.num_trait_methods.contains(method)) {
             return None;
         }
         // (only a value of the type parameter: a parameter declared `x: T` / `x: &T`, not another value that happens to
         // be of the type T stands for (`let n: i32` beside `T = i32`))
         let Expr::Path(None, rp) = strip_paren(recv) else { return None };
         let rn = ident_of(rp)?;
-        let declared = self.generic_args.iter().find(|a| a.0 == rn).map(|a| a.1.clone())?;
-        // (the parameter itself: its binding is the fn's outermost one, not a `let x = ..` shadowing it)
-        if self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) != Some(0) {
-            return None;
-        }
+        // (or a local of a type parameter, `let mut r = T::ZERO;`, for a method of the program's traits that a number
+        // has too: `r.checked_mul(radix)` of `T: Helper` is Helper's (#306))
+        let local_param = || -> Option<String> {
+            if !self.prog.num_trait_methods.contains(method) {
+                return None;
+            }
+            let mut g = self.gen_ty(recv, 0)?;
+            while let Ty::Ref(_, i) = g {
+                g = *i;
+            }
+            let Ty::Param(i) = g else { return None };
+            self.prog.sigs.get(self.root as usize)?.generics.get(i as usize).map(|g| g.0.clone())
+        };
+        let declared = match self.generic_args.iter().find(|a| a.0 == rn).map(|a| a.1.clone()) {
+            // (the parameter itself: its binding is the fn's outermost one, not a `let x = ..` shadowing it)
+            Some(d) if self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0) => d,
+            _ => local_param()?,
+        };
         let t = self.peek(recv)?;
         let (t, by_ref) = match t {
             Ty::Ref(_, i) => (*i, true),
@@ -6251,8 +6272,24 @@ impl Cx<'_> {
                     args.extend(margs.iter().cloned());
                     return Some(Expr::Call(Box::new(Expr::Path(q, p)), args));
                 }
-                // (the impl's method, or the trait's default when the impl leaves it out: `<u16 as S0>::scaled`)
-                let Some(id) = self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)) else { continue };
+                // (the impl's method, or the trait's default when the impl leaves it out: `<u16 as S0>::scaled`; of the
+                // bound's supertraits too, `T: Child` with `trait Child: Base` and Base's method)
+                let mut trs: Vec<String> = vec![tr.to_string()];
+                let mut k = 0;
+                while k < trs.len() && trs.len() < 16 {
+                    for sup in self.prog.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                        let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                        if !trs.contains(&sup) {
+                            trs.push(sup);
+                        }
+                    }
+                    k += 1;
+                }
+                let Some((id, tr)) = trs.iter().find_map(|tr| {
+                    self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)).map(|id| (id, tr.as_str()))
+                }) else {
+                    continue;
+                };
                 let first = self.prog.sigs[id as usize].params.first().copied();
                 let takes_ref = matches!(first, Some(Ty::Ref(..)));
                 let takes_mut = matches!(first, Some(Ty::Ref(true, _)));
@@ -6607,7 +6644,7 @@ impl Cx<'_> {
                 && self.peek(&cargs[0]).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 && self.trait_candidate(&format!("{ty}::from"), "From").is_some()
         };
-        if ms == "from" && cargs.len() == 1 && (self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg()) {
+        if ms == "from" && cargs.len() == 1 && (self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || !self_prim && self.prog.prim_from_is_std(ty)) {
             let a0 = &cargs[0];
             return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(ty))));
         }

@@ -2324,7 +2324,26 @@ impl Cx<'_> {
                 self.mstart = saved_s;
                 r
             }
-            Expr::Try(_) => self.try_(e),
+            Expr::Try(x) => {
+                // (`o.try_into()?` / `o.try_into().ok()?` for an integer the use asks for: that integer, as for
+                // `.try_into().unwrap()`. An argument of a path call made a method call (`u8::checked_mul(x,
+                // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
+                if let Some(t) = expected.filter(|t| t.is_int()) {
+                    let inner = match strip_paren(x) {
+                        Expr::MethodCall(r, m, _, a, _) if m == "ok" && a.is_empty() => strip_paren(r),
+                        y => y,
+                    };
+                    if matches!(inner, Expr::MethodCall(_, m, _, a, _) if m == "try_into" && a.is_empty()) {
+                        self.try_into_hint = Some(t);
+                        // (taken by a builtin integer's try_into; one that is not (a type's own `try_into`) leaves it,
+                        // so it is cleared after the `?`, not left for a later try_into)
+                        let r = self.try_(e);
+                        self.try_into_hint = None;
+                        return r;
+                    }
+                }
+                self.try_(e)
+            }
             // `const { .. }` (an inline const): its value, computed where it is (the same value as at compile time)
             Expr::Const(b) => {
                 // (E0435: an inline const reads no local of the code around it: `if let Some(v) = .. { const { v } }`)
@@ -5522,7 +5541,12 @@ impl Cx<'_> {
                     if let Some(t) = Ty::prim(&ts.name).filter(|t| t.is_int() || t.is_float()) {
                         // (the program's own `from` of the number is one of another trait's; its `impl From<J> for f64`
                         // leaves the numbers' widening `from`)
-                        if self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none() || self.trait_candidate(&format!("{}::from", ts.name), "From").is_some() {
+                        // (and beside a program trait's `from` that std's From takes the path from, #318: the same
+                        // widening-only check, or `u8::from(300u16)` would be a cast)
+                        if self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+                            || self.trait_candidate(&format!("{}::from", ts.name), "From").is_some()
+                            || self.prog.prim_from_is_std(&ts.name)
+                        {
                             if let Some(a) = self.peek(x).filter(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char)) {
                                 // (not `f32::from(3.14)`: an unsuffixed float literal falls back to f32 there, which rustc accepts;
                                 // `f32::from(1f64)` is E0277)

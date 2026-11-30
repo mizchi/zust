@@ -396,7 +396,11 @@ pub fn infer_ctx_margs(
     }
     // (#144: the bindings whose types the generic body writes with root's type parameters, the code generator's
     // gen_params_of)
-    let gen_root = root.filter(|_| !gen_params.is_empty()).map(|r| r.0);
+    // (or, for the program's number-named trait methods (#306), a generic fn's lets of its type parameters, `let r =
+    // T::ZERO;`, with no parameter of them)
+    let gen_root = root
+        .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
+        .map(|r| r.0);
     let mut s = Inf {
         s: Solver::new(prog, env),
         pending: vec![],
@@ -1615,7 +1619,7 @@ impl Inf<'_> {
         if t == Ty::Char || t == Ty::Bool {
             return None;
         }
-        if m == "from" && args.len() == 1 && self.fn_by(p).is_none() {
+        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || self.prog.prim_from_is_std(ty)) {
             return Some(Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(args[0].clone()))), Box::new(PTy::Path(None, path1(ty)))))));
         }
         if m.starts_with("from") || m.starts_with("try_from") || m == "default" || m == "new" {
@@ -1747,6 +1751,15 @@ impl Inf<'_> {
                     && self.variant_by(p).is_none() =>
             {
                 let cs = &self.prog.const_by_last[&p.segs[1].name];
+                // (the instance's own: `T::ZERO` with T = u8, of `impl Helper for u8 { const ZERO: Self = 0; }`, beside
+                // the other impls' (#306))
+                let inst = if p.segs[0].name == "Self" { self.env.self_ty } else { self.env.params.iter().find(|(g, _)| *g == p.segs[0].name).map(|g| g.1) };
+                if let Some(&ci) = inst.filter(|t| !self.prog.has_param(*t)).and_then(|it| self.prog.const_index.get(format!("{}::{}", self.prog.tn(it), p.segs[1].name).as_str())) {
+                    let t = self.prog.consts[ci as usize].ty;
+                    if !self.prog.has_param(t) {
+                        return self.known(t);
+                    }
+                }
                 let t = self.prog.consts[cs[0] as usize].ty;
                 if t.is_int() && cs.iter().all(|&c| self.prog.consts[c as usize].ty == t) {
                     self.known(t)
@@ -2462,9 +2475,14 @@ impl Inf<'_> {
             if q.is_none() {
                 let segs = &p.segs;
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
-                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int()) {
+                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int() || t.is_float()) {
                         let a = self.expr(&args[0]);
-                        let k = self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+                        let n = match t {
+                            Ty::F32 => 4,
+                            Ty::F64 => 8,
+                            _ => t.bits() / 8,
+                        };
+                        let k = self.known(Ty::Array(intern(Ty::U8), n));
                         self.unify(a, k);
                         return self.known(t);
                     }
@@ -3116,6 +3134,14 @@ impl Inf<'_> {
         }
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
+            // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the code generator's gen_ty)
+            Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                let gens = &self.prog.sigs.get(self.gen_root? as usize)?.generics;
+                let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
+                // (only a constant a trait of T's bounds declares of Self's type, `const ZERO: Self`; not `const N:
+                // u32`, nor another trait's)
+                self.prog.bound_const_is_self(&gens[i].1, &p.segs[1].name).then_some(Ty::Param(i as u8))
+            }
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let v = self.lookup(&p.segs[0].name)?;
                 self.gen_vars.iter().rev().find(|g| g.0 == v).map(|g| g.1)
@@ -3341,7 +3367,27 @@ impl Inf<'_> {
             Some(Shape::Known(Ty::Char)) => !n.contains("ascii"),
             _ => false,
         };
-        if is_builtin_scalar_method(n) && !not_scalar {
+        // (a value of a type parameter whose bound's trait has the method (`r.checked_mul(radix)` of `T: Helper`, #306):
+        // the trait's, as the code generator's bound_method_call, not the number's own)
+        let bound_trait = || {
+            if !self.prog.num_trait_methods.contains(n) || self.clo_depth != 0 {
+                return false;
+            }
+            let mut g = self.gen_ty(recv, 0);
+            while let Some(Ty::Ref(_, i)) = g {
+                g = Some(*i);
+            }
+            let Some(Ty::Param(i)) = g else { return false };
+            let Some(gens) = self.gen_root.and_then(|r| self.prog.sigs.get(r as usize)).map(|s| &s.generics) else { return false };
+            gens.get(i as usize).is_some_and(|(_, bs)| {
+                bs.iter().any(|b| {
+                    let tr = b.split('<').next().unwrap_or(b).trim();
+                    // (its supertraits' too: `T: Child` with `trait Child: Base` and Base's `checked_mul`)
+                    self.prog.dyn_methods(tr).iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n))
+                })
+            })
+        };
+        if is_builtin_scalar_method(n) && !not_scalar && !bound_trait() {
             let mut avs = vec![];
             for a in args {
                 avs.push(self.expr(a));
@@ -4061,6 +4107,15 @@ impl Inf<'_> {
             return match name {
                 "is_nan" | "is_finite" | "is_infinite" | "is_sign_negative" | "is_sign_positive" | "is_normal" | "is_subnormal" => self.known(Ty::Bool),
                 "to_bits" => self.known(if t == Ty::F32 { Ty::U32 } else { Ty::U64 }),
+                "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => self.known(Ty::Array(intern(Ty::U8), if t == Ty::F32 { 4 } else { 8 })),
+                // (`x.to_int_unchecked::<i32>()`: the turbofish's integer, else what the use asks)
+                "to_int_unchecked" => match tf.first() {
+                    Some(GArg::Ty(pt)) => match self.parse_ty(pt) {
+                        Some(it) => self.known(it),
+                        None => self.var(),
+                    },
+                    _ => self.var(),
+                },
                 "total_cmp" => match self.prog.struct_index.get("Ordering") {
                     Some(&o) => self.known(Ty::Struct(o)),
                     None => self.var(),

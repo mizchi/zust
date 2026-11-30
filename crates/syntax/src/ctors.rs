@@ -244,7 +244,32 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                 // (not the argument of a fn pointer's type or an `Fn(..)` bound: `fn(Foo)`, `dyn Fn(Foo)` name the type)
                 .filter(|_| (is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>'))))
-                .map(|a| a.2),
+                .map(|a| a.2)
+                // (std's tuple structs, `.map(Wrapping)` (num-traits): one field, where the program has none of the name
+                // and the name is a call's argument)
+                .or_else(|| {
+                    (matches!(name, "Wrapping" | "Saturating" | "Reverse")
+                        // (std's by its module in the source, `use core::num::Wrapping` / `std::cmp::Reverse`: not a
+                        // program's own variant of the name, `use Mode::Reverse`)
+                        && src.contains(if name == "Reverse" { "cmp::" } else { "num::" })
+                        && !ar.iter().any(|a| a.1 == *name)
+                        // (nor any item of the program's of the name: a unit `struct Wrapping;`, a `fn Wrapping`)
+                        && !toks.windows(2).any(|w| {
+                            w[0].0 == 0 && w[1].0 == 0 && &s[w[1].1..w[1].2] == name.as_bytes()
+                                && matches!(&s[w[0].1..w[0].2], b"struct" | b"enum" | b"union" | b"fn" | b"const" | b"static" | b"type")
+                        })
+                        // (nor a `use` of a program path naming it, `use Mode::Reverse;` / `use self::m::Wrapping`)
+                        && !src.match_indices(&format!("::{name}")).any(|(i, _)| {
+                            let head = src[..i].rsplit(|c: char| c == ';' || c == '{' || c == '}').next().unwrap_or("");
+                            let path = head.trim_start().strip_prefix("use ").unwrap_or("");
+                            !path.is_empty() && !path.contains("num") && !path.contains("cmp")
+                        })
+                        && is_sym(p, b'(')
+                        && p >= 1
+                        && toks[p - 1].0 == 0
+                        && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
+                    .then_some(1)
+                }),
             (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2),
         };
         // (Self::V is not rewritten, since its type is not known on the spot)
