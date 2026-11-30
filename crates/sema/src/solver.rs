@@ -478,6 +478,10 @@ impl Solver<'_> {
                 }
                 self.unify(x, y);
             }
+            // (`*mut T` meeting `*const T`: a coercion, not one type (`ptr: begin` with `let begin = v.as_mut_ptr()` and
+            // a field `*const T`, allocator-api2's `Vec::into_iter`, then `NonNull::new_unchecked(begin)`): their
+            // pointees are one)
+            (Some(Shape::Ptr(m1, x)), Some(Shape::Ptr(m2, y))) if m1 != m2 => self.unify(x, y),
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {

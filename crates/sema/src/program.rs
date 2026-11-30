@@ -3760,7 +3760,22 @@ impl Program {
                     && !self.is_tuple(sid)
                     && self.impls.contains(&(self.base_of(sid), "Copy".to_string())) =>
             {
-                Some(self.structs[sid as usize].args.iter().all(|&a| self.implements(a, "Copy")))
+                // (a written one holds by its own bounds: `impl<T: ?Sized> Copy for Unique<T> {}` is `Unique<str>`'s,
+                // `impl<T: Copy> Copy for W<T>` is not `W<String>`'s)
+                let b = self.base_of(sid);
+                if self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == "Copy")) {
+                    return Some(self.structs[sid as usize].args.iter().all(|&a| self.implements(a, "Copy")));
+                }
+                Some(self.impl_selfs.get(&(b, "Copy".to_string())).is_none_or(|v| {
+                    v.iter().any(|(st, n, bounds)| {
+                        let mut sol = vec![None; *n];
+                        self.match_ty(*st, t, &mut sol)
+                            && bounds.iter().all(|(i, bn)| match sol.get(*i).copied().flatten() {
+                                Some(a) if !relaxed_bound(bn) => self.implements(a, bn),
+                                _ => true,
+                            })
+                    })
+                }))
             }
             // (iterables: iterators, `&[T; N]` / `&[T]` / `&Vec<T>`, Option, ranges and the collections with into_iter)
             (_, "IntoIterator") => {
