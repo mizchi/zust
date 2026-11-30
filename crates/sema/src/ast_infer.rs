@@ -1767,10 +1767,19 @@ impl Inf<'_> {
                         v
                     }
                     None => {
-                        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+                        let mut segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+                        // (`core::f32::NAN` / `::core::f32::NAN` / `std::f64::consts::PI`: the primitive's constant past
+                        // std's root (num-traits, #320))
+                        if segs.len() > 2 && matches!(segs[0], "std" | "core") && Ty::prim(segs[1]).is_some() {
+                            segs.remove(0);
+                        }
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
                             Some(t) if segs.len() == 2 => self.known(t),
+                            // (`f32::consts::PI`: the float)
+                            None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
+                                self.known(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 })
+                            }
                             // (a float's constants: `x == f32::NAN` makes `let x = 42.0;` an f32. std's only: a trait's
                             // `const TAG: f64` for f32 is read as declared)
                             None if segs.len() == 2

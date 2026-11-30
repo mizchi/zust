@@ -1678,6 +1678,18 @@ impl Cx<'_> {
         }
         // `x.clamp(lo, hi)` (整数も Ord な型も): prelude の __exr_clamp
         if method == "clamp" && margs.len() == 2 && self.prog.index.contains_key("__exr_clamp") {
+            // (`rhs.clamp(0.0, 1.0)` with `rhs: &f32` (nu-ansi-term, #320): the float's own clamp, through `*rhs`, as
+            // rustc's probe reaches it (a float has no Ord, whose clamp a reference to an integer takes))
+            if let Some(Ty::Ref(_, i)) = self.peek(recv) {
+                if self.strip_refs(*i).is_float() {
+                    let d = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(recv.clone()), Default::default())));
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), vec![], margs.clone(), Default::default()));
+                    if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.expr(ne, expected);
+                }
+            }
             let own = match self.peek(recv).map(|t| self.strip_refs(t)) {
                 Some(Ty::Struct(sid)) => self.prog.method(sid, "clamp").is_some(),
                 Some(_) => false,
