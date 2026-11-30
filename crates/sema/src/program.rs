@@ -850,7 +850,13 @@ pub struct Program {
     pub static_self_consts: FxMap<u32, Vec<u8>>,
     /// Summary::const_regions, by constant: the codes of its type against its impl's lifetimes, and the impl's self
     /// type's slots (which say which of them a use's path writes)
-    pub const_regions: FxMap<u32, (Vec<u8>, Vec<u8>)>,
+    /// (and the codes of the lifetimes the impl's trait path writes, RImplSyn::trait_lts: `impl<'a, T> Foo<'a> for T`'s
+    /// 'a is what `<() as Foo<'b>>::C` writes there)
+    pub const_regions: FxMap<u32, (Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// The consts of the program's blanket impls (`impl<T> Tr for T { const C: u32 = 22; }`), by constant: the trait,
+    /// the impl's parameter and the trait's arguments as the impl writes them, for a use through the trait (`<() as
+    /// Tr>::C`, `T::C` with T: Tr)
+    pub blanket_consts: FxMap<u32, (String, String, Vec<TySyn>)>,
     /// Summary::assoc_regions, by associated type (its index in assocs): the codes of its value against its impl's
     /// lifetimes, the impl's self type's codes, the `'d: 'a` its header declares of them, and the codes of the
     /// lifetimes its trait path writes (RImplSyn::trait_lts)
@@ -888,6 +894,9 @@ pub struct Program {
     pub prim_ref_only: HashSet<(Ty, String)>,
     /// The traits implemented for `&[T]` (`impl BufRead for &[u8]`)
     pub ref_slice_traits: HashSet<String>,
+    /// The program's trait impls for slices and arrays (`impl<T> Tr for [T] {}`): the self type with the impl's
+    /// parameters, the trait and how many parameters, for the trait's default methods (prim_method)
+    pub slice_impls: Vec<(Ty, String, usize)>,
     /// Closure fn id → definition
     pub closures: FxMap<u32, ClosureDef>,
     /// (parent fn id, preorder index) → closure fn id
@@ -1660,6 +1669,27 @@ pub fn written_type_args(inner: &str) -> Vec<&str> {
     parts.into_iter().map(str::trim).filter(|a| !a.is_empty() && !a.starts_with('\'') && !a.contains('=')).collect()
 }
 
+/// The lifetime arguments a bound writes on its trait, in order: `Foo<'a, u8, 'static>` gives `'a` and `'static`
+pub fn written_lifetimes(bound: &str) -> Vec<&str> {
+    let Some(inner) = bound.split_once('<').and_then(|(_, r)| r.trim_end().strip_suffix('>')) else { return vec![] };
+    let (mut parts, mut depth, mut st, mut prev) = (vec![], 0i32, 0usize, b' ');
+    for (k, &c) in inner.as_bytes().iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if prev != b'-' => depth -= 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&inner[st..k]);
+                st = k + 1;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    parts.push(&inner[st..]);
+    parts.into_iter().map(str::trim).filter(|a| a.starts_with('\'')).collect()
+}
+
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
@@ -1754,6 +1784,7 @@ impl Program {
             static_copy: FxSet::default(),
             static_self_consts: FxMap::default(),
             const_regions: FxMap::default(),
+            blanket_consts: FxMap::default(),
             assoc_regions: FxMap::default(),
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
@@ -1849,6 +1880,7 @@ impl Program {
             prim_impls: HashSet::default(),
             prim_ref_only: HashSet::default(),
             ref_slice_traits: HashSet::default(),
+            slice_impls: vec![],
             closures: FxMap::default(),
             closure_by: FxMap::default(),
             closure_of_struct: FxMap::default(),
@@ -2100,7 +2132,15 @@ impl Program {
                     }
                     // (one whose type names the impl's lifetimes: a use instantiates them)
                     if let (Some(r), Some((_, codes))) = (sums[h as usize].hdr_regions.as_ref(), sm.const_regions.iter().find(|x| x.0 == *n)) {
-                        p.const_regions.insert(p.consts.len() as u32, (codes.clone(), r.self_slots.clone()));
+                        p.const_regions.insert(p.consts.len() as u32, (codes.clone(), r.self_slots.clone(), r.trait_lts.clone()));
+                    }
+                    // (a blanket impl's: found through the trait)
+                    let hs = &sums[h as usize];
+                    if let (Some(tr), Some(st)) = (hs.impl_trait.as_ref(), hs.impl_self.as_ref().filter(|st| hs.impl_generics.iter().any(|g| &g.0 == *st))) {
+                        // (also one named `T as B::C`, beside another trait's `T::C`)
+                        if stat.is_none() {
+                            p.blanket_consts.insert(p.consts.len() as u32, (tr.clone(), st.clone(), hs.impl_trait_args.clone()));
+                        }
                     }
                 }
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
@@ -2871,6 +2911,13 @@ impl Program {
                 // (`impl BufRead for &[u8]`: remembered for whether bounds hold)
                 if sn == "__slice" && matches!(sm.impl_self_ty, Some(TySyn::Ref(false, _))) && !tr.contains('<') {
                     p.ref_slice_traits.insert(tr.clone());
+                }
+                // (`impl<T> Tr for [T] {}` of a trait of the program's: its default methods are the slice's)
+                if (sn == "__array" || sn == "__slice") && !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) && p.traits.contains_key(tr) {
+                    let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
+                        p.slice_impls.push((t, tr.clone(), gn.len()));
+                    }
                 }
                 // (`impl<'a, T> Tr for &'a [T; 3]` of a trait of the program's: the self type with the impl's
                 // parameters, matched against a type for bounds)
@@ -5413,6 +5460,19 @@ impl Program {
                     && self.names[d as usize].rsplit("::").next() == Some(name)
                 {
                     found = Some(d);
+                }
+            }
+        }
+        // (a default method of a trait implemented for slices or arrays, `impl<T> Tr for [T] {}`: when the impl's
+        // self type fits t)
+        if found.is_none() && matches!(t, Ty::Slice(_) | Ty::Array(..)) {
+            for (pt, tr, n) in &self.slice_impls {
+                if !self.match_ty(*pt, t, &mut vec![None; *n]) {
+                    continue;
+                }
+                if let Some(&d) = self.traits.get(tr).and_then(|v| v.iter().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name))) {
+                    found = Some(d);
+                    break;
                 }
             }
         }
