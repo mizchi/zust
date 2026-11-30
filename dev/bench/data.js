@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796055993496,
+  "lastUpdate": 1796055996963,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -160485,6 +160485,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 89.255,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8c736c2d09441842e863ea82cf9be320d3a7eb05",
+          "message": "Region check part 65: the lifetimes a struct hides among a fn type's inputs (E0106), items of a type with fn pointer type arguments by their binders (E0599), associated types named without a trait (E0223) (higher-ranked bounds, 23) (#480)\n\nRegion check part 65: the lifetimes a struct hides among a fn type's inputs (E0106), items of a type with fn pointer type arguments by their binders (E0599), associated types named without a trait (E0223) (higher-ranked bounds, 23)",
+          "timestamp": "2026-12-01T01:20:04+09:00",
+          "tree_id": "db016125ed5a88a8a1d98f17de68f9c81556c28a",
+          "url": "https://github.com/mizchi/zust/commit/8c736c2d09441842e863ea82cf9be320d3a7eb05"
+        },
+        "date": 1796055996587,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 64.706,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.879,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.786,
             "unit": "%"
           }
         ]
