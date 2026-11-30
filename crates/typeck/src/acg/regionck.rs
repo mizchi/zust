@@ -5403,11 +5403,28 @@ impl Cx<'_> {
     /// const C: &'a u32 = &22; }`): its value is of the regions the path writes on the self type for them, a fresh one
     /// where it writes none (returned as `&'static u32`: "lifetime may not live long enough")
     pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32) {
-        let Some((codes, self_slots)) = self.prog.const_regions.get(&ci) else { return };
+        let Some((codes, self_slots, trait_lts)) = self.prog.const_regions.get(&ci) else { return };
         if !self.rg_on() {
             return;
         }
         let prog = self.prog;
+        // (the lifetimes the path gives the impl's trait: those its trait segment writes (`<() as Foo<'a>>::C`), or a
+        // type parameter's bound of the trait (`T::C` with `T: Foo<'a>`))
+        let tr_lts: Vec<&str> = if trait_lts.is_empty() {
+            vec![]
+        } else {
+            match e {
+                Expr::Path(Some(_), p) if p.segs.len() >= 2 => {
+                    p.segs[p.segs.len() - 2].args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect()
+                }
+                Expr::Path(None, p) if p.segs.len() == 2 => {
+                    let tr = prog.blanket_consts.get(&ci).map(|b| b.0.as_str());
+                    let bound = prog.sigs[self.root as usize].generics.iter().filter(|g| g.0 == p.segs[0].name).flat_map(|g| g.1.iter()).find(|b| tr.is_some_and(|tr| b.split('<').next().unwrap_or("").trim().rsplit("::").next() == Some(tr)));
+                    bound.map(|b| crate::program::written_lifetimes(b)).unwrap_or_default()
+                }
+                _ => vec![],
+            }
+        };
         let seg = match e {
             Expr::Path(None, p) if p.segs.len() >= 2 => Some(&p.segs[p.segs.len() - 2]),
             Expr::Path(Some(q), _) => match &**q {
@@ -5435,7 +5452,15 @@ impl Cx<'_> {
             let v = match at.map(|j| written[j]) {
                 Some(R_STATIC) => STATIC,
                 Some(c) if (c as usize) < self.rg.lts.len() => self.rg.lts[c as usize],
-                _ => self.rg.var(),
+                _ => {
+                    // (one of the trait's arguments: the lifetime the path gives there)
+                    let l = trait_lts.iter().position(|&c| c as usize == k).filter(|_| tr_lts.len() == trait_lts.len()).map(|j| tr_lts[j]);
+                    match l {
+                        Some("'static") => STATIC,
+                        Some(l) => self.rg.lt_names.iter().position(|x| x == l).and_then(|i| self.rg.lts.get(i).copied()).unwrap_or_else(|| self.rg.var()),
+                        None => self.rg.var(),
+                    }
+                }
             };
             lts.push(v);
         }

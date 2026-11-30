@@ -3307,7 +3307,19 @@ impl Cx<'_> {
                     return Ok(None);
                 }
             }
-            let Some(id) = self.prog.prim_self_method(t, &name) else {
+            // (an array's method of a trait implemented for slices, `impl<T> Tr for [T]`, when none is the array's: the
+            // array unsized to the slice, as rustc's probe reaches `[T]` after `[T; N]`. Not a name the slice has a
+            // method of its own, which the probe takes first)
+            let mut unsize = None;
+            let found = self.prog.prim_self_method(t, &name).or_else(|| match t {
+                Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
+                    let r = self.prog.prim_self_method(Ty::Slice(e), &name);
+                    unsize = r.map(|_| (Ty::Slice(e), n));
+                    r
+                }
+                _ => None,
+            });
+            let Some(id) = found else {
                 return Ok(None);
             };
             if !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))) {
@@ -3342,6 +3354,11 @@ impl Cx<'_> {
                     }
                 }
                 vt = Ty::Ref(mutable, intern(vt));
+            }
+            // (the slice's method: the fat pointer (the array's address, N))
+            if let (Some((st, n)), Ty::Ref(m, Ty::Array(..))) = (unsize, vt) {
+                v = self.make_fat(v, n as i64);
+                vt = Ty::Ref(m, intern(st));
             }
             let args: Vec<&Expr> = margs.iter().collect();
             // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for the other method calls)
@@ -4843,11 +4860,19 @@ impl Cx<'_> {
                 && !hold
                 && matches!(strip_paren(a), Expr::Call(..) | Expr::MethodCall(..))
                 && matches!((pt, self.prog.partial_subst(pt, &sol)), (Ty::Ref(..), _) | (_, Ty::Ref(..)));
-            if top_ref || hold || ref_result {
+            // (an argument of a type parameter the result does not name, bound by an `Fn..` whose parameters are shared
+            // references or values and whose result holds no reference (`eq: impl FnMut(&T) -> bool` of `fn get(&self,
+            // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
+            // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
+            let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip)) && self.arg_apart(&sig0, pt, &fb);
+            if top_ref || hold || ref_result || apart {
                 self.bk_frame();
             }
             let r = self.expr(a, exp);
-            if hold && !top_ref {
+            if apart {
+                let srcs = self.bk_frame_end_quiet();
+                self.bk_call_temp_all(&srcs);
+            } else if hold && !top_ref {
                 let srcs = self.bk_frame_end();
                 if r.as_ref().is_ok_and(|x| self.bk_ty(x.1).1) {
                     self.bk_call_temp_all(&srcs);
@@ -6660,6 +6685,30 @@ pub(crate) fn blanket_bounds_hold(prog: &crate::program::Program, t: Ty, bs: &[S
             _ => prog.implements(t, b),
         }
     })
+}
+
+/// t names the type parameter k (an associated type or a `dyn` with parameters may: counted as naming it)
+fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+    match t {
+        Ty::Param(p) => p == k,
+        _ if depth >= 8 => prog.has_param(t),
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => names_param(prog, *i, k, depth + 1),
+        Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| names_param(prog, a, k, depth + 1)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| names_param(prog, a, k, depth + 1)),
+        _ => prog.has_param(t),
+    }
+}
+
+impl Cx<'_> {
+    /// The argument for the parameter of type pt is apart from the call's result: pt is a type parameter the result
+    /// does not name, its bound an `Fn..` (fb: the bound's parameters and result) that is given no `&mut` (nor a
+    /// type parameter by value, which may be one) and returns a value that holds no reference
+    fn arg_apart(&mut self, sig: &crate::program::FnSig, pt: Ty, fb: &Option<(Vec<Ty>, Ty)>) -> bool {
+        let (Ty::Param(k), Some((bps, bret))) = (pt, fb) else { return false };
+        let plain = |t: Ty| t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64);
+        let shared = |t: Ty| matches!(t, Ty::Ref(false, _)) || plain(t);
+        plain(*bret) && bps.iter().all(|&t| shared(t)) && !names_param(self.prog, sig.ret, k, 0)
+    }
 }
 
 /// t names the type parameter 0 (a trait's `Self`, or a blanket impl's `T`)
