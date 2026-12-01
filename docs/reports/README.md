@@ -176,3 +176,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-01 | [Region (lifetime) checking, part 76: the implied bounds of an impl header with its projections normalized (E0491) (higher-ranked bounds, 34)](2026-12-01-01-region-check-76.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 77: trait object coercions in generic bodies proved by the parameters' bounds (E0277), closures' captures of type parameters bounded by 'static (higher-ranked bounds, 35)](2026-12-01-02-region-check-77.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 78: holes of fn pointer annotations inferred from their uses (higher-ranked bounds, 36)](2026-12-01-03-region-check-78.md) |
+| 2026-12-01 | [Region (lifetime) checking, part 79: integer literals through where clauses on references, receivers under more references than an impl for `&X`, captures confined to closures (higher-ranked bounds, 37)](2026-12-01-04-region-check-79.md) |
