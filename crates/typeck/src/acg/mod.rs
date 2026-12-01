@@ -2685,8 +2685,23 @@ impl Cx<'_> {
         format!("{}:{}: {m}", self.line_base + sp.line, sp.col + 1)
     }
 
+    /// Follow built-in reference dereferences, stopping at the target or a shared reference
+    /// that cannot provide mutable access.
+    fn deref_refs(&mut self, mut v: Option<Value>, mut t: Ty, want: Ty) -> V {
+        while let (Ty::Ref(wm, _), Ty::Ref(om, inner @ Ty::Ref(..)), Some(val)) = (want, t, v) {
+            // (a `&mut` is not reached through a shared reference: `&&mut u8` is no `&mut u8`)
+            if t == want || t.is_fat() || (wm && !om) {
+                break;
+            }
+            // (`&&str` の値は `&str` (fat) の置き場所のアドレスで、`&str` の表現と同じ: 読まない)
+            v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
+            t = *inner;
+        }
+        (v, t)
+    }
+
     /// `&&T` (`&&&T` ..) を `&T` の場所に渡すときの deref の強制変換
-    pub fn deref_coerce(&mut self, mut v: Option<Value>, mut t: Ty, want: Ty) -> (Option<Value>, Ty) {
+    pub fn deref_coerce(&mut self, v: Option<Value>, t: Ty, want: Ty) -> (Option<Value>, Ty) {
         // (`*mut T` where a `*const T` is wanted: the same pointer, thin or fat)
         if let (Ty::Ptr(false, w), Ty::Ptr(true, a)) = (want, t) {
             if w == a {
@@ -2698,15 +2713,7 @@ impl Cx<'_> {
         if !t.is_fat() && raw_ptr_coerces(t, want) {
             return (v, want);
         }
-        while let (Ty::Ref(wm, _), Ty::Ref(om, inner @ Ty::Ref(..)), Some(val)) = (want, t, v) {
-            // (a `&mut` is not reached through a shared reference: `&&mut u8` is no `&mut u8`)
-            if t == want || t.is_fat() || (wm && !om) {
-                break;
-            }
-            // (`&&str` の値は `&str` (fat) の置き場所のアドレスで、`&str` の表現と同じ: 読まない)
-            v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
-            t = *inner;
-        }
+        let (v, t) = self.deref_refs(v, t, want);
         // (`&String` を `&str` に)
         if let (Ty::Ref(false, Ty::Str), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (want, t, v) {
             let sd = &self.prog.structs[*sid as usize];
