@@ -7006,6 +7006,20 @@ impl Program {
                         Some(it) => (it.check(v.checked_abs())?, t),
                         None => (v.checked_abs().ok_or("overflow in constant")?, t),
                     },
+                    // (bit patterns at the receiver's width, as a value of its type again: miniz_oxide's
+                    // `(i as u16).reverse_bits()` in a static's table)
+                    ("reverse_bits", []) if t.is_some() => (t.unwrap().wrap((u.reverse_bits() >> (128 - bits)) as i128), t),
+                    ("swap_bytes", []) if t.is_some() => (t.unwrap().wrap((u.swap_bytes() >> (128 - bits)) as i128), t),
+                    ("rotate_left" | "rotate_right", [k]) if t.is_some() => {
+                        let k = (*k as u32) % bits;
+                        let k = if m == "rotate_left" { k } else { (bits - k) % bits };
+                        let mask = if bits < 128 { (1u128 << bits) - 1 } else { u128::MAX };
+                        let r = if k == 0 { u } else { ((u << k) | (u >> (bits - k))) & mask };
+                        (t.unwrap().wrap(r as i128), t)
+                    }
+                    ("wrapping_add", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_add(*b)), t),
+                    ("wrapping_sub", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_sub(*b)), t),
+                    ("wrapping_mul", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_mul(*b)), t),
                     _ => return Err(format!("unsupported method `{m}` in constant")),
                 })
             }

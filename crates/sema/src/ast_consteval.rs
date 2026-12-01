@@ -235,6 +235,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 // (`*b"..."`: a byte string literal as an array value)
                 Expr::Unary(op, x, _) if op == "*" => write(prog, x, ty, v, off, depth + 1),
                 Expr::Paren(x) => write(prog, x, ty, v, off, depth + 1),
+                // (a block that fills an array of integers by `let`s, `while`s and assignments, then names it:
+                // miniz_oxide's `static REVERSED_BITS_LOOKUP: [u16; 512] = { let mut table = [0; 512]; .. table }`)
+                Expr::Block(None, _, b) if et.is_int() => {
+                    let xs = array_block(prog, b, *et, n)?;
+                    for (i, x) in xs.into_iter().enumerate() {
+                        put_int(v, off + i as u32 * es, es, x);
+                    }
+                    Ok(())
+                }
                 _ => Err("unsupported array constant".to_string()),
             }
         }
@@ -542,4 +551,129 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
         }
         _ => return Err("unsupported float constant".to_string()),
     })
+}
+
+/// A local of a constant block: an integer, or an array of integers
+#[derive(Clone)]
+enum CVal {
+    Int(i128),
+    Arr(Vec<i128>),
+}
+
+/// The integers of an array of n elements of type et a block computes: `let`s of integers and of arrays (`[0; N]`,
+/// `[a, b]`), `while` loops, assignments to a local or an element (`t[i] = x`, `i += 1`), and a tail that names an
+/// array local. Each integer is the constant evaluator's, with the locals put in as literals
+fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec<i128>> {
+    use crate::parse::Stmt;
+    let mut env: Vec<(String, CVal)> = vec![];
+    let mut steps = 0u32;
+    let unsupported = || "unsupported array constant".to_string();
+    fn lit(x: i128) -> Expr {
+        if x < 0 {
+            Expr::Unary("-".into(), Box::new(Expr::Lit((-x).to_string(), Default::default())), Default::default())
+        } else {
+            Expr::Lit(x.to_string(), Default::default())
+        }
+    }
+    // (the expression with the locals put in: an integer local's value, an array element's by its index)
+    fn put(prog: &Program, e: &Expr, env: &[(String, CVal)]) -> R<Expr> {
+        let r = |x: &Expr| put(prog, x, env).map(Box::new);
+        Ok(match e {
+            Expr::Path(None, p) if p.segs.len() == 1 => match env.iter().rev().find(|(k, _)| *k == p.segs[0].name) {
+                Some((_, CVal::Int(x))) => Expr::Paren(Box::new(lit(*x))),
+                Some((_, CVal::Arr(_))) => return Err("unsupported array constant".to_string()),
+                None => e.clone(),
+            },
+            Expr::Index(a, k, _) => match &**a {
+                Expr::Path(None, p) if p.segs.len() == 1 => match env.iter().rev().find(|(n, _)| *n == p.segs[0].name) {
+                    Some((_, CVal::Arr(xs))) => {
+                        let i = prog.eval_const(&put(prog, k, env)?, 0)?;
+                        let x = *xs.get(usize::try_from(i).map_err(|_| "index out of bounds in constant")?).ok_or("index out of bounds in constant")?;
+                        Expr::Paren(Box::new(lit(x)))
+                    }
+                    _ => return Err("unsupported array constant".to_string()),
+                },
+                _ => return Err("unsupported array constant".to_string()),
+            },
+            Expr::Paren(x) => Expr::Paren(r(x)?),
+            Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
+            Expr::Binary(op, a, b, sp) => Expr::Binary(op.clone(), r(a)?, r(b)?, *sp),
+            Expr::Cast(x, t) => Expr::Cast(r(x)?, t.clone()),
+            Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
+            Expr::Lit(..) | Expr::Path(..) => e.clone(),
+            _ => return Err("unsupported array constant".to_string()),
+        })
+    }
+    fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, et: Ty) -> R<Option<String>> {
+        let bad = || "unsupported array constant".to_string();
+        for (k, st) in stmts.iter().enumerate() {
+            *steps += 1;
+            if *steps > 1 << 20 {
+                return Err("constant evaluation took too long".to_string());
+            }
+            match st {
+                Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), _, Some(init), None, _) => {
+                    let v = match init {
+                        Expr::Repeat(x, len) => {
+                            let x = prog.eval_const_as(&put(prog, x, env)?, et)?;
+                            let len = prog.eval_const(&put(prog, len, env)?, 0)?;
+                            CVal::Arr(vec![x; usize::try_from(len).map_err(|_| bad())?])
+                        }
+                        Expr::Array(xs) => CVal::Arr(xs.iter().map(|x| prog.eval_const_as(&put(prog, x, env)?, et)).collect::<R<Vec<_>>>()?),
+                        x => CVal::Int(prog.eval_const(&put(prog, x, env)?, 0)?),
+                    };
+                    env.push((name.clone(), v));
+                }
+                Stmt::Expr(Expr::While(None, c, body), _) => loop {
+                    *steps += 1;
+                    if *steps > 1 << 20 {
+                        return Err("constant evaluation took too long".to_string());
+                    }
+                    if prog.eval_const(&put(prog, c, env)?, 0)? == 0 {
+                        break;
+                    }
+                    let n0 = env.len();
+                    if run(prog, &body.stmts, env, steps, et)?.is_some() {
+                        return Err(bad());
+                    }
+                    env.truncate(n0);
+                },
+                Stmt::Expr(Expr::Assign(l, rhs), _) | Stmt::Expr(Expr::AssignOp(_, l, rhs, _), _) => {
+                    let rhs = match st {
+                        Stmt::Expr(Expr::AssignOp(op, ..), _) => Expr::Binary(op.clone(), l.clone(), rhs.clone(), Default::default()),
+                        _ => (**rhs).clone(),
+                    };
+                    match &**l {
+                        Expr::Path(None, p) if p.segs.len() == 1 => {
+                            let x = prog.eval_const(&put(prog, &rhs, env)?, 0)?;
+                            match env.iter_mut().rev().find(|(n, _)| *n == p.segs[0].name) {
+                                Some((_, v @ CVal::Int(_))) => *v = CVal::Int(x),
+                                _ => return Err(bad()),
+                            }
+                        }
+                        Expr::Index(a, i, _) => {
+                            let Expr::Path(None, p) = &**a else { return Err(bad()) };
+                            let i = prog.eval_const(&put(prog, i, env)?, 0)?;
+                            let x = prog.eval_const_as(&put(prog, &rhs, env)?, et)?;
+                            match env.iter_mut().rev().find(|(n, _)| *n == p.segs[0].name) {
+                                Some((_, CVal::Arr(xs))) => *xs.get_mut(usize::try_from(i).map_err(|_| bad())?).ok_or("index out of bounds in constant")? = x,
+                                _ => return Err(bad()),
+                            }
+                        }
+                        _ => return Err(bad()),
+                    }
+                }
+                // (the tail: the array local it names)
+                Stmt::Expr(Expr::Path(None, p), false) if k + 1 == stmts.len() && p.segs.len() == 1 => return Ok(Some(p.segs[0].name.clone())),
+                _ => return Err(bad()),
+            }
+        }
+        Ok(None)
+    }
+    let name = run(prog, &b.stmts, &mut env, &mut steps, et)?.ok_or_else(unsupported)?;
+    match env.iter().rev().find(|(k, _)| *k == name) {
+        Some((_, CVal::Arr(xs))) if xs.len() == n as usize => Ok(xs.clone()),
+        Some((_, CVal::Arr(_))) => Err(format!("expected an array with {n} elements")),
+        _ => Err(unsupported()),
+    }
 }
