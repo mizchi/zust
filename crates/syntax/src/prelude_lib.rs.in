@@ -11821,8 +11821,14 @@ impl Drop for Thread {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThreadId(u64);
+
+impl Hash for ThreadId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0);
+    }
+}
 
 impl Thread {
     pub fn id(&self) -> ThreadId {
@@ -12129,10 +12135,17 @@ impl SubAssign<Duration> for SystemTime {
 }
 
 // `std::time::Duration` (seconds and nanoseconds, as std)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Duration {
     secs: u64,
     nanos: u32,
+}
+
+impl Hash for Duration {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.secs);
+        state.write_u32(self.nanos);
+    }
 }
 
 impl Duration {
@@ -20069,11 +20082,17 @@ fn __exr_fmt_pointer<T: Pointer>(x: &T, f: &mut Formatter) {
 }
 
 // `std::time::Instant`: CLOCK_MONOTONIC's time (through the threads' `__exr_clock_gettime`)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
     // (CLOCK_MONOTONIC's time plus __EXR_INSTANT_BASE: an Instant before the clock's origin, `now - 1 day` on a
     // machine up for an hour, as std's signed seconds can)
     __in_d: Duration,
+}
+
+impl Hash for Instant {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.__in_d.hash(state);
+    }
 }
 
 const __EXR_INSTANT_BASE: u64 = 4294967296;
