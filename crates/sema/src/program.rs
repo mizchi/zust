@@ -4792,17 +4792,15 @@ impl Program {
         self.alias_defaults.insert(n.to_string(), ds.to_vec());
     }
 
-    /// The types of alias n's parameters a use leaves out (after vals), from their defaults, which may name the
-    /// parameters before them. Any other name in a default is the type where the alias is declared, never a generic
-    /// parameter of the user's (`type Pair<T, E = Error>` used as `Pair<u8>` in `fn make<Error>()` is the struct)
+    /// Resolve omitted arguments in declaration order. A default can refer to an earlier
+    /// parameter through its resolved argument. Other names come from the declaration's scope.
     #[cold]
     #[inline(never)]
-    fn fill_alias_defaults(&self, n: &str, g: &[String], vals: &mut Vec<Ty>) -> R<()> {
-        let ds = self.alias_defaults[n].clone();
-        for d in &ds[vals.len()..] {
-            let d = d.as_ref().ok_or("an alias parameter without a default")?;
-            let k = vals.len();
-            let v = self.resolve_with(d, &|x| g.iter().position(|y| y == x).filter(|&i| i < k).map(|i| vals[i]))?;
+    fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>) -> R<()> {
+        for d in &defaults[vals.len()..] {
+            let d = d.as_ref().ok_or("generic parameter without a default")?;
+            let earlier = &params[..vals.len()];
+            let v = self.resolve_with(d, &|name| earlier.iter().position(|p| p == name).map(|i| vals[i]))?;
             vals.push(v);
         }
         Ok(())
@@ -6070,7 +6068,7 @@ impl Program {
                 let (g, t) = self.aliases[n].clone();
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
-                    self.fill_alias_defaults(n, &g, &mut vals)?;
+                    self.fill_defaults(&g, &self.alias_defaults[n], &mut vals)?;
                 }
                 let sub = |x: &str| match g.iter().position(|y| y == x) {
                     Some(i) => Some(vals[i]),
@@ -6106,20 +6104,12 @@ impl Program {
                 }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
-                let filled;
+                let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if let Some(ds) = self.struct_defaults.get(&id) {
-                    let ps = &self.structs[id as usize].generics;
-                    if args.len() < ps.len() && ds[args.len()..].iter().all(Option::is_some) {
-                        let mut v: Vec<TySyn> = args.to_vec();
-                        for d in &ds[args.len()..] {
-                            let t = subst_tysyn(d.as_ref().unwrap(), &ps[..v.len()], &v);
-                            v.push(t);
-                        }
-                        filled = v;
-                        args = filled.as_slice();
+                    if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
+                        self.fill_defaults(&self.structs[id as usize].generics, ds, &mut args)?;
                     }
                 }
-                let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let mut id = id;
                 // (by the name first: this is on the way of every type application)
                 if matches!(n.as_str(), "Map" | "FilterMap" | "Scan" | "MapWhile" | "Peekable" | "Copied" | "Cloned" | "Flatten" | "FlatMap" | "Split" | "MatchIndices" | "Bytes")
