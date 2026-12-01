@@ -7445,3 +7445,15 @@ fn part77_dyn_coercions_of_placeholders_and_static_captures() {
     errors_at("trait Wrap {}\nstruct Wrapper<P>(P);\nimpl<P> Wrap for Wrapper<P> {}\nfn e<P: 'static>(p: P) -> Box<dyn Wrap + 'static> { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'static>; f() }\nfn e2<P>(p: P) -> Box<dyn Wrap + 'static> where P: 'static { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'static>; f() }\nfn g<'a, P: 'a>(p: P) -> Box<dyn Wrap + 'a> { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'a>; f() }\nfn main() {}\n", &[], "captures of 'static parameters");
     errors_at("trait Wrap {}\nstruct Wrapper<P>(P);\nimpl<P> Wrap for Wrapper<P> {}\nfn e<P>(p: P) -> Box<dyn Wrap + 'static> { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'static>; f() }\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a capture of a parameter with no bound");
 }
+
+#[test]
+fn part78_holes_of_fn_pointer_annotations() {
+    // (a `let`'s fn pointer type with holes, `fn(u32) -> _`: its parameters and result are what the uses give, as a
+    // `let`'s `Option<_>` is. Each checked with rustc 1.97)
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n    let y: u8 = x(22);\n    let _ = y;\n}\n", &[], "the result from a use");
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(&u32) -> _ = make();\n    let y: &'static u32 = x(&22);\n    let _ = y;\n}\n", &[], "a reference result");
+    errors_at("fn make<T>() -> T { panic!() }\nfn take<T>(x: T) {}\nfn main() {\n    let x: for<'a> fn(&'a u32) -> _ = make();\n    let y: &'static u32 = x(&22);\n    take::<for<'b> fn(&'b u32) -> &'b u32>(x);\n}\n", &[], "higher-ranked/subtype/return-static.rs");
+    errors_at("fn id(v: u32) -> u8 { v as u8 }\nfn main() {\n    let x: fn(_) -> _ = id;\n    let y: u8 = x(22);\n    let g: fn(_, _) -> _ = |a: u8, b: u8| a + b;\n    let _ = (y, g(1, 2));\n}\n", &[], "a fn item and a closure");
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n    let y: u8 = x(22);\n    let z: u16 = x(1);\n    let _ = (y, z);\n}\n", &[(5, "mismatched types")], "two uses that disagree");
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n}\n", &[(3, "cannot infer type parameter `T`")], "no use");
+}
