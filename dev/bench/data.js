@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796146012761,
+  "lastUpdate": 1796146016830,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -130804,6 +130804,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 112.449,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "33fc37c8926231964b75e1cf61bf9137d8e00a0c",
+          "message": "Region check part 101: type parameters of fn pointer types solved by closures, under binders too (normalize-under-binder/issue-62529-2) (higher-ranked bounds, 59) (#557)\n\nRegion check part 101: type parameters of fn pointer types solved by closures, under binders too (normalize-under-binder/issue-62529-2) (higher-ranked bounds, 59)",
+          "timestamp": "2026-12-02T02:08:57+09:00",
+          "tree_id": "f44cff82434f7bdcc00321b2d533c5cbc5cc6c00",
+          "url": "https://github.com/mizchi/zust/commit/33fc37c8926231964b75e1cf61bf9137d8e00a0c"
+        },
+        "date": 1796146016389,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.534,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.29,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.363,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 9.016,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.947,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.431,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.863,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 268.785,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 112.844,
             "unit": "MiB"
           }
         ]
