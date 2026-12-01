@@ -1709,6 +1709,33 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
     if !src.contains("crate::") || !(src.contains("use std::") || src.contains("use core::") || src.contains("use alloc::")) {
         return None;
     }
+    // (only where some `crate::m::` names a lowercase m that a `use std / core / alloc ::` line names too: most crates
+    // write none, and the tokens of the whole text are not read for them)
+    let mut named: Vec<&str> = vec![];
+    for (i, _) in src.match_indices("crate::") {
+        let rest = &src[i + 7..];
+        let n = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        let m = &rest[..n];
+        if n > 0 && rest[n..].starts_with("::") && m.starts_with(|c: char| c.is_ascii_lowercase()) && !named.contains(&m) {
+            named.push(m);
+        }
+    }
+    let imported = |m: &str| {
+        ["use std::", "use core::", "use alloc::"].iter().any(|u| {
+            src.match_indices(u).any(|(i, _)| {
+                let line = &src[i..src[i..].find(';').map_or(src.len(), |e| i + e)];
+                line.match_indices(m).any(|(k, _)| {
+                    let b = line.as_bytes();
+                    let before = k == 0 || !(b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_');
+                    let after = b.get(k + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+                    before && after
+                })
+            })
+        })
+    };
+    if !named.iter().any(|m| imported(m)) {
+        return None;
+    }
     let s = src.as_bytes();
     let toks = tokenize(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
