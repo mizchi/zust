@@ -8537,6 +8537,9 @@ fn part106_ref_mut_bindings_of_parameter_patterns() {
 
 #[test]
 fn part106_bounds_apart_in_lifetimes_only() {
+    errors_at("trait Tr<'a,T> {}\nfn f<'a,'b,T:Tr<'a,[u8;1]> + Tr<'b,[u8;2]>>() {}\nfn main() {}\n", &[], "two distinct array lengths");
+    errors_at("trait Tr<'a,T> {}\nfn f<'a,'b,T:Tr<'a,[u8;2]> + Tr<'b,[u8;2]>>() {}\nfn main() {}\n", &[(2, "cannot satisfy")], "one array length");
+    errors_at("fn f<'a,'b>() where &'a (): Sized, &'b (): Sized {}\nfn main() {}\n", &[], "the built-in Sized bound");
     errors_at("trait Tr<'a,'b> {}\nfn f<T:for<'x,'y> Tr<'x,'y> + for<'z> Tr<'z,'z>>() {}\nfn main() {}\n", &[], "different higher-ranked requirements");
     errors_at("trait Tr<'a> {}\nstruct S<'a,'b>(&'a u8, &'b u8);\nimpl<'a,'b> S<'a,'b> { fn f<T:Tr<'a>+Tr<'b>>() {} }\nfn main() {}\n", &[(3, "cannot satisfy")], "method bounds name lifetimes from the impl");
     // (two bounds of one trait on one type that differ in lifetimes only, as parameters' bounds or where clauses, on a

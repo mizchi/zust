@@ -294,27 +294,12 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, outer_lt
     Ok(())
 }
 
-/// A text without its lifetimes, and the commas and angle brackets they leave (`Tr<'a>` and `Tr<'static>` are `Tr`,
-/// `&'a()` is `&()`)
-fn erase_lts(x: &str) -> String {
-    let mut out = String::with_capacity(x.len());
-    let mut it = x.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\'' {
-            while it.peek().is_some_and(|d| d.is_alphanumeric() || *d == '_') {
-                it.next();
-            }
-        } else if !c.is_whitespace() {
-            out.push(c);
-        }
-    }
-    loop {
-        let n = out.replace("<,", "<").replace(",,", ",").replace(",>", ">").replace("<>", "");
-        if n == out {
-            return out;
-        }
-        out = n;
-    }
+/// Compare the tokens of a bound with its lifetime names erased. Literal contents,
+/// array lengths and const expressions retain their original tokens.
+fn lifetime_key(src: &str) -> Option<Vec<String>> {
+    Some(crate::parse::tokenize(src).ok()?.into_iter().map(|t| {
+        if t.kind == crate::parse::TokKind::Lifetime { "'_".into() } else { t.text }
+    }).collect())
 }
 
 /// E0283: two bounds of one trait on one type that differ in lifetimes only (`T: Tr<'a> + Tr<'b>`, `where &'a ():
@@ -342,7 +327,7 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
     }
     let declared = |l: &str| l == "'static" || l == "'_" || outer_lts.iter().any(|n| n == l)
         || g.params.iter().any(|p| matches!(p, GParam::Lifetime(n) if n == l));
-    let mut seen: Vec<((String, String), String, crate::parse::Pos, bool)> = vec![];
+    let mut seen: Vec<(_, String, crate::parse::Pos, bool)> = Vec::new();
     let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), bs.as_slice(), Vec::new())) } else { None })
         .chain(g.preds.iter().map(|(t, bs)| {
             let mut lts = Vec::new();
@@ -350,9 +335,9 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
             (crate::parse::ty_text(t), bs.as_slice(), lts)
         }));
     for (subj, bs, subj_lts) in subjects {
-        if subj.starts_with('\'') {
-            continue;
-        }
+        // The displayed subject omits a const expression or array length. Those
+        // predicates need semantic comparison, so leave them to trait selection.
+        if subj.starts_with('\'') || subj.contains("{const}") || subj.contains("; N]") { continue; }
         for b in bs {
             let Bound::Trait(false, p) = b else { continue };
             let Some(last) = p.segs.last() else { continue };
@@ -360,18 +345,20 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
                 continue;
             }
             let bound = crate::parse::path_text(p);
+            if matches!(bound.trim_start_matches("::"), "Sized" | "core::marker::Sized" | "std::marker::Sized") { continue; }
             let written = format!("{subj}: {bound}");
             if !written.contains('\'') {
                 continue;
             }
-            let key = (erase_lts(&subj), erase_lts(&bound));
+            let path = p.segs.iter().map(|seg| seg.text.as_str()).collect::<Vec<_>>().join("::");
+            let key = (lifetime_key(&subj)?, p.global, lifetime_key(&path)?);
             let mut lts = Vec::new();
             crate::regions::path_lts(p, &mut lts);
             if lts.is_empty() && subj_lts.is_empty() { continue; }
             let hr = lts.iter().chain(&subj_lts).any(|l| !declared(l));
             // Two higher-ranked requirements can coexist even when their bound
             // lifetimes have different equality patterns (Tr<'a, 'a> and Tr<'x, 'y>).
-            if let Some((_, w0, at0, hr0)) = seen.iter().find(|s| s.0 == key && s.1 != written && !(hr && s.3)) {
+            if let Some((_, w0, at0, hr0)) = seen.iter().find(|(k, w, _, h)| *k == key && *w != written && !(hr && *h)) {
                 let (at, shown) = if *hr0 && !hr { (p.pos, written.clone()) } else { (*at0, w0.clone()) };
                 let m = format!("type annotations needed: cannot satisfy `{shown}` (E0283)");
                 return Some(if at.line != 0 { format!("{}:{}: {m}", at.line, at.col + 1) } else { m });
