@@ -2014,15 +2014,26 @@ impl Bk {
                     let mut ls = self.resolve(srcs, st);
                     // (a value copied out of what a reference points to: not the loan of the place it was read from,
                     // what that place holds)
+                    // (through references too: what the place a reborrow `*r` of the scrutinee holds stands for is
+                    // what r holds, the loan of the place r borrows, which holds U values itself (`match r { Linked
+                    // { next } => *next }` of `r = &mut self.state`))
                     if let Some(mask) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
                         let mut out = Vec::with_capacity(ls.len());
-                        for ln in ls {
+                        let mut todo: Vec<u32> = ls;
+                        let mut seen: Vec<u32> = vec![];
+                        while let Some(ln) = todo.pop() {
                             if mask.get(ln as usize).copied().unwrap_or(false) {
-                                out.extend_from_slice(st.held(self.loans[ln as usize].place.local));
+                                if seen.contains(&ln) || seen.len() > 64 {
+                                    continue;
+                                }
+                                seen.push(ln);
+                                todo.extend_from_slice(st.held(self.loans[ln as usize].place.local));
                             } else {
                                 out.push(ln);
                             }
                         }
+                        out.sort_unstable();
+                        out.dedup();
                         ls = out;
                     }
                     if let Ev::Flow(..) = e {
@@ -2872,7 +2883,10 @@ impl Cx<'_> {
                 self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
             }
         }
-        let srcs = self.bk_frame_end();
+        // (what the scrutinee holds reaches the match's value through the bindings, which hold it (bk.scrut): not
+        // passed on to the enclosing frame, so that a value copied out through a binding (`next => *next` of
+        // `match &mut self.state`) holds what the copy holds, not the scrutinee's loan (anyhow's Chain::next_back))
+        let srcs = self.bk_frame_end_quiet();
         // (the temporary its `ref` bindings borrow holds what the value holds, but its own loan)
         if let Some(id) = temp_holds {
             let held: Vec<Src> = srcs.iter().copied().filter(|s| !matches!((s, own_loan), (Src::Loan(l), Some(o)) if *l == o)).collect();
@@ -3406,6 +3420,16 @@ impl Cx<'_> {
         id
     }
 
+    /// A `U` copied out of a place that srcs reach (a binding by value through a reference, `mut next` of a pattern
+    /// matched through `&mut`): a hidden local that holds srcs, copied out of as by bk_copy_out_of. Returns the copy
+    pub(crate) fn bk_copy_out_srcs(&mut self, srcs: Vec<Src>, u: Ty) -> u32 {
+        let h = self.bk.locals.len() as u32;
+        self.bk.locals.push(Local { name: "<copy>".into(), ty: u, copy: true, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(h, true));
+        self.bk_ev(Ev::Def(h, srcs));
+        self.bk_copy_out_of(h, u)
+    }
+
     /// `*x` of a value x: `&U` with U a `Copy` type holding references, copied out (srcs: what x holds). A loan of a
     /// place whose type holds U values (a container of the U x points to, or the U itself) is what x is, not what U
     /// holds: what that place holds stands for it. A loan of anything else (`&s` in `*id(&&s)`) is what U holds
@@ -3453,7 +3477,17 @@ impl Cx<'_> {
         }
         match t {
             Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.ty_holds(*i, u, depth + 1),
-            Ty::Struct(sid) => self.prog.structs[sid as usize].args.iter().any(|&a| self.ty_holds(a, u, depth + 1)),
+            // (by its type arguments; and a struct or enum of the program by its fields, which a lifetime parameter
+            // alone does not show (`W<'a> { next: Option<&'a u8> }` holds an `Option<&u8>`))
+            Ty::Struct(sid) => {
+                let st = &self.prog.structs[sid as usize];
+                if st.args.iter().any(|&a| self.ty_holds(a, u, depth + 1)) {
+                    return true;
+                }
+                let base = self.prog.base_of(sid);
+                let prelude = self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                !prelude && (st.fields.iter().any(|f| self.ty_holds(f.1, u, depth + 1)) || st.variants.iter().any(|v| v.fields.iter().any(|f| self.ty_holds(f.1, u, depth + 1))))
+            }
             _ => false,
         }
     }

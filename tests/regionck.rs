@@ -7981,3 +7981,14 @@ fn part96_review_captures_and_self_assoc_in_other_shapes() {
     errors_at("pub fn make<F: FnOnce() + Copy>(f: F) -> impl FnOnce() { || f() }\nfn main() {}\n", &[(1, "")], "FnOnce + Copy");
     errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
 }
+
+#[test]
+fn part97_copies_out_of_a_matched_reference() {
+    // (a Copy value holding references read out through a pattern's binding of a reference (`*next`), or bound by value
+    // where `mut` resets the binding mode (`Linked { mut next }`), holds what the place holds, not the loan of it: the
+    // place may be assigned after (anyhow's Chain::next_back, rustc 1.97 accepts each))
+    let state = "pub enum State<'a> {\n    Linked { next: Option<&'a u8> },\n    Other,\n}\npub struct Chain<'a> {\n    state: State<'a>,\n}\npub struct W<'a> {\n    next: Option<&'a u8>,\n}\npub struct C2<'a> {\n    state: W<'a>,\n}\n";
+    errors_at(&format!("{state}impl<'a> Chain<'a> {{\n    pub fn a(&mut self) -> Option<&'a u8> {{\n        match &mut self.state {{\n            State::Linked {{ next }} => {{\n                let n = *next;\n                self.state = State::Other;\n                n\n            }}\n            State::Other => None,\n        }}\n    }}\n    pub fn b(&mut self) -> Option<&'a u8> {{\n        match &mut self.state {{\n            State::Linked {{ mut next }} => {{\n                let n = next.take();\n                self.state = State::Other;\n                n\n            }}\n            State::Other => None,\n        }}\n    }}\n    pub fn c(&mut self) -> Option<&'a u8> {{\n        let r = &mut self.state;\n        let n = match r {{\n            State::Linked {{ next }} => *next,\n            State::Other => None,\n        }};\n        self.state = State::Other;\n        n\n    }}\n}}\nimpl<'a> C2<'a> {{\n    pub fn d(&mut self) -> Option<&'a u8> {{\n        let W {{ next }} = &mut self.state;\n        let n = *next;\n        self.state = W {{ next: None }};\n        n\n    }}\n}}\nfn main() {{}}\n"), &[], "copies");
+    // (a reference into the place itself still borrows it)
+    errors_at("pub struct W {\n    next: Option<u8>,\n}\npub struct C {\n    state: W,\n}\nimpl C {\n    pub fn f(&mut self) -> u8 {\n        let W { next } = &mut self.state;\n        let r = &*next;\n        self.state = W { next: None };\n        r.unwrap_or(0)\n    }\n}\nfn main() {}\n", &[(11, "cannot assign to `self.state` because it is borrowed")], "a reference into it");
+}
