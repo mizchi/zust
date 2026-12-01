@@ -302,9 +302,36 @@ impl Cx<'_> {
             }
             _ => self.bare_none_ty(scrut, &pats)?,
         };
-        let Some(place) = self.scrut_place(scrut, scrut_exp, &pats)? else {
+        // (what the scrutinee holds flows into the match's value only where an arm binds from it: `match *k { A => &[1],
+        // B => &[2] }` holds nothing of k (regex-syntax's ascii_class, whose `impl Iterator` result must capture no
+        // lifetime of k). A bare name that is one of the enum's variants binds nothing)
+        self.bk_frame();
+        let sp = self.scrut_place(scrut, scrut_exp, &pats);
+        let ssrcs = self.bk_frame_end_quiet();
+        let Some(place) = sp? else {
             return Ok((None, Ty::Never));
         };
+        if !ssrcs.is_empty() {
+            let variants: Vec<String> = match self.strip_refs(place.ty()) {
+                Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].variants.iter().map(|v| v.name.clone()).collect(),
+                _ => vec![],
+            };
+            fn binds(p: &Pat, vs: &[String]) -> bool {
+                match p {
+                    Pat::Ident(false, false, n, None) => !vs.iter().any(|v| v == n),
+                    Pat::Ident(..) => true,
+                    Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) | Pat::Or(ps, _) => ps.iter().any(|q| binds(q, vs)),
+                    Pat::Struct(_, fs, _) => fs.iter().any(|(_, q)| binds(q, vs)),
+                    Pat::Ref(_, q) => binds(q, vs),
+                    _ => false,
+                }
+            }
+            if pats.iter().any(|p| binds(p, &variants)) {
+                for s in ssrcs {
+                    self.bk.src(s);
+                }
+            }
+        }
         let scrut_drop = self.bk.scrut_drop.take();
         // (E0004: the arms must cover the scrutinee's type; user code only)
         if self.user_code {

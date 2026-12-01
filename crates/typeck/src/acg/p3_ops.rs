@@ -1493,7 +1493,12 @@ impl Cx<'_> {
         // (the condition is a scope of its own: its temporaries are dropped before either branch runs)
         let t0 = self.temps.len();
         let bk0 = self.bk.stmt_temps.len();
-        let (c, ct) = self.expr(cond, Some(Ty::Bool))?;
+        // (a bool holds nothing: what the condition reads does not flow into the if's value, `if *k > 1 { &[1] } else
+        // { &[2] }` holds nothing of k)
+        self.bk_frame();
+        let cr = self.expr(cond, Some(Ty::Bool));
+        self.bk_frame_end_quiet();
+        let (c, ct) = cr?;
         self.same(SP, ct, Ty::Bool)?;
         let Some(c) = c else {
             return Ok((None, Ty::Never));

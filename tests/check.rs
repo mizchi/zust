@@ -4570,3 +4570,23 @@ fn constant_errors_at_their_place() {
     assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
     assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
 }
+
+#[test]
+fn impl_trait_result_of_a_match_or_if_on_a_parameter() {
+    // (edition 2021, whose `impl Trait` result captures no lifetime of its own: what a match's scrutinee or an if's
+    // condition reads is not in its value unless an arm binds from it (regex-syntax's ascii_class). Each expected line
+    // is rustc 1.100's; None where rustc accepts the source)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let e0700 = |l: usize| Some((l, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
+    for (src, want) in [
+        ("#[derive(Clone, Copy)]\nenum K { A, B }\nfn f(k: &K) -> impl Iterator<Item = u8> {\n    use K::*;\n    let s: &'static [u8] = match *k {\n        A => &[1],\n        B => &[2],\n    };\n    s.iter().copied()\n}\nfn main() { let _ = f(&K::A); }\n", None),
+        ("fn f(k: &u8) -> impl Iterator<Item = u8> {\n    let s: &'static [u8] = if *k > 1 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn main() { let _ = f(&3); }\n", None),
+        ("fn g(k: &[u8]) -> impl Iterator<Item = u8> {\n    match k {\n        x => x.iter().copied(),\n    }\n}\nfn main() { let _ = g(&[1]); }\n", e0700(3)),
+        ("fn g(k: &[u8]) -> impl Iterator<Item = u8> {\n    let s = if k.is_empty() { k } else { &k[1..] };\n    s.iter().copied()\n}\nfn main() { let _ = g(&[1]); }\n", e0700(3)),
+    ] {
+        assert_eq!(check(src), want, "{src}");
+    }
+}
