@@ -4067,7 +4067,7 @@ impl Cx<'_> {
     ///
     /// Returns whether the closure holds a copy of the variable of which only the `Copy` parts it uses count: the
     /// code then empties the copy's parts that need dropping, and the variable stays where it was
-    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool) -> bool {
+    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool) -> bool {
         if !self.bk_on() {
             return false;
         }
@@ -4211,6 +4211,16 @@ impl Cx<'_> {
                 // reborrows of passing it, which a capture is not (`move || *r = 1`, `|| { let bar = r; }`, a
                 // pattern's binding of it, ValMove). Passed as an argument, it may be reborrowed
                 // (`drop::<&mut U>(r)`): not followed)
+                // (a call of a parameter declared `F: FnOnce` consumes F in the generic body. Instantiating F
+                // with a Copy closure does not turn this capture into a borrow of the parameter's slot.)
+                // Keep the conservative loan for a parameter that may carry borrows: the result of a wrapper
+                // returning `impl FnOnce` does not always carry the loans from its argument. A captureless
+                // closure's return type can contain references, but its environment cannot hold any borrows.
+                let captureless = || match t {
+                    Ty::Struct(sid) => prog.closure_of_struct.get(&prog.base_of(sid)).and_then(|id| prog.closures.get(id)).is_some_and(|cd| cd.captures.is_empty()),
+                    _ => false,
+                };
+                let capture_by_value = move_kw || (consumes_param && (!self.bk.locals[l as usize].refs || captureless()));
                 let moved = move_kw || let_moved || mode == CapMode::ValMove;
                 let copy = pt.is_none_or(|t| self.bk_ty(t).0 && !(matches!(t, Ty::Ref(true, _)) && moved));
                 // (a copy a closure with no `move` holds of what it only reads: rustc's closure borrows it. Not of a
@@ -4234,7 +4244,7 @@ impl Cx<'_> {
                     self.bk.src(Src::Loan(ln));
                     continue;
                 }
-                if !(copy && !move_kw && pt.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_)))) {
+                if !(copy && !capture_by_value && pt.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_)))) {
                     self.bk_acc_place(p, if copy { Acc::Read } else { Acc::Move }, sp);
                     continue;
                 }

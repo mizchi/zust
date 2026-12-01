@@ -3577,7 +3577,8 @@ impl Cx<'_> {
             caps.push((loc, t));
             // (a guard's checks of the arm's bindings (bk_ev) of a closure's captures: only a mutable borrow)
             let gc = std::mem::replace(&mut self.bk.guard_cap, true);
-            copy_caps.push(self.bk_capture(c, n, loc, t, by_move));
+            let consumes_param = cd.consumed_params.contains(&(i as u64));
+            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param));
             self.bk.guard_cap = gc;
         }
         // (a capture held by value (a `move` closure's) of a local not declared `mut`, which the body assigns or borrows

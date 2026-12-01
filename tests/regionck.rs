@@ -7961,6 +7961,29 @@ fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
     // the fn's (once_cell's get_or_init, rustc 1.97 accepts it); of `F: Fn() -> T` the closure borrows f, which a
     // returned closure may not)
     errors_at("pub struct C<T> {\n    v: Option<T>,\n}\nimpl<T> C<T> {\n    pub fn a<F: FnOnce() -> T>(&self, f: F) -> &T {\n        match self.b(|| Ok::<T, u8>(f())) {\n            Ok(v) => v,\n            Err(_) => loop {},\n        }\n    }\n    pub fn b<F: FnOnce() -> Result<T, E>, E>(&self, f: F) -> Result<&T, E> {\n        let _ = f;\n        Ok(self.v.as_ref().unwrap())\n    }\n}\npub fn make<T, F: FnOnce() -> T>(f: F) -> impl FnOnce() -> T {\n    || f()\n}\npub fn boxed<T: 'static, F: 'static>(f: F) -> Box<dyn FnOnce() -> T> where F: FnOnce() -> T {\n    Box::new(|| f())\n}\nfn main() {}\n", &[], "FnOnce");
+    errors_at(r#"struct Cell<T> { value: T }
+impl<T> Cell<T> {
+    fn get_or_init<F>(&self, f: F) -> &T
+    where F: FnOnce() -> T,
+    {
+        match self.try_init(|| Ok::<T, u8>(f())) {
+            Ok(value) => value,
+            Err(_) => unreachable!(),
+        }
+    }
+    fn try_init<F, E>(&self, f: F) -> Result<&T, E>
+    where F: FnOnce() -> Result<T, E>,
+    {
+        let _ = f()?;
+        Ok(&self.value)
+    }
+}
+fn wrap<F: FnOnce() -> u8>(f: F) -> impl FnOnce() -> u8 { || f() }
+fn main() {
+    let cell = Cell { value: 42u8 };
+    assert_eq!(*cell.get_or_init(|| 1), wrap(|| 42)());
+}
+"#, &[], "FnOnce instantiated with a Copy closure");
 }
 
 #[test]
@@ -7979,6 +8002,18 @@ fn part96_review_captures_and_self_assoc_in_other_shapes() {
     // them apart, `Self::Out<'a>` is no `Self::Out<'b>`)
     errors_at("pub fn f() {\n    let mut n = 1u8;\n    let r = Some(()).map(|_| {\n        let ref x = n;\n        x\n    }).unwrap();\n    n = 2;\n    println!(\"{} {}\", r, n);\n}\nfn main() {}\n", &[(7, "cannot assign to `n` because it is borrowed")], "let ref");
     errors_at("pub fn make<F: FnOnce() + Copy>(f: F) -> impl FnOnce() { || f() }\nfn main() {}\n", &[(1, "")], "FnOnce + Copy");
+    errors_at(r#"trait IndirectCopy: Copy {}
+impl<T: Copy> IndirectCopy for T {}
+fn make<F: FnOnce() -> u8 + IndirectCopy>(f: F) -> impl FnOnce() -> u8 { || f() }
+fn main() { let _ = make(|| 42)(); }
+"#, &[(3, "E0373")], "FnOnce with Copy inherited from a supertrait");
+    errors_at(r#"fn wrap<F: FnOnce() -> u8>(f: F) -> impl FnOnce() -> u8 { || f() }
+fn escapes() -> impl FnOnce() -> u8 {
+    let local = 42u8;
+    wrap(|| local)
+}
+fn main() { let _ = escapes()(); }
+"#, &[(1, "E0373")], "FnOnce wrapper holds a callback borrowing a local");
     errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
 }
 
