@@ -2023,6 +2023,24 @@ impl Cx<'_> {
             Some(self.prog.names[c as usize].clone())
         };
         let ref_call = ref_impl(p0_ty).filter(|_| is_place_expr(recv));
+        let prog = self.prog;
+        let pin_base = match p0_ty {
+            Ty::Struct(s) => {
+                let base = prog.base_of(s);
+                (prog.structs[base as usize].name == "Pin" && prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from)).then_some(base)
+            }
+            _ => None,
+        };
+        // A method with `self: Pin<&mut Self>` needs the original pin of its Self. Merely finding a method
+        // on the Pin wrapper does not make `Pin<&mut Pin<P>>` a candidate for `Pin<&mut Vec<u8>>`.
+        let fits_pin = |id: u32| {
+            let Some(pin) = pin_base else { return true };
+            let sig = &prog.sigs[id as usize];
+            match sig.params.first().copied() {
+                Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut vec![None; sig.generics.len()]),
+                _ => true,
+            }
+        };
         let (a, o, sid, id) = loop {
             let (a, o, sid) = loop {
                 wrap = match p.ty() {
@@ -2184,11 +2202,11 @@ impl Cx<'_> {
                 }
                 let key = format!("{}::{name}", self.prog.structs[self.prog.base_of(sid) as usize].name);
                 let user = |d: u32| self.prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
-                match self.trait_candidate_where(&key, tr, |i| self.self_fits(i, Ty::Struct(sid))) {
+                match self.trait_candidate_where(&key, tr, |i| fits_pin(i) && self.self_fits(i, Ty::Struct(sid))) {
                     Some(c) if user(c) && self.prog.sigs[c as usize].has_self => break (a, o, sid, c),
                     Some(_) => {}
                     None => {
-                        if let Some(d) = self.trait_default(tr, &name, Ty::Struct(sid)).filter(|&d| user(d)) {
+                        if let Some(d) = self.trait_default(tr, &name, Ty::Struct(sid)).filter(|&d| user(d) && fits_pin(d)) {
                             break (a, o, sid, d);
                         }
                     }
@@ -2199,7 +2217,8 @@ impl Cx<'_> {
             // (not a blanket impl's whose bounds do not hold of a type that derefs: rustc's probe goes on to what it
             // derefs to, `self.inner.clone_box()` of a `Box<NoDrop<dyn IterTrait>>` beside `impl<I: Clone + ..>
             // IterTrait for I` is the object's (syn's punctuated.rs))
-            let found = self.prog.self_method_at(sid, &name, wrap).or_else(|| self.prog.self_default_method(sid, &name)).filter(|&id| {
+            let own = self.prog.self_method_at(sid, &name, wrap).filter(|&id| fits_pin(id));
+            let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id))).filter(|&id| {
                 if self.prog.blanket.get(&name) != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
                 }
@@ -2408,7 +2427,8 @@ impl Cx<'_> {
             }
         }
         if let (Ty::Struct(ps), true) = (self.prog.sigs[id as usize].params[0], via_deref) {
-            if self.prog.structs[self.prog.base_of(ps) as usize].name == "Pin" && p0t == Ty::Struct(ps) {
+            let base = self.prog.base_of(ps);
+            if self.prog.structs[base as usize].name == "Pin" && (p0t == Ty::Struct(ps) || (pin_base == Some(base) && fits_pin(id))) {
                 if let Place::Mem(a0, o0, _) = p0 {
                     let v0 = self.addr_plus(a0, o0);
                     // (a `Pin<&mut Self>` moves into the call, as it is no `&mut` a call reborrows: a use of it after is
@@ -7002,6 +7022,36 @@ impl Cx<'_> {
         fin(stmts)
     }
 
+    /// Call the std implementation for `&[u8]` with its original `&mut Self` argument.
+    fn slice_io_ufcs(&self, tr: &str, method: &str, args: &[Expr]) -> Option<Expr> {
+        if !matches!(tr, "Read" | "BufRead") || self.prog.user_traits.contains(tr) {
+            return None;
+        }
+        let first = args.first()?;
+        let is_receiver = |ty| matches!(ty, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8))));
+        if !self.peek(first).is_some_and(is_receiver) {
+            // `&mut *pin` in an AsyncRead shim is a reference to the pinned slice, not to the Pin's pointer field.
+            let Expr::Ref(true, value) = strip_paren(first) else { return None };
+            let Expr::Unary(op, pin, _) = strip_paren(value) else { return None };
+            let Ty::Struct(sid) = self.peek(pin)? else { return None };
+            let base = self.prog.base_of(sid);
+            if op != "*" || self.prog.structs[base as usize].name != "Pin" || !self.prog.is_prelude_ty(Ty::Struct(sid))
+                || !self.prog.structs[sid as usize].args.first().copied().is_some_and(is_receiver)
+            {
+                return None;
+            }
+        }
+        let name = format!("__slice::__ref_{method}");
+        let id = self.trait_candidate_where(&name, tr, |id| {
+            self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from)
+                && self.prog.sigs[id as usize].params.first().copied().is_some_and(is_receiver)
+        })?;
+        if self.prog.overloads.contains_key(&name) {
+            self.keep_overload.set(Some(id));
+        }
+        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args.to_vec()))
+    }
+
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
         let Expr::Call(func, cargs) = e else { return None };
         let Expr::Path(qself, p) = &**func else { return None };
@@ -7022,6 +7072,9 @@ impl Cx<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = q.segs[0].name.clone();
                 let ms = q.segs[1].name.clone();
+                if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
+                    return Some(call);
+                }
                 if let Some(ds) = self.prog.traits.get(&tr) {
                     let selfm = ds
                         .iter()

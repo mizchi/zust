@@ -1272,6 +1272,10 @@ impl Cx<'_> {
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
                 || (!m2 && self.prog.is_prelude_rc(base))
                 || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"))
+                // std::io's vectored buffer wrappers dereference to their byte slices.
+                || (matches!(wi, Ty::Slice(Ty::U8))
+                    && (self.prog.structs[base as usize].name == "IoSliceMut" || (!m2 && self.prog.structs[base as usize].name == "IoSlice"))
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
                 || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
