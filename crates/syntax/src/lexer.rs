@@ -923,6 +923,15 @@ mod tests {
         "#;
         assert!(qualify_glob_variants(src, &mut vec![]).is_none());
 
+        for declaration_and_pattern in [
+            "struct lower { X: E } fn f(value: lower) { let lower { X } = value; }",
+            "struct Holder<T> { X: T } fn f(value: Holder<E>) { let Holder::<E> { X } = value; }",
+            "enum Wrap<T> { Item { X: T } } fn f(value: Wrap<E>) { let Wrap::<E>::Item { X } = value; }",
+        ] {
+            let src = format!("enum Other {{ X }} mod m {{ use self::E::*; enum E {{ X }} {declaration_and_pattern} }}");
+            assert!(qualify_glob_variants(&src, &mut vec![]).is_none(), "{src}");
+        }
+
         let macro_item = "enum Other { X } mod m { use self::E::*; enum E { X } macro_rules! def { () => { const X: u8 = 4; } } def!(); fn f() -> u8 { X } }";
         assert!(qualify_glob_variants(macro_item, &mut vec![]).is_none());
     }
@@ -1898,7 +1907,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
                     while first > o + 1 && (is_id(first - 1, b"ref") || is_id(first - 1, b"mut")) {
                         first -= 1;
                     }
-                    if is_shorthand_field(&toks, s, first, k) {
+                    if is_shorthand_field(&toks, s, first, k, true) {
                         shorthand_names.push(tok(k));
                     }
                 }
@@ -3846,8 +3855,9 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
 // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
 // `ref` / `mut`, from token f) between `{` / `,` and `,` / `}`, in braces after a capitalized path where a literal or a
 // pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`). Not a
-// block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`
-fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize) -> bool {
+// block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`. Module glob qualification needs to preserve
+// even a lowercase path or a path with turbofish, whose fields are not candidates for qualification either.
+fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize, module_glob: bool) -> bool {
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
     if f == 0 || k + 1 >= toks.len() || !(is_sym(f - 1, b'{') || is_sym(f - 1, b',')) || !(is_sym(k + 1, b',') || is_sym(k + 1, b'}')) {
@@ -3873,12 +3883,38 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize)
             d -= 1;
         }
     };
-    if open == 0 || toks[open - 1].0 != 0 || !s[toks[open - 1].1].is_ascii_uppercase() {
+    let segment = |end: usize| -> Option<usize> {
+        if !module_glob || !is_sym(end, b'>') {
+            return (toks[end].0 == 0).then_some(end);
+        }
+        // The type's `<...>` follows `::`. Ignore the `>` of arrows inside a function type argument.
+        let mut depth = 0;
+        for i in (0..=end).rev() {
+            if is_sym(i, b'>') && !(i > 0 && is_sym(i - 1, b'-') && toks[i - 1].2 == toks[i].1) {
+                depth += 1;
+            } else if is_sym(i, b'<') {
+                depth -= 1;
+                if depth == 0 {
+                    return i.checked_sub(3).filter(|&start| {
+                        toks[start].0 == 0 && is_sym(i - 2, b':') && is_sym(i - 1, b':') && toks[i - 2].2 == toks[i - 1].1
+                    });
+                }
+            }
+        }
+        None
+    };
+    let Some(last) = open.checked_sub(1).and_then(segment) else { return false };
+    if if module_glob {
+        [b"async".as_slice(), b"const", b"else", b"loop", b"try", b"unsafe"].iter().any(|name| is_id(last, name))
+    } else {
+        !s[toks[last].1].is_ascii_uppercase()
+    } {
         return false;
     }
-    let mut h = open - 1;
-    while h >= 3 && is_sym(h - 1, b':') && is_sym(h - 2, b':') && toks[h - 2].2 == toks[h - 1].1 && toks[h - 3].0 == 0 {
-        h -= 3;
+    let mut h = last;
+    while h >= 3 && is_sym(h - 1, b':') && is_sym(h - 2, b':') && toks[h - 2].2 == toks[h - 1].1 {
+        let Some(previous) = segment(h - 3) else { break };
+        h = previous;
     }
     if h == 0 {
         return false;
@@ -5523,7 +5559,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     while f >= 1 && (is_id(f - 1, b"mut") || is_id(f - 1, b"ref")) {
                         f -= 1;
                     }
-                    if !is_def && is_shorthand_field(&toks, s, f, k) {
+                    if !is_def && is_shorthand_field(&toks, s, f, k, false) {
                         let mut t = n.to_vec();
                         t.extend_from_slice(b": ");
                         for q in f..k {
