@@ -71,7 +71,13 @@ fn imported_owner() -> u8 {
     use traffic::Signal as Light;
     choice as u8
 }
+fn local_owner() -> u8 {
+    enum E { A = 1 }
+    use E::A as selected;
+    { enum E { A = 3 } selected as u8 }
+}
 fn main() {
+    println!("{}", local_owner());
     println!("{}", imported_owner());
     println!("{}", owner_shadow());
     println!("{}", item_shadow());

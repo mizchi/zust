@@ -2591,7 +2591,7 @@ pub fn has_inline_item(src: &str) -> bool {
 /// 移したアイテム (本文での開始位置, テキスト) の列) で返す。末尾に `\n` + テキストを順に並べ、最後に `\n` を付けたものが
 /// hoist_nested_items の結果 (列が空なら本文だけ)
 pub fn hoist_nested_items_parts(src: &str) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0)
+    hoist_parts_at(src, 0, None)
 }
 
 /// (namespaces of a hoisted item's name, for its renames)
@@ -2913,7 +2913,7 @@ fn hoist_name_namespace(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> u8 {
 
 /// Tokens that a local or generic binding shadows when an item is renamed. Both renamers
 /// use the same type contexts, so a value binding cannot hide a type in a generic argument.
-fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], const_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool) -> Vec<u8> {
+fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], generic_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool) -> Vec<u8> {
     let tok = |k: usize| &s[toks[k].1..toks[k].2];
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
@@ -2952,7 +2952,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
         let is_renamed = |w: &[u8]| !w.is_empty() && !rn_buckets.is_empty() && rn_buckets[rn_key(w)].iter().any(|n| *n == w);
         // (the names a generic parameter list `<..>` at g declares, of those, and the index of its `>`: `<C, const N:
         // usize, T: Tr<C>>` declares C, N and T)
-        let has_const_aliases = const_aliases.is_some_and(|xs| !xs.is_empty());
+        let has_generic_aliases = generic_aliases.is_some_and(|xs| !xs.is_empty());
         let generics = |g: usize| -> (Vec<(usize, u8)>, usize) {
             let mut names = vec![];
             let mut d = 0usize;
@@ -2970,7 +2970,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     q = close[q];
                 // (not a lifetime's name: `fn union<'union>()` binds no type `union`, which the item's `&'union union`
                 // still names)
-                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && (is_renamed(tok(q)) || is_id(q - 1, b"const") && const_aliases.is_some_and(|xs| xs.contains(tok(q))))
+                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && (is_renamed(tok(q)) || generic_aliases.is_some_and(|xs| xs.contains(tok(q))))
                     && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
                 {
                     names.push((q, if is_id(q - 1, b"const") { NS_VALUE } else { NS_TYPE }));
@@ -3009,7 +3009,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
         };
         // (an item's generic parameters, in the whole item: `impl<C> X<C> { .. }`, `struct S<C>(C);`)
         // (from each `<`: an item's when `impl` or `struct S` / `enum E` / .. is before it)
-        for &g in lts.iter().filter(|_| !renamed_names.is_empty() || has_const_aliases) {
+        for &g in lts.iter().filter(|_| !renamed_names.is_empty() || has_generic_aliases) {
             let k = g;
             if k == 0 || k + 1 >= toks.len() {
                 continue;
@@ -3066,7 +3066,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             names
         };
         // (no name to bind: nothing for a function to make local)
-        let mut fi = if renamed_names.is_empty() && !has_const_aliases { fns.len() } else { 0 };
+        let mut fi = if renamed_names.is_empty() && !has_generic_aliases { fns.len() } else { 0 };
         let mut k = 0;
         while fi < fns.len() {
             // (the next `fn` at or after k: one inside a body that was read goes too, as before)
@@ -3501,7 +3501,7 @@ pub fn opener_of(c: u8) -> u8 {
 }
 
 /// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
-fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)> {
+fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Option<(String, Vec<(usize, String)>)> {
     // (速く飛ばす: 字下げした行頭の `fn ` などがなければ入れ子のアイテムはない)
     // (by the first letter: most lines start with none of them, and a line is tried against that letter's only)
     let kws = hoist_kws;
@@ -3938,8 +3938,9 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     let mut rename_ns: Vec<u8> = vec![];
     let mut existing_names: Option<LSet<&[u8]>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
+        if owner_names.is_some_and(|names| !names.contains(n.as_slice())) { continue; }
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        if !dup && !(redo == 0 && lifted_anons.contains(b)) {
+        if !dup && !(owner_names.is_none() && redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
@@ -4255,15 +4256,17 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         }
         out.extend_from_slice(&s[last..]);
         let renamed = String::from_utf8(out).ok()?;
+        if owner_names.is_some() { return (renamed != src).then_some((renamed, vec![])); }
         // (名前を変えるトークンが無ければ (変えても同じなら) やり直さない: 同じ入力で回り続ける)
         if renamed.as_str() == src || redo >= 8 {
             return hoist_plain(s, &moves);
         }
-        return match hoist_parts_at(&renamed, redo + 1) {
+        return match hoist_parts_at(&renamed, redo + 1, None) {
             Some(r) => Some(r),
             None => Some((renamed, vec![])),
         };
     }
+    if owner_names.is_some() { return None; }
     hoist_plain(s, &moves)
 }
 
@@ -5787,6 +5790,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     owners.insert(renamed_in(parent, en).unwrap_or_else(|| en.clone()), variants);
                 }
             }
+            // Give local enum owners their hoisted names *before* substituting variant paths.
+            // The path then keeps the import's owner when an inner block declares the same type.
+            let local_names: LSet<&[u8]> = enum_variants.keys()
+                .filter(|(block, _)| *block != usize::MAX && *block != module_brace(scope_of(*block + 1)))
+                .map(|(_, name)| name.as_slice()).collect();
+            if !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
+                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names))
+            {
+                return rename_module_collisions_fix(&renamed, crates, fix).or(Some(renamed));
+            }
             // Explicit imports in a block take precedence over names brought in by a glob.
             pending_variants.sort_by_key(|(_, _, _, _, variant, _)| variant.as_slice() == b"*");
             for (sc, k, in_block, mpath, variant, local) in std::mem::take(&mut pending_variants) {
@@ -5986,7 +5999,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut k = 0;
     while k < toks.len() {
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
-        if toks[k].0 != 0 || skip[k] || local_tok[k] != 0 || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
+        let shadowed = local_tok[k] != 0 && !(local_tok[k] == NS_TYPE && value_variant_aliases.contains(tok(k)));
+        if toks[k].0 != 0 || skip[k] || shadowed || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
             k += 1;
             continue;
         }
