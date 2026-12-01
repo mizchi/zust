@@ -2292,9 +2292,7 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if (own_src0.contains("unused") || own_src0.contains("warnings"))
-            && (own_src0.contains("deny") || own_src0.contains("forbid"))
-        {
+        if attr_denies(own_src0) {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
@@ -3903,11 +3901,41 @@ fn ambiguous_assoc_at(e: &str, it: &SrcItem, src: &str) -> Option<String> {
     Some(format!("{line}:{col}: {e}"))
 }
 
+/// Whether an attribute of src may deny a lint: a `#[..]` / `#![..]` (also through `cfg_attr`) that names `deny` or
+/// `forbid`. The `#`s are found with memchr (`str::find` of an ASCII char), not substring searches over the whole
+/// text, which every program would pay for
+fn attr_denies(src: &str) -> bool {
+    let mut from = 0;
+    while let Some(k) = src[from..].find('#') {
+        let i = from + k;
+        from = i + 1;
+        let rest = src[i + 1..].trim_start();
+        let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
+        if !rest.starts_with('[') { continue; }
+        let open = src.len() - rest.len();
+        // Lint attributes can include nested brackets, strings and arbitrarily long cfg predicates.
+        let Some(end) = attr_close(src.as_bytes(), open) else { return true };
+        let attr = &src[open + 1..end];
+        if attr.contains("deny") || attr.contains("forbid") {
+            return true;
+        }
+    }
+    false
+}
+
 /// First-line offsets for diagnostics and the editor's type table. Items are in source order,
 /// so each prefix on a line with multiple items is counted only once.
 fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
     let Some(last) = items.last() else { return Vec::new() };
-    let marks = crate::prep::hoist_marks(&src[..last.end]);
+    // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
+    // at instead of the whole text, as for every program's analysis)
+    let mut prev = 0;
+    let hoisted = items.iter().any(|it| {
+        let gap = src.get(prev..it.start).unwrap_or("");
+        prev = prev.max(it.end);
+        gap.contains(crate::prep::HOIST_MARK)
+    });
+    let marks = if hoisted { crate::prep::hoist_marks(&src[..last.end]) } else { Vec::new() };
     let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
     let mut previous = (0, 0, 0);
     items.iter().map(|it| {
@@ -3919,7 +3947,10 @@ fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
             let written = original_lines.get(line.wrapping_sub(1)).copied().unwrap_or("");
             return written.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |at| written[..at].chars().count() as u32);
         }
-        let col = if previous.0 == it.line && previous.1 <= it.start {
+        // (most items start their line: no counting)
+        let col = if it.start == 0 || src.as_bytes().get(it.start - 1) == Some(&b'\n') {
+            0
+        } else if previous.0 == it.line && previous.1 <= it.start {
             previous.2 + src[previous.1..it.start].chars().count() as u32
         } else {
             src[..it.start].rsplit('\n').next().unwrap_or("").chars().count() as u32

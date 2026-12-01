@@ -4476,6 +4476,9 @@ fn unused_parens_under_deny() {
     }
     // (no deny; an allow of the item, of the statement, of the crate, of a module around it)
     let body = "fn f(x: i32) -> i32 {\n    let y = (x);\n    y\n}\nfn main() { f(1); }\n";
+    let padding = " ".repeat(450);
+    assert_eq!(first(&format!("#![{padding}deny(unused_parens)]\n{body}")), e(3, 13, "assigned value"));
+    assert_eq!(first(&format!("#[cfg_attr(all(), {padding}deny(unused_parens))]\n{body}")), e(3, 13, "assigned value"));
     assert_eq!(first(body), None);
     assert_eq!(first(&format!("#![deny(unused_parens)]\n#[allow(unused_parens)]\n{body}")), None);
     assert_eq!(first(&format!("#![deny(unused_parens)]\n{}", body.replace("    let y", "    #[allow(unused_parens)]\n    let y"))), None);
