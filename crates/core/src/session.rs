@@ -11623,7 +11623,7 @@ impl Session {
         if e.contains("found `") && src.contains("macro_rules!") {
             let d = Diagnostic::parse(&e);
             let found = d.msg.strip_prefix("expected ").and_then(|m| m.rsplit_once("found `")).and_then(|(_, r)| r.split_once('`'));
-            if let Some((l, c)) = found.and_then(|(t, _)| macro_body_at(src, d.line, d.col, t)) {
+            if let Some((l, c)) = found.and_then(|(t, _)| macro_body_at(src, d.line, d.col, t, self.opts.edition)) {
                 return format!("{l}:{c}: {}", d.msg);
             }
         }
@@ -13817,7 +13817,7 @@ pub(crate) fn unhoist_err(a: &Analysis, e: String) -> String {
 /// stays at the call unless its origin can be distinguished.
 #[cold]
 #[inline(never)]
-fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, usize)> {
+fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> Option<(usize, usize)> {
     if t.is_empty() || !src.contains("macro_rules!") {
         return None;
     }
@@ -13962,7 +13962,7 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
             }
         }
         if hits.len() > 1 {
-            let selected = if bodies.len() == 1 { Some(0) } else { crate::macros::matching_rule(&src[open + 1..end], &src[a + 1..ae]) };
+            let selected = if bodies.len() == 1 { Some(0) } else { crate::macros::matching_rule_in_edition(&src[open + 1..end], &src[a + 1..ae], edition) };
             if let Some(&(o, c)) = selected.and_then(|i| bodies.get(i)) {
                 hits.retain(|&off| o < off && off <= c);
                 // Parse a literal block in its original coordinates to distinguish repeated tokens
