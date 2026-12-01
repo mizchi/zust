@@ -1498,7 +1498,12 @@ impl Cx<'_> {
             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
             let prog = self.prog;
             let holds = |t: Ty| bounds.is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]));
-            let extra = |t: Ty| (prim(t) || matches!(t, Ty::Unit | Ty::Box(_))) && holds(t);
+            // At the first receiver step `&str` directly matches `&self` with Self = str
+            // when the blanket impl allows that parameter to be unsized.
+            let str_self = matches!(bsig.params.first(), Some(Ty::Ref(m, Ty::Param(k)))
+                if (!m || matches!(pt, Some(Ty::Ref(true, _))))
+                    && prog.fn_maybe_unsized.get(&bid).is_some_and(|gs| gs.contains(&(*k as usize))));
+            let extra = |t: Ty| (prim(t) || matches!(t, Ty::Unit | Ty::Box(_)) || (t == Ty::Str && str_self)) && holds(t);
             let to_prim = matches!(pt, Some(Ty::Ref(_, i)) if extra(*i));
             // (a number's only when the blanket impl's bounds hold of it)
             if !own && pt.is_some_and(|t| (prim(t) && holds(t)) || matches!(t, Ty::Ref(_, Ty::Str)) || (t == Ty::Unit && holds(t))) || (!own && to_prim) {
