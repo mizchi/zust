@@ -7913,3 +7913,13 @@ fn part96_value_captures_are_not_what_a_closures_result_borrows() {
     errors_at("pub fn f<'a>(s: &'a str, o: Option<usize>) -> Option<&'a str> {\n    let end = s.len();\n    o.map(|i| &s[i..end])\n}\npub struct M {\n    source: &'static str,\n    plus: Option<usize>,\n}\npub struct Name<'a> {\n    source: &'a str,\n}\nimpl M {\n    pub fn suffix<'a>(&'a self) -> Option<Name<'a>> {\n        let end = self.source.len();\n        self.plus.map(|idx| Name { source: &self.source[idx + 1..end] })\n    }\n}\nfn main() {}\n", &[], "a value capture");
     errors_at("pub fn bad<'a>(v: &'a Vec<u8>) -> impl Iterator<Item = u8> + 'a {\n    let end = 3u8;\n    v.iter().map(|x| x + end)\n}\nfn main() {}\n", &[(3, "closure may outlive the current function, but it borrows `end`")], "a returned Map");
 }
+
+#[test]
+fn part96_review_captures_and_self_assoc_in_other_shapes() {
+    // (each checked with rustc 1.97: a `let ref` of the capture in the closure borrows it (E0506 after); a `FnOnce +
+    // Copy` parameter is copied by the call, so the returned closure borrows it; a GAT with lifetime arguments keeps
+    // them apart, `Self::Out<'a>` is no `Self::Out<'b>`)
+    errors_at("pub fn f() {\n    let mut n = 1u8;\n    let r = Some(()).map(|_| {\n        let ref x = n;\n        x\n    }).unwrap();\n    n = 2;\n    println!(\"{} {}\", r, n);\n}\nfn main() {}\n", &[(7, "cannot assign to `n` because it is borrowed")], "let ref");
+    errors_at("pub fn make<F: FnOnce() + Copy>(f: F) -> impl FnOnce() { || f() }\nfn main() {}\n", &[(1, "")], "FnOnce + Copy");
+    errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
+}

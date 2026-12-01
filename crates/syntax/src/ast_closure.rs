@@ -922,9 +922,53 @@ pub fn value_uses_only(c: &Expr, n: &str) -> bool {
     if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
         return false;
     }
+    // (nor the value of a `let` that binds by reference (`let ref x = n;`), which borrows it)
+    if let_ref_of(body, n, 0) {
+        return false;
+    }
     let (mut ok, mut seen) = (true, false);
     value_walk(body, n, &mut ok, &mut seen, 0);
     ok && seen
+}
+
+/// Whether a block in e has a `let` that binds by `ref` / `ref mut` whose value is n or a part of it
+fn let_ref_of(e: &Expr, n: &str, d: u32) -> bool {
+    if d > 64 {
+        return true;
+    }
+    fn block(b: &crate::parse::Block, n: &str, d: u32) -> bool {
+        b.stmts.iter().any(|s| match s {
+            Stmt::Let(p, _, init, els, ..) => {
+                (init.as_ref().is_some_and(|x| rooted_at(x, n)) && pat_binds_by_ref(p))
+                    || init.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1))
+                    || els.as_ref().is_some_and(|b| block(b, n, d + 1))
+            }
+            Stmt::Expr(x, _) => let_ref_of(x, n, d + 1),
+            _ => false,
+        })
+    }
+    match e {
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, d),
+        Expr::If(c, t, el) => let_ref_of(c, n, d + 1) || block(t, n, d) || el.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1)),
+        Expr::While(_, c, b) => let_ref_of(c, n, d + 1) || block(b, n, d),
+        Expr::For(_, _, it, b) => let_ref_of(it, n, d + 1) || block(b, n, d),
+        _ => {
+            let mut found = false;
+            each_child(e, &mut |c| found = found || let_ref_of(c, n, d + 1));
+            found
+        }
+    }
+}
+
+/// Whether pattern p binds a name by `ref` / `ref mut`
+fn pat_binds_by_ref(p: &Pat) -> bool {
+    match p {
+        Pat::Ident(by_ref, _, _, sub) => *by_ref || sub.as_deref().is_some_and(pat_binds_by_ref),
+        Pat::Ref(_, q) => pat_binds_by_ref(q),
+        Pat::Or(v, _) | Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) => v.iter().any(pat_binds_by_ref),
+        Pat::Struct(_, fs, _) => fs.iter().any(|f| pat_binds_by_ref(&f.1)),
+        _ => false,
+    }
 }
 
 /// e is the name n, or a field or an index of it (`n.f`, `n[i]`)

@@ -938,7 +938,8 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             !prelude
                 && bs.generics.is_empty()
                 && prog.closure_of_struct.get(&base).is_none()
-                && (prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()) || bs.fields.iter().all(|f| holds_no_closure(prog, f.1, depth + 1)))
+                && (prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty())
+                    || bs.fields.iter().chain(bs.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1)))
         }
         Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
         t => t.is_int(),

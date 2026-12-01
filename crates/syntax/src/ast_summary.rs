@@ -1898,9 +1898,10 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
         return false;
     }
     let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return false };
+    // (not a `Copy` one: calling it copies it, which a borrow does (`F: FnOnce() + Copy`))
     let once_only = |bs: &[Bound]| {
         let names: Vec<&str> = bs.iter().filter_map(|b| if let Bound::Trait(false, p) = b { p.segs.last().map(|s| s.name.as_str()) } else { None }).collect();
-        names.contains(&"FnOnce") && !names.iter().any(|x| *x == "Fn" || *x == "FnMut")
+        names.contains(&"FnOnce") && !names.iter().any(|x| matches!(*x, "Fn" | "FnMut" | "Copy"))
     };
     let bounded = match ty {
         PTy::Impl(bs) => once_only(bs),
@@ -1946,8 +1947,10 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
 /// or None when it writes none. Not one behind a reference (`-> &Self::Output` of an `Index` impl): its regions are
 /// elided from `&self` as before, so that the reference itself is still checked (E0515 of `&Test { .. }`)
 fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
+    // (not a generic associated type with arguments, `Self::Out<'a>`: its lifetimes are read, so that `Self::Out<'a>`
+    // and `Self::Out<'b>` stay apart)
     fn is_self_assoc(t: &PTy) -> bool {
-        matches!(t, PTy::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Self" && p.segs[0].args.is_empty())
+        matches!(t, PTy::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Self" && p.segs[0].args.is_empty() && p.segs[1].args.is_empty())
     }
     fn has(t: &PTy, depth: u32) -> bool {
         depth < 16
