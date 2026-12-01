@@ -4017,8 +4017,8 @@ impl Inf<'_> {
                     // (splitn's pattern is its second argument)
                     let k = (n == "splitn") as usize;
                     let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
-                    let h = if n == "split" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
-                        "split_str".to_string()
+                    let h = if n == "split" && !fn_pat {
+                        self.str_split_helper(avs.first().copied()).to_string()
                     } else if n == "split_whitespace" {
                         "split_ws".to_string()
                     } else if fn_pat && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
@@ -4264,6 +4264,38 @@ impl Inf<'_> {
         })
     }
 
+    fn str_split_helper(&mut self, pat: Option<u32>) -> &'static str {
+        let Some(pat) = pat else { return "split" };
+        if let Some(t) = self.resolve(pat) {
+            return if crate::program::is_split_chars_pattern(t) {
+                "split_chars"
+            } else if t == Ty::Char {
+                "split"
+            } else {
+                "split_str"
+            };
+        }
+        let root = self.find(pat);
+        let elem = match self.shape[root as usize] {
+            Some(Shape::Arr(e, _)) => Some(e),
+            Some(Shape::Ref(false, inner)) => {
+                let root = self.find(inner);
+                match self.shape[root as usize] {
+                    Some(Shape::Arr(e, _) | Shape::Slc(e)) => Some(e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // `s.split([])` infers the array element even when there is no literal to supply it.
+        if let Some(e) = elem {
+            let c = self.known(Ty::Char);
+            self.unify(e, c);
+            return "split_chars";
+        }
+        "split_str"
+    }
+
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
         let root = self.find(rv);
@@ -4280,8 +4312,8 @@ impl Inf<'_> {
             let name = if pre == "__exr_str_" { zust_syntax::prelude::str_method_name(name) } else { name };
             let k = (name == "splitn") as usize;
             let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
-            let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
-                "split_str".to_string()
+            let h = if name == "split" && pre == "__exr_str_" && !fn_pat {
+                self.str_split_helper(avs.first().copied()).to_string()
             } else if name == "split_whitespace" {
                 "split_ws".to_string()
             } else if fn_pat && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {

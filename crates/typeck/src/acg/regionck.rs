@@ -6303,10 +6303,24 @@ impl Cx<'_> {
                 v
             }
         };
-        // (a placeholder's region in the result is its own, not the receiver's: `v.iter()` of `&[T]` is `Iter<T>`)
-        let tree = match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
-            Some(tr) => tr.into_iter().map(|v| if self.rg.ph.iter().any(|x| x.1 == v) { v } else { r }).collect(),
-            None => vec![r; n],
+        let tree = if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, args, _)) = (t, e)
+            && name == "split" && prog.structs[prog.base_of(sid) as usize].name == "SplitChars"
+        {
+            // `Split<'text, &[char]>` borrows the separator for its own lifetime.
+            let mut tree = vec![r];
+            if let Some((_, pat)) = args.first().and_then(|p| self.rt_expr(p)) {
+                tree.extend(pat);
+            }
+            if tree.len() != n {
+                return;
+            }
+            tree
+        } else {
+            // (a placeholder's region in the result is its own, not the receiver's: `v.iter()` of `&[T]` is `Iter<T>`)
+            match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
+                Some(tr) => tr.into_iter().map(|v| if self.rg.ph.iter().any(|x| x.1 == v) { v } else { r }).collect(),
+                None => vec![r; n],
+            }
         };
         self.rg.calls.insert(e as *const Expr as usize, (t, tree));
     }
