@@ -1274,6 +1274,7 @@ impl Cx<'_> {
                 self.dst_hint = self.sret;
                 let r = match e {
                     Expr::Call(..) => self.call(e, expected),
+                    Expr::MethodCall(..) if self.bk_on() && (!self.bk.confined.is_empty() || borrowck::chain_has_closure(e, 0)) => self.method_call_confined(e, expected),
                     Expr::MethodCall(..) => self.method_call(e, expected),
                     _ => self.struct_lit(e, expected),
                 };
@@ -1958,6 +1959,7 @@ impl Cx<'_> {
                 Ok(self.read(p))
             }
             Expr::For(..) => self.for_(e),
+            Expr::MethodCall(..) if self.bk_on() && (!self.bk.confined.is_empty() || borrowck::chain_has_closure(e, 0)) => self.method_call_confined(e, expected),
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;
@@ -3584,6 +3586,19 @@ impl Cx<'_> {
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
+        // (a result that holds no reference, or only those of literals: what it borrows is the closure's alone
+        // (Bk::confined))
+        if self.bk_on() && self.user_code {
+            if let Some(&rt) = args.get(ri) {
+                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b)) {
+                    if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                        for ln in ls {
+                            self.bk.confined.insert(ln, sid);
+                        }
+                    }
+                }
+            }
+        }
         // (the parameters its result is made of: a call's result holds what those arguments borrow)
         if self.user_code && self.bk.level >= 2 && !self.clo_ret_from.iter().any(|x| x.0 == cd.sid) {
             if let Expr::Closure(_, ins, _, body, _) = c {

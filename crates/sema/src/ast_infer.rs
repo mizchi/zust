@@ -717,6 +717,7 @@ impl Inf<'_> {
         // makes the elements u8, as apply_recv does)
         let prog = self.prog;
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        self.int_lit_by_preds(id, &pv);
         self.known_g(ret, &mut pv)
     }
 
@@ -768,6 +769,7 @@ impl Inf<'_> {
         }
         let prog = self.prog;
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        self.int_lit_by_preds(id, &pv);
         self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
         let r = self.known_g(ret, &mut pv);
         if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {

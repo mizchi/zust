@@ -100,6 +100,24 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
+    /// A method call while some closure's capture loans are confined to it (Bk::confined): its result holds them only
+    /// where its type may hold the closure (`filter(..)`'s `Filter<I, P>`), not where it cannot (`collect()`'s `Vec<&T>`)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn method_call_confined(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        self.bk_frame();
+        let r = self.method_call(e, expected);
+        let srcs = self.bk_frame_end_quiet();
+        let apart = r.as_ref().is_ok_and(|x| borrowck::holds_no_closure(self.prog, x.1, 0));
+        for s in srcs {
+            if apart && matches!(s, borrowck::Src::Loan(ln) if self.bk.confined.contains_key(&ln)) {
+                continue;
+            }
+            self.bk.src(s);
+        }
+        r
+    }
+
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
@@ -3160,6 +3178,85 @@ impl Cx<'_> {
         self.expr(c, expected).map(Some)
     }
 
+    /// Whether X (a struct or a primitive) has a method named m of its own, or of a trait's impl for X, whose self is
+    /// at, a reference to X (`&self` at `&X`): the probe takes it at that step before an impl for `&X` there
+    fn own_method_at(&self, x: Ty, at: Ty, m: &str) -> bool {
+        let own = match x {
+            Ty::Struct(sid) => self.prog.method(sid, m),
+            it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.prim_self_method(it, m),
+            _ => None,
+        };
+        if own.is_some_and(|o| self.prog.sigs[o as usize].params.first() == Some(&at)) {
+            return true;
+        }
+        matches!(at, Ty::Ref(mt, _) if !matches!(x, Ty::Struct(_)) && self.prog.builtin_method(x, m) == Some(Some(mt)))
+    }
+
+    /// prim_trait_method's call of a method of `impl Tr for &X` (`X::__ref_m`) on a receiver of type `&..&X` that the
+    /// probe's derefs bring to the method's self type: Some(the call), or None where it does not apply (an impl for
+    /// `&&X` beside it, a call that names its trait, a `self` method where X has a method of the name of its own)
+    #[cold]
+    #[inline(never)]
+    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+        let (mut n, mut x) = (0usize, t);
+        while let Ty::Ref(_, i) = x {
+            x = *i;
+            n += 1;
+        }
+        if !(2..=6).contains(&n) || self.explicit_trait.as_ref().is_some_and(|(m, _)| m == method) {
+            return Ok(None);
+        }
+        let lookup = |pre: &str| -> Option<u32> {
+            match x {
+                Ty::Struct(sid) => self.prog.method(sid, &format!("{pre}{method}")),
+                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.index.get(&format!("{}::{pre}{method}", self.prog.tn(it))).copied(),
+                _ => None,
+            }
+        };
+        let Some(id) = lookup("__ref_") else { return Ok(None) };
+        if lookup("__ref___ref_").is_some() {
+            return Ok(None);
+        }
+        // (one impl of the name for references to X: of two, which one the receiver's mutability picks is the lookup's)
+        let f = self.prog.names[id as usize].clone();
+        if self.prog.overloads.get(&f).is_some_and(|cs| cs.len() > 1) {
+            return Ok(None);
+        }
+        let Some(&p0) = self.prog.sigs[id as usize].params.first() else { return Ok(None) };
+        // (and whether a step derefs a shared reference)
+        let (mut cur, mut k, mut shared) = (t, 0usize, false);
+        while cur != p0 {
+            let Ty::Ref(m, i) = cur else { return Ok(None) };
+            shared |= !m;
+            cur = *i;
+            k += 1;
+        }
+        // (at the first step the receiver as it is, which the probe above takes; at `&X`, by value, a method of X's own
+        // whose self is `&X` comes first)
+        if k == 0 || k >= n || (k == n - 1 && self.own_method_at(x, cur, method)) {
+            return Ok(None);
+        }
+        let mut a0 = recv.clone();
+        for _ in 0..k {
+            a0 = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(a0), Default::default())));
+        }
+        // (a `self` of `impl Tr for &mut X` reborrows what it reaches, `&mut **r`, as rustc's adjustment does: through a
+        // shared reference that is E0596, not a move)
+        if matches!(p0, Ty::Ref(true, _)) {
+            if shared {
+                return err(expr_start(recv), "cannot borrow data in a `&` reference as mutable (E0596)");
+            }
+            a0 = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(a0), Default::default())));
+        }
+        let mut args = vec![a0];
+        args.extend(margs.iter().cloned());
+        let c = Expr::Call(Box::new(with_targs(&f, gargs)), args);
+        self.keep_overload.set(Some(id));
+        let r = self.expr(&c, expected).map(Some);
+        self.keep_overload.set(None);
+        r
+    }
+
     pub(crate) fn prim_trait_method(&mut self, e: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let recv: &Expr = recv;
@@ -3244,7 +3341,9 @@ impl Cx<'_> {
                 .and_then(of_named)
                 .filter(|&o| self_is(o, t) && !outer.is_some_and(|id| self_is(id, t)))
                 .filter(|&o| named.as_ref().is_none_or(|tr| self.prog.sigs[o as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr.as_str())));
-            if let Some(o) = shadow.filter(|_| outer.is_some()) {
+            // (and with no impl for `&&T`: the `&self` method of the one for `&T` takes the receiver as it is, at the
+            // probe's first step, `(&x).f()` of `x: &u32` with `impl Tr for &u32`)
+            if let Some(o) = shadow {
                 let f = self.prog.names[o as usize].clone();
                 let mut args = vec![recv.clone()];
                 args.extend(margs.iter().cloned());
@@ -3275,6 +3374,12 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a receiver under more references than that: the probe's steps deref it to where a method of `impl Tr for
+        // &X` takes it as it is, `rr.f()` of `rr: &&&str` (its `&self` one at `&&str`), `(&x).g()` of `x: &S` (a `self`
+        // one at `&S`, where a method of X's own of the name would come first, which is left to the lookup))
+        if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected)? {
+            return Ok(Some(r));
+        }
         // (`impl Tr for &i32` / `impl Tr for &S`: `T::__ref_m` with self `&&T`, for a receiver of type &T)
         if let Ty::Ref(_, inner) = t {
             let f = match *inner {
@@ -3299,6 +3404,14 @@ impl Cx<'_> {
                         Some((m, tr)) if m == method => self.trait_candidate_where(&f, tr, fits).or_else(|| self.trait_candidate(&f, tr)).unwrap_or(id0),
                         _ => id0,
                     };
+                    // (a `&self` method, which takes the receiver by the autoref: X's own method of the name whose
+                    // self is the receiver as it is comes first, at the probe's first step (`x.f()` of `x: &S` with
+                    // `S::f(&self)` beside `impl Tr for &S`'s), the lookup's)
+                    let autoref = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..))));
+                    let named = self.explicit_trait.as_ref().is_some_and(|(m, _)| m == method);
+                    if autoref && !named && self.own_method_at(*inner, t, method) {
+                        return Ok(None);
+                    }
                     let f = self.prog.names[id as usize].clone();
                     let a0 = match self.prog.sigs[id as usize].params.first() {
                         Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),

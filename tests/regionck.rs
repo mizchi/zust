@@ -7457,3 +7457,25 @@ fn part78_holes_of_fn_pointer_annotations() {
     errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n    let y: u8 = x(22);\n    let z: u16 = x(1);\n    let _ = (y, z);\n}\n", &[(5, "mismatched types")], "two uses that disagree");
     errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n}\n", &[(3, "cannot infer type parameter `T`")], "no use");
 }
+
+#[test]
+fn part79_integer_literals_through_reference_where_clauses_and_deep_reference_receivers() {
+    // (an integer literal passed where a where clause bounds a reference to the parameter, and receivers under more
+    // references than an impl for `&X` takes. Each checked with rustc 1.97)
+    errors_at("trait Bar<'a> { fn bar(&self); }\nimpl<'a, 'b> Bar<'b> for &'a u32 { fn bar(&self) {} }\nfn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b> { x.bar() }\nfn main() {\n    let x = 42;\n    foo1(&x);\n}\n", &[], "self/where-for-self.rs: the one integer type whose reference has the impl");
+    errors_at("trait Bar<'a> { fn bar(&self); }\nimpl<'a, 'b> Bar<'b> for &'a u32 { fn bar(&self) {} }\nimpl<'a, 'b> Bar<'b> for &'a u64 { fn bar(&self) {} }\nfn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b> { x.bar() }\nfn main() {\n    let x = 42;\n    foo1(&x);\n}\n", &[(7, "the trait bound")], "two integer types: the i32 default, which has none");
+    errors_at("trait Bar<'a> { fn bar(&self); }\nimpl<'a, 'b> Bar<'b> for &'a mut u8 { fn bar(&self) {} }\nfn foo1<T>(x: &mut T) where for<'a, 'b> &'a mut T: Bar<'b> {}\nfn main() {\n    let mut x = 42;\n    foo1(&mut x);\n    let y: u8 = x;\n    let _ = y;\n}\n", &[], "a `&mut` where clause");
+    errors_at("trait T { fn f(&self) -> u32; }\nimpl<'a> T for &'a u32 { fn f(&self) -> u32 { **self } }\nfn main() {\n    let v = 42u32;\n    let x: &u32 = &v;\n    let y = &x;\n    let _ = ((&x).f(), y.f(), (&y).f());\n}\n", &[], "`&&u32` and `&&&u32` receivers of `impl T for &u32`");
+    errors_at("struct S;\ntrait T { fn g(self) -> u32; }\nimpl<'a> T for &'a S { fn g(self) -> u32 { 3 } }\nfn main() {\n    let v = S;\n    let x = &v;\n    let _ = ((&x).g(), (&&x).g());\n}\n", &[], "a `self` method of `impl T for &S` at `&&S`");
+    errors_at("struct S;\ntrait T { fn g(self) -> u32; }\nimpl<'a> T for &'a mut S { fn g(self) -> u32 { 3 } }\nfn main() {\n    let mut v = S;\n    let x = &mut v;\n    let _ = (&x).g();\n}\n", &[(7, "cannot borrow data in a `&` reference as mutable")], "a `self` method of `impl T for &mut S` at `&&mut S`: its reborrow through a shared reference (E0596)");
+    // (a closure whose result holds no reference: what it captures by reference reaches only the values that may hold
+    // the closure, not a `Vec<&str>` collected from the chain)
+    let names = "struct Item { name: String }\nfn names(v: &[Item], prefix: String) -> Vec<&str> {\n    v.iter().filter(|i| i.name.starts_with(&prefix)).map(|i| i.name.as_str()).collect()\n}\nfn main() {}\n";
+    errors_at(names, &[], "a filter's capture, the chain collected and returned");
+    errors_at("fn h(v: &[String]) -> Vec<&String> {\n    let local = String::from(\"x\");\n    let r: Vec<&String> = v.iter().filter(|s| s.len() > local.len()).collect();\n    drop(local);\n    r\n}\nfn main() {}\n", &[], "collected into a local, the capture dropped before it is returned");
+    errors_at("fn g<'a>(v: &'a [u32], k: u32) -> impl Iterator<Item = &'a u32> + 'a {\n    v.iter().filter(|x| **x == k)\n}\nfn main() {}\n", &[(2, "closure may outlive the current function")], "the adapter itself returned: it holds the closure (E0373)");
+    errors_at("fn h(v: &[String]) -> Vec<String> {\n    let local = String::from(\"x\");\n    let it = v.iter().filter(|s| s.len() > local.len());\n    drop(local);\n    it.cloned().collect()\n}\nfn main() {}\n", &[(4, "cannot move out of `local` because it is borrowed")], "the adapter used after the capture moved (E0505)");
+    // (a closure whose results are literals: a `&'static str` borrows nothing it captures)
+    errors_at("fn label(v: Option<u32>, threshold: u32) -> Option<&'static str> {\n    v.map(|x| if x > threshold { \"big\" } else { \"small\" })\n}\nfn labels(v: &[u32], threshold: u32) -> Vec<&'static str> {\n    v.iter().map(|&x| if x > threshold { \"big\" } else { \"small\" }).collect()\n}\nfn main() {}\n", &[], "literal results of closures that capture a parameter");
+    errors_at("fn keep<'a>(v: Option<u32>, s: String) -> Option<&'a String> {\n    v.map(|_| &s)\n}\nfn keep2<'a>(v: Option<u32>, s: &'a String, t: String) -> Option<&'a str> {\n    v.map(|x| if x > 0 { s.as_str() } else { \"none\" }).filter(|r| r.len() < t.len())\n}\nfn main() {}\n", &[(2, "closure may outlive the current function")], "a result that is the capture itself (E0373), beside a filter's capture");
+}
