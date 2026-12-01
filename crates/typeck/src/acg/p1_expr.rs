@@ -4524,6 +4524,12 @@ impl Cx<'_> {
             }
         }
         let ds = &self.prog.sigs[decls[idx] as usize];
+        // (generics of its own past those of its trait's (`Iterator::any` through a `dyn IterTrait<'a, T>`): no entry
+        // in the vtable (to_dyn), so no call)
+        let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();
+        if own_from.is_some_and(|n| ds.generics.len() > n) {
+            return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
+        }
         // (the trait's parameters are the arguments of `dyn Tr<A>`; Self appears in no argument or return (object safe))
         let mut sol: Vec<Option<Ty>> = vec![None; ds.generics.len()];
         for (k, a) in targs.iter().enumerate() {

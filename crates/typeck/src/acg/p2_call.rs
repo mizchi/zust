@@ -2087,6 +2087,13 @@ impl Cx<'_> {
                             let prim = pt.is_int() || pt.is_float() || matches!(pt, Ty::Bool | Ty::Char);
                             if by_ref && prim && bounds.is_none_or(|bs| blanket_impls_hold(self.prog, pt, bs, &mut vec![], &mut vec![])) {
                                 self.check_unsafe_call(bid, msp.start)?;
+                                // (the receiver's shared loan, as through any `Deref`: a result that borrows from self
+                                // borrows from it)
+                                if self.bk_on() && is_place_expr(recv) {
+                                    let flows = self.bk_ret_from(bid, 0);
+                                    let ev = self.bk_recv_ev(recv, Ty::Ref(false, intern(p0_ty)), flows);
+                                    self.bk_push(ev);
+                                }
                                 let args: Vec<&Expr> = margs.iter().collect();
                                 let v = self.addr_plus(a, o);
                                 return self.call_fn(bid, Some((v, Ty::Ref(false, intern(pt)))), &args, tf, expected, SP);

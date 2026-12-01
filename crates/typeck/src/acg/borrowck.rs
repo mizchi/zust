@@ -4365,7 +4365,9 @@ impl Cx<'_> {
                     indexed = true;
                 }
                 if let Some((mut p, t)) = self.bk_rooted_at(l, n) {
-                    if indexed && matches!(t, Some(Ty::Ref(true, _))) {
+                    // (not where the place is through a reference already: a variable an outer closure holds by
+                    // reference is `*spans`, whose unique borrow that is)
+                    if indexed && matches!(t, Some(Ty::Ref(true, _))) && p.owned_len() == p.proj.len() {
                         p.proj.push(Proj::Deref(false));
                     }
                     out.push(p);

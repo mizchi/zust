@@ -2784,7 +2784,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // loop, as the trait can come in through another prelude item too)
         // (`dyn Any` (a panic's payload): the trait, whose one member is type_id, which the name alone would not bring)
         // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
-        if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
+        if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
             changed = true;
             need.insert("__optiter_ext");
         }
