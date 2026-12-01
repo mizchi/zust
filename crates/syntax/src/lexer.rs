@@ -1260,6 +1260,19 @@ const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u
     }
 
     #[test]
+    fn lifted_type_names_preserve_associated_binding_keys() {
+        let src = "struct A; const _: () = { type Item = u8; impl A { fn get() -> impl Iterator<Item = Item> { [7u8].into_iter() } } };";
+        let out = hoist_nested_items(src).unwrap();
+        let name = out.split("type ").nth(1).unwrap().split_whitespace().next().unwrap();
+        assert_ne!(name, "Item");
+        assert!(out.contains(&format!("Iterator<Item = {name}>")), "{out}");
+        let bounds = "Tr<X, Item<'a> = Item, Other<Item = Y>, Item: Copy>";
+        let toks = tokenize(bounds.as_bytes());
+        let keys: Vec<_> = toks.iter().enumerate().filter(|(k,t)| t.0 == 0 && assoc_binding_key(&toks, bounds.as_bytes(), *k)).map(|(_,t)| &bounds[t.1..t.2]).collect();
+        assert_eq!(keys, ["Item", "Item", "Item"]);
+    }
+
+    #[test]
     fn lifting_items_leaves_labels_and_lifetimes_alone() {
         let src = "struct A; const _: () = { const N: u8 = 3; fn done() {} impl A { fn get<'done>(x: &'done u8) -> &'done u8 { 'done: loop { break 'done; } let _ = N; x } } };";
         let out = hoist_nested_items(src).unwrap();
@@ -2490,6 +2503,46 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         i = end + 1;
     }
     Some(if depends_on_local { AnonBody::Keep } else { AnonBody::KeepTypes(names) })
+}
+
+/// The name on the left of an associated type binding or bound belongs to its
+/// trait. Its own generic arguments and the right-hand type still use local names.
+fn assoc_binding_key(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let sym = |i: usize| toks.get(i).filter(|t| t.0 == 1 && t.2 == t.1 + 1).map(|t| s[t.1]);
+    if k == 0 || !matches!(sym(k - 1), Some(b'<' | b',')) { return false; }
+    let mut end = k + 1;
+    if sym(end) == Some(b'<') {
+        let mut depth = 1;
+        end += 1;
+        while depth > 0 && end < toks.len() {
+            match sym(end) {
+                Some(b'<') => depth += 1,
+                Some(b'>') if sym(end - 1) != Some(b'-') => depth -= 1,
+                Some(b';') => return false,
+                _ => {}
+            }
+            end += 1;
+        }
+    }
+    let next = sym(end + 1);
+    match sym(end) {
+        Some(b'=') if !(matches!(next, Some(b'=' | b'>')) && toks[end + 1].1 == toks[end].2) => {}
+        Some(b':') if next != Some(b':') => {}
+        _ => return false,
+    }
+    // A comma in a value argument list or struct literal does not start a binding.
+    let mut depth = 0;
+    for i in (0..k).rev() {
+        match sym(i) {
+            Some(b'<') if depth == 0 => return true,
+            Some(b'(' | b'[' | b'{' | b';') if depth == 0 => return false,
+            Some(b'>') if i == 0 || sym(i - 1) != Some(b'-') => depth += 1,
+            Some(b')' | b']' | b'}') => depth += 1,
+            Some(b'<' | b'(' | b'[' | b'{') => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
@@ -3759,7 +3812,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 // Labels and lifetime parameters have their own namespace, including raw labels.
                 let before = &s[..toks[k].1];
                 if toks[k].0 == 0 && tok(k) == r.2 && !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
-                    && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) {
+                    && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) && !assoc_binding_key(&toks, s, k) {
                     at.push((k, ri));
                 }
                 k += 1;
@@ -5537,11 +5590,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
         // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
         // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
-        let binding = k >= 1
-            && (is_sym(k - 1, b'<') || is_sym(k - 1, b','))
-            && k + 1 < toks.len()
-            && is_sym(k + 1, b'=')
-            && !(k + 2 < toks.len() && (is_sym(k + 2, b'=') || is_sym(k + 2, b'>')) && toks[k + 2].1 == toks[k + 1].2);
+        let binding = assoc_binding_key(&toks, s, k);
         if prev_dot || prev_path || assoc_def || method_def || binding {
             k += 1;
             continue;
