@@ -261,21 +261,6 @@ enum AdtShape {
 }
 
 /// The definition of a const / static
-impl ConstDef {
-    /// Whether the static's type may contain a function address, including one cast to a raw pointer.
-    pub fn may_hold_fn_address(&self) -> bool {
-        fn has(t: Ty, d: u32) -> bool {
-            d < 8 && match t {
-                Ty::Fn(_) | Ty::Struct(_) => true,
-                Ty::Ptr(_, e) => !e.is_fat(),
-                Ty::Array(e, _) | Ty::Ref(_, e) | Ty::Slice(e) => has(*e, d + 1),
-                _ => false,
-            }
-        }
-        has(self.ty, 0)
-    }
-}
-
 #[derive(Clone)]
 pub struct ConstDef {
     pub name: String,
@@ -1081,6 +1066,7 @@ fn gat_split(gn: &[&str]) -> (usize, usize) {
 pub const HOLE: u8 = 250;
 /// the key mark of a closure's fn-pointer instance in the instance table (not a type parameter)
 pub const FNPTR_MARK: u8 = 251;
+const FNONCE_MARK: u8 = 252;
 
 /// A lifted closure ([`crate::closure`])
 #[derive(Clone)]
@@ -1116,6 +1102,8 @@ pub struct Inst {
     pub sig: FnSig,
     /// a closure with no captures called through a fn pointer: no environment parameter (`let f: fn(i32) -> i32 = |x| x;`)
     pub fnptr: bool,
+    /// The by-value call entry takes ownership of the closure environment.
+    pub once: bool,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -1493,10 +1481,26 @@ impl Insts {
             args: args.clone(),
             sig,
             fnptr: false,
+            once: false,
         });
         self.map.insert((base, args), id);
         self.pending.push(id);
         Ok(id)
+    }
+
+    pub fn request_once(&mut self, prog: &Program, target: u32) -> u32 {
+        let base = self.body_of(target);
+        let args = self.get(target).map_or_else(Vec::new, |i| i.args.clone());
+        let mut key = args.clone();
+        key.push(Ty::Param(FNONCE_MARK));
+        if let Some(&id) = self.map.get(&(base, key.clone())) { return id; }
+        let mut sig = self.sig(prog, target).clone();
+        sig.symbol.push_str("#once");
+        let id = self.n_fns + self.list.len() as u32;
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true });
+        self.map.insert((base, key), id);
+        self.pending.push(id);
+        id
     }
 
     /// The fn-pointer instance of a closure with no captures: its signature without the environment parameter
@@ -1514,7 +1518,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -5476,6 +5480,12 @@ impl Program {
                 _ => return if matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
             }
         }
+    }
+
+    /// A path call to a user trait with a blanket impl must keep its receiver argument intact.
+    /// Rewriting it as a method call would let autoderef change the inferred `Self` (#370).
+    pub fn has_user_blanket_impl(&self, tr: &str) -> bool {
+        self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
     }
 
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
@@ -11161,7 +11171,7 @@ impl Program {
         None
     }
 
-    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)
+    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each declaration once)
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
         let mut out: Vec<u32> = self.traits.get(tr).cloned().unwrap_or_default();
@@ -11173,8 +11183,7 @@ impl Program {
             }
             seen.push(s.clone());
             for &d in self.traits.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let m = self.names[d as usize].rsplit("::").next();
-                if !out.iter().any(|&o| self.names[o as usize].rsplit("::").next() == m) {
+                if !out.contains(&d) {
                     out.push(d);
                 }
             }

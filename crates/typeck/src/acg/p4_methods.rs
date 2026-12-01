@@ -1675,6 +1675,22 @@ impl Cx<'_> {
                 let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(w, Ty::U128)], SP)?;
                 (v, Ty::U32)
             }
+            "checked_ilog10" => {
+                if !args.is_empty() {
+                    return err(SP, "`checked_ilog10` takes no arguments");
+                }
+                let invalid = if s {
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, a, 0)
+                } else {
+                    self.b.ins().icmp_imm_u(IntCC::Equal, a, 0)
+                };
+                // Only the Option tag is used for an invalid input. Pass 1 to the logarithm so it cannot panic.
+                let one = self.int_const(t, 1);
+                let safe = self.b.ins().select(invalid, one, a);
+                let wide = self.convert(safe, t, Ty::U128);
+                let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(wide, Ty::U128)], SP)?;
+                self.option_if(v.unwrap(), Ty::U32, invalid)?
+            }
             // (a negative value panics, as std's does; 128 bits go through the prelude's u128 version)
             "isqrt" => {
                 if s {
@@ -1884,7 +1900,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
-    "next_power_of_two", "isqrt", "ilog2", "ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
+    "next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",
     "leading_zeros", "trailing_zeros", "is_power_of_two", "rotate_left", "rotate_right", "swap_bytes", "to_be",

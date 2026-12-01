@@ -632,10 +632,8 @@ impl Cx<'_> {
         })
     }
 
-    /// The fmt trait a value of a type parameter takes from its bounds (`x: T` / `x: &T` with `T: Debug`), as
-    /// bound_method_call finds the parameter: a parameter of the fn itself, not a `let` shadowing it. None without one
-    /// such bound, or with both (rustc's E0034)
-    fn param_fmt_bound(&self, recv: &Expr) -> Option<&'static str> {
+    /// The trait bounds of a receiver which names a parameter of this function.
+    fn parameter_bounds(&self, recv: &Expr) -> Option<&[String]> {
         if self.env.params.is_empty() || self.generic_args.is_empty() {
             return None;
         }
@@ -645,7 +643,14 @@ impl Cx<'_> {
         if self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) != Some(0) {
             return None;
         }
-        let bounds = &self.prog.sigs.get(self.root as usize)?.generics.iter().find(|g| g.0 == declared)?.1;
+        Some(&self.prog.sigs.get(self.root as usize)?.generics.iter().find(|g| g.0 == declared)?.1)
+    }
+
+    /// The fmt trait a value of a type parameter takes from its bounds (`x: T` / `x: &T` with `T: Debug`), as
+    /// bound_method_call finds the parameter: a parameter of the fn itself, not a `let` shadowing it. None without one
+    /// such bound, or with both (rustc's E0034)
+    fn param_fmt_bound(&self, recv: &Expr) -> Option<&'static str> {
+        let bounds = self.parameter_bounds(recv)?;
         let has = |n: &str| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next().map(str::trim) == Some(n));
         match (has("Display"), has("Debug")) {
             (true, false) => Some("Display"),
@@ -1312,6 +1317,25 @@ impl Cx<'_> {
                 } else {
                     Expr::Ref(false, Box::new(paren(recv.clone())))
                 };
+                let base = self.prog.base_of(sid);
+                let derived = self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Hash"));
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "hash").map(|(_, t)| t.rsplit("::").next().unwrap_or(t));
+                let use_derive = match named {
+                    Some(tr) => tr == "Hash",
+                    None => self.prog.method(sid, "hash").is_none()
+                        || self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(|b| b.rsplit("::").next() == Some("Hash"))),
+                };
+                if derived && use_derive {
+                    let mut value = recv.clone();
+                    let mut ty = self.peek(recv);
+                    while let Some(Ty::Ref(_, inner)) = ty {
+                        value = Expr::Unary("*".into(), Box::new(paren(value)), Default::default());
+                        ty = Some(*inner);
+                    }
+                    let value = Expr::Ref(false, Box::new(paren(value)));
+                    let call = Expr::Call(Box::new(path_expr("__exr_derived_hash")), vec![value, st.clone()]);
+                    return self.expr(&call, expected);
+                }
                 if self.prog.method(sid, "hash").is_none() {
                     if self.prog.is_tuple(sid) {
                         let n = self.prog.structs[sid as usize].fields.len();
@@ -2486,8 +2510,10 @@ impl Cx<'_> {
         }
         // (`self` by value out of a capture held by value (`move || foo.unwrap()`): the value moves to a temporary
         // and the capture's slot becomes empty)
-        if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && self.needs_drop(st) && self.zeroable(st) {
-            if let Expr::Path(_, p) = strip_paren(recv) {
+        if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && !through_ref && !via_deref && self.needs_drop(st) && self.zeroable(st) {
+            let mut root = strip_paren(recv);
+            while let Expr::Field(base, ..) = root { root = strip_paren(base); }
+            if let Expr::Path(_, p) = root {
                 if ident_of(p).and_then(|id| self.lookup(id).map(|(l, _)| (id, l))).is_some_and(|(id, l)| self.is_value_cap(id, l)) {
                     let tmp = self.temp(st);
                     self.copy(tmp, recv_v, st);
@@ -3325,6 +3351,52 @@ impl Cx<'_> {
         }
         let target = target.unwrap_or_else(|| if seq { "[T]".into() } else { "str".into() });
         Some((target, is_string, seq))
+    }
+
+    /// A separate generic function lets recursive fields call the same monomorphized Hash impl.
+    pub(crate) fn derived_hash_body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
+        use crate::parse::{Arm, Span};
+        use crate::types::VariantKind;
+        let Some(Ty::Ref(false, Ty::Struct(sid))) = sig.params.first() else { return err(SP, "internal: derived Hash receiver") };
+        let sd = &self.prog.structs[*sid as usize];
+        let base = &self.prog.structs[self.prog.base_of(*sid) as usize].name;
+        let bind = |s: &str| Pat::Ident(false, false, s.to_string(), None);
+        let mut stmts = Vec::new();
+        let hash = crate::parse::parse_expr("Hash::hash")?;
+        let field_hash = |value: Expr| {
+            let state = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), Span::default())));
+            Stmt::Expr(Expr::Call(Box::new(hash.clone()), vec![value, state]), true)
+        };
+        if sd.is_enum {
+            let repr = self.prog.reprs.get(base).copied().unwrap_or(Ty::Isize);
+            let mut arms = vec![];
+            for v in &sd.variants {
+                let mut path = path_of(base);
+                path.segs.extend(path_of(&v.name).segs);
+                let names: Vec<_> = (0..v.fields.len()).map(|i| format!("__hf{i}")).collect();
+                let pat = match v.kind {
+                    VariantKind::Unit => Pat::Path(path),
+                    VariantKind::Tuple => Pat::TupleStruct(path, names.iter().map(|n| bind(n)).collect()),
+                    VariantKind::Struct => Pat::Struct(path, v.fields.iter().zip(&names).map(|(f, n)| (f.0.clone(), bind(n))).collect(), false),
+                };
+                let mut fields = vec![];
+                if sd.variants.len() > 1 {
+                    let tag = crate::parse::parse_expr(&format!("({}i128 as {})", v.discr, self.prog.tn(repr)))?;
+                    fields.push(field_hash(Expr::Ref(false, Box::new(tag))));
+                }
+                fields.extend(names.iter().map(|n| field_hash(path_expr(n))));
+                arms.push(Arm { pat, pos: Default::default(), guard: None, body: Expr::Block(None, false, PBlock { stmts: fields, spos: Default::default() }) });
+            }
+            stmts.push(Stmt::Expr(Expr::Match(Box::new(path_expr("__hv")), arms), true));
+        } else {
+            for (name, _, _) in &sd.fields {
+                let f = Expr::Field(Box::new(path_expr("__hv")), name.clone(), Span::default());
+                stmts.push(field_hash(Expr::Ref(false, Box::new(f))));
+            }
+        }
+        let mut body = f.clone();
+        body.block = PBlock { stmts, spos: Default::default() };
+        self.body(&body, sig)
     }
 
     /// `a.eq(&b)` (and ne / lt / le / gt / ge) with a's type a struct or enum whose PartialEq (PartialOrd for the
@@ -5004,13 +5076,17 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call_fn(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
+        self.call_fn_mode(id, recv, args, turbofish, expected, span, false)
+    }
+
+    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool) -> R<V> {
         // (a compound assignment's: taken here, so that a call among its arguments does not)
         let act = self.bk.activate.take();
         let t0 = self.bk.call_temps.len();
         self.rg.depth += 1;
         let ha = std::mem::replace(&mut self.bk.hold_args, act.is_some());
         let aa0 = std::mem::take(&mut self.bk.arg_acts);
-        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span);
+        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);
         let arg_acts = std::mem::replace(&mut self.bk.arg_acts, aa0);
         self.bk.hold_args = ha;
         // (the arguments are evaluated and their loans still live: the reservation ends, the `&mut` loan is taken)
@@ -5069,7 +5145,7 @@ impl Cx<'_> {
         Some((Some(v), t))
     }
 
-    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
+    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
         // (the receiver's region tree is this call's: the calls in the arguments must not take it)
@@ -6036,7 +6112,11 @@ impl Cx<'_> {
         let prev = crate::traits::EXPLICIT_ARGS.with(|e| e.replace(explicit));
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
-        let (target, sig) = r?;
+        let (mut target, sig) = r?;
+        if once {
+            target = self.insts.lock().unwrap().request_once(self.prog, target);
+            self.requested.push(target);
+        }
         // (a closure given as a value: by its type, now evaluated (vals holds the receiver or the builder first))
         if self.spawns(id) && self.user_code {
             let (ai, vi) = match (self.prog.names[id as usize] == "__core_spawn", recv.is_some()) {
@@ -6541,7 +6621,7 @@ impl Cx<'_> {
     /// probe's steps are the same either way (ref_impl_walk). None for any other expression, or where the program has
     /// no impls for references to dispatch to
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
-        if !self.prog.gen_tracked() || depth > 8 {
+        if depth > 8 || (self.gen_params.is_empty() && !self.prog.gen_tracked()) {
             return None;
         }
         match e {
@@ -7059,6 +7139,7 @@ impl Cx<'_> {
         let [ty, m] = &p.segs[..] else { return None };
         let tr = match m.name.as_str() {
             "clone" => "Clone",
+            "hash" => "Hash",
             "eq" | "ne" => "PartialEq",
             "partial_cmp" | "lt" | "le" | "gt" | "ge" => "PartialOrd",
             "cmp" => "Ord",
@@ -7229,6 +7310,25 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args.to_vec()))
     }
 
+    /// Whether a trait path call receives the object whose vtable supplies this method.
+    /// A further reference, as in `Tr::m(&d)` for `d: &dyn Tr`, can have its own blanket impl.
+    fn ufcs_vtable_receiver(&self, tr: &str, method: &str, first: &Expr) -> bool {
+        let (arg, object) = match self.peek(first) {
+            Some(t @ Ty::Ref(_, Ty::Dyn(obj))) | Some(t @ Ty::Box(Ty::Dyn(obj))) => (t, obj),
+            _ => return false,
+        };
+        let object = crate::types::dyn_autos(object).0.split('<').next().unwrap_or("").trim();
+        self.prog.dyn_methods(object).into_iter().any(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && self.prog.names[id as usize].rsplit_once("::") == Some((tr, method))
+                && match (sig.params.first(), arg) {
+                    (Some(Ty::Ref(mutable, _)), Ty::Ref(actual, _)) => !mutable || actual,
+                    (Some(Ty::Box(_)), Ty::Box(_)) => true,
+                    _ => false,
+                }
+        })
+    }
+
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
         let Expr::Call(func, cargs) = e else { return None };
         let Expr::Path(qself, p) = &**func else { return None };
@@ -7251,6 +7351,9 @@ impl Cx<'_> {
                 let ms = q.segs[1].name.clone();
                 if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
                     return Some(call);
+                }
+                if self.prog.has_user_blanket_impl(&tr) && !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0]) {
+                    return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
                     let selfm = ds

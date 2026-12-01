@@ -254,6 +254,12 @@ impl Cx<'_> {
         Ok(Ty::Struct(sid))
     }
 
+    fn dyn_has_fmt(&self, s: &str, debug: bool) -> bool {
+        let want = if debug { "Debug" } else { "Display" };
+        let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
+        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some()
+    }
+
     /// Whether it can be written as a value (whether it implements Display for `{}`, Debug for `{:?}`)
     pub(crate) fn fmt_ok(&self, t: Ty, debug: bool) -> bool {
         match t {
@@ -261,7 +267,7 @@ impl Cx<'_> {
             Ty::Unit => debug,
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
             Ty::Array(e, _) | Ty::Slice(e) => debug && self.fmt_ok(*e, debug),
-            Ty::Dyn(s) => dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
+            Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
             Ty::Struct(sid) => {
                 let b = self.prog.base_of(sid);
                 let tr = if debug { "Debug" } else { "Display" };
@@ -684,13 +690,14 @@ impl Cx<'_> {
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
                             continue;
                         }
-                        if dyn_has_fmt(s, *debug) {
+                        if self.dyn_has_fmt(s, *debug) {
                             self.scopes.push(vec![]);
                             // (seen as `&dyn ..`: a Box is not dropped here)
                             self.bind("__exr_dv".into(), Ty::Ref(false, intern(Ty::Dyn(s))), Some(dv));
                             self.bind("__exr_df".into(), fref, Some(f));
-                            let e = crate::parse::parse_expr("{ let _ = __exr_dv.fmt(__exr_df); }")?;
-                            let e = self.keep_expr(e);
+                            let e = self.keep_expr(mcall(path_expr("__exr_dv"), "fmt", vec![path_expr("__exr_df")]));
+                            let name = if *debug { "Debug" } else { "Display" };
+                            self.explicit_traits.insert(e as *const Expr as usize, name.to_string());
                             let r = self.expr(e, None);
                             self.scopes.pop();
                             r?;
@@ -1537,10 +1544,7 @@ impl Cx<'_> {
     }
 }
 
-fn dyn_has_fmt(s: &str, debug: bool) -> bool {
-    let want = if debug { "Debug" } else { "Display" };
-    s.split('+').any(|p| p.trim().rsplit("::").next() == Some(want))
-}
+
 
 /// Where the k-th char of a string literal's value is in its source text `t` (which starts at `start`): escapes,
 /// `\` line continuations and raw strings counted; k past the end is the closing quote

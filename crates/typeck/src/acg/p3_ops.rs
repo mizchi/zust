@@ -545,6 +545,16 @@ impl Cx<'_> {
             t => t,
         };
         let hint = deref_num(hint);
+        // An unsuffixed left operand's f64 is only the default. A written f32 on the right, or an f32
+        // result with two unsuffixed literals, determines the type even when the expression was reparsed.
+        let hint = if hint == Some(Ty::F64) && !is_shift && super::p2_call::is_float_lit(left)
+            && (deref_num(self.peek(right)) == Some(Ty::F32)
+                || (!cmp && expected == Some(Ty::F32) && super::p2_call::is_float_lit(right)))
+        {
+            Some(Ty::F32)
+        } else {
+            hint
+        };
         let (l, lt) = self.operand(left, hint, cmp).map_err(|m| self.int_float_op(e, left, m))?;
         let Some(mut l) = l else {
             // (a `()` has no value either, but it does not diverge: `() + 1` has no `Add` (E0369))
