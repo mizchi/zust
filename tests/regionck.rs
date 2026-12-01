@@ -8354,3 +8354,16 @@ fn part104_impl_where_clauses_under_binders_on_gats_with_self_bounds() {
     errors_at(&format!("{decls}pub fn foo<T: MyTrait + 'static>(w: Wrapper<'_, Option<T>>, x: Option<T>) {{ req(w); req_p(x); }}\nfn main() {{}}\n"), &[], "impl gat 'static given");
     errors_at(&format!("{decls}pub fn foo<T: MyTrait>(w: Wrapper<'_, Option<T>>) where Option<T>: Pmt {{ req(w); }}\npub fn bar<T: Pmt>(t: T) {{ req_p(t); }}\nfn main() {{}}\n"), &[], "impl gat 'static by the environment");
 }
+
+#[test]
+fn part104_fn_where_clauses_with_type_arguments_of_blanket_impls() {
+    // (`where u8: FI<X>` with `impl<T, F> FI<F> for T where F: Foo<T>`: the bound's type arguments for the call's
+    // types, and the blanket impl's where clause on its other parameter, by the trait solver; `T::It` through an impl
+    // whose value is its parameter's projection (`type It = I::It`); a trait method's `for<'a> Self::Item<'a>:
+    // FI<'a, Self::Item<'a>>` (generic-associated-types/issue-101020); each checked against rustc 1.97)
+    errors_at("pub trait FI<F> {}\nimpl<T, F> FI<F> for T where F: Foo<T> {}\npub trait Foo<T> {}\nimpl Foo<u8> for u16 {}\nfn n1<X>() where u8: FI<X> {}\npub fn m1() { n1::<u16>(); }\npub fn m2() { n1::<u32>(); }\nfn main() {}\n", &[(7, "is not satisfied")], "fn where clause bound arguments");
+    errors_at("pub trait L2 { type It; }\nimpl<I: L2 + ?Sized> L2 for &mut I { type It = I::It; }\npub struct E;\nimpl L2 for E { type It = u8; }\npub struct G;\nimpl L2 for G { type It = u16; }\npub trait Bar {}\nimpl Bar for u16 {}\nfn n2<T: L2>() where T::It: Bar {}\npub fn m1() { n2::<&mut G>(); }\npub fn m2() { n2::<&mut E>(); }\nfn main() {}\n", &[(11, "is not satisfied")], "fn where clause nested projection");
+    let li = "pub trait LI {\n    type Item<'a> where Self: 'a;\n    fn consume<F>(self, _f: F) where Self: Sized, for<'a> Self::Item<'a>: FI<'a, Self::Item<'a>> {}\n}\nimpl<I: LI + ?Sized> LI for &mut I { type Item<'a> = I::Item<'a> where Self: 'a; }\npub struct E;\nimpl LI for E { type Item<'a> = &'a mut () where Self: 'a; }\npub trait FI<'a, F> {}\nimpl<'a, T, F: 'a> FI<'a, F> for T where F: Foo<T> {}\npub trait Foo<T> {}\n";
+    errors_at(&format!("{li}pub fn m1() {{ (&mut E).consume(()); }}\nfn main() {{}}\n"), &[(11, "is not satisfied")], "method where clause gat bound arguments");
+    errors_at(&format!("{li}impl<'a, 'b> Foo<&'a mut ()> for &'b mut () {{}}\npub fn m1() {{ E.consume(()); }}\nfn main() {{}}\n"), &[], "method where clause gat bound arguments met");
+}

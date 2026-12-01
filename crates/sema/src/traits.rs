@@ -894,6 +894,14 @@ impl TraitDb {
         found
     }
 
+    /// holds_in of the trait named `tr` with the type arguments `args`, given as types
+    pub fn holds_with(&self, p: &Program, t: Ty, tr: &str, args: Vec<Ty>) -> Ans {
+        let Some(mut pr) = pred_of(p, t, tr, &[]) else { return Ans::Overflow };
+        pr.args = Some(args);
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        cx.solve_pred(FUEL, &pr)
+    }
+
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
         let Some(mut pr) = pred_of(p, t, b, gn) else { return Ans::Overflow };
         if let Some(a) = pr.args.as_mut() {
