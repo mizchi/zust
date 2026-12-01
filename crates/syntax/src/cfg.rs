@@ -700,8 +700,20 @@ fn strip_toks(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs:
             None => b"",
         }
     };
+    // Only module items can be listed by the harness. Preserve attributes on associated items for diagnostics.
+    let mut module_scopes = Vec::new();
+    let track_test_items = !c.test_harness && src.contains("test");
     let mut i = 0;
     while i < toks.len() {
+        if track_test_items && toks[i].0 == 1 {
+            if t(i) == b"{" {
+                let module = i >= 2 && t(i - 2) == b"mod" && toks[i - 1].0 == 0
+                    || i >= 4 && t(i - 4) == b"mod" && t(i - 3) == b"r" && t(i - 2) == b"#" && toks[i - 1].0 == 0;
+                module_scopes.push(module);
+            } else if t(i) == b"}" {
+                module_scopes.pop();
+            }
+        }
         // `cfg!(p)` → `true` / `false`
         if t(i) == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
             let close = matching(s, &toks, i + 2);
@@ -794,7 +806,7 @@ fn strip_toks(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs:
         }
         let rb = matching(s, &toks, lb);
         let name = t(lb + 1);
-        let inactive_test = !inner && !c.test_harness
+        let inactive_test = !inner && track_test_items && module_scopes.last().copied().unwrap_or(true)
             && (name == b"test" && rb == lb + 2
                 || name == b"cfg_attr" && t(lb + 2) == b"(" && t(rb) == b"]"
                     && src[toks[lb + 1].1..toks[rb - 1].2].contains("test")
@@ -877,16 +889,19 @@ mod tests {
             "#[cfg_attr(all(), allow(dead_code), cfg_attr(all(), test))] fn configured() {}\n",
             "#[cfg_attr(any(), test)] fn ordinary() {}\n",
             "#[cfg(test)] fn cfg_only() {}\n",
+            "mod nested { #[test] fn nested_test() {} }\n",
+            "impl T { #[test] fn associated() {} }\n",
             "macro_rules! opaque { () => { #[test] fn generated() {} } }\n",
         );
         let mut cfg = CfgSet::default();
         let configured = strip(src, &cfg).unwrap();
         assert_eq!(configured.len(), src.len());
         assert_eq!(configured.lines().count(), src.lines().count());
-        for removed in ["Test only", "fn direct", "fn configured", "fn cfg_only"] {
+        for removed in ["Test only", "fn direct", "fn configured", "fn cfg_only", "fn nested_test"] {
             assert!(!configured.contains(removed), "{configured}");
         }
         assert!(configured.contains("fn ordinary") && configured.contains("#[test] fn generated"), "{configured}");
+        assert!(configured.contains("#[test] fn associated"), "{configured}");
 
         cfg.cfgs.push(("test".into(), None));
         let configured = strip(src, &cfg).unwrap();
