@@ -932,8 +932,13 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             if container {
                 return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));
             }
-            // (the program's own, with no parameter that a closure or a borrow could be put in)
-            !prelude && bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()) && prog.closure_of_struct.get(&base).is_none()
+            // (the program's own, with no parameter that a closure or a borrow could be put in; or with lifetime
+            // parameters only, whose fields cannot hold a closure (`struct Name<'a> { source: &'a str }`): a borrow
+            // of a closure needs a field that could be one)
+            !prelude
+                && bs.generics.is_empty()
+                && prog.closure_of_struct.get(&base).is_none()
+                && (prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()) || bs.fields.iter().all(|f| holds_no_closure(prog, f.1, depth + 1)))
         }
         Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
         t => t.is_int(),

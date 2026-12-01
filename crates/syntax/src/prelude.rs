@@ -485,6 +485,43 @@ fn fmt_uses_exp(src: &str) -> bool {
 }
 
 /// Whether some `vec![x; n]` has an x that is not a literal
+/// Whether src indexes by a range (`v[1..2]`, `s[i..]`, `x[..n]`): a `..` whose nearest open bracket on its line follows a
+/// name, a `)` or a `]` (not a `for i in 0..n`, nor an array of a range `[0..5]`)
+fn range_index(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut i = 0;
+    while let Some(k) = src[i..].find("..") {
+        let at = i + k;
+        let mut j = at;
+        let mut depth = 0i32;
+        while j > 0 {
+            j -= 1;
+            match b[j] {
+                b']' | b')' => depth += 1,
+                b'(' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b'[' => {
+                    if depth == 0 {
+                        if j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_' || b[j - 1] == b')' || b[j - 1] == b']') {
+                            return true;
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b'\n' | b';' | b'{' | b'}' => break,
+                _ => {}
+            }
+        }
+        i = at + 2;
+    }
+    false
+}
+
 fn vec_repeat_nonliteral(src: &str) -> bool {
     let b = src.as_bytes();
     let mut i = 0;
@@ -2302,7 +2339,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["resize", "new", "__exr_clone"]);
     }
     // (`&*s` / `&**s` / `&s[..]` with s a String / &String: acg rewrites it to `s.as_str()`)
-    if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
+    // (and an index by a range, `&s[1..2]`, `&s[i..end]`: the same rewrite)
+    if need.contains("String") && (sc.has("&*") || sc.has("[..]") || sc.any_pre("range_index", &[".."], &range_index)) {
         need.insert("as_str");
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's

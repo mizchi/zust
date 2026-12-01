@@ -3663,6 +3663,20 @@ impl Cx<'_> {
                             self.bk.confined.insert(ln, sid);
                         }
                     }
+                } else if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                    // (a result that may hold a reference: not one to a capture of a type that holds none, which the
+                    // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
+                    for ln in ls {
+                        let Some(lo) = self.bk.loans.get(ln as usize) else { continue };
+                        if !lo.capture || !lo.place.proj.is_empty() {
+                            continue;
+                        }
+                        let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
+                        let (name, lt) = (l.name.clone(), l.ty);
+                        if !self.bk_ty(lt).1 && crate::ast_closure::value_uses_only(c, &name) {
+                            self.bk.confined.insert(ln, sid);
+                        }
+                    }
                 }
             }
         }

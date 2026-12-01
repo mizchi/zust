@@ -7902,3 +7902,12 @@ fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
     // returned closure may not)
     errors_at("pub struct C<T> {\n    v: Option<T>,\n}\nimpl<T> C<T> {\n    pub fn a<F: FnOnce() -> T>(&self, f: F) -> &T {\n        match self.b(|| Ok::<T, u8>(f())) {\n            Ok(v) => v,\n            Err(_) => loop {},\n        }\n    }\n    pub fn b<F: FnOnce() -> Result<T, E>, E>(&self, f: F) -> Result<&T, E> {\n        let _ = f;\n        Ok(self.v.as_ref().unwrap())\n    }\n}\npub fn make<T, F: FnOnce() -> T>(f: F) -> impl FnOnce() -> T {\n    || f()\n}\npub fn boxed<T: 'static, F: 'static>(f: F) -> Box<dyn FnOnce() -> T> where F: FnOnce() -> T {\n    Box::new(|| f())\n}\nfn main() {}\n", &[], "FnOnce");
 }
+
+#[test]
+fn part96_value_captures_are_not_what_a_closures_result_borrows() {
+    // (`o.map(|i| &s[i..end])` with `end: usize`: the closure borrows `end` but reads it as a value, so the result,
+    // which holds a reference, holds none to it (mime's `suffix`, rustc 1.97 accepts it); a `Map` that holds the
+    // closure, returned, still borrows it (E0373))
+    errors_at("pub fn f<'a>(s: &'a str, o: Option<usize>) -> Option<&'a str> {\n    let end = s.len();\n    o.map(|i| &s[i..end])\n}\npub struct M {\n    source: String,\n    plus: Option<usize>,\n}\npub struct Name<'a> {\n    source: &'a str,\n}\nimpl M {\n    pub fn suffix<'a>(&'a self) -> Option<Name<'a>> {\n        let end = self.source.len();\n        self.plus.map(|idx| Name { source: &self.source[idx + 1..end] })\n    }\n}\nfn main() {}\n", &[], "a value capture");
+    errors_at("pub fn bad<'a>(v: &'a Vec<u8>) -> impl Iterator<Item = u8> + 'a {\n    let end = 3u8;\n    v.iter().map(|x| x + end)\n}\nfn main() {}\n", &[(3, "closure may outlive the current function, but it borrows `end`")], "a returned Map");
+}
