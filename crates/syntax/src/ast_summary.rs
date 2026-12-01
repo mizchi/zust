@@ -1942,8 +1942,9 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
     calls(body, n, 0)
 }
 
-/// A signature whose parameters' and result's `Self::X` paths are made `_` (whose regions are not read), or None when it
-/// writes none
+/// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
+/// or None when it writes none. Not one behind a reference (`-> &Self::Output` of an `Index` impl): its regions are
+/// elided from `&self` as before, so that the reference itself is still checked (E0515 of `&Test { .. }`)
 fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
     fn is_self_assoc(t: &PTy) -> bool {
         matches!(t, PTy::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Self" && p.segs[0].args.is_empty())
@@ -1952,7 +1953,7 @@ fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
         depth < 16
             && (is_self_assoc(t)
                 || match t {
-                    PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has(i, depth + 1),
+                    PTy::Slice(i) | PTy::Array(i, _) => has(i, depth + 1),
                     PTy::Tuple(ts) => ts.iter().any(|t| has(t, depth + 1)),
                     PTy::Fn(ps, r) => ps.iter().any(|t| has(t, depth + 1)) || has(r, depth + 1),
                     PTy::Path(None, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if has(t, depth + 1)))),
@@ -1968,7 +1969,7 @@ fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
             return;
         }
         match t {
-            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mask(i, depth + 1),
+            PTy::Slice(i) | PTy::Array(i, _) => mask(i, depth + 1),
             PTy::Tuple(ts) => ts.iter_mut().for_each(|t| mask(t, depth + 1)),
             PTy::Fn(ps, r) => {
                 ps.iter_mut().for_each(|t| mask(t, depth + 1));
