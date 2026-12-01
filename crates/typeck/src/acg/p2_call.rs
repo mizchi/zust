@@ -3624,6 +3624,15 @@ impl Cx<'_> {
                 return self.expr(&c, expected).map(Some);
             }
         }
+        // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
+        if matches!(t, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8)))) && gargs.is_empty() {
+            for tr in ["Read", "BufRead"] {
+                if self.explicit_trait.as_ref().is_some_and(|(m, named)| m == method && named != tr) { continue; }
+                if let Some(call) = self.slice_io_ufcs(tr, method, recv, margs) {
+                    return self.expr(&call, expected).map(Some);
+                }
+            }
+        }
         // `impl Tr for &[T]` のメソッド (`__slice::__ref_m`、self は &[T]): 受け手の型が &[T] のとき
         // (not one of a name the slice has a `&self` method of its own: `s.iter()` is the slice's, as rustc picks it
         // first. One with `&mut self`, `s.reverse()`, is reached only by the `&mut` autoref, after the trait's method,
@@ -7295,11 +7304,10 @@ impl Cx<'_> {
     }
 
     /// Call the std implementation for `&[u8]` with its original `&mut Self` argument.
-    fn slice_io_ufcs(&self, tr: &str, method: &str, args: &[Expr]) -> Option<Expr> {
+    fn slice_io_ufcs(&self, tr: &str, method: &str, first: &Expr, rest: &[Expr]) -> Option<Expr> {
         if !matches!(tr, "Read" | "BufRead") || self.prog.user_traits.contains(tr) {
             return None;
         }
-        let first = args.first()?;
         let is_receiver = |ty| matches!(ty, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8))));
         if !self.peek(first).is_some_and(is_receiver) {
             // `&mut *pin` in an AsyncRead shim is a reference to the pinned slice, not to the Pin's pointer field.
@@ -7321,7 +7329,7 @@ impl Cx<'_> {
         if self.prog.overloads.contains_key(&name) {
             self.keep_overload.set(Some(id));
         }
-        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args.to_vec()))
+        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), std::iter::once(first).chain(rest).cloned().collect()))
     }
 
     /// Whether a trait path call receives the object whose vtable supplies this method.
@@ -7363,7 +7371,7 @@ impl Cx<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = q.segs[0].name.clone();
                 let ms = q.segs[1].name.clone();
-                if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
+                if let Some((first, rest)) = cargs.split_first() && let Some(call) = self.slice_io_ufcs(&tr, &ms, first, rest) {
                     return Some(call);
                 }
                 if self.prog.has_user_blanket_impl(&tr) && !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0]) {

@@ -1,0 +1,6 @@
+"he" "llo\n" "a\n" [98, 10]
+override 9
+UnexpectedEof [9, 9, 9] []
+InvalidData "start" [120, 255, 10, 122]
+InvalidData "start" [122]
+3 "starté\n"
