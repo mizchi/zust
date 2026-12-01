@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796161451099,
+  "lastUpdate": 1796161454445,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -133996,6 +133996,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 180.668,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6251f4edef6205a5f7e38e901e11e83ff8e186ef",
+          "message": "Merge pull request #596 from mizchi/codex/once-cell-owned-callback\n\nPreserve captured callable loans across opaque returns",
+          "timestamp": "2026-12-02T06:33:58+09:00",
+          "tree_id": "9be8f5500d8ea711e05dc85fd1e0c4188e4a93e9",
+          "url": "https://github.com/mizchi/zust/commit/6251f4edef6205a5f7e38e901e11e83ff8e186ef"
+        },
+        "date": 1796161454049,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.451,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.231,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.321,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 24.091,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.876,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.265,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.97,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 291.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 179.82,
             "unit": "MiB"
           }
         ]
