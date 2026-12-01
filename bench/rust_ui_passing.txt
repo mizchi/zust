@@ -4252,6 +4252,7 @@ check-pass	lifetimes/if-else-branches-lifetime-coercion.rs
 compile-fail	lifetimes/issue-103582-hint-for-missing-lifetime-bound-on-trait-object-using-type-alias.rs
 check-pass	lifetimes/issue-104432-unused-lifetimes-in-expansion.rs
 compile-fail	lifetimes/issue-105227.rs
+compile-fail	lifetimes/issue-105507.rs
 compile-fail	lifetimes/issue-105675.rs
 compile-fail	lifetimes/issue-107492-default-value-for-lifetime.rs
 compile-fail	lifetimes/issue-107988.rs
