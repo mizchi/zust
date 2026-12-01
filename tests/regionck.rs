@@ -8377,4 +8377,8 @@ fn part104_trait_objects_with_the_callees_lifetimes_and_impls_for_unit() {
     errors_at(&format!("{decls}pub fn h<'b>(y: &dyn Bar<'b>) -> u8 {{ g(y) }}\npub fn m2() -> u8 {{ let b: Box<dyn Bar<'static>> = Box::new(S); g(&*b) + k(&*b) }}\nfn main() {{}}\n"), &[], "dyn callee lifetimes");
     errors_at(&format!("{decls}pub fn m3<'c>(y: &dyn Bar<'c>) -> u8 {{ k(y) }}\nfn main() {{}}\n"), &[(6, "")], "dyn callee static");
     errors_at("trait Tr<T> { fn hi(&self) -> u8; }\nimpl Tr<()> for () { fn hi(&self) -> u8 { 2 } }\npub fn m5() -> u8 { let b: Box<dyn Tr<()>> = Box::new(()); b.hi() }\nfn main() {}\n", &[], "dyn of unit impl");
+    // (a trait whose where clause names `Self` in its trait arguments is not dyn compatible (E0038,
+    // traits/issue-38604), whatever the subject; one in the subject or a binding's value is)
+    errors_at("trait Q<T: ?Sized> {}\nimpl<T: ?Sized> Q<T> for u32 {}\ntrait Foo where u32: Q<Self> { fn foo(&self); }\nimpl Foo for () { fn foo(&self) {} }\npub fn f() { let _f: Box<dyn Foo> = Box::new(()); }\nfn main() {}\n", &[(5, "not dyn compatible")], "where clause naming Self");
+    errors_at("trait Q<T: ?Sized> { type Out: ?Sized; }\nimpl<T: ?Sized> Q<T> for u32 { type Out = T; }\ntrait A where Box<Self>: Send { fn a(&self); }\ntrait B where u32: Q<(), Out = Self> { fn b(&self); }\npub fn fa(_: &dyn A) {}\npub fn fb(_: &dyn B) {}\nfn main() {}\n", &[], "where clause subjects naming Self");
 }
