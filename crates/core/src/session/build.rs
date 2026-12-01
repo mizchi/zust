@@ -24,7 +24,12 @@ pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Bl
 pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
     let mut s = Session::new(Options { opt, no_cache: true, jobs: 1, ..Default::default() });
     let a = s.analyze(src0)?;
-    s.compile_object(&a, &mut BuildReport::default(), None)
+    s.compile_object(&a, src0, &mut BuildReport::default(), None).map_err(|e| build_const_err(e, src0, &a))
+}
+
+/// The build path also places evaluation failures diagnosed while lowering a use.
+fn build_const_err(e: String, src: &str, a: &Analysis) -> String {
+    if e.ends_with("(E0080)") { const_err_line(e, src, a) } else { e }
 }
 
 /// Makes an executable from source (no cache and no parallelism)
@@ -134,7 +139,7 @@ impl Session {
     }
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
-    fn compile_object(&mut self, a: &Analysis, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
+    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
         let mut live = a.prog.reachable(&a.refs);
         let mut user_live: Vec<u32> = (0..a.prog.names.len()).filter(|&i| live[i] && concrete(&a.prog, i) && !a.is_ext(i as u32)).map(|i| i as u32).collect();
         let insts = Mutex::new(Insts::new(&a.prog));
@@ -291,6 +296,9 @@ impl Session {
                 wave.extend_from_slice(&roots);
             }
         }
+        let mut errors = Vec::new();
+        collect_const_errors(a, src, &mut errors);
+        if let Some(err) = errors.into_iter().next() { return Err(err); }
         let insts = insts.into_inner().unwrap();
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
@@ -303,10 +311,10 @@ impl Session {
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
         let mut rep = BuildReport::default();
-        let a = self.analyze(src).map_err(|e| self.unhoist_analysis_err(src, e))?;
+        let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
-        let obj = self.compile_object(&a, &mut rep, Some(&mut tm)).map_err(|e| super::unhoist_err(&a, e))?;
+        let obj = self.compile_object(&a, src, &mut rep, Some(&mut tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
         }
@@ -1557,7 +1565,7 @@ impl Session {
         let mut r = BuildReport::default();
         let a = self.analyze(&src).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))?;
         r.items_parsed = a.n_parsed;
-        let obj = self.compile_object(&a, &mut r, None).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))?;
+        let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&build_const_err(e, &src, &a))))?;
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;

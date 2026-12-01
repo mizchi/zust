@@ -3,7 +3,7 @@
 //! - it requires `Self: Sized` (a supertrait `Sized`, or one of std's that does: `Clone`, `Copy`, `Default`, ..), or a
 //!   supertrait of its own that is not dyn compatible;
 //! - a supertrait names `Self` in its arguments (`trait Baz: Bar<Self>`), as `PartialEq` / `Eq` / `PartialOrd` / `Ord`
-//!   do by default;
+//!   do by default, or a where clause does (`where u32: Q<Self>`);
 //! - it has an associated const, a generic associated type, or an associated type whose bounds name `Self`;
 //! - it has a method (not exempted by `where Self: Sized`) without a receiver, with type or const parameters, with
 //!   `Self` in a parameter or the result, or that is `async` / returns `impl Trait`.
@@ -26,6 +26,11 @@ fn path_names_self(p: &Path) -> bool {
             })
                 || s.fn_args.as_ref().is_some_and(|(xs, r)| xs.iter().any(ty_names_self) || r.as_deref().is_some_and(ty_names_self))
         })
+}
+
+/// Whether a bound's trait arguments name `Self` (`Q<Self>`, `Fn(Self)`), its bindings' values aside
+fn trait_args_name_self(p: &Path) -> bool {
+    p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if ty_names_self(t))) || s.fn_args.as_ref().is_some_and(|(xs, _)| xs.iter().any(ty_names_self)))
 }
 
 fn ty_names_self(t: &Ty) -> bool {
@@ -66,6 +71,11 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
             return (true, named);
         }
         named.push(n.to_string());
+    }
+    // (a where clause of the trait whose trait arguments name `Self` (`where u32: Q<Self>`), whatever its subject; not
+    // a binding's value, as rustc's predicates_reference_self (traits/issue-38604.rs))
+    if g.preds.iter().any(|(_, bs)| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if trait_args_name_self(p)))) {
+        return (true, named);
     }
     for m in members {
         match &m.kind {

@@ -3376,24 +3376,28 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let div = |l: usize, c: usize| e(l, c, "attempt to divide `1_u8` by zero");
     let max1 = |l: usize, c: usize| over(l, c, "u8::MAX + 1_u8");
     assert_eq!(all(src), vec![div(1, 18), max1(2, 24), div(3, 17), max1(4, 26), max1(5, 16), max1(6, 16), max1(8, 22)]);
-    // (one zustc cannot place is still an error, at its constant's line: through an associated constant (rustc's is
-    // at that constant), from a macro (rustc's is in its body))
+    // Referenced associated constants and macro-generated declarations point to the failing operator.
     let src = "struct T;\nimpl T {\n    const W: u8 = 0 - 1;\n}\nconst X: u8 = T::W + 0;\nmacro_rules! k {\n    ($n:ident) => {\n        const $n: u8 = 255 + 1;\n    };\n}\nk!(M);\nfn main() {}\n";
-    let d = all(src);
-    assert_eq!(d.iter().map(|d| d.0).collect::<Vec<_>>(), vec![5, 11], "{d:?}");
-    assert!(d[0].2.ends_with("attempt to compute `0_u8 - 1_u8`, which would overflow (E0080)") && d[1].2.ends_with("attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)"), "{d:?}");
-    // (not when another constant has the same error placed and this one does not read it: A's and T::W's (at X's
-    // line, zustc's place; rustc's is at W, 4:19))
+    assert_eq!(all(src), vec![over(3, 19, "0_u8 - 1_u8"), max1(8, 24)]);
+    // Independent constants with identical messages both have a primary diagnostic.
     let src = "const A: u8 = 200 + 100;\nstruct T;\nimpl T {\n    const W: u8 = 200 + 100;\n}\nconst X: u8 = T::W + 0;\nfn main() {}\n";
-    assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8"), (6, 1, "in constant `X`: attempt to compute `200_u8 + 100_u8`, which would overflow (E0080)".to_string())]);
+    assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8"), over(4, 19, "200_u8 + 100_u8")]);
     // (one a macro writes that reads a constant whose error is placed: that one's only)
     let src = "const Y: u8 = 200 + 100;\nmacro_rules! k {\n    ($n:ident) => {\n        const $n: u8 = Y + 0;\n    };\n}\nk!(X);\nfn main() {}\n";
     assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8")]);
-    // (through `&`, `==`, `^` / `|` and `!` of an associated constant that fails: at each one's line (zustc's place;
-    // rustc's is at W, 3:19, with a note at each))
+    // These uses all report the operation in the same associated constant.
     let src = "struct T;\nimpl T {\n    const W: u8 = 255 + 1;\n}\nconst X: u8 = T::W & 1;\nconst B: bool = T::W == 0;\nconst C: u8 = T::W ^ 1 | 0;\nconst D: u8 = !T::W;\nfn main() {}\n";
-    let at = |l: usize, n: &str| (l, 1, format!("in constant `{n}`: attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)"));
-    assert_eq!(all(src), vec![at(5, "X"), at(6, "B"), at(7, "C"), at(8, "D")]);
+    assert_eq!(all(src), vec![max1(3, 19)]);
+    let src = "macro_rules! unused { () => { const A: u8 = 1 / 0; }; }\nconst A: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15)]);
+    let src = "static mut A: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(1, 20)]);
+    let src = "const B: u8 = 255+1;\nconst A: u8 = if false { B } else { 255+1 };\nfn main() { let _ = A; }";
+    assert_eq!(all(src), vec![max1(1, 15), max1(2, 37)]);
+    let src = "struct S { bytes: [u8; 2] }\nconst _: u8 = 255+1;\nconst _: (u8, u8) = (1, 255+1);\nconst X: S = S { bytes: [0, 255+1] };\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15), max1(3, 25), max1(4, 29)]);
+    let src = "#![allow(arithmetic_overflow)]\nstruct T<X>(X);\nimpl<X> T<X> { const BAD: u8 = 255+1; }\nfn main() {}";
+    assert!(all(src).is_empty());
     // (the declaration, not one in a comment or a string)
     let src = "// const A: u8 = 1 / 0;\n/* const A: u8 = 1 / 0; */\nconst S: &str = \"const A: u8 = 1 / 0;\";\nconst A: u8 = 255 + 1;\nfn main() {}\n";
     assert_eq!(all(src), vec![max1(4, 15)]);
@@ -3878,9 +3882,15 @@ fn a_parse_error_in_a_macro_expansion_is_at_the_token_of_the_rule() {
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let x = 5 \"\";\n    }}\n}\nfn main() {\n    m!();\n}\n"), Some((3, 19)));
     assert_eq!(at("macro_rules! t {\n    () => ( String ; );\n}\nfn main() {\n    let _i: Vec<t!()>;\n}\n").map(|p| p.0), Some(2));
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let xs = 1;\n        let y = 5 x;\n    }}\n}\nfn main() {\n    m!();\n}\n"), Some((4, 19)));
-    // (a token the arguments could have brought, or one the rules have twice: at the call)
+    // (a token the arguments could have brought stays at the call)
     assert_eq!(at("macro_rules! m {\n    ($e:tt) => {{\n        let x = 5 $e;\n    }}\n}\nfn main() {\n    m!(x);\n}\n").map(|p| p.0), Some(7));
-    assert_eq!(at("macro_rules! m {\n    () => {{ let y = 5 x; }};\n    (a) => {{ let x = 1; }};\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(6));
+    assert_eq!(at("macro_rules! m {\n    () => {{ let y = 5 x; }};\n    (a) => {{ let x = 1; }};\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(2));
+    assert_eq!(at(r#"macro_rules! bad { () => { let _ = ";"; let x = ; } }
+fn main() { bad!{} }"#), Some((1, 49)));
+    assert_eq!(at("macro_rules! bad { (ok) => { let other = 1; }; () => { let y = 1;\n    let x = ; } }\nfn main() { bad!{} }"), Some((2, 13)));
+    let src = "macro_rules! bad { () => { let _ = \"éé\"; let x = ; } }\nfn main() { bad!{} }";
+    let col = src[..src.find("= ;").unwrap() + 2].chars().count() + 1;
+    assert_eq!(at(src), Some((1, col)));
     // (other characters than ASCII in the rules)
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let \u{e9} = 5 \"\";\n    }}\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(3));
 }
@@ -4652,4 +4662,50 @@ fn constant_errors_at_their_place() {
     assert_eq!(first("pub const X: (u8, u16) = (1,\n    2u8);\nfn main() {}\n"), Some((2, 5)), "a constant's second line");
     assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
     assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
+}
+
+#[test]
+fn impl_trait_result_of_a_match_or_if_on_a_parameter() {
+    // (edition 2021, whose `impl Trait` result captures no lifetime of its own: what a match's scrutinee or an if's
+    // condition reads is not in its value unless an arm binds from it (regex-syntax's ascii_class). Each expected line
+    // is rustc 1.100's; None where rustc accepts the source)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let e0700 = |l: usize| Some((l, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
+    for (src, want) in [
+        ("#[derive(Clone, Copy)]\nenum K { A, B }\nfn f(k: &K) -> impl Iterator<Item = u8> {\n    use K::*;\n    let s: &'static [u8] = match *k {\n        A => &[1],\n        B => &[2],\n    };\n    s.iter().copied()\n}\nfn main() { let _ = f(&K::A); }\n", None),
+        ("fn f(k: &u8) -> impl Iterator<Item = u8> {\n    let s: &'static [u8] = if *k > 1 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn main() { let _ = f(&3); }\n", None),
+        ("fn g(k: &[u8]) -> impl Iterator<Item = u8> {\n    match k {\n        x => x.iter().copied(),\n    }\n}\nfn main() { let _ = g(&[1]); }\n", e0700(3)),
+        ("fn g(k: &[u8]) -> impl Iterator<Item = u8> {\n    let s = if k.is_empty() { k } else { &k[1..] };\n    s.iter().copied()\n}\nfn main() { let _ = g(&[1]); }\n", e0700(3)),
+    ] {
+        assert_eq!(check(src), want, "{src}");
+    }
+}
+
+#[test]
+fn ref_binding_through_a_returned_reference() {
+    // (edition 2021: `match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }` borrows what the returned `&K` points
+    // to, not the temporary (regex-syntax's lift_common_prefix); a `ref` binding of a value a call returns still borrows
+    // the temporary. Each expected line is rustc 1.100's; None where rustc accepts the source)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(check("// `match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }`: xs borrows what the `&K` the call returns points to,\n// which outlives the match (regex-syntax's lift_common_prefix)\n#[derive(Debug, PartialEq)]\nenum Kind {\n    Lit(u8),\n    Concat(Vec<Hir>),\n}\n#[derive(Debug, PartialEq)]\nstruct Hir {\n    kind: Kind,\n}\nimpl Hir {\n    fn kind(&self) -> &Kind { &self.kind }\n}\nfn common(hirs: Vec<Hir>) -> Result<usize, Vec<Hir>> {\n    if hirs.len() <= 1 {\n        return Err(hirs);\n    }\n    let mut prefix = match hirs[0].kind() {\n        Kind::Concat(ref xs) => &**xs,\n        _ => return Err(hirs),\n    };\n    for h in hirs.iter().skip(1) {\n        let concat = match h.kind() {\n            Kind::Concat(ref xs) => xs,\n            _ => return Err(hirs),\n        };\n        let n = prefix.iter().zip(concat.iter()).take_while(|(x, y)| x == y).count();\n        prefix = &prefix[..n];\n    }\n    Ok(prefix.len())\n}\nfn main() {\n    let c = |v: &[u8]| Hir { kind: Kind::Concat(v.iter().map(|&b| Hir { kind: Kind::Lit(b) }).collect()) };\n    println!(\"{:?}\", common(vec![c(&[1, 2, 3]), c(&[1, 2, 4]), c(&[1, 2])]));\n    println!(\"{:?}\", common(vec![c(&[1]), Hir { kind: Kind::Lit(0) }]).is_err());\n}\n"), None);
+    assert_eq!(check("fn f() -> Option<String> { Some(\"a\".into()) }\nfn main() {\n    let r = match f() { Some(ref x) => x, None => return };\n    println!(\"{}\", r);\n}\n"), Some((3, "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string())));
+}
+
+#[test]
+fn mut_self_method_stores_only_what_its_signature_lets() {
+    // (a `&mut self` method of a type that holds references stores an argument borrowed for one of the type's own
+    // lifetimes, not one borrowed for an elided lifetime. Each expected line is rustc 1.100's; None where rustc
+    // accepts the source)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed)".to_string())));
+    assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n    n: usize,\n}\nimpl<'a> H<'a> {\n    fn look(&mut self, x: &u8) -> usize {\n        self.n += *x as usize;\n        self.n\n    }\n}\nfn main() {\n    let z = 2;\n    let mut h = H { v: vec![&z], n: 0 };\n    {\n        let y = 1;\n        h.look(&y);\n    }\n    println!(\"{} {}\", h.v.len(), h.n);\n}\n"), None);
 }

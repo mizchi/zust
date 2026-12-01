@@ -225,12 +225,44 @@ impl Cx<'_> {
                         (Some(e), _) => ("__drain", (**e).clone()),
                         (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
+                    // (a place's bounds are evaluated before it is borrowed, as rustc's two-phase borrow of the
+                    // receiver: `self.bytes.drain(..self.len() - len)` (regex-syntax's literal.rs). Only a place whose
+                    // evaluation runs nothing the bounds could change or see, a variable's own fields through
+                    // references: `rows[next(&mut i)]` and a field through a type's own `Deref` (`w.data` of a `W:
+                    // DerefMut`) are evaluated first, as rustc does)
+                    fn fields_of_var(cx: &Cx<'_>, e: &Expr) -> bool {
+                        match e {
+                            Expr::Path(None, _) => true,
+                            Expr::Paren(b) => fields_of_var(cx, b),
+                            Expr::Field(b, f, _) => {
+                                let own = match cx.peek(b).map(|t| cx.strip_refs(t)) {
+                                    Some(Ty::Struct(sid)) => cx.prog.structs[sid as usize].fields.iter().any(|x| x.0 == *f),
+                                    _ => false,
+                                };
+                                own && fields_of_var(cx, b)
+                            }
+                            _ => false,
+                        }
+                    }
+                    let mut stmts = vec![];
+                    let (lo, hi) = if !local && place && fields_of_var(self, r) {
+                        let mut bind = |n: &str, e: Expr| {
+                            if matches!(e, Expr::Lit(..)) || rg_end.is_none() && n == "__exr_drain_hi" {
+                                return e;
+                            }
+                            stmts.push(Stmt::Let(Pat::Ident(false, false, n.to_string(), None), None, Some(e), None, Default::default()));
+                            path_expr(n)
+                        };
+                        (bind("__exr_drain_lo", lo), bind("__exr_drain_hi", hi))
+                    } else {
+                        (lo, hi)
+                    };
                     let call: Expr = mcall(recv, m, vec![lo, hi]);
                     let e: Expr = if local {
                         call
                     } else {
                         let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
-                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default())];
+                        stmts.push(Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default()));
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };
@@ -316,6 +348,12 @@ impl Cx<'_> {
                     }
                 }
                 let r = self.expr(&e, None).map(Some);
+                if let Ok(Some((_, Ty::Struct(sid)))) = &r
+                    && name == "split"
+                    && self.prog.structs[self.prog.base_of(*sid) as usize].name == "SplitChars"
+                {
+                    self.rg_alias_call(&e, mc);
+                }
                 // (e is thrown away here, so also remove the records for its address)
                 for k in keys {
                     self.lets.remove(&k);
@@ -851,8 +889,28 @@ impl Cx<'_> {
                 let fname = format!("{m}_fn");
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
+                let mut empty_pattern_types = None;
                 let h = if m == "split" && !fn_pat {
-                    "split_str"
+                    if let Some(p) = mc_args.first() {
+                        let array = match strip_paren(p) {
+                            Expr::Ref(false, inner) => strip_paren(inner),
+                            e => e,
+                        };
+                        if matches!(array, Expr::Array(xs) if xs.is_empty()) {
+                            let ty = Ty::Array(intern(Ty::Char), 0);
+                            let array_key = array as *const Expr as usize;
+                            let pattern_key = p as *const Expr as usize;
+                            let array_type = self.lets.insert(array_key, ty);
+                            let pat = if matches!(strip_paren(p), Expr::Ref(false, _)) { Ty::Ref(false, intern(ty)) } else { ty };
+                            let pattern_type = self.lets.insert(pattern_key, pat);
+                            empty_pattern_types = Some([(pattern_key, pattern_type), (array_key, array_type)]);
+                        }
+                    }
+                    if mc_args.first().and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern) {
+                        "split_chars"
+                    } else {
+                        "split_str"
+                    }
                 } else if fn_pat
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
@@ -860,7 +918,15 @@ impl Cx<'_> {
                 } else {
                     m
                 };
-                if let Some(r) = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))))? {
+                let result = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))));
+                for (key, previous) in empty_pattern_types.into_iter().flatten() {
+                    if let Some(ty) = previous {
+                        self.lets.insert(key, ty);
+                    } else {
+                        self.lets.remove(&key);
+                    }
+                }
+                if let Some(r) = result? {
                     return Ok(Some(r));
                 }
                 return err(SP, format!("no method `{mc_name}` on `&str`"));

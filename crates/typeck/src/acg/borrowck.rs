@@ -757,8 +757,11 @@ pub fn is_copy(prog: &Program, t: Ty, depth: u32) -> bool {
             // (a bound with Copy among its supertraits too, `T: Num` of `trait Num: Copy`)
             // (a placeholder's associated type (`<T as Op>::Output#`): taken for Copy, as what makes it so may be
             // a where clause of its trait (`trait Op where Self::Output: Copy`) or of the fn, which are not read)
+            // (unless those bounds are all it has, prog.assoc_placeholder_closed: a free fn's `T::Out` that no where
+            // clause bounds by Copy is moved (moves/region-var-in-moved-ty-issue-133118))
             if let Some(bs) = &sd.placeholder {
-                return sd.name.starts_with('<') || bs.iter().any(|b| prog.bound_implies(b, &["Copy"], false, 0));
+                let copy = bs.iter().any(|b| prog.bound_implies(b, &["Copy"], false, 0));
+                return copy || sd.name.starts_with('<') && !prog.assoc_placeholder_closed(sid);
             }
             if prog.closure_of_struct.contains_key(&prog.base_of(sid)) || prog.is_tuple(sid) {
                 return sd.fields.iter().all(|f| part_copy(prog, f.1, depth + 1));
@@ -2869,7 +2872,11 @@ impl Cx<'_> {
         let of_temp = matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
         let binds_ref = |p: &Pat| if of_temp { pat_binds_ref(p) } else { pat_binds_ref_outside_ref(p) };
         let binds_ref_mut = |p: &Pat| if of_temp { pat_binds_ref_mut(p) } else { pat_binds_ref_mut_outside_ref(p) };
-        if self.bk.level >= 2 && !in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
+        // (nor a reference a call returns (`match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }`, regex-syntax's
+        // lift_common_prefix): the pattern matches through it, and `ref xs` borrows what it points to, which outlives
+        // the temporary)
+        let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..))) && !pats.iter().any(|p| binds_ref_mut(p));
+        if self.bk.level >= 2 && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {
                 Some(t) => (t, self.bk_ty(t).1),
@@ -4089,7 +4096,7 @@ impl Cx<'_> {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
         let move_kw = matches!(c, Expr::Closure(true, ..));
-        if (by_move || move_kw) && self.bk.locals[l as usize].refs {
+        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -4239,14 +4246,8 @@ impl Cx<'_> {
                 // (`drop::<&mut U>(r)`): not followed)
                 // (a call of a parameter declared `F: FnOnce` consumes F in the generic body. Instantiating F
                 // with a Copy closure does not turn this capture into a borrow of the parameter's slot.)
-                // Keep the conservative loan for a parameter that may carry borrows: the result of a wrapper
-                // returning `impl FnOnce` does not always carry the loans from its argument. A captureless
-                // closure's return type can contain references, but its environment cannot hold any borrows.
-                let captureless = || match t {
-                    Ty::Struct(sid) => prog.closure_of_struct.get(&prog.base_of(sid)).and_then(|id| prog.closures.get(id)).is_some_and(|cd| cd.captures.is_empty()),
-                    _ => false,
-                };
-                let capture_by_value = move_kw || (consumes_param && (!self.bk.locals[l as usize].refs || captureless()));
+                // Any loans held by the captured value are tracked separately in cap_held.
+                let capture_by_value = move_kw || consumes_param;
                 let moved = move_kw || let_moved || mode == CapMode::ValMove;
                 let copy = pt.is_none_or(|t| self.bk_ty(t).0 && !(matches!(t, Ty::Ref(true, _)) && moved));
                 // (a copy a closure with no `move` holds of what it only reads: rustc's closure borrows it. Not of a

@@ -1,0 +1,1 @@
+4:5: the trait bound `HashSet<u8>: Extend<u16>` is not satisfied (for `E`)

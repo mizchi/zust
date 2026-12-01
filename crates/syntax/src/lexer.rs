@@ -1737,6 +1737,208 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
 /// bare name of such a variant is written as its path, `Boundary::Custom`. The same applies to a module's
 /// `use self::E::*` of its own enum when flattening makes its variants share names with another enum. None if nothing changes. fix: as
 /// rename_module_collisions_fix's (the columns after a change, on its line)
+/// `crate::io::Error` where the crate's root imports a std module, `use std::{error, io};` (flate2's lib.rs, with
+/// `use crate::io::{BufRead, Error, ..};` in its gz module): the path from the module that import names,
+/// `std::io::Error`. Only for a name the program declares no module of; std's, core's and alloc's modules
+pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    // (first, in one pass over the text's `use `s, the lowercase names a `use std / core / alloc ::` imports (a module's:
+    // `use std::{error, io};`, `use std::io as sio;`); most texts import none, and nothing more is read for them. Then
+    // only where some `crate::m::` names one of them are the tokens read)
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (nothing to do without a `crate::`: the `:`s found with memchr (`str::find` of an ASCII char), not a substring
+    // search, as this reads every program's whole text)
+    let mut from = 0;
+    let mut crate_path = false;
+    while let Some(k) = src[from..].find(':') {
+        let i = from + k;
+        from = i + 1;
+        if b.get(i + 1) == Some(&b':') && i >= 5 && &b[i - 5..i] == b"crate" && (i == 5 || !word(b[i - 6])) {
+            crate_path = true;
+            break;
+        }
+    }
+    if !crate_path {
+        return None;
+    }
+    let mut names: Vec<&str> = vec![];
+    // (the `u`s found with memchr (`str::find` of an ASCII char), not a substring search: this pass reads every
+    // program's whole text)
+    let mut from = 0;
+    while let Some(k) = src[from..].find('u') {
+        let i = from + k;
+        from = i + 1;
+        if !b[i..].starts_with(b"use ") || (i > 0 && word(b[i - 1])) {
+            continue;
+        }
+        let rest = &src[i + 4..];
+        if !(rest.starts_with("std::") || rest.starts_with("core::") || rest.starts_with("alloc::")) {
+            continue;
+        }
+        // (at most 400 bytes, cut at a char's start)
+        let mut end = rest.find(';').unwrap_or(rest.len()).min(400);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = &rest[..end];
+        // (the names that end a path or an `as`: before `,` / `}` / the end)
+        for part in line.split(|c| c == ',' || c == '{' || c == '}') {
+            let last = part.trim().rsplit([':', ' ']).next().unwrap_or("");
+            if last.starts_with(|c: char| c.is_ascii_lowercase()) && last.bytes().all(word) && last != "self" && !names.contains(&last) {
+                names.push(last);
+            }
+        }
+    }
+    // (one pass over the `crate::`s: the name after one, followed by `::`)
+    let used = !names.is_empty()
+        && src.match_indices("crate::").any(|(i, m)| {
+            let r = &src[i + m.len()..];
+            let n = r.bytes().take_while(|&c| word(c)).count();
+            r[n..].starts_with("::") && names.contains(&&r[..n])
+        });
+    if !used {
+        return None;
+    }
+    let s = src.as_bytes();
+    let toks = tokenize(s);
+    let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
+    let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
+    let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
+    let colons = |k: usize| is_sym(k, b':') && is_sym(k + 1, b':');
+    let ident = |k: usize| k < toks.len() && toks[k].0 == 0;
+    // (each crate's root: the text's, or, where crates are wrapped in modules of their names (a build's
+    // dependencies), that module's body. scope[k] is the crate token k is in: usize::MAX for the text's root)
+    let mut scope = vec![usize::MAX; toks.len()];
+    let mut root_depth = vec![0i32; toks.len()];
+    {
+        let (mut depth, mut cur, mut cur_depth) = (0i32, usize::MAX, 0i32);
+        let mut k = 0;
+        while k < toks.len() {
+            if depth == 0 && is_id(k, b"mod") && ident(k + 1) && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1)) {
+                cur = k;
+                cur_depth = 1;
+            }
+            if is_sym(k, b'{') {
+                depth += 1;
+            } else if is_sym(k, b'}') {
+                depth -= 1;
+                if depth == 0 {
+                    cur = usize::MAX;
+                    cur_depth = 0;
+                }
+            }
+            scope[k] = cur;
+            root_depth[k] = cur_depth;
+            k += 1;
+        }
+    }
+    // (each crate root's `use std::..` imports of a lowercase name, a module: (crate, alias, path))
+    let mut alias: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
+    let mut mods: Vec<&[u8]> = vec![];
+    let mut depth = 0i32;
+    let mut k = 0;
+    while k < toks.len() {
+        if is_sym(k, b'{') {
+            depth += 1;
+        } else if is_sym(k, b'}') {
+            depth -= 1;
+        } else if is_id(k, b"mod") && ident(k + 1) && !(depth == 0 && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1))) {
+            mods.push(tok(k + 1));
+        } else if depth == root_depth[k] && is_id(k, b"use") && (is_id(k + 1, b"std") || is_id(k + 1, b"core") || is_id(k + 1, b"alloc")) && colons(k + 2) {
+            // (the prefix's segments, then either `name [as a];` or `{ a, b as c, .. };`)
+            let mut prefix: Vec<&[u8]> = vec![tok(k + 1)];
+            let mut j = k + 4;
+            while ident(j) && colons(j + 1) {
+                prefix.push(tok(j));
+                j += 3;
+            }
+            let sc = scope[k];
+            // (`{self as sio, ..}`: the prefix itself under the alias)
+            let mut add = |name: &[u8], a: &[u8], prefix: &[&[u8]]| {
+                if name.first().is_some_and(|c| c.is_ascii_lowercase()) && a != b"self" {
+                    let mut p = prefix.join(&b"::"[..]);
+                    if name != b"self" {
+                        p.extend_from_slice(b"::");
+                        p.extend_from_slice(name);
+                    }
+                    alias.push((sc, a.to_vec(), p));
+                }
+            };
+            if ident(j) {
+                let name = tok(j);
+                if is_sym(j + 1, b';') {
+                    add(name, name, &prefix);
+                } else if is_id(j + 1, b"as") && ident(j + 2) && is_sym(j + 3, b';') {
+                    add(name, tok(j + 2), &prefix);
+                }
+            } else if is_sym(j, b'{') {
+                j += 1;
+                while j < toks.len() && !is_sym(j, b'}') {
+                    if ident(j) && (is_sym(j + 1, b',') || is_sym(j + 1, b'}')) {
+                        add(tok(j), tok(j), &prefix);
+                        j += 1;
+                    } else if ident(j) && is_id(j + 1, b"as") && ident(j + 2) {
+                        add(tok(j), tok(j + 2), &prefix);
+                        j += 3;
+                    } else {
+                        // (a nested tree or a path: not a module named here)
+                        let mut d = 0;
+                        while j < toks.len() && !(d == 0 && (is_sym(j, b',') || is_sym(j, b'}'))) {
+                            if is_sym(j, b'{') {
+                                d += 1;
+                            } else if is_sym(j, b'}') {
+                                d -= 1;
+                            }
+                            j += 1;
+                        }
+                    }
+                    if is_sym(j, b',') {
+                        j += 1;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    alias.retain(|(_, a, _)| !mods.contains(&a.as_slice()) && a.as_slice() != b"self");
+    if alias.is_empty() {
+        return None;
+    }
+    // (`crate :: a ::`, not after `::` (a longer path's `crate`)): the span from `crate` to a, and its replacement
+    let mut reps: Vec<(usize, usize, &[u8])> = vec![];
+    for k in 0..toks.len() {
+        if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && colons(k + 4) && !(k >= 2 && colons(k - 2)) {
+            if let Some((_, _, p)) = alias.iter().find(|(c, a, _)| *c == scope[k] && a.as_slice() == tok(k + 3)) {
+                reps.push((toks[k].1, toks[k + 3].2, p.as_slice()));
+            }
+        }
+    }
+    if reps.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() + reps.len() * 8);
+    let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
+    for (a, b, p) in reps {
+        out.extend_from_slice(&s[last..a]);
+        while scanned < out.len() {
+            if out[scanned] == b'\n' {
+                line += 1;
+                line_start = scanned + 1;
+                cum = 0;
+            }
+            scanned += 1;
+        }
+        out.extend_from_slice(p);
+        scanned = out.len();
+        cum += p.len() as i32 - (b - a) as i32;
+        let col = out[line_start..].iter().filter(|&&x| (x & 0xC0) != 0x80).count() as u32;
+        fix.push((line, col, cum));
+        last = b;
+    }
+    out.extend_from_slice(&s[last..]);
+    String::from_utf8(out).ok()
+}
+
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
     if !src.contains("::*") || src.matches("enum").nth(1).is_none() {
         return None;
@@ -2096,6 +2298,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
         let c = s[i];
         if c.is_ascii_whitespace() {
             i += 1;
+            while i < n && s[i].is_ascii_whitespace() { i += 1; }
             continue;
         }
         if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
@@ -2129,6 +2332,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
         }
         if is_ident_start(c) {
             let st = i;
+            i += 1;
             while i < n && is_ident_cont(s[i]) {
                 i += 1;
             }
@@ -3883,6 +4087,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt", b"Error") => NS_ANY,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        (b"process", b"abort") => NS_VALUE,
         _ => 0,
     }
 }
@@ -5790,14 +5995,13 @@ pub fn flatten_modules_in(src: &str, crates: &[String]) -> Option<String> {
 
 /// fix: rename_module_collisions_fix と同じ (平らにするのは位置を変えない)
 pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    // Both rewrites require a use declaration. Share its presence check before reading
+    // any paths, since most source chunks contain only function bodies.
+    if !src.contains("use") { return flatten_modules_fix_in(src, crates, fix); }
+    let std_alias = qualify_crate_std_aliases(src, crates, fix);
+    let src = std_alias.as_deref().unwrap_or(src);
     let aliased = expand_module_aliases(src);
-    let changed = aliased.is_some();
-    let src: &str = aliased.as_deref().unwrap_or(src);
-    let r = flatten_modules_fix_in(src, crates, fix);
-    if r.is_none() && changed {
-        return aliased;
-    }
-    r
+    flatten_modules_fix_in(aliased.as_deref().unwrap_or(src), crates, fix).or(aliased).or(std_alias)
 }
 
 /// A module imported by a `use` (`use crate::arch::generic::memchr as generic;`, `use crate::arch::{generic::packedpair}`):
@@ -5805,7 +6009,7 @@ pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32
 /// module's path instead (`crate::arch::generic::memchr::Iter`), which the flattening of modules renames. None if
 /// there is none.
 pub fn expand_module_aliases(src: &str) -> Option<String> {
-    if !src.contains("use") || !src.contains("mod") {
+    if !src.contains("mod") || !src.contains("use") {
         return None;
     }
     let s = src.as_bytes();

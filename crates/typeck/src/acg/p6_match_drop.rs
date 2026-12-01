@@ -302,9 +302,36 @@ impl Cx<'_> {
             }
             _ => self.bare_none_ty(scrut, &pats)?,
         };
-        let Some(place) = self.scrut_place(scrut, scrut_exp, &pats)? else {
+        // (what the scrutinee holds flows into the match's value only where an arm binds from it: `match *k { A => &[1],
+        // B => &[2] }` holds nothing of k (regex-syntax's ascii_class, whose `impl Iterator` result must capture no
+        // lifetime of k). A bare name that is one of the enum's variants binds nothing)
+        self.bk_frame();
+        let sp = self.scrut_place(scrut, scrut_exp, &pats);
+        let ssrcs = self.bk_frame_end_quiet();
+        let Some(place) = sp? else {
             return Ok((None, Ty::Never));
         };
+        if !ssrcs.is_empty() {
+            let variants: Vec<String> = match self.strip_refs(place.ty()) {
+                Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].variants.iter().map(|v| v.name.clone()).collect(),
+                _ => vec![],
+            };
+            fn binds(p: &Pat, vs: &[String]) -> bool {
+                match p {
+                    Pat::Ident(false, false, n, None) => !vs.iter().any(|v| v == n),
+                    Pat::Ident(..) => true,
+                    Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) | Pat::Or(ps, _) => ps.iter().any(|q| binds(q, vs)),
+                    Pat::Struct(_, fs, _) => fs.iter().any(|(_, q)| binds(q, vs)),
+                    Pat::Ref(_, q) => binds(q, vs),
+                    _ => false,
+                }
+            }
+            if pats.iter().any(|p| binds(p, &variants)) {
+                for s in ssrcs {
+                    self.bk.src(s);
+                }
+            }
+        }
         let scrut_drop = self.bk.scrut_drop.take();
         // A same-named variant outside scope is a binding. The lint level controls
         // the diagnostic; permitting it leaves a catch-all even for an uppercase name.
@@ -376,6 +403,7 @@ impl Cx<'_> {
             // (a pattern has no position of its own: an error in it is reported at the arm's body)
             self.pat_test(pat, place, next).map_err(|m| self.at(arm.pos, m))?;
             self.scopes.push(vec![]);
+            let owned_start = self.owned.len();
             let ob = self.owned_binds;
             let pm = self.bk.pat_moves;
             let bk_l0 = self.bk.locals.len() as u32;
@@ -394,12 +422,16 @@ impl Cx<'_> {
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
                 self.or_group_types(g, pat, &mut group_tys)?;
             }
-            if self.owned_binds > ob {
-                self.rel_parts = self.pat_parts(place, pv0);
-                let r = self.release_outer(scrut, sflag);
-                self.rel_parts = None;
-                r?;
-            } else if self.bk.pat_moves > pm {
+            let moved = (self.owned_binds > ob).then(|| self.pat_parts(place, pv0));
+            // The scrutinee owns the bindings until the guard succeeds, including on early
+            // return. Splitting the scrutinee may insert owners before these bindings.
+            let binding_flags: Vec<_> = if arm.guard.is_some() && moved.is_some() {
+                self.owned[owned_start..].iter().map(|owner| owner.flag).collect()
+            } else {
+                Vec::new()
+            };
+            for &flag in &binding_flags { self.clear_flag(flag); }
+            if moved.is_none() && self.bk.pat_moves > pm {
                 self.deref_move_check(scrut)?;
             }
             // (a guard must not change what the match tests: rustc's fake borrows (E0510). The places the patterns
@@ -526,6 +558,16 @@ impl Cx<'_> {
             }
             if guard_place.is_some() {
                 self.bk_ev(borrowck::Ev::Guard(None));
+            }
+            if let Some(parts) = moved {
+                self.rel_parts = parts;
+                let result = self.release_outer(scrut, sflag);
+                self.rel_parts = None;
+                result?;
+                if !binding_flags.is_empty() {
+                    let one = self.b.ins().iconst(types::I8, 1);
+                    for flag in binding_flags { self.b.ins().stack_store(one, flag, 0); }
+                }
             }
             // (an arm that takes the whole scrutinee moves it: its drop holds nothing on this arm's path)
             if let Some(id) = scrut_drop.filter(|_| self.takes_whole(pat)) {

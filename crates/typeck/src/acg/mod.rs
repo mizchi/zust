@@ -516,7 +516,6 @@ impl<'p> Cx<'p> {
             user_code: true,
             int_as_float: 0,
             raw_ref: 0,
-            const_hint: None,
             unsafe_ok: 0,
             overflow_checks: prog.overflow_checks,
             traps: vec![],
@@ -1416,8 +1415,6 @@ pub struct Cx<'p> {
     pub unsafe_ok: u32,
     /// > 0 under `&raw const` / `&raw mut` / `addr_of!` (a raw reference to a `static mut` is safe)
     pub raw_ref: u32,
-    /// the expected type at a use of a const whose type names its impl's parameters (`impl<T> S<T> { const C: Option<T> = None; }`)
-    pub const_hint: Option<Ty>,
     pub overflow_checks: bool,
     pub traps: Vec<(u32, u32)>,
     pub origin: ItemOrigin,
@@ -1881,6 +1878,69 @@ impl Cx<'_> {
             }
             Err(self.at(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got))))
         }
+    }
+
+    /// Whether t is a type of closure trait objects higher-ranked in all their lifetimes (`dyn Fn(&i32) -> &i32`, its
+    /// text naming none) and want the same with lifetimes written: an instance of it, which t is a subtype of. Not the
+    /// other way (`dyn Fn(&'static i32)` is no `dyn Fn(&i32)`, rustc's "one type is more general than the other")
+    pub fn hr_dyn_subtype(&self, t: Ty, want: Ty) -> bool {
+        let x = self.prog.tn(t);
+        if x.contains('\'') || !x.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
+            return false;
+        }
+        x.match_indices("dyn ").all(|(i, _)| {
+            let r = &x[i + 4..];
+            ["Fn(", "FnMut(", "FnOnce("].iter().any(|p| r.starts_with(p))
+        })
+    }
+
+    /// Whether t is a trait object type under a binder of its own (its text names lifetimes none of which is the
+    /// fn's, `'static` or `'_`: the binder's, which the text keeps) and want the same with lifetimes written: one of
+    /// its instances, as `dyn for<'a> Tr<&'a ()>` is a `dyn Tr<&'static ()>`
+    pub fn hr_dyn_instance(&mut self, t: Ty, want: Ty, sp: Sp) -> bool {
+        let Some((pattern, actual)) = dyn_lifetime_texts(t, want) else { return false };
+        if !self.apart_in_lifetimes(t, want) { return false; }
+        let caller = self.prog.sigs.get(self.rg.base as usize).and_then(|sig| sig.regions.as_deref());
+        let bound = |l: &str| l != "'static" && l != "'_" && !caller.is_some_and(|sig| sig.lts.iter().any(|s| s == l));
+        self.bind_dyn_lifetimes(pattern, actual, &mut Vec::new(), bound, sp)
+    }
+
+    /// All arguments must agree on a single instantiation of the callee's lifetimes.
+    fn callee_dyn_instance(&mut self, id: u32, t: Ty, want: Ty, bindings: &mut Vec<(&'static str, &'static str)>, sp: Sp) -> bool {
+        let Some((pattern, actual)) = dyn_lifetime_texts(want, t) else { return false };
+        let Some(regions) = self.prog.sigs[id as usize].regions.as_deref() else { return false };
+        if t != want && !self.apart_in_lifetimes(t, want) { return false; }
+        self.bind_dyn_lifetimes(pattern, actual, bindings, |l| regions.lts.iter().any(|s| s == l), sp)
+    }
+
+    fn bind_dyn_lifetimes(&mut self, pat: &'static str, actual: &'static str, bindings: &mut Vec<(&'static str, &'static str)>, bound: impl Fn(&str) -> bool, sp: Sp) -> bool {
+        let original = bindings.len();
+        let old_edges = self.rg.edges.len();
+        let mut actual = named_lifetimes(actual);
+        let mut pattern = named_lifetimes(pat);
+        let mut instantiated = false;
+        loop {
+            let slots = (pattern.next(), actual.next());
+            if slots == (None, None) && instantiated { return true; }
+            let (Some((pos, label)), Some((at, value))) = slots else { break };
+            if pos != at { break; }
+            let expected = if bound(label) {
+                instantiated = true;
+                if let Some(&(_, old)) = bindings.iter().find(|(name, _)| *name == label) { old }
+                else { bindings.push((label, value)); value }
+            } else { label };
+            if expected != value {
+                let region = |n: &str| if n == "'static" { Some(regionck::STATIC) } else {
+                    self.rg.lt_names.iter().position(|s| s == n).and_then(|i| self.rg.lts.get(i).copied())
+                };
+                let Some((a, b)) = region(expected).zip(region(value)).filter(|_| self.rg_on()) else { break };
+                self.rg.edge(a, b, sp);
+                self.rg.edge(b, a, sp);
+            }
+        }
+        bindings.truncate(original);
+        self.rg.edges.truncate(old_edges);
+        false
     }
 
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
@@ -2920,7 +2980,7 @@ impl Cx<'_> {
                         // (the holes are what inference found, as for a plain `let`: `let (Ok(y) | Err(y)): Result<_, _>
                         // = Ok(1);`)
                         Some(Ok(a)) => Some(match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
-                            Some(inf) if self.fills_holes(a, inf) => written_muts(inf, a),
+                            Some(inf) => fill_let_holes(self.prog, a, inf),
                             _ => a,
                         }),
                         Some(Err(e)) if e.contains(crate::traits::SOLVED_NO) => return Err(e),
@@ -2954,6 +3014,10 @@ impl Cx<'_> {
                         diverged = true;
                         continue;
                     };
+                    if let Some(a) = ann.filter(|&a| has_hole(self.prog, a)) {
+                        let want = fill_let_holes(self.prog, a, place.ty());
+                        if !has_hole(self.prog, want) { self.same(value_pos(init), place.ty(), want)?; }
+                    }
                     // (the temporary that holds the value, when it is no place: what a `ref` binding refers to)
                     let value_flag = self.last_scrut;
                     // (`let (y, _): (&'a u32, u32) = ..;`: the pattern binds from a value of the annotation's type)
@@ -3102,6 +3166,9 @@ impl Cx<'_> {
                         Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) => return Err(e),
                         _ => None,
                     };
+                    let ann = ann.map(|a| {
+                        if has_hole(self.prog, a) { self.peek(init).map_or(a, |t| fill_let_holes(self.prog, a, t)) } else { a }
+                    });
                     let full = ann.filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a));
                     // (a place of another type than the annotation's is coerced: a value, read)
                     let coerced = || full.is_some_and(|a| self.peek(init).is_some_and(|pt| pt != a));
@@ -3130,6 +3197,7 @@ impl Cx<'_> {
                             }
                             continue;
                         }
+                        let full = full.or_else(|| ann.map(|a| fill_let_holes(self.prog, a, t)).filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a)));
                         if let Some(a) = full.filter(|&a| a != t) {
                             if self.bk_on() && mut_through_shared(t, a) {
                                 return Err(self.at(expr_start(init), MUT_THROUGH_SHARED.to_string()));
@@ -3194,15 +3262,7 @@ impl Cx<'_> {
                                 }
                             }
                             match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
-                                // (`&[_]` that inference unified with the array it is initialized from: the slice of its elements)
-                                Some(Ty::Ref(_, Ty::Array(e, _))) if matches!(a, Ty::Ref(_, Ty::Slice(_))) => {
-                                    let Ty::Ref(m, _) = a else { unreachable!() };
-                                    Some(Ty::Ref(m, intern(Ty::Slice(*e))))
-                                }
-                                // (only an instance of the annotation: `Box<_>` is not filled with a `bool`)
-                                // (a reference's mutability as written: inference does not unify `&mut T` with the `&T` of
-                                // its initializer (`let y: &mut [_] = &x[..];` is a mismatch))
-                                Some(inf) if self.fills_holes(a, inf) => Some(written_muts(inf, a)),
+                                Some(inf) => Some(fill_let_holes(self.prog, a, inf)),
                                 _ => Some(a),
                             }
                         }
@@ -3395,7 +3455,7 @@ impl Cx<'_> {
                             return Err(self.at(expr_start(init), m));
                         }
                     }
-                    let mut ann = ann.filter(|&a| !has_hole(self.prog, a));
+                    let mut ann = ann.map(|a| fill_let_holes(self.prog, a, t)).filter(|&a| !has_hole(self.prog, a));
                     // (型推論の結果 (注釈なし) と違う: `&&str` → `&str` は deref の強制変換、それでも違えば実際の型)
                     if let Some(a) = ann.filter(|&a| a != t) {
                         if self.bk_on() && mut_through_shared(t, a) {
@@ -3415,6 +3475,11 @@ impl Cx<'_> {
                         if x == y {
                             t = ty;
                         }
+                    }
+                    // (a higher-ranked closure trait object where one of its instances is written: `&dyn Fn(&i32) ->
+                    // &i32` as a `&dyn Fn(&'static i32) -> &'static i32`, a subtype (codegen/sub-principals-in-codegen))
+                    if t != ty && (self.hr_dyn_subtype(t, ty) || self.hr_dyn_instance(t, ty, value_pos(init))) {
+                        t = ty;
                     }
                     // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
                     self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
@@ -4489,18 +4554,6 @@ pub(crate) fn pat_binds_ref_mut(p: &Pat) -> bool {
     }
 }
 
-impl Cx<'_> {
-    /// inf, what inference found for a `let`, fills the holes of its annotation a: an instance of it, with none left
-    /// (`Box<_>` is not filled with a `bool`)
-    fn fills_holes(&self, a: Ty, inf: Ty) -> bool {
-        has_hole(self.prog, a)
-            && !has_hole(self.prog, inf)
-            && !self.prog.has_param(inf)
-            && std::mem::discriminant(&inf) == std::mem::discriminant(&a)
-            && !matches!((inf, a), (Ty::Struct(x), Ty::Struct(y)) if self.prog.base_of(x) != self.prog.base_of(y))
-    }
-}
-
 /// t coerces to the raw pointer want with no change of its value: `*mut T` to `*const T`, `&T` to `*const T`, `&mut T`
 /// to either
 pub(crate) fn raw_ptr_coerces(t: Ty, want: Ty) -> bool {
@@ -4511,12 +4564,61 @@ pub(crate) fn raw_ptr_coerces(t: Ty, want: Ty) -> bool {
     }
 }
 
-/// inf with the mutabilities of the references a writes where inf has references too (`&[i32]` for `&mut [_]`:
-/// `&mut [i32]`)
-fn written_muts(inf: Ty, a: Ty) -> Ty {
-    match (inf, a) {
-        (Ty::Ref(_, i), Ty::Ref(m, j)) => Ty::Ref(m, intern(written_muts(*i, *j))),
-        (Ty::Ptr(_, i), Ty::Ptr(m, j)) => Ty::Ptr(m, intern(written_muts(*i, *j))),
-        _ => inf,
+/// Fill each written underscore from the corresponding part of the initializer, preserving
+/// concrete types and mutability even when the initializer disagrees with them.
+fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
+    if !has_hole(prog, written) || prog.has_param(inferred) { return written; }
+    let inner = |w: &Ty, i: &Ty| intern(fill_let_holes(prog, *w, *i));
+    match (written, inferred) {
+        (Ty::Param(crate::program::HOLE), t) => t,
+        (Ty::Ref(m, w), Ty::Ref(_, i)) => Ty::Ref(m, inner(w, i)),
+        (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
+        (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
+        (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
+        (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
+        (Ty::Struct(w), Ty::Struct(i)) if prog.base_of(w) == prog.base_of(i) => {
+            let (wargs, iargs) = (&prog.structs[w as usize].args, &prog.structs[i as usize].args);
+            let args = wargs.iter().zip(iargs).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
+            prog.instantiate(prog.base_of(w), args).map(Ty::Struct).unwrap_or(written)
+        }
+        (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
+            let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
+            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret: fill_let_holes(prog, w.ret, i.ret) }))
+        }
+        _ => written,
     }
+}
+
+/// Pair the represented trait-object types without allocating formatted names for ordinary calls.
+fn dyn_lifetime_texts(mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
+    loop {
+        match (pat, value) {
+            (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => return Some((p, v)),
+            (Ty::Ref(m, p), Ty::Ref(n, v)) | (Ty::Ptr(m, p), Ty::Ptr(n, v)) if m == n => { pat = *p; value = *v; }
+            (Ty::Box(p), Ty::Box(v)) => { pat = *p; value = *v; }
+            _ => return None,
+        }
+    }
+}
+
+/// A lifetime's position in the type with whitespace and lifetimes removed distinguishes
+/// a written lifetime at one reference from an elided lifetime at another.
+fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut it = x.char_indices().peekable();
+    let mut position = 0;
+    std::iter::from_fn(move || {
+        while let Some((i, c)) = it.next() {
+            if c == '\'' {
+                let mut end = i + 1;
+                while let Some(&(at, d)) = it.peek() {
+                    if !(d.is_alphanumeric() || d == '_') { break; }
+                    it.next();
+                    end = at + d.len_utf8();
+                }
+                return Some((position, &x[i..end]));
+            }
+            if !c.is_whitespace() { position += 1; }
+        }
+        None
+    })
 }
