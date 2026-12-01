@@ -5158,6 +5158,36 @@ impl Cx<'_> {
     /// holds)
     /// e is an iterator made by `copied` / `cloned` of an iterator, through adapters that hold it (`v.iter().copied()`,
     /// `v.iter().cloned().filter(..)`): its items are copies
+    /// A closure that takes its items' referents by value: every parameter a `&pat` binding by value (`|&e| (e, 1)`),
+    /// or one parameter dereferenced as the whole body (`|e| *e`). What it makes holds what the items point to, not the
+    /// items' references (Bk's `copies`)
+    pub(crate) fn clo_copies_out(c: &Expr) -> bool {
+        fn by_value(p: &Pat) -> bool {
+            match p {
+                Pat::Ident(by_ref, _, _, sub) => !*by_ref && sub.as_deref().is_none_or(by_value),
+                Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) | Pat::Or(v, _) => v.iter().all(by_value),
+                Pat::Struct(_, fs, _) => fs.iter().all(|f| by_value(&f.1)),
+                Pat::Ref(..) => false,
+                _ => true,
+            }
+        }
+        let Expr::Closure(_, ps, _, body, _) = strip_paren(c) else { return false };
+        if ps.is_empty() {
+            return false;
+        }
+        if ps.iter().all(|(p, _)| matches!(p, Pat::Ref(false, q) if by_value(q))) {
+            return true;
+        }
+        let mut b: &Expr = body;
+        while let Expr::Block(None, _, blk) = b {
+            match blk.stmts.as_slice() {
+                [crate::parse::Stmt::Expr(x, false)] => b = x,
+                _ => break,
+            }
+        }
+        matches!((ps.as_slice(), strip_paren(b)), ([(Pat::Ident(false, _, n, None), _)], Expr::Unary(op, x, _)) if op == "*" && matches!(strip_paren(x), Expr::Path(None, xp) if ident_of(xp).is_some_and(|xn| xn == n)))
+    }
+
     fn bk_copies_items(&self, e: &Expr) -> bool {
         let mut e = e;
         for _ in 0..16 {
@@ -5174,6 +5204,12 @@ impl Cx<'_> {
             }
             if matches!(name.as_str(), "copied" | "cloned") {
                 return true;
+            }
+            // (an adapter whose closure takes the items' referents by value: `.map(|&e| e)`)
+            if let Expr::MethodCall(_, _, _, args, _) = e {
+                if matches!(name.as_str(), "map" | "filter_map" | "map_while") && args.first().is_some_and(Self::clo_copies_out) {
+                    return true;
+                }
             }
             e = r;
         }
@@ -5277,7 +5313,11 @@ impl Cx<'_> {
                         // iterator, the adapter holds the iterator, and so its borrow (`s.0.iter().copied()`); what
                         // is taken out of it (`.next()`, `.collect()`, through other adapters) is the copies)
                         let adapter = self.peek(e).zip(rt).is_some_and(|(t, r)| self.ty_holds(t, r, 0));
-                        let copies = matches!(name.as_str(), "copied" | "cloned") || self.bk_copies_items(recv);
+                        // (or a closure taking the items' referents by value makes the result: `.find_map(|&e| Some(e))`,
+                        // `.map(|&e| (e, 1))`)
+                        let copies = matches!(name.as_str(), "copied" | "cloned")
+                            || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while") && args.first().is_some_and(Self::clo_copies_out))
+                            || self.bk_copies_items(recv);
                         if adapter || !copies {
                             self.bk_direct(recv, out);
                         }

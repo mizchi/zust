@@ -8053,3 +8053,13 @@ fn part98_iterator_methods_of_mut_references_to_type_parameters_in_macros() {
     // the call at line 7))
     errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference")], "&L");
 }
+
+#[test]
+fn part98_closures_that_copy_items_out() {
+    // (an adapter or a `find_map` whose closure takes the items' referents by value (`|&e| ..`, `|&(_, s)| s`, `|e| *e`):
+    // what it makes holds what the items point to, not the borrow of the collection (rustc 1.97 accepts each))
+    errors_at("pub fn a(v: Vec<&'static str>) -> Vec<&'static str> {\n    v.iter().map(|&e| e).collect()\n}\npub fn d(v: Vec<&'static str>) -> Option<&'static str> {\n    v.iter().find_map(|&e| Some(e))\n}\npub fn e(v: Vec<&'static str>) -> Option<(&'static str, u8)> {\n    v.iter().map(|&e| Some(1u8).map(|x| (e, x))).find_map(|p| p)\n}\npub fn f(v: Vec<&'static str>) -> Option<&'static str> {\n    v.iter().map(|e| *e).next()\n}\npub fn k(v: Vec<(u8, &'static str)>) -> Option<&'static str> {\n    v.iter().map(|&(_, s)| s).next()\n}\nfn main() {}\n", &[], "copies");
+    // (what the items point to is still checked, and a closure that keeps the item's reference, or borrows through it,
+    // still borrows the collection (E0515))
+    errors_at("pub fn n<'a>(_x: &'a u8) -> Option<&'a str> {\n    let s = String::from(\"a\");\n    let v = vec![s.as_str()];\n    v.iter().map(|&e| e).next()\n}\npub fn m<'a>(_x: &'a u8) -> Option<&'a &'a str> {\n    let v: Vec<&'static str> = vec![\"a\"];\n    v.iter().map(|e| e).next()\n}\npub fn g(v: Vec<String>) -> Option<&'static str> {\n    v.iter().map(|e| e.as_str()).next()\n}\nfn main() {}\n", &[(4, "`s` is dropped"), (8, "`v` is dropped"), (11, "`v` is dropped")], "borrows");
+}
