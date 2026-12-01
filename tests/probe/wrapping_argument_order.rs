@@ -11,6 +11,14 @@ struct TuplePair<T>(T, T);
 enum E<T> { Pair(T, T) }
 
 fn main() {
+    let from_closure: fn() -> (u8, u8) = || { let n = 6; (n, n.wrapping_add(1)) };
+    let n = 7;
+    let from_break: (u8, u8) = loop { break (n, n.wrapping_add(1)); };
+    println!("{} {}", from_closure().1, from_break.1);
+    let mut p = (0u8, 0u8);
+    let input = 4;
+    p = (input, input.wrapping_add(1));
+    println!("{} {}", p.0, p.1);
     let x = 1;
     let from_result: u8 = generic(x, x.wrapping_add(1), x);
     let y = 2;

@@ -979,7 +979,8 @@ impl Inf<'_> {
         let saved = self.ret;
         self.ret = rv;
         self.clo_depth += 1;
-        let b = self.expr(body);
+        let expected = if self.ordered_arguments { self.resolve(rv) } else { None };
+        let b = self.expr_expected(body, expected);
         self.clo_depth -= 1;
         self.unify(b, rv);
         self.ret = saved;
@@ -1406,7 +1407,7 @@ impl Inf<'_> {
         let previous = self.aggregate_expected;
         let site = match x {
             Expr::MethodCall(recv, ..) => Some(ExpectedSite::MethodReceiver(recv.as_ref())),
-            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) => Some(ExpectedSite::Expr(x)),
+            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::Loop(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::Closure(..) => Some(ExpectedSite::Expr(x)),
             _ => None,
         };
         self.aggregate_expected = site.zip(expected);
@@ -1513,7 +1514,7 @@ impl Inf<'_> {
         let v = match frame {
             None => self.expr_inner(e),
             Some((label, is_block)) => {
-                let rv = self.var();
+                let rv = match self.aggregate_type(e) { Some(t) => self.known(t), None => self.var() };
                 self.brk.push((label, rv, is_block, false));
                 let v = self.expr_inner(e);
                 let (_, rv, _, broke) = self.brk.pop().unwrap();
@@ -2158,7 +2159,8 @@ impl Inf<'_> {
             Expr::AssignOp(op, l, r, _) => self.binary(&format!("{op}="), l, r),
             Expr::Assign(l, r) => {
                 let l = self.expr(l);
-                let r = self.expr(r);
+                let expected = if self.ordered_arguments { self.resolve(l) } else { None };
+                let r = self.expr_expected(r, expected);
                 self.unify(l, r);
                 self.known(Ty::Unit)
             }
@@ -2202,10 +2204,8 @@ impl Inf<'_> {
                     Some(n) => f.0.as_deref() == Some(n.as_str()),
                     None => !f.2,
                 });
-                let v = match x {
-                    Some(x) => Some(self.expr(x)),
-                    None => None,
-                };
+                let hint = if self.ordered_arguments { fi.and_then(|i| { let v = self.brk[i].1; self.resolve(v) }) } else { None };
+                let v = x.as_ref().map(|x| self.expr_expected(x, hint));
                 if let Some(fi) = fi {
                     self.brk[fi].3 = true;
                     let rv = self.brk[fi].1;
@@ -3016,14 +3016,18 @@ impl Inf<'_> {
         let Expr::Closure(_, ps, ret, _, _) = c else { return self.var() };
         let st = self.adt_args.len() as u32;
         let n = ps.len() as u32;
+        let expected = match self.aggregate_type(c) {
+            Some(Ty::Fn(ft)) if ft.params.len() == ps.len() => Some(ft),
+            _ => None,
+        };
         let mut vs = vec![];
-        for (_, t) in ps {
+        for (i, (_, t)) in ps.iter().enumerate() {
             let v = match t {
                 Some(t) => match self.parse_ty(t) {
                     Some(t) => self.known(t),
                     None => self.var(),
                 },
-                None => self.var(),
+                None => match expected { Some(ft) => self.known(ft.params[i]), None => self.var() },
             };
             vs.push(v);
         }
@@ -3032,7 +3036,7 @@ impl Inf<'_> {
                 Some(t) => self.known(t),
                 None => self.var(),
             },
-            None => self.var(),
+            None => match expected { Some(ft) => self.known(ft.ret), None => self.var() },
         };
         let all: Vec<u32> = vs.iter().copied().chain([rv]).collect();
         self.adt_args.extend(all);
