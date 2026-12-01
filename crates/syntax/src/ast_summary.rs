@@ -3866,7 +3866,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 continue;
             }
             if let Some(s) = p.segs.last() {
-                if !matches!(s.name.as_str(), "Sized" | "Send" | "Sync" | "Copy" | "Clone" | "Unpin" | "Any" | "Debug" | "Display") {
+                if !matches!(s.name.as_str(), "Sized" | "Send" | "Sync" | "Copy" | "Clone" | "Unpin" | "Any") {
                     sup.push(s.name.clone());
                 }
                 if matches!(s.name.as_str(), "Copy" | "Clone") {

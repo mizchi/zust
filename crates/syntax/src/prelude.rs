@@ -2507,7 +2507,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Range<") && sc.has(".len()") {
         need.insert("ExactSizeIterator");
     }
-    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug")) {
+    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
     }
     // (`x.fmt(f)` / `fmt::Debug::fmt(s, f)` of a value with no fmt of its own (a number, a str, a derive): `{}` / `{:?}`
