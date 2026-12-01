@@ -2408,8 +2408,36 @@ impl Program {
                 }
             }
         }
+        // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize` with
+        // `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress): tried again after the
+        // others, while that helps)
+        let late = |e: &String| e.contains("unsupported path in constant");
+        let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
-            p.layout(id, &sdefs, items, &mut state, &mut held)?;
+            match p.layout(id, &sdefs, items, &mut state, &mut held) {
+                Err(e) if late(&e) && matches!(sdefs[id].2, AdtShape::Enum(_)) => {
+                    state[id] = 0;
+                    deferred.push((id, e));
+                }
+                r => r?,
+            }
+        }
+        while !deferred.is_empty() {
+            let n0 = deferred.len();
+            let mut again = vec![];
+            for (id, _) in deferred {
+                match p.layout(id, &sdefs, items, &mut state, &mut held) {
+                    Err(e) if late(&e) => {
+                        state[id] = 0;
+                        again.push((id, e));
+                    }
+                    r => r?,
+                }
+            }
+            if again.len() == n0 {
+                return Err(again.swap_remove(0).1);
+            }
+            deferred = again;
         }
         // Instances made midway through layout (`RefCell<Node>` in `Node`) were computed with types whose size was
         // not settled yet, so they are redone once everything is settled
