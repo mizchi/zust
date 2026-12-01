@@ -2240,7 +2240,13 @@ impl Cx<'_> {
         if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.prog.edition < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 let prog = self.prog;
-                let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty()));
+                // (a struct or an enum with lifetimes, or a trait whose impls give it lifetime arguments: `impl Tr +
+                // Cap<'b>` with `trait Tr<'r>` elides Tr's, which rustc takes from the signature)
+                let lt_trait = |n: &str| {
+                    let of = |cs: &[crate::traits::Clause]| cs.iter().any(|c| c.head.as_ref().is_some_and(|h| !h.trait_lts.is_empty()));
+                    prog.tdb.clauses.get(n).is_some_and(|cs| of(cs)) || prog.tdb.clauses.iter().any(|(t, cs)| t.rsplit("::").next() == Some(n) && of(cs))
+                };
+                let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty())) || lt_trait(n);
                 self.rg.member_lts = crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty());
             }
         }
