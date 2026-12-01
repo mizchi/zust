@@ -328,14 +328,19 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
     let declared = |l: &str| l == "'static" || l == "'_" || outer_lts.iter().any(|n| n == l)
         || g.params.iter().any(|p| matches!(p, GParam::Lifetime(n) if n == l));
     let mut seen: Vec<(_, String, crate::parse::Pos, bool)> = Vec::new();
-    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), n.as_str(), bs.as_slice(), Vec::new())) } else { None })
+    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), n.as_str(), bs.as_slice(), Vec::new(), false)) } else { None })
         .chain(g.preds.iter().enumerate().map(|(idx, (t, bs))| {
             let mut lts = Vec::new();
-            named_lifetimes_deep(t, &mut lts, 0);
-            let original = g.predicate_subjects.iter().find(|(i, _)| *i == idx).map_or("", |(_, text)| text);
-            (crate::parse::ty_text(t), original, bs.as_slice(), lts)
+            let (original, higher_ranked) = g.predicate_subjects.iter().find(|(i, ..)| *i == idx)
+                .map_or(("", false), |(_, text, hr)| (text.as_str(), *hr));
+            if original.is_empty() {
+                named_lifetimes_deep(t, &mut lts, 0);
+            } else if let Ok(tokens) = crate::parse::tokenize(original) {
+                lts.extend(tokens.into_iter().filter(|t| t.kind == crate::parse::TokKind::Lifetime && declared(&t.text)).map(|t| t.text));
+            }
+            (crate::parse::ty_text(t), original, bs.as_slice(), lts, higher_ranked)
         }));
-    for (subj, original, bs, subj_lts) in subjects {
+    for (subj, original, bs, subj_lts, subject_hr) in subjects {
         if subj.starts_with('\'') { continue; }
         let original = if original.is_empty() { subj.as_str() } else { original };
         let shown = if subj.contains("fn(") || subj.contains("; N]") || subj.contains("{const}") { original } else { subj.as_str() };
@@ -355,8 +360,8 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
             let key = (lifetime_key(original)?, p.global, lifetime_key(&path)?);
             let mut lts = Vec::new();
             crate::regions::path_lts(p, &mut lts);
-            if lts.is_empty() && subj_lts.is_empty() { continue; }
-            let hr = lts.iter().chain(&subj_lts).any(|l| !declared(l));
+            if lts.is_empty() && subj_lts.is_empty() && !subject_hr { continue; }
+            let hr = subject_hr || lts.iter().chain(&subj_lts).any(|l| !declared(l));
             // Two higher-ranked requirements can coexist even when their bound
             // lifetimes have different equality patterns (Tr<'a, 'a> and Tr<'x, 'y>).
             if let Some((_, w0, at0, hr0)) = seen.iter().find(|(k, w, _, h)| *k == key && *w != written && !(hr && *h)) {

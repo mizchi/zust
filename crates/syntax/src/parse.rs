@@ -839,7 +839,7 @@ pub struct Generics {
     pub preds: Vec<(Ty, Vec<Bound>)>,
     /// Original subject tokens of compound predicates. Ty discards array lengths in
     /// its display and erases a function pointer's qualifiers during parsing.
-    pub predicate_subjects: Vec<(usize, String)>,
+    pub predicate_subjects: Vec<(usize, String, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -3440,7 +3440,9 @@ impl Parser {
                     constraint_check(&self.toks, p, st)?;
                 }
                 if self.i > st + 1 {
-                    g.predicate_subjects.push((g.preds.len(), self.tokens_text(st, self.i)));
+                    let higher_ranked = binder.iter().any(|arg| matches!(arg, GArg::Lifetime(l)
+                        if self.toks[st..self.i].iter().any(|t| t.kind == TokKind::Lifetime && t.text == *l)));
+                    g.predicate_subjects.push((g.preds.len(), self.tokens_text(st, self.i), higher_ranked));
                 }
                 self.expect_punct(":")?;
                 let at = self.i;
