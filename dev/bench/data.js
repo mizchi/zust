@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796143586227,
+  "lastUpdate": 1796143591102,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -210899,6 +210899,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "774f63f621d88c15b40f3a78d9ffbb63368b5213",
+          "message": "Region check part 100: false borrow errors of real crates (reborrows through &mut &'a [u8], deref-only captures, derived clones of places) and missed returns (higher-ranked bounds, 58) (#543)\n\nRegion check part 100: false borrow errors of real crates (reborrows through &mut &'a [u8], deref-only captures, derived clones of places) and missed returns (higher-ranked bounds, 58)",
+          "timestamp": "2026-12-02T01:36:05+09:00",
+          "tree_id": "5bf80a4257a4edd00ea9aeceaab4554a961a39a3",
+          "url": "https://github.com/mizchi/zust/commit/774f63f621d88c15b40f3a78d9ffbb63368b5213"
+        },
+        "date": 1796143590370,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1614,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5668,
             "unit": "tests"
           }
         ]
