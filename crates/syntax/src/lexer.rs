@@ -1260,6 +1260,16 @@ const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u
     }
 
     #[test]
+    fn scoped_extern_crates_stay_with_their_impls() {
+        for body in ["me::X", "me::X + N"] {
+            let src = format!("const X: u8 = 1; struct A; const _: () = {{ extern crate self as me; const N: u8 = 7; impl A {{ fn get() -> u8 {{ {body} }} }} }};");
+            let flat = flatten_modules(&src).unwrap_or(src);
+            let out = hoist_nested_items(&flat).unwrap_or(flat);
+            assert!(out.contains("extern crate self as me; const N: u8 = 7; impl A"), "{out}");
+        }
+    }
+
+    #[test]
     fn lifted_type_names_preserve_associated_binding_keys() {
         let src = "struct A; const _: () = { type Item = u8; impl A { fn get() -> impl Iterator<Item = Item> { [7u8].into_iter() } } };";
         let out = hoist_nested_items(src).unwrap();
@@ -2412,6 +2422,9 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
                 break;
             }
             d -= 1;
+        } else if d == 0 && ident(j) && tok(j) == b"extern" && j + 1 < toks.len() && tok(j + 1) == b"crate" {
+            // A block-local crate binding must stay visible to paths in its impls.
+            return Some(AnonBody::Keep);
         } else if d == 0 && ident(j) && matches!(tok(j), b"use" | b"trait") {
             scoped_traits = true;
         } else if d == 0 && ident(j) && matches!(tok(j), b"struct" | b"enum" | b"union" | b"type") && j + 1 < toks.len() && ident(j + 1) && item_start(j) {
