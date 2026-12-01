@@ -1904,6 +1904,9 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
     }
     let mut k = crate::wf::Known::default();
     k.add_generics(g);
+    // (a generic associated type's own lifetimes, of which nothing but 'static and themselves is known to outlive
+    // another: `type Item<'a> = &'a ();` against `type Item<'a>: 'static;`)
+    k.add_generics(mg);
     // (what the header's types imply: the self type's and the trait's type arguments' (`Foo<'a, &'a &'b ()>`, 'b: 'a))
     // (a struct or enum there whose declaration bounds its lifetimes (`struct Static<'a: 'static>`) implies those
     // bounds, which Known does not read: not checked)
@@ -1927,8 +1930,16 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
     }
     let mut named = vec![];
     named_lifetimes_deep(value, &mut named, 0);
+    let own: Vec<&String> = mg.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
     for b in bounds {
-        let x = if b == "'static" { b.clone() } else { (*args.get(b[1..].parse::<usize>().ok()?)?).clone() };
+        let x = if b == "'static" {
+            b.clone()
+        } else if let Some(i) = b.strip_prefix("'g") {
+            // (a lifetime of the generic associated type's own, by its place: `'g0` for the first)
+            (*own.get(i.parse::<usize>().ok()?)?).clone()
+        } else {
+            (*args.get(b[1..].parse::<usize>().ok()?)?).clone()
+        };
         if x == "'_" {
             continue;
         }
@@ -1940,6 +1951,17 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
         }
     }
     None
+}
+
+/// The lifetime bounds a generic associated type's declaration gives it by its own lifetimes (`type Item<'a>: 'a;`),
+/// as `'g0` for the first of them, which the program's summaries do not keep (assoc_value_unmet reads them)
+pub fn gat_own_lifetime_bounds(member: &str) -> Vec<String> {
+    let Ok(f) = parse_file(member) else { return vec![] };
+    let Some(ItemKind::Type(_, g, bs, None)) = f.items.first().map(|i| &i.kind) else { return vec![] };
+    let own: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
+    bs.iter()
+        .filter_map(|b| if let Bound::Lifetime(l) = b { own.iter().position(|x| *x == l).map(|i| format!("'g{i}")) } else { None })
+        .collect()
 }
 
 fn dyn_obls(g: &Generics, tys: &[&PTy], out: &mut Vec<crate::types::WfObl>) {
