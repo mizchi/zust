@@ -2720,10 +2720,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         op_impls.push("Deref");
         need.extend(["Deref", "deref", "deref_mut"]);
     }
-    // (the prelude's TryLockError impls From<PoisonError<T>>)
-    if need.contains("TryLockError") {
-        op_impls.push("From");
-    }
     // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`; NonNull's: `NonNull::from(&x)`)
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
@@ -2850,6 +2846,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut wrap_ops = false;
     let mut fmt_write = false;
     let mut any_trait = false;
+    let mut include_from = op_impls.contains(&"From");
     // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .. that the program names: the helper codegen calls for each)
     let mut fmt_radix = 0u8;
     let mut as_mut_gate = false;
@@ -2860,6 +2857,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
     loop {
         let mut changed = false;
+        // TryLockError implements From<PoisonError<T>> and can enter need through a try_lock, try_read, or try_write signature.
+        if !include_from && need.contains("TryLockError") {
+            include_from = true;
+            op_impls.push("From");
+            changed = true;
+        }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
         if !as_mut_gate && need.contains("String") && need.contains("as_mut") {
@@ -3230,4 +3233,20 @@ fn impl_trait_paths_with_spaced_separators() {
                impl<T> core::ops::IndexMut<U0> for (T,) {}\n\
                impl<T> Wrapper<T> {}";
     assert_eq!(user_impl_traits(src), ["Index", "IndexMut"]);
+}
+
+#[cfg(test)]
+#[test]
+fn try_lock_selects_from_with_an_inferred_error_type() {
+    let src = r#"
+        use std::sync::Mutex;
+        fn main() {
+            let _ = String::from("hello");
+            let lock = Mutex::new(1u8);
+            assert!(lock.try_lock().is_ok());
+        }
+    "#;
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl<T> From<PoisonError<T>> for TryLockError<T>"));
+    assert!(selected.contains("pub trait From {"));
 }
