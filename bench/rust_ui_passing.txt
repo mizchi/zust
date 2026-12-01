@@ -5411,6 +5411,7 @@ compile-fail	nll/closure-captures.rs
 compile-fail	nll/closure-move-spans.rs
 check-pass	nll/closure-requirements/issue-58127-mutliple-requirements.rs
 check-pass	nll/closure-requirements/thread_scope_correct_implied_bound.rs
+compile-fail	nll/closure-requirements/thread_scope_incorrect_implied_bound.rs
 check-pass	nll/closure-requirements/type-test-subject-non-trivial-region.rs
 check-pass	nll/closure-requirements/type-test-subject-opaque-1.rs
 check-pass	nll/closure-requirements/type-test-subject-unnamed-region.rs
@@ -5436,6 +5437,7 @@ compile-fail	nll/issue-27282-mutate-before-diverging-arm-2.rs
 compile-fail	nll/issue-27282-mutate-before-diverging-arm-3.rs
 compile-fail	nll/issue-27282-mutation-in-guard.rs
 compile-fail	nll/issue-27282-reborrow-ref-mut-in-guard.rs
+check-pass	nll/issue-27583.rs
 compile-fail	nll/issue-27868.rs
 check-pass	nll/issue-30104.rs
 compile-fail	nll/issue-30438-a.rs
@@ -5711,6 +5713,7 @@ check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
 check-pass	object-lifetime/object-lifetime-default-trait-ref-lifetime-bound-on-assoc-ty.rs
+check-pass	object-lifetime/object-lifetime-default-trait-ref.rs
 compile-fail	object-lifetime/object-lifetime-default-type-relative-gat.rs
 compile-fail	object-lifetime/undeclared-object-lifetime.rs
 compile-fail	offset-of/offset-of-arg-count.rs
