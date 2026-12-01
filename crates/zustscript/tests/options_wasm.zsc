@@ -29,3 +29,10 @@ fn choose(x: Option<i32>, fallback: Option<String>) -> Option<String> { let _ = 
 @wasm export fn chosen(a: i32) -> i32 {
   match choose(if a > 0 { Some(a) } else { None }, Some("hi")) { Some(s) => s.len(), None => -1 }
 }
+
+fn width(s: String) -> i32 { s.len() }
+
+@wasm export fn fallback_width(present: bool) -> i32 {
+  let value: Option<String> = if present { Some("large") } else { None };
+  width(value.unwrap_or("x"))
+}
