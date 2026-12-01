@@ -5299,7 +5299,12 @@ impl Cx<'_> {
     fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
         // (a derived `Clone`'s `clone()` of a place (`h.clone()`, `H::clone(&h)`): what the place's local holds, the
         // copy's (as Cx::expr's frames have it); not through a reference local, whose loan the copy does not hold)
-        if let Some(l) = self.peek(e).and_then(|t| self.derived_clone_of_place(e, t)) {
+        let clone_call = match e {
+            Expr::MethodCall(_, m, _, args, _) => m == "clone" && args.is_empty(),
+            Expr::Call(f, args) => args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[1].name == "clone"),
+            _ => false,
+        };
+        if let Some(l) = self.peek(e).filter(|_| clone_call).and_then(|t| self.derived_clone_of_place(e, t)) {
             if !matches!(self.bk.locals[l as usize].ty, Ty::Ref(..)) && self.bk.locals[l as usize].refs {
                 out.push(Src::Local(l));
             }
