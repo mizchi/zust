@@ -7757,3 +7757,30 @@ fn part90_gat_shorthands_of_higher_ranked_bounds() {
     errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
     errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
 }
+
+#[test]
+fn part91_references_to_fn_items_are_no_references_to_fn_pointers() {
+    // (`&my_fn as _` where a `&for<'a, 'b> fn(&'a Event<'b>)` is expected: no coercion makes a reference to a fn item
+    // one to a fn pointer (E0605, cast/func-pointer-issue-140491.rs), in a constant used or not, and in a body (rustc
+    // 1.97))
+    errors_at("fn my_fn(event: &Event<'_>) {}\n\nstruct Event<'a>(&'a ());\n\nfn main() {\n    const ptr: &fn(&Event<'_>) = &my_fn as _;\n}\n", &[(6, "non-primitive cast")], "a constant's value");
+    errors_at("fn f(_: u8) {}\nfn main() {\n    let p = &f as &fn(u8);\n    let q: &fn(u8) = &f as _;\n}\n", &[(3, "non-primitive cast")], "a cast in a body");
+    errors_at("fn f(_: u8) {}\nconst P: fn(u8) = f as fn(u8);\nconst Q: &fn(u8) = &(f as fn(u8));\nfn main() {\n    let g: fn(u8) = f;\n    let r = &g as &fn(u8);\n    let p = f as fn(u8);\n    let q = &f as *const _ as usize;\n    r(1);\n    p(2);\n    P(3);\n    Q(4);\n    let _ = q;\n}\n", &[], "fn items cast to fn pointers first, and fn pointers' references");
+}
+
+#[test]
+fn part91_ambiguous_projections_at_their_place() {
+    // (E0223 of `<&'iter I>::Item` in a where clause under a binder: at the projection, not the impl (typeck/issue-110052.rs,
+    // rustc 1.97 at 5:30 here))
+    errors_at("pub trait Validator<T> {}\n\nimpl<I> Validator<I> for ()\nwhere\n    for<'iter> dyn Validator<<&'iter I>::Item>:,\n{}\n\nfn main() {}\n", &[(5, "ambiguous associated type `Item`")], "a projection in a where clause");
+}
+
+#[test]
+fn part91_gat_bounds_under_binders_of_their_own() {
+    // (`type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>` and `type Gat<'a> = &'a str;` with only `impl<'a> Lengthen<&'a str>
+    // for &'a str`: `&'a str: Lengthen<&'b str>` for every 'a and 'b, which the impl gives where they are one: "not
+    // general enough" at the value (generic-associated-types/gat-bounds-not-checked-with-right-substitutions.rs, rustc
+    // 1.97))
+    errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\n\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\n\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\n\nimpl Gat for () {\n    type Gat<'a> = &'a str;\n}\n\nfn main() {}\n", &[(14, "implementation of `Lengthen` is not general enough")], "an impl for one lifetime");
+    errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\nimpl<'a, 'b> Lengthen<&'b u8> for &'a u8 {\n    fn lengthen(self) -> &'b u8 { &0 }\n}\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\nimpl Gat for () {\n    type Gat<'a> = &'a u8;\n}\ntrait Plain {\n    type Gat<'a>: Lengthen<Self::Gat<'a>>;\n}\nimpl Plain for () {\n    type Gat<'a> = &'a str;\n}\nfn main() {}\n", &[], "an impl for two lifetimes, and a bound under no binder");
+}

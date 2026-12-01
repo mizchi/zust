@@ -1315,6 +1315,7 @@ compile-fail	cast/dyn-any-to-fn-with-missing-generics.rs
 check-pass	cast/dyn-tails-need-normalization.rs
 compile-fail	cast/enum-to-numeric-cast.rs
 compile-fail	cast/fat-ptr-cast.rs
+compile-fail	cast/func-pointer-issue-140491.rs
 compile-fail	cast/ice-cast-type-with-error-124848.rs
 compile-fail	cast/invalid-thin-to-fat-pointer-cast.rs
 compile-fail	cast/issue-106883-is-empty.rs
@@ -3312,6 +3313,7 @@ compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
 check-pass	generic-associated-types/gat-bound-mismatch-106832.rs
 check-pass	generic-associated-types/gat-bounds-normalize-pred.rs
+compile-fail	generic-associated-types/gat-bounds-not-checked-with-right-substitutions.rs
 compile-fail	generic-associated-types/gat-in-trait-path-undeclared-lifetime.rs
 compile-fail	generic-associated-types/gat-trait-path-generic-type-arg.rs
 compile-fail	generic-associated-types/gat-trait-path-missing-lifetime.rs
@@ -8879,6 +8881,7 @@ compile-fail	typeck/issue-105946.rs
 compile-fail	typeck/issue-106929.rs
 compile-fail	typeck/issue-107087.rs
 compile-fail	typeck/issue-110017-format-into-help-deletes-macro.rs
+compile-fail	typeck/issue-110052.rs
 compile-fail	typeck/issue-112252-ptr-arithmetics-help.rs
 compile-fail	typeck/issue-112385-while-assign-lhs-place-expr-ice.rs
 compile-fail	typeck/issue-114423-ice-regression-in-suggestion.rs
