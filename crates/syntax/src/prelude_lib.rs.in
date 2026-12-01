@@ -18158,18 +18158,44 @@ fn __exr_char_properties(c: char) -> u32 {
         }
         return 0;
     }
-    // Each entry starts a new range. The low four bits hold its properties.
+    // Each index row names the first range in a group of 16 and its byte offset.
+    // Inside each group, the remaining ranges use variable-length start deltas.
     let mut lo = 0usize;
-    let mut hi = __EXR_CHAR_PROPERTIES.len() / 3;
+    let mut hi = __EXR_CHAR_PROPERTY_INDEX.len() / 5;
     while lo + 1 < hi {
         let mid = (lo + hi) / 2;
-        if __exr_char_read_u24(__EXR_CHAR_PROPERTIES, mid * 3) >> 4 <= u {
+        if __exr_char_read_u24(__EXR_CHAR_PROPERTY_INDEX, mid * 5) >> 4 <= u {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    __exr_char_read_u24(__EXR_CHAR_PROPERTIES, lo * 3) & 15
+    let start = __exr_char_read_u24(__EXR_CHAR_PROPERTY_INDEX, lo * 5);
+    let mut codepoint = start >> 4;
+    let mut flags = start & 15;
+    let mut at = (__EXR_CHAR_PROPERTY_INDEX[lo * 5 + 3] as usize)
+        | ((__EXR_CHAR_PROPERTY_INDEX[lo * 5 + 4] as usize) << 8);
+    let mut ranges = 1;
+    while ranges < 16 && at < __EXR_CHAR_PROPERTIES.len() {
+        let mut delta = 0u32;
+        let mut shift = 0;
+        loop {
+            let byte = __EXR_CHAR_PROPERTIES[at];
+            at += 1;
+            delta |= ((byte & 127) as u32) << shift;
+            if byte < 128 {
+                break;
+            }
+            shift += 7;
+        }
+        codepoint += delta >> 4;
+        if codepoint > u {
+            break;
+        }
+        flags = delta & 15;
+        ranges += 1;
+    }
+    flags
 }
 
 fn __exr_char_is_alphabetic<G>(c: char) -> bool {

@@ -71,16 +71,27 @@ fn main() {
 
 fn append_unicode_tables(src: &mut String) {
     let mut properties = Vec::new();
+    let mut property_index = Vec::new();
     let mut uppercase = Vec::new();
     let mut lowercase = Vec::new();
     let mut previous = u32::MAX;
+    let mut last = 0;
+    let mut ranges = 0;
     for (codepoint, c) in (0..=0x10FFFF).filter_map(|n| char::from_u32(n).map(|c| (n, c))) {
         let flags = u32::from(c.is_alphabetic())
             | (u32::from(c.is_numeric()) << 1)
             | (u32::from(c.is_uppercase()) << 2)
             | (u32::from(c.is_lowercase()) << 3);
         if flags != previous {
-            push_u24(&mut properties, (codepoint << 4) | flags);
+            if ranges % 16 == 0 {
+                push_u24(&mut property_index, (codepoint << 4) | flags);
+                let offset = u16::try_from(properties.len()).expect("Unicode property table exceeds u16");
+                property_index.extend(offset.to_le_bytes());
+            } else {
+                push_varint(&mut properties, ((codepoint - last) << 4) | flags);
+            }
+            ranges += 1;
+            last = codepoint;
             previous = flags;
         }
         if !c.is_ascii() {
@@ -89,6 +100,7 @@ fn append_unicode_tables(src: &mut String) {
         }
     }
     writeln!(src, "\n// Unicode {:?} from the Rust build toolchain.", char::UNICODE_VERSION).unwrap();
+    append_byte_table(src, "__EXR_CHAR_PROPERTY_INDEX", &property_index);
     append_byte_table(src, "__EXR_CHAR_PROPERTIES", &properties);
     append_case_table(src, "__EXR_CHAR_UPPERCASE", "__EXR_CHAR_UPPERCASE_MULTI", &uppercase);
     append_case_table(src, "__EXR_CHAR_LOWERCASE", "__EXR_CHAR_LOWERCASE_MULTI", &lowercase);
@@ -156,10 +168,23 @@ fn push_u24(table: &mut Vec<u8>, value: u32) {
     table.extend_from_slice(&value.to_le_bytes()[..3]);
 }
 
+fn push_varint(table: &mut Vec<u8>, mut value: u32) {
+    while value >= 128 {
+        table.push((value as u8) | 128);
+        value >>= 7;
+    }
+    table.push(value as u8);
+}
+
 fn append_byte_table(src: &mut String, name: &str, table: &[u8]) {
     write!(src, "static {name}: &[u8; {}] = b\"", table.len()).unwrap();
-    for value in table {
-        write!(src, "\\x{value:02x}").unwrap();
+    for &value in table {
+        match value {
+            b'"' => src.push_str("\\\""),
+            b'\\' => src.push_str("\\\\"),
+            32..=126 => src.push(char::from(value)),
+            _ => write!(src, "\\x{value:02x}").unwrap(),
+        }
     }
     src.push_str("\";\n");
 }
