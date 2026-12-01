@@ -11,7 +11,14 @@ fn next_index(index: &mut usize) -> usize {
     *index += 1;
     current
 }
+trait ByteTag { fn tag(&self) -> u8 { 11 } }
+trait WordTag { fn tag(&self) -> u8 { 22 } }
+impl ByteTag for &[u8] {}
+impl WordTag for &[u32] {}
 fn main() {
+    let bytes: &[u8] = &[1];
+    let words: &[u32] = &[2];
+    println!("{} {}", bytes.tag(), words.tag());
     let mut readers = [&b"ab"[..], &b"XY"[..]];
     let mut index = 0;
     let first_byte = readers[next_index(&mut index)].bytes().next().unwrap().unwrap();

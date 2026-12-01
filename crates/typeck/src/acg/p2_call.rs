@@ -2283,14 +2283,21 @@ impl Cx<'_> {
                         // (a trait's default method of a reference to a slice or an array whose impl for that reference
                         // has the trait's other fns: `r.read_exact(..)` with `R = &[u8]` of `impl Read for &[u8]`,
                         // which writes only read)
-                        if let Ty::Ref(_, inner @ (Ty::Slice(_) | Ty::Array(..))) = p0_ty {
-                            let base = if matches!(inner, Ty::Slice(_)) { "__slice" } else { "__array" };
-                            let short = |d: u32| self.prog.names[d as usize].rsplit("::").next().unwrap_or("").to_string();
-                            let found = self.prog.traits.values().find_map(|ds| {
-                                let d = ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body && short(d) == *method)?;
-                                ds.iter().any(|&o| self.prog.index.contains_key(&format!("{base}::__ref_{}", short(o)))).then_some(d)
+                        if let Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)) = p0_ty {
+                            let mut candidates = self.prog.traits.iter().filter_map(|(tr, ds)| {
+                                let d = ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body
+                                    && self.prog.names[d as usize].rsplit("::").next() == Some(method))?;
+                                // The trait solver tracks user impls. Prelude reference impls are
+                                // recorded with their self type in the reference impl table.
+                                let applies = if self.prog.tdb.user.contains(tr) {
+                                    self.prog.tdb.select(self.prog, p0_ty, tr, None).is_some()
+                                } else { self.prog.ref_impl_pat_holds(p0_ty, tr) };
+                                applies.then_some(d)
                             });
-                            if let Some(d) = found {
+                            if let Some(d) = candidates.next() {
+                                if candidates.next().is_some() {
+                                    return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                                }
                                 self.check_unsafe_call(d, msp.start)?;
                                 let args: Vec<&Expr> = margs.iter().collect();
                                 // (Self is the reference: a `&mut self` / `&self` method takes a reference to the place
