@@ -2542,8 +2542,8 @@ impl Inf<'_> {
         // (`slice::from_raw_parts(p, n)` / `_mut` (`ptr::slice_from_raw_parts` too): a slice of p's pointee, so a
         // `p.cast()` without a turbofish points to what the use wants: hashbrown's
         // `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]`. And
-        // `ptr::without_provenance(n)` / `_mut` / `ptr::dangling()` / `_mut`: a pointer to what the use wants
-        // (hashbrown's `if T::IS_ZERO_SIZED { ptr::without_provenance_mut(index + 1) } else { base.sub(index) }`)
+        // `ptr::null::<T>()` likewise supplies the pointee for a method such as `wrapping_add`.
+        // `ptr::dangling()` and `ptr::without_provenance(n)` can also infer it from their uses.
         if let Expr::Path(None, p) = f {
             let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
             let in_ptr = p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "ptr");
@@ -2561,7 +2561,12 @@ impl Inf<'_> {
                 let sl = self.with(crate::solver::Shape::Slc(e));
                 return if raw { self.with(crate::solver::Shape::Ptr(m, sl)) } else { self.with(crate::solver::Shape::Ref(m, sl)) };
             }
-            if matches!(last, "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut") && in_ptr && self.fn_by_name_absent(p) {
+            let null = matches!(last, "null" | "null_mut") && args.is_empty() && p.segs.last().is_some_and(|s| {
+                matches!(s.args.first(), Some(GArg::Ty(t)) if !matches!(t, PTy::Infer))
+            })
+                && (p.segs.len() != 1 || self.lookup(last).is_none())
+                && self.prog.fn_by_p(&PPath::of(p), self.env.self_sid).is_none();
+            if (null || matches!(last, "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")) && in_ptr && self.fn_by_name_absent(p) {
                 for a in args {
                     let av = self.expr(a);
                     let u = self.known(Ty::Usize);
