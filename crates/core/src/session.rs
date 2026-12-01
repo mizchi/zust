@@ -868,6 +868,7 @@ impl Options {
         crate::cfg::CfgSet {
             features: features.to_vec(),
             debug_assertions: !self.opt,
+            test_harness: self.test,
             wasm: self.module_writer.is_some(),
             cfgs: self.cfgs.iter().chain(cfgs).cloned().chain(self.test.then(|| ("test".to_string(), None))).collect(),
             env: env.to_vec(),
@@ -904,6 +905,8 @@ pub struct CrateCtx {
     /// このクレートの cfg と `env!` の環境 (ワークスペース: CrateSpec の cfgs / env)
     pub cfgs: Vec<(String, Option<String>)>,
     pub env: Vec<(String, String)>,
+    /// Whether this workspace crate is built as a test harness.
+    pub test_harness: bool,
     /// 依存するクレートのテキストの範囲 (結合したソースの行 [開始, 終わり)) と、そこから見えるクレート (この表の番号。自分も)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
 }
@@ -1134,12 +1137,19 @@ impl Session {
 
     /// Where the items moved out of fn bodies came from, for src as analyze prepares it (Prep::moved)
     fn moved_lines(&self, src0: &str) -> Option<Vec<(usize, usize)>> {
-        let stripped = if self.ctx.map.inputs.is_empty() { crate::cfg::strip(src0, &self.opts.cfg_with(&self.opts.features)) } else { None };
+        let stripped = if self.ctx.map.inputs.is_empty() {
+            let mut cfg = self.opts.cfg_with(&self.opts.features);
+            cfg.test_harness |= self.ctx.test_harness;
+            crate::cfg::strip(src0, &cfg)
+        } else {
+            None
+        };
         let src0 = stripped.as_deref().unwrap_or(src0);
         let mut crates = self.ctx.deps.clone();
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
-        let cfg = self.opts.cfg_with(self.ctx.features.as_ref().unwrap_or(&self.opts.features));
+        let mut cfg = self.opts.cfg_with(self.ctx.features.as_ref().unwrap_or(&self.opts.features));
+        cfg.test_harness |= self.ctx.test_harness;
         let renamed = crate::prep::std_renames(src0);
         crate::prep::moved_lines(renamed.as_deref().unwrap_or(src0), &crates, Some(&cfg))
     }
@@ -1179,7 +1189,8 @@ impl Session {
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
         let mut fix = vec![];
-        let cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.test_harness |= self.ctx.test_harness;
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
         crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take());
@@ -11697,7 +11708,8 @@ impl Session {
             return e;
         }
         // (the analysis's configuration: the crate's features, cfgs and env when it has them)
-        let cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.test_harness |= self.ctx.test_harness;
         let stripped = crate::cfg::strip(src0, &cfg);
         let s = stripped.as_deref().unwrap_or(src0);
         let renamed = crate::prep::std_renames(s);
