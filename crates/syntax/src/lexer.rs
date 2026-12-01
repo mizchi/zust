@@ -1362,11 +1362,14 @@ const _: () = { const N: u8 = 2; unsafe extern "C" { #[link_name = "elsewhere"] 
 
     /// A field's shorthand named like a renamed item (convert_case's `Custom { len, .. } => len` beside its module's
     /// `fn len`, which a crate's prefix renames): the field keeps its name and the binding is renamed as its uses are.
-    /// A block of that one name, after a condition or a fn's return type, stays a block
+    /// A block of that one name, after a condition or a fn's return type, stays a block; a pattern after the arm
+    /// before's block is one
     #[test]
     fn a_field_shorthand_keeps_the_field() {
-        let src = "mod d {\n    pub mod sep {\n        pub enum Sep { Custom { len: usize, at: usize }, Comma }\n        pub struct P { pub len: usize }\n        pub fn len(b: Sep) -> usize {\n            match b {\n                Sep::Comma => 1,\n                Sep::Custom { len, .. } => len,\n            }\n        }\n        pub fn at(b: Sep) -> usize { if let Sep::Custom { ref mut at, len } = b { *at + len } else { 0 } }\n        pub fn mk(len: usize) -> P { let p = P { len }; P { len: p.len } }\n        pub fn blk(b: usize, X: usize) -> usize { let g = if b == X { len } else { len }; g(Sep::Comma) }\n        pub fn ret() -> usize { let _ = |len: usize| -> P { P { len } }; 0 }\n    }\n}\nfn main() {}\n";
+        let src = "mod d {\n    pub mod sep {\n        pub enum Sep { Custom { len: usize, at: usize }, Comma }\n        pub struct P { pub len: usize }\n        pub fn len(b: Sep) -> usize {\n            match b {\n                Sep::Comma => 1,\n                Sep::Custom { len, .. } => len,\n            }\n        }\n        pub fn at(b: Sep) -> usize { if let Sep::Custom { ref mut at, len } = b { *at + len } else { 0 } }\n        pub fn mk(len: usize) -> P { let p = P { len }; P { len: p.len } }\n        pub fn blk(b: usize, X: usize) -> usize { let g = if b == X { len } else { len }; g(Sep::Comma) }\n        pub fn ret() -> usize { let _ = |len: usize| -> P { P { len } }; 0 }\n        pub fn arm(b: Sep) -> usize { match b { Sep::Comma => { 1 } Sep::Custom { len, .. } => len } }\n    }\n}\nfn main() {}\n";
         let out = ren(src);
+        // (after the arm before's block)
+        assert!(out.contains("=> { 1 } d__sep__Sep::Custom { len: d__sep__len, .. } => d__sep__len }"), "{out}");
         assert!(out.contains("d__sep__Sep::Custom { len: d__sep__len, .. } => d__sep__len,"), "{out}");
         assert!(out.contains("d__sep__Sep::Custom { at: ref mut d__sep__at, len: d__sep__len } = b { *d__sep__at + d__sep__len }"), "{out}");
         // (a parameter of the name is a local, not renamed)
@@ -4878,7 +4881,8 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
 
 // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
 // `ref` / `mut`, from token f) between `{` / `,` and `,` / `}`, in braces after a capitalized path where a literal or a
-// pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`). Not a
+// pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`, or a `}`,
+// the arm before's block: `E::A { .. } => { .. } E::B { next, .. } => ..` (regex-automata's determinize)). Not a
 // block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`. Module glob qualification needs to preserve
 // even a lowercase path or a path with turbofish, whose fields are not candidates for qualification either.
 fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize, module_glob: bool) -> bool {
@@ -4948,7 +4952,7 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
     let op_eq = b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && b"=!<>+-*/%&|^".contains(&s[toks[b - 1].1]);
     (is_sym(b, b'=') && !op_eq)
         || (is_sym(b, b'>') && joined(b'='))
-        || [b'(', b'[', b',', b'{', b';', b'|', b'&'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
+        || [b'(', b'[', b',', b'{', b';', b'|', b'&', b'}'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
         || [&b"let"[..], b"return", b"break"].iter().any(|w| is_id(b, w))
 }
 
