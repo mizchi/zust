@@ -226,17 +226,25 @@ impl Cx<'_> {
                     };
                     // (a place's bounds are evaluated before it is borrowed, as rustc's two-phase borrow of the
                     // receiver: `self.bytes.drain(..self.len() - len)` (regex-syntax's literal.rs). Only a place whose
-                    // evaluation reads nothing the bounds could change, a variable's fields: `rows[next(&mut i)]`
-                    // is evaluated first, as rustc does)
-                    fn fields_of_var(e: &Expr) -> bool {
+                    // evaluation runs nothing the bounds could change or see, a variable's own fields through
+                    // references: `rows[next(&mut i)]` and a field through a type's own `Deref` (`w.data` of a `W:
+                    // DerefMut`) are evaluated first, as rustc does)
+                    fn fields_of_var(cx: &Cx<'_>, e: &Expr) -> bool {
                         match e {
                             Expr::Path(None, _) => true,
-                            Expr::Field(b, _, _) | Expr::Paren(b) => fields_of_var(b),
+                            Expr::Paren(b) => fields_of_var(cx, b),
+                            Expr::Field(b, f, _) => {
+                                let own = match cx.peek(b).map(|t| cx.strip_refs(t)) {
+                                    Some(Ty::Struct(sid)) => cx.prog.structs[sid as usize].fields.iter().any(|x| x.0 == *f),
+                                    _ => false,
+                                };
+                                own && fields_of_var(cx, b)
+                            }
                             _ => false,
                         }
                     }
                     let mut stmts = vec![];
-                    let (lo, hi) = if !local && place && fields_of_var(r) {
+                    let (lo, hi) = if !local && place && fields_of_var(self, r) {
                         let mut bind = |n: &str, e: Expr| {
                             if matches!(e, Expr::Lit(..)) || rg_end.is_none() && n == "__exr_drain_hi" {
                                 return e;
