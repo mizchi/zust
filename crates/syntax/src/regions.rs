@@ -259,6 +259,68 @@ pub fn writes_lifetime(e: &crate::parse::Expr) -> bool {
 
 /// The bounds of an `impl Trait` result capture no lifetime (before edition 2024): none named or elided in them, no
 /// reference, no `dyn`, and a `use<..>` that lists none. Conservative: a bound it cannot read says it may capture one
+/// The lifetimes an `impl Trait` result's bounds name, which its hidden type may capture before edition 2024 (`impl
+/// Trait<'y>`: 'y; `impl Iterator<Item = &'a u8> + 'b`: 'a and 'b). None where a bound elides one or may bind its own
+/// (`+ '_`, `&u8`, `impl Fn(&u8)`, a trait object in it, a path whose type `elides` says has lifetimes not written),
+/// writes `use<..>`, or has an `impl Trait` in it, whose hidden type's regions have choices of their own
+/// (impl-trait/member-constraints/nested-impl-trait-pass.rs): what it captures is then not all read
+pub fn opaque_captures(bs: &[Bound], elides: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    fn ty(t: &PTy, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        match t {
+            PTy::Ref(Some(l), _, i) if l != "'_" => {
+                out.push(l.clone());
+                ty(i, elides, out, depth + 1)
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty(i, elides, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().try_for_each(|t| ty(t, elides, out, depth + 1)),
+            PTy::Path(None, p) => path(p, elides, out, depth),
+            PTy::Never | PTy::Infer => Some(()),
+            _ => None,
+        }
+    }
+    fn path(p: &crate::parse::Path, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        let last = p.segs.last()?;
+        if !last.args.iter().any(|a| matches!(a, GArg::Lifetime(_))) && elides(&last.name) {
+            return None;
+        }
+        for s in &p.segs {
+            if s.fn_args.is_some() {
+                return None;
+            }
+            for a in &s.args {
+                match a {
+                    GArg::Lifetime(l) if l != "'_" => out.push(l.clone()),
+                    GArg::Lifetime(_) => return None,
+                    GArg::Ty(t) | GArg::Bind(_, t) => ty(t, elides, out, depth + 1)?,
+                    GArg::Const(_) => {}
+                }
+            }
+        }
+        Some(())
+    }
+    fn bound(b: &Bound, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        match b {
+            Bound::Lifetime(l) if l != "'_" => {
+                out.push(l.clone());
+                Some(())
+            }
+            Bound::Lifetime(_) => None,
+            Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => None,
+            Bound::Trait(_, p) => path(p, elides, out, depth),
+        }
+    }
+    let mut out = vec![];
+    for b in bs {
+        bound(b, elides, &mut out, 0)?;
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 pub fn captures_no_lifetime(bs: &[Bound]) -> bool {
     fn ty_ok(t: &PTy, depth: u32) -> bool {
         depth < 16
@@ -1109,7 +1171,10 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     let targs = || tr.segs.last().into_iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(t) if fn_ref(t)));
     // (or a trait object of the default lifetime outside a reference, `impl StaticTrait for Box<dyn Debug>`: 'static,
     // which a goal's object must be too)
-    let dyn_static = dyn_default_owned(self_ty, 0);
+    // (a trait's type argument too, `impl DebugWith<dyn DebugContext> for Foo`: the trait's parameter has no lifetime
+    // bound, so its object is 'static, which a call of the trait's method with the impl's argument asks of what it
+    // passes (nll/issue-54779-anon-static-lifetime.rs))
+    let dyn_static = dyn_default_owned(self_ty, 0) || tr.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if dyn_default_owned(t, 1))));
     if !generics_name_lt(g) && !names_lt(self_ty) && !path_names_lt(tr) && !fn_ref(self_ty) && !targs() && !dyn_static {
         return None;
     }

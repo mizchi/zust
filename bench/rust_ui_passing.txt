@@ -3707,6 +3707,8 @@ check-pass	impl-trait/mapping-duplicated-lifetimes-issue-114597.rs
 check-pass	impl-trait/member-constraints/min-choice.rs
 check-pass	impl-trait/member-constraints/placeholders_lift_to_static.rs
 check-pass	impl-trait/multiple-lifetimes/inverse-bounds.rs
+compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unrelated.rs
+compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs
 compile-fail	impl-trait/must_outlive_least_region_or_bound.rs
 check-pass	impl-trait/needs_least_region_or_bound.rs
 check-pass	impl-trait/nested-return-type.rs
@@ -3740,6 +3742,7 @@ check-pass	impl-trait/recursive-impl-trait-type-direct.rs
 compile-fail	impl-trait/recursive-impl-trait-type-through-non-recursive.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant-closure.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant.rs
+compile-fail	impl-trait/region-escape-via-bound.rs
 compile-fail	impl-trait/rpit-not-sized.rs
 check-pass	impl-trait/rpit/inherits-lifetime.rs
 compile-fail	impl-trait/rpit/non-defining-use-lifetimes.rs
@@ -5451,6 +5454,7 @@ compile-fail	nll/issue-54556-stephaneyfx.rs
 compile-fail	nll/issue-54556-temps-in-tail-diagnostic.rs
 compile-fail	nll/issue-54556-used-vs-unused-tails.rs
 compile-fail	nll/issue-54556-wrap-it-up.rs
+compile-fail	nll/issue-54779-anon-static-lifetime.rs
 check-pass	nll/issue-54943-3.rs
 compile-fail	nll/issue-54943.rs
 check-pass	nll/issue-55288.rs
@@ -6872,6 +6876,7 @@ run-pass	regions/issue-5243.rs
 check-pass	regions/issue-56537-closure-uses-region-from-container.rs
 run-pass	regions/issue-6157.rs
 check-pass	regions/issue-72051-member-region-hang.rs
+compile-fail	regions/lifetime-not-long-enough-suggestion-regression-test-124563.rs
 compile-fail	regions/multiple-sources-for-outlives-requirement.rs
 compile-fail	regions/outlives-with-missing.rs
 run-pass	regions/owned-implies-static.rs

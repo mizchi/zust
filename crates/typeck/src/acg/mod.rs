@@ -2233,6 +2233,23 @@ impl Cx<'_> {
                 }
                 _ => false,
             };
+        // (before edition 2024, an `impl Trait` result whose bounds name lifetimes: what its hidden type may capture,
+        // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
+        // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
+        self.rg.member_lts = None;
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.prog.edition < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                let prog = self.prog;
+                // (a struct or an enum with lifetimes, or a trait whose impls give it lifetime arguments: `impl Tr +
+                // Cap<'b>` with `trait Tr<'r>` elides Tr's, which rustc takes from the signature)
+                let lt_trait = |n: &str| {
+                    let of = |cs: &[crate::traits::Clause]| cs.iter().any(|c| c.head.as_ref().is_some_and(|h| !h.trait_lts.is_empty()));
+                    prog.tdb.clauses.get(n).is_some_and(|cs| of(cs)) || prog.tdb.clauses.iter().any(|(t, cs)| t.rsplit("::").next() == Some(n) && of(cs))
+                };
+                let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty())) || lt_trait(n);
+                self.rg.member_lts = crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty());
+            }
+        }
         if self.rg.on && sig.regions.is_none() && self.rg.closure.is_none() && !self.rg.force && !self.rg.static_opaque {
             let n: usize = sig.params.iter().map(|&t| regionck::count(self.prog, t, 0).unwrap_or(0)).sum();
             // (a placeholder's region is universal, whether a parameter's type has it or not (`f::<T>(x)`))
