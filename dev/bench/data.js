@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796164716152,
+  "lastUpdate": 1796164720383,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -219392,6 +219392,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/64372bed1f2a4df6a698cdbf32a246f8018da79a"
         },
         "date": 1796163784260,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2021,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.41,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.01,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5688,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee306d75cda571ab9c92b435bd1d6d962b3968d6",
+          "message": "Merge pull request #606 from mizchi/fix/constructor-partial-358\n\nPropagate partially known types into constructor arguments",
+          "timestamp": "2026-12-02T07:19:37+09:00",
+          "tree_id": "02c067e6e05292f01b00bc7d9a02fda8fed42944",
+          "url": "https://github.com/mizchi/zust/commit/ee306d75cda571ab9c92b435bd1d6d962b3968d6"
+        },
+        "date": 1796164719667,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
