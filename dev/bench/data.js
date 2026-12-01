@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796125552880,
+  "lastUpdate": 1796125557205,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -205665,6 +205665,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fdf47a624d2cc8a803a447fbba25398e40fa6548"
         },
         "date": 1796124860415,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1613,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e569637fd1a78d1c4aabdef1560146a31a86f019",
+          "message": "Merge pull request #504 from mizchi/claude/focused-einstein-oeko82\n\nT0: regex-syntax 37→13 errors, aho-corasick slices and arrays (#256 #265)",
+          "timestamp": "2026-12-01T20:38:29+09:00",
+          "tree_id": "d1dbe97ff66187d3007a232ee701fe104a7c9d94",
+          "url": "https://github.com/mizchi/zust/commit/e569637fd1a78d1c4aabdef1560146a31a86f019"
+        },
+        "date": 1796125556373,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
