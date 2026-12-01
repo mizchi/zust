@@ -262,7 +262,7 @@ pub struct Bk {
     pub call_temps: Vec<u32>,
     pub zst: u32,
     /// Line of the item (positions in messages are absolute)
-    pub line_base: u32,
+    pub origin: super::ItemOrigin,
     /// The locals that are parameters
     pub params: Vec<u32>,
     /// The result is an `impl Trait` that captures no lifetime (before edition 2024, its bounds name none, not generic):
@@ -997,8 +997,9 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
     go(prog, t, &mut vec![], &mut vec![])
 }
 
-fn at(lb: u32, sp: Sp) -> String {
-    format!("{}:{}", lb + sp.line, sp.col + 1)
+fn at(origin: super::ItemOrigin, sp: Sp) -> String {
+    let (line, col) = origin.diagnostic_pos(sp);
+    format!("{line}:{col}")
 }
 
 /// Each block's position in the reverse postorder rustc's MIR borrow check visits blocks in, as far as the blocks
@@ -1738,8 +1739,8 @@ impl Bk {
             // way out of a loop before its body, where zustc's loops over a range test at their end)
             let pos = rustc_rpo(n, &succ);
             let loops = natural_loops(n, &succ);
-            let lb = self.line_base;
-            let move_block = |at: &str| (0..n).find(|&b| evs[b].iter().any(|e| matches!(e, Ev::Acc(_, Acc::Move, sp) if self::at(lb, *sp) == at)));
+            let origin = self.origin;
+            let move_block = |at: &str| (0..n).find(|&b| evs[b].iter().any(|e| matches!(e, Ev::Acc(_, Acc::Move, sp) if self::at(origin, *sp) == at)));
             let mblock: Vec<Option<usize>> = keys.iter().map(|k| k.as_ref().and_then(|k| move_block(k.1.trim_end_matches(')')))).collect();
             let rank = |i: usize| {
                 let b = err_block.get(i).copied().filter(|&b| b < n);
@@ -1884,7 +1885,7 @@ impl Bk {
                                         errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                         continue;
                                     }
-                                    errs.push(BkError { sp: lo.sp, msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.line_base, *sp)) } });
+                                    errs.push(BkError { sp: lo.sp, msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
                                 }
                             }
                         }
@@ -2350,7 +2351,7 @@ impl Bk {
                     Acc::Borrow(_) => "borrow",
                 };
                 let what = if m.place.proj.len() > p.proj.len() { "partially moved" } else { "moved" };
-                format!("{verb} of {what} value: `{}` (moved at {})", path_str(&self.locals, p), at(self.line_base, m.sp))
+                format!("{verb} of {what} value: `{}` (moved at {})", path_str(&self.locals, p), at(self.origin, m.sp))
             };
             errs.push(BkError { sp, msg });
             return;
@@ -2426,7 +2427,7 @@ impl Bk {
                 continue;
             }
             let name = path_str(&self.locals, p);
-            let at = at(self.line_base, lo.sp);
+            let at = at(self.origin, lo.sp);
             // (a two-phase borrow's reservation conflicts as a shared loan, and is reported as the `&mut` it is)
             let lo_mut = lo.mutable || self.reserved.contains(&ln);
             let lk = if lo_mut { "mutable" } else { "immutable" };

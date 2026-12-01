@@ -62,6 +62,8 @@ pub struct Analysis {
     pub iface_fp: u64,
     pub src: String,
     pub items: Vec<SrcItem>,
+    /// First-line character offsets of the user items in the original source.
+    item_cols: Vec<u32>,
     pub prog: Program,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
@@ -3336,7 +3338,8 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { late_err, iface_fp, src, items, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let mut a = Analysis { late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -3837,6 +3840,32 @@ fn ambiguous_assoc_at(e: &str, it: &SrcItem, src: &str) -> Option<String> {
     let line = src[..off].matches('\n').count() + 1;
     let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
     Some(format!("{line}:{col}: {e}"))
+}
+
+/// First-line offsets for diagnostics and the editor's type table. Items are in source order,
+/// so each prefix on a line with multiple items is counted only once.
+fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
+    let Some(last) = items.last() else { return Vec::new() };
+    let marks = crate::prep::hoist_marks(&src[..last.end]);
+    let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
+    let mut previous = (0, 0, 0);
+    items.iter().map(|it| {
+        if let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+            let text = &src[it.start..it.end];
+            let first = text.split('\n').next().unwrap_or("");
+            let end = first.floor_char_boundary(first.len().min(40));
+            let head = &first[..end];
+            let written = original_lines.get(line.wrapping_sub(1)).copied().unwrap_or("");
+            return written.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |at| written[..at].chars().count() as u32);
+        }
+        let col = if previous.0 == it.line && previous.1 <= it.start {
+            previous.2 + src[previous.1..it.start].chars().count() as u32
+        } else {
+            src[..it.start].rsplit('\n').next().unwrap_or("").chars().count() as u32
+        };
+        previous = (it.line, it.start, col);
+        col
+    }).collect()
 }
 
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
@@ -10625,7 +10654,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
                     inl.bodies.insert(id as u32, f);
                     let it = &a.items[ii as usize];
                     if ii < p.prelude_from {
-                        inl.user_lines.insert(id as u32, it.line as u32 - 1);
+                        inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                     }
                 }
             }
@@ -10651,7 +10680,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
             if ok {
                 inl.bodies.insert(id as u32, f);
                 if ii < p.prelude_from {
-                    inl.user_lines.insert(id as u32, it.line as u32 - 1);
+                    inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                 }
             }
         }
@@ -10841,10 +10870,10 @@ impl Session {
             }
             h.add(&a.sig_key(r));
             // (展開しうるユーザの関数は、本体と行も効く)
-            if let Some(&lb) = a.inl.user_lines.get(&r) {
+            if let Some(origin) = a.inl.user_origins.get(&r) {
                 if let Some(ri) = a.prog.item_of[r as usize] {
                     h.add(&a.items[ri as usize].hash);
-                    h.add(&lb);
+                    h.add(&origin.line_base);
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
                     if !a.prog.trait_scopes.is_empty() {
@@ -10852,7 +10881,7 @@ impl Session {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_lines.contains_key(&r2) {
+                            if a.inl.user_origins.contains_key(&r2) {
                                 if let Some(vis) = a.prog.item_of[r2 as usize].and_then(|ri2| a.prog.traits_at_item(ri2)) {
                                     h.add(&vis.join(","));
                                 }
@@ -11303,7 +11332,8 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
         a.line_shift(&*g, id)
     };
     let l0 = insts.lock().unwrap().fx_log.len();
-    let (c, req) = acg::compile(&a.prog, insts, id, f, lb, &a.inl)
+    let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
+    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, &a.inl)
         .map_err(|e| {
             if acg::has_loc(&e) {
                 return untag_lines(&e, shift);
@@ -11313,13 +11343,13 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
             let at = a.prog.closures.get(&body).and_then(|cd| {
                 let encl = a.encl.lock().unwrap();
                 match encl.get(&(ii as u32)).and_then(|cs| cs.get(cd.k as usize)).map(|c| &c.0) {
-                    Some(Expr::Closure(.., p)) if p.line != 0 => Some((lb + p.line, p.col + 1)),
+                    Some(Expr::Closure(.., p)) if p.line != 0 => Some(origin.diagnostic_pos(*p)),
                     _ => None,
                 }
             });
             match at {
-                Some((l, c)) => format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]),
-                None => format!("{}:1: in `{}`: {e}", it.line, a.prog.names[body as usize]),
+                Some((l, c)) => untag_lines(&format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]), shift),
+                None => format!("{}:{}: in `{}`: {e}", it.line, origin.first_col + 1, a.prog.names[body as usize]),
             }
         })?;
     // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
@@ -14337,7 +14367,7 @@ impl Session {
                 }
                 keep
             });
-            self.type_table = rec.table(&a, src);
+            self.type_table = rec.table(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
@@ -14899,7 +14929,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
 /// from 0, type) is at line `line + off`; start and end are its first and last entries' lines so placed. Parts can
 /// overlap (two fns on a line, a fn written in another's body): `reach` is the last line of this part and the ones
 /// before it in the table (seg_sort). The entries of the item's first line (line 1) have their columns from the item's
-/// start, as its errors' are: `col0` is that start's column (a fn after another on its line)
+/// start: `col0` is that start's column (a fn after another on its line)
 #[derive(Clone, Debug)]
 pub struct TypeSeg {
     /// The top-level fn's name
@@ -14970,7 +15000,7 @@ impl RecState {
     /// The table of the analyzed source: each top-level fn's part, at its place now (lines from its item's line base,
     /// put back where the source wrote them as its errors are, unhoist_err). A part is made again only for a fn whose
     /// records changed; the others' are placed again, not copied
-    fn table(&mut self, a: &Analysis, orig: &str) -> Vec<TypeSeg> {
+    fn table(&mut self, a: &Analysis) -> Vec<TypeSeg> {
         let mut by_root: FxMap<&str, Vec<&Vec<(u32, u32, std::sync::Arc<str>)>>> = FxMap::default();
         for (root, _, v) in self.types.values() {
             if !root.is_empty() && !v.is_empty() {
@@ -15000,20 +15030,7 @@ impl RecState {
             let lb = a.items[ii as usize].line as i64 - 1;
             let at = |line: usize| if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
             let off = at((lb + 1) as usize) as i64 - 1;
-            // (the item's start's column where it was written, in characters: a hoisted item's (past its mark, moved
-            // to its own line) found in the line it was written on, as item_pos finds it)
-            let it = &a.items[ii as usize];
-            let col0 = match crate::prep::hoisted_at(&marks, it.line) {
-                Some(at) => {
-                    let text = a.src.get(it.start..it.end).unwrap_or("");
-                    let first = &text[..text.find('\n').unwrap_or(text.len())];
-                    let end = (0..=first.len().min(40)).rev().find(|&n| first.is_char_boundary(n)).unwrap_or(0);
-                    let head = &first[..end];
-                    let l = orig.split('\n').nth(at.wrapping_sub(1)).unwrap_or("");
-                    l.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |f| l[..f].chars().count())
-                }
-                None => a.src.get(..it.start).map_or(0, |b| b[b.rfind('\n').map_or(0, |p| p + 1)..].chars().count()),
-            } as u32;
+            let col0 = a.item_cols.get(ii as usize).copied().unwrap_or(0);
             let (start, end) = ((first.0 as i64 + off) as u32, (last.0 as i64 + off) as u32);
             out.push(TypeSeg { root: name, start, end, reach: end, off, col0, ents });
         }

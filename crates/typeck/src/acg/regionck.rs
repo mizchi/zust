@@ -2958,7 +2958,7 @@ impl Cx<'_> {
         let r = self.rt_expr_inner(e);
         if r.is_none() && debug() {
             self.rg.missed.push(kind(e));
-            eprintln!("regionck: {} not followed at line {}", kind(e), self.line_base + super::borrowck::pos(e).line);
+            eprintln!("regionck: {} not followed at line {}", kind(e), self.origin.line_base + super::borrowck::pos(e).line);
             if let Expr::Path(_, p) = strip(e) {
                 let n = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
                 let lt = p.segs.last().and_then(|s| self.lookup(&s.name)).map(|(_, t)| self.prog.tn(t));

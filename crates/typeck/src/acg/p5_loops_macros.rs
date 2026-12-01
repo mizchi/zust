@@ -1221,7 +1221,7 @@ impl Cx<'_> {
     /// (there is no Span now (Sp = 0), so the line is computed as 0 (+ line_base) and the column as 0 (+ 1))
     pub(crate) fn loc(&mut self, span: Sp) -> (u32, u32) {
         self.loc_used = true;
-        (span.line + self.line_base, span.col + 1)
+        (span.line + self.origin.line_base, span.col + 1)
     }
 
     pub(crate) fn trap_site(&mut self, kind: u8, span: Sp, msg: Option<String>) -> TrapCode {
