@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-01 16:23 UTC on `25a0876`: 78 of 273 crates build (30.4% of their downloads); 717 errors in 149 packages.
+Survey of 2026-12-01 16:46 UTC on `774f63f`: 78 of 273 crates build (30.4% of their downloads); 697 errors in 149 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -28,9 +28,9 @@ Survey of 2026-12-01 16:23 UTC on `25a0876`: 78 of 273 crates build (30.4% of th
 | 5 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 2.2% | 2 |
 | 6 | expected `…` or `…` (found …) | none yet | 1.9% | 4 |
 | 7 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 1.6% | 1 |
-| 8 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.5% | 1 |
-| 9 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 3 |
-| 10 | conflicting implementations of trait `…` for type `…` | none yet | 1.5% | 3 |
+| 8 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 3 |
+| 9 | conflicting implementations of trait `…` for type `…` | none yet | 1.5% | 3 |
+| 10 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.5% | 1 |
 | 11 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.4% | 0 |
 | 12 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.4% | 0 |
 
@@ -52,7 +52,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#266](https://github.com/mizchi/zust/issues/266) | 0.1% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: conflicting implementations of trait `…` for type `…` (E0119… (2.2%); expected `…` or `…` (found …) (1.9%); cannot infer the return type of this closure; annotate it (`… (1.6%); the trait bound `…` is not satisfied (for `…`) (1.5%); conflicting implementations of trait `…` for type `…` (1.5%).
+No issue yet, the next to file: conflicting implementations of trait `…` for type `…` (E0119… (2.2%); expected `…` or `…` (found …) (1.9%); cannot infer the return type of this closure; annotate it (`… (1.6%); conflicting implementations of trait `…` for type `…` (1.5%); the trait bound `…` is not satisfied (for `…`) (1.5%).
 
 <!-- /crate-priorities -->
 
