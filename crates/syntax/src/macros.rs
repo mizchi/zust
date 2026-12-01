@@ -813,7 +813,9 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> 
                 "_" => Some(i + 1),
                 "dyn" if edition < 2018 && (t.get(i + 1).is_none() || punct_at(t, i + 1, '<') || punct_at(t, i + 1, '+') || pair_at(t, i + 1, ':', ':')) => path(t, i),
                 "dyn" | "impl" => {
-                    if let Some(end) = bounds_end(t, i + 1, plus, edition) { return Some(end); }
+                    if let Some(end) = bound_end(t, i + 1, edition) {
+                        return if plus { more_bounds(t, end, edition) } else { Some(end) };
+                    }
                     // A captured type may have an empty bound list. Once a bound
                     // modifier or an associated path has started, a failed parse commits.
                     if bound_started(t, i + 1, edition) {
