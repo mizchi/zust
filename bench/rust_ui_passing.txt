@@ -3556,12 +3556,15 @@ check-pass	higher-ranked/trait-bounds/issue-90177.rs
 compile-fail	higher-ranked/trait-bounds/normalize-under-binder/assoc-type-projection-in-dyn-and-fn.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-44005.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-56556.rs
+check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-1.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-2.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-4.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-5.rs
+check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-6.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-70120.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-74261.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-76956.rs
+build-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-80706.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-80956.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-81809.rs
 compile-fail	higher-ranked/trait-bounds/normalize-under-binder/issue-89118.rs
