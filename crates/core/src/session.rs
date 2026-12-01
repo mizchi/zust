@@ -1247,9 +1247,17 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        if has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export") {
+        let check_exports = has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export");
+        let has_binding_lint = src0.contains("bindings_with_variant_name");
+        let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
-            let expanded = crate::macros::expand_cfg(src0, Some(&cfg))?;
+            crate::macros::expand_cfg(src0, Some(&cfg))?
+        } else if has_binding_lint && src0.contains("macro_rules") {
+            // The enclosing module is still present here. Its extent includes the full
+            // expansion, even if a one-line invocation is shorter than the emitted item.
+            crate::macros::expand_cfg(src0, Some(&cfg)).ok().flatten()
+        } else { None };
+        if check_exports {
             let dep_name = |_: &[u8], name: &[u8]| {
                 self.ctx.externs.iter().find_map(|entry| {
                     let (owner, names) = entry.split_once(':')?;
@@ -1493,7 +1501,19 @@ impl Session {
             }
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
-        let binding_levels = if src0.contains("bindings_with_variant_name") { variant_binding_levels(src0) } else { vec![] };
+        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let mut binding_levels = if has_binding_lint { variant_binding_levels(expanded.as_deref().unwrap_or(src0)) } else { vec![] };
+        // Generated item attributes have the coordinates of their expanded AST. Use the
+        // same item origin that lowering uses for its patterns, including hoisted functions.
+        let own_end = items[..user_src].last().map_or(0, |it| it.end);
+        if src[..own_end].contains("bindings_with_variant_name") {
+            for (it, &col) in items[..user_src].iter().zip(&item_cols) {
+                let item = &src[it.start..it.end];
+                if !item.contains("bindings_with_variant_name") { continue; }
+                let position = |(row, column)| (it.line as u32 - 1 + row, column + if row == 1 { col } else { 0 });
+                binding_levels.extend(variant_binding_levels(item).into_iter().map(|(lo, hi, l)| (position(lo), position(hi), l)));
+            }
+        }
         let binding_key = if binding_levels.is_empty() { 0 } else {
             let mut h = KeyHasher::new();
             h.add(&binding_levels);
@@ -3327,7 +3347,6 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let item_cols = item_columns(&src, src0, &items[..user_src]);
         let mut a = Analysis { late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
@@ -11705,6 +11724,14 @@ fn variant_binding_levels(src: &str) -> Vec<((u32, u32), (u32, u32), u8)> {
     let mut k = 0;
     while k < ts.len() {
         match text(k) {
+            Some("macro_rules") if text(k + 1) == Some("!") && matches!(text(k + 3), Some("{" | "(" | "[")) => {
+                // The active expansion supplies its own lint scopes at the invocation.
+                if let Some(end) = close.get(k + 3).copied().filter(|&end| end < ts.len()) {
+                    k = end + 1;
+                    continue;
+                }
+            }
+
             Some("{") => blocks.push(k),
             Some("}") => { blocks.pop(); }
             Some("#") => {

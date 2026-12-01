@@ -23,9 +23,14 @@ mod generic {
             _ => 0,
         }
     }
+    macro_rules! define_allowed {
+        () => { #[allow(bindings_with_variant_name)] pub(super) fn generated(c: Color) -> u8 { match c { Green => 7, _ => 0 } } };
+    }
+    define_allowed!();
 }
 fn main() {
     println!("{}", generic::bound::<u8, u16>(Color::Green));
+    println!("{}", generic::generated(Color::red));
     use Color::red as selected;
     println!("{} {} {}", imported(Color::Green), bound(Color::red), stringify!(selected));
     match Color::red { Green => println!("{:?}", Green), _ => {} }
