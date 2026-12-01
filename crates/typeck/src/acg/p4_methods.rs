@@ -964,6 +964,15 @@ impl Cx<'_> {
         let _ = (mc_name, mc_tf, mc_args);
         let mutable = mc_name == "as_mut";
         if mc_name == "as_ref" || mutable && matches!(pt, Ty::Ptr(true, _)) {
+            let lifetimes = mc_tf.iter().filter(|arg| matches!(arg, GArg::Lifetime(_))).count();
+            let extra = mc_tf.len() - lifetimes;
+            if extra > 0 {
+                let args = if extra == 1 { "argument was" } else { "arguments were" };
+                return err(span.at, format!("method takes 0 generic arguments but {extra} generic {args} supplied (E0107)"));
+            }
+            if lifetimes > 1 {
+                return err(span.at, format!("method takes 1 lifetime argument but {lifetimes} lifetime arguments were supplied (E0107)"));
+            }
             if !mc_args.is_empty() {
                 return err(SP, format!("`{mc_name}` takes no arguments"));
             }
