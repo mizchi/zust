@@ -2940,6 +2940,7 @@ run-pass	extern/issue-10025.rs
 build-pass	extern/issue-10763.rs
 run-pass	extern/issue-10764-rpass.rs
 build-pass	extern/issue-1251.rs
+compile-fail	extern/issue-16250.rs
 compile-fail	extern/issue-18819.rs
 compile-fail	extern/issue-28324.rs
 compile-fail	extern/issue-36122-accessing-externed-dst.rs
@@ -4635,6 +4636,9 @@ run-pass	lint/unused/ignored-allow-unused_variables.rs
 check-pass	lint/unused/import_remove_line.rs
 check-pass	lint/unused/issue-103320-must-use-ops.rs
 check-pass	lint/unused/issue-104397.rs
+compile-fail	lint/unused/issue-105061-array-lint.rs
+compile-fail	lint/unused/issue-105061-should-lint.rs
+compile-fail	lint/unused/issue-105061.rs
 check-pass	lint/unused/issue-117142-invalid-remove-parens.rs
 compile-fail	lint/unused/issue-119383-if-let-guard.rs
 compile-fail	lint/unused/issue-30730.rs
@@ -4673,6 +4677,7 @@ compile-fail	lint/unused/unused-macro-with-follow-violation.rs
 compile-fail	lint/unused/unused-mut-warning-captured-var.rs
 check-pass	lint/unused/unused-never-binding-issue-158783.rs
 compile-fail	lint/unused/unused-parens-assign-expr-in-ret-issue-131989.rs
+compile-fail	lint/unused/unused-parens-false-positive-issue-143653.rs
 check-pass	lint/unused/unused-parens-issue-106413.rs
 check-pass	lint/unused/unused-results-unit-and-uninhabited.rs
 run-pass	lint/unused/unused-trait-fn.rs
