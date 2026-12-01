@@ -3538,7 +3538,9 @@ impl Cx<'_> {
         if let Ty::Box(_) = t {
             let st = self.prog.sigs[id as usize].self_ty;
             let mut sol = vec![None; self.prog.sigs[id as usize].generics.len()];
-            if !st.is_some_and(|st| matches!(st, Ty::Box(_)) && self.prog.match_ty(st, t, &mut sol)) {
+            // (or a default method of a trait the program implements for this Box type, `impl Tr for Box<u8> {}`)
+            let dflt = || self.prog.sigs[id as usize].has_body && self.prog.prim_impls.iter().any(|(pt, tr)| *pt == t && self.prog.traits.get(tr).is_some_and(|v| v.contains(&id)));
+            if !st.is_some_and(|st| matches!(st, Ty::Box(_)) && self.prog.match_ty(st, t, &mut sol)) && !dflt() {
                 // (a blanket impl's method on `Box<i32>`: the number's, through the deref (`(*b).m()`))
                 // (the Box's value is the address of the number: it is the `&self` / `&mut self` receiver itself)
                 if let Ty::Box(mut inner) = t {

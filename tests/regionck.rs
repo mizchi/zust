@@ -7517,3 +7517,20 @@ fn part80_review_cases() {
     errors_at("trait Dummy<'a> { type Out; }\nenum E<'a, T> { V(RequireOutlives<'a, T>) }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype A<'x, X> = [<X as Dummy<'x>>::Out; 1];\nstruct S<'a, T>(A<'a, T>);\nfn main() {}\n", &[(2, "may not live long enough")], "an alias after the enum");
     errors_at("trait Dummy<'a> { type Out; }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype A<'x, X> = [<X as Dummy<'x>>::Out; 1];\nstruct S<'a, T>(A<'a, T>);\nfn main() {}\n", &[(5, "may not live long enough")], "an alias of an array");
 }
+
+#[test]
+fn part81_default_object_lifetimes_of_impl_headers() {
+    // (an impl for `Box<dyn L>`, whose object lifetime is 'static: a goal's `Box<dyn L + 'a>` must be one, so 'a must
+    // outlive 'static (impl-header-lifetime-elision/dyn-trait.rs). Each checked with rustc 1.97)
+    errors_at("trait L {}\nimpl L for u8 {}\ntrait B {}\nimpl B for Box<dyn L> {}\nfn fb<T: B>(_: T) {}\nfn gb<'a>(y: Box<dyn L + 'a>) { fb(y) }\nfn main() {}\n", &[(6, "lifetime may not live long enough")], "a function's lifetime");
+    errors_at("trait L {}\nimpl L for u8 {}\ntrait B {}\nimpl B for Box<dyn L> {}\ntrait N {}\nimpl N for Box<dyn L + '_> {}\nfn fb<T: B>(_: T) {}\nfn fnn<T: N>(_: T) {}\nfn hb() { let x = 42u8; let y: Box<dyn L + '_> = Box::new(x); fb(y); }\nfn hs(y: Box<dyn L>) { fb(y) }\nfn gn<'a>(y: Box<dyn L + 'a>) { fnn(y) }\ntrait S { fn s(&self) {} }\nimpl S for dyn L {}\nfn f<T: S + ?Sized>(_: &T) {}\nfn h() { let x = 42u8; let y: &dyn L = &x; f(y); }\nfn main() {}\n", &[], "an inferred object lifetime, 'static, `+ '_`, an impl for the object itself");
+}
+
+#[test]
+fn part81_default_methods_of_impls_for_boxes() {
+    // (a default method of `impl B for Box<dyn L>` / `Box<u8>` / `Box<Box<u8>>`, called on the Box: the impl's, with
+    // Self the Box, not one of what the Box holds (E0599 / E0277 before). Its `Box<dyn L + 'a>` receiver must then be
+    // 'static. Each checked with rustc 1.97)
+    errors_at("trait L {}\ntrait B { fn b(&self) {} }\nimpl B for Box<dyn L> {}\nfn g<'a>(y: Box<dyn L + 'a>) { y.b() }\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a receiver of a shorter object lifetime");
+    errors_at("trait L {}\ntrait B { fn b(&self) {} fn c(&mut self) {} }\nimpl B for Box<dyn L> {}\ntrait C { fn k(&self) -> u8 { 9 } }\nimpl C for Box<u8> {}\nimpl C for u8 { fn k(&self) -> u8 { 2 } }\ntrait D { fn d(&self) {} }\nimpl D for Box<Box<u8>> {}\nfn g(y: &Box<dyn L>) { y.b(); B::b(y); }\nfn h(mut y: Box<dyn L>, z: Box<u8>, w: Box<Box<u8>>) { y.b(); y.c(); let _ = z.k() + (*z).k(); w.d(); }\nfn main() {}\n", &[], "Box<dyn L>, Box<u8>, Box<Box<u8>>");
+}
