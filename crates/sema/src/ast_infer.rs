@@ -2077,12 +2077,11 @@ impl Inf<'_> {
                 // or result can be used. A trait method may instead select a concrete integer impl.
                 if self.user && sp.at.line != 0 && self.ambiguous_numeric.is_none() && self.named_trait.is_none()
                     && matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg")
-                    && self.prog.user_trait_methods(name).is_empty()
                 {
                     let r = self.expr(recv);
                     let rv = self.deref_expr(r);
                     let v = self.find(rv) as usize;
-                    if self.shape[v].is_none() && self.int_lit[v] {
+                    if self.shape[v].is_none() && self.int_lit[v] && !self.integer_trait_method(name) {
                         self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{integer}}` (E0689)")));
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
@@ -3155,6 +3154,15 @@ impl Inf<'_> {
             }
         }
         None
+    }
+
+    /// A trait impl on an integer or its autoref can resolve the call before integer fallback.
+    fn integer_trait_method(&self, method: &str) -> bool {
+        self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
+            // Generic declarations without a fixed receiver are left to ordinary method lookup.
+            tr.is_empty() || [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize]
+                .into_iter().any(|t| self.prog.implements(t, tr) || [false, true].into_iter().any(|m| self.prog.implements(Ty::Ref(m, intern(t)), tr)))
+        })
     }
 
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
