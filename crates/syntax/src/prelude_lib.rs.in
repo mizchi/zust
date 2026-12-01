@@ -19,6 +19,10 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// The deprecated atomic spelling has the same behavior.
+pub fn __core_spin_loop_hint() {
+    __core_spin_loop();
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
