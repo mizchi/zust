@@ -1626,7 +1626,9 @@ impl<'a> PreludeScan<'a> {
     }
 
     fn has_text(&mut self, pat: &str) -> bool {
-        if self.src.len() < 1 << 18 {
+        // (the index costs two passes over the source; a selection asks ~100 patterns, each a whole pass without it:
+        // past a few pages, the index is the cheaper)
+        if self.src.len() < 1 << 14 {
             return self.src.contains(pat);
         }
         let src = self.src.as_bytes();
