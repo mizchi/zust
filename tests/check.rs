@@ -644,6 +644,22 @@ fn feature_gated_attributes_and_abis() {
     assert_eq!(first("#[doc = \"x\"]\n#[repr(C)]\nstruct S;\nfn main() {}\n"), None);
 }
 
+#[test]
+fn linkage_attribute_argument_feature_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    for (attr, item, feat, line, col, message) in [
+        ("#[used(linker)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(linker)]` is currently unstable"),
+        ("#[used(r#compiler,)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(compiler)]` is currently unstable"),
+        ("#[link(name = \"cfg(foo)\",\n  /* note */ cfg(any(unix, windows)))]", "extern \"C\" {}", "link_cfg", 2, 14, "link cfg is unstable"),
+    ] {
+        let src = format!("{attr}\n{item}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((line, col, format!("{message} (E0658)"))));
+        assert_eq!(first(&format!("#![feature({feat})]\n{src}")), None);
+    }
+    assert_eq!(first("#[used]\nstatic X: u8 = 0;\n#[link(name = \"cfg(foo)\")]\nextern \"C\" {}\nfn main() {}"), None);
+}
+
 /// unused_imports reads a `use` past its outer attributes: `#[deprecated] #[cfg(not(FALSE))] use std::fs;` is unused;
 /// a `cfg` that is false strips it, an allow of the lint leaves it alone
 #[test]

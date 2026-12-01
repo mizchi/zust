@@ -19547,8 +19547,8 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             continue;
         }
         let name = tx(j);
-        let at = |k: usize| {
-            let i = from + toks[k].1;
+        let attr_start = from + toks[k].1;
+        let at = |i: usize| {
             let line = src[..i].matches('\n').count() + 1;
             (line, i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1)
         };
@@ -19561,7 +19561,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                         let Some(gate) = unstable_target_feature(tf) else { continue };
                         let enabled = feats.get_or_insert_with(|| enabled_features(src));
                         if !enabled.iter().any(|f| f == gate) {
-                            let (line, col) = at(k);
+                            let (line, col) = at(attr_start);
                             return Some(format!("{line}:{col}: the target feature `{tf}` is currently unstable (E0658)"));
                         }
                     }
@@ -19572,6 +19572,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
         }
         // (the first-level names of its arguments: `doc(cfg(..))` / `repr(C, simd)`)
         let mut args: Vec<&str> = vec![];
+        let mut linkage = None;
         if sym(j + 1, "(") {
             let (mut q, mut d) = (j + 2, 1);
             while q < toks.len() && d > 0 {
@@ -19583,6 +19584,11 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                     args.push(tx(q));
                 }
                 q += 1;
+            }
+            if d == 0 && matches!(name, "link" | "used") {
+                let start = from + toks[j + 1].2;
+                let list = &src[start..from + toks[q - 1].1];
+                linkage = linkage_arg_gate(name, list, attr_start, start);
             }
         }
         // (`#[repr(transparent)] union U`: rustc points at the union)
@@ -19668,15 +19674,39 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                 return Some(format!("{line}:{}: transparent unions are unstable (E0658)", i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1));
             }
         }
-        let Some((feat, msg)) = attr_gate(name, &args) else { continue };
+        let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| (f, m, attr_start))) else { continue };
         // (the source's enabled features: read once, at the first gated attribute)
         let enabled = feats.get_or_insert_with(|| enabled_features(src));
         if !enabled.iter().any(|f| f == feat) {
-            let (line, col) = at(k);
+            let (line, col) = at(pos);
             return Some(format!("{line}:{col}: {msg} (E0658)"));
         }
     }
     None
+}
+
+/// The gate and its source position for `#[used(linker|compiler)]` and a `cfg(predicate)` in `#[link(..)]`.
+fn linkage_arg_gate(name: &str, list: &str, attr_start: usize, list_start: usize) -> Option<(&'static str, String, usize)> {
+    let list = crate::cfg::blank_comments(list);
+    let entries = attr_entries(&list);
+    if name == "used" {
+        let [arg] = entries.as_slice() else { return None };
+        let arg = arg.strip_prefix("r#").unwrap_or(arg);
+        return matches!(arg, "linker" | "compiler").then(|| ("used_with_arg", format!("`#[used({arg})]` is currently unstable"), attr_start));
+    }
+    entries.into_iter().find_map(|entry| {
+        let (key, predicate) = entry.strip_suffix(')')?.split_once('(')?;
+        if !matches!(key.trim_end(), "cfg" | "r#cfg") {
+            return None;
+        }
+        let predicates = attr_entries(predicate);
+        if !matches!(predicates.as_slice(), [p] if !p.is_empty()) {
+            return None;
+        }
+        // attr_entries returns subslices and blank_comments preserves their byte offsets.
+        let pos = list_start + (entry.as_ptr() as usize - list.as_ptr() as usize);
+        Some(("link_cfg", "link cfg is unstable".to_string(), pos))
+    })
 }
 
 /// The feature gate of an attribute named `name` with the first-level argument names `args`, and rustc's message
@@ -19929,7 +19959,7 @@ fn gated_attrs_len(b: &[u8]) -> Option<usize> {
                     let name = &b[n0..j];
                     skip(&mut j);
                     // (a name some gate is on: `attr_gate`'s, or one whose arguments decide, `doc(..)` / `repr(..)`)
-                    let gate_named = std::str::from_utf8(name).is_ok_and(|n| attr_gate(n, &[]).is_some() || matches!(n, "doc" | "repr" | "target_feature"));
+                    let gate_named = std::str::from_utf8(name).is_ok_and(|n| attr_gate(n, &[]).is_some() || matches!(n, "doc" | "repr" | "target_feature" | "link" | "used"));
                     if !name.is_empty() && b.get(j) != Some(&b':') && gate_named {
                         gated = true;
                     }
