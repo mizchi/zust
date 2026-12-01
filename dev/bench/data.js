@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796161458071,
+  "lastUpdate": 1796161461573,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -217537,6 +217537,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b054b7916b4f706105470ba0100f569d995efe82"
         },
         "date": 1796160974080,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2019,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.19,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1617,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5682,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6251f4edef6205a5f7e38e901e11e83ff8e186ef",
+          "message": "Merge pull request #596 from mizchi/codex/once-cell-owned-callback\n\nPreserve captured callable loans across opaque returns",
+          "timestamp": "2026-12-02T06:33:58+09:00",
+          "tree_id": "9be8f5500d8ea711e05dc85fd1e0c4188e4a93e9",
+          "url": "https://github.com/mizchi/zust/commit/6251f4edef6205a5f7e38e901e11e83ff8e186ef"
+        },
+        "date": 1796161461227,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
