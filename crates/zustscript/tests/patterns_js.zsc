@@ -32,3 +32,7 @@ export fn rounded(n: f32) -> i32 {
 export fn pair(x: i64, y: i64) -> i64 {
   match (x, y) { (9007199254740993, n) | (n, 9007199254740993) => n, _ => 0 }
 }
+
+export fn minimum() -> i64 { -9_223_372_036_854_775_808 }
+export fn neg_minimum() -> i64 { -(-9223372036854775808) }
+export fn is_minimum(n: i64) -> bool { match n { -9223372036854775808 => true, _ => false } }
