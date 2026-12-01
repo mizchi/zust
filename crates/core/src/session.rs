@@ -3083,10 +3083,20 @@ impl Session {
         if let Some(e) = gat_static_lifetime_error(&sums, &src, &items, user) {
             return Err(e);
         }
-        if let Some(e) = supertrait_lifetime_error(&src, &items, user) {
+        // (the program's trait and impl headers, which the two passes below read first: the summaries tell them from the
+        // fns, so that those are passed over without their text read)
+        let heads: Vec<&SrcItem> = (0..user.min(items.len()).min(sums.len()))
+            .filter(|&i| match items[i].kind {
+                ItemKind::ImplHeader | ItemKind::TraitHeader => true,
+                ItemKind::Normal => sums[i].impl_trait.is_some() || sums[i].trait_decl.is_some(),
+                _ => false,
+            })
+            .map(|i| &items[i])
+            .collect();
+        if let Some(e) = supertrait_lifetime_error(&src, &heads) {
             return Err(e);
         }
-        if let Some(e) = where_projection_outlives_error(&src, &items, user) {
+        if let Some(e) = where_projection_outlives_error(&src, &heads, &items, user) {
             return Err(e);
         }
         if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
@@ -15128,20 +15138,13 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
     None
 }
 
-/// Whether an item's first character past its leading whitespace may start a trait's or an impl's header: `trait`,
-/// `impl`, `pub`, `unsafe`, `auto`, `default`, an attribute or a comment (a fn's `f` does not), so that the passes over
-/// every item look no further at the program's fns
-fn may_head_trait_or_impl(src: &str, it: &SrcItem) -> bool {
-    matches!(src.get(it.start..it.end).and_then(|t| t.bytes().find(|b| !b.is_ascii_whitespace())), Some(b't' | b'i' | b'p' | b'u' | b'a' | b'd' | b'#' | b'/'))
-}
-
 /// E0803: a fn's where clause on a qualified projection (`<() as Project<'a, 'b>>::Item: Eq`) whose impl requires an
 /// outlives of its lifetimes (`impl<'a, 'b> Project<'a, 'b> for () where 'a: 'b`) that the fn does not declare of the
 /// projection's (`fn bar<'a, 'b>()`): rustc's "cannot infer an appropriate lifetime .. due to conflicting requirements"
 /// at the bound (regions/regions-normalize-in-where-clause-list.rs). `'static` outlives every lifetime; one outliving
 /// 'static must be it. Read from the headers' texts: an impl with lifetime parameters only, the one of the trait for the
 /// self type
-fn where_projection_outlives_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcItem], user: usize) -> Option<String> {
     let tight = |t: &str| -> String { blank_comments(t).chars().filter(|c| !c.is_whitespace()).collect() };
     // (the outlives pairs a header's generic list and where clause write: `'a:'b`, `'a:'b+'c`)
     fn outlives(t: &str) -> Vec<(String, String)> {
@@ -15176,8 +15179,8 @@ fn where_projection_outlives_error(src: &str, items: &[SrcItem], user: usize) ->
     }
     // (impls: trait, its lifetime arguments, the self type, the outlives they require)
     let mut impls: Vec<(String, Vec<String>, String, Vec<(String, String)>)> = vec![];
-    for it in &items[..user.min(items.len())] {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) || !may_head_trait_or_impl(src, it) {
+    for it in heads {
+        if it.kind == ItemKind::TraitHeader {
             continue;
         }
         let raw = src.get(it.start..it.end).unwrap_or("");
@@ -15272,7 +15275,7 @@ fn where_projection_outlives_error(src: &str, items: &[SrcItem], user: usize) ->
 /// two would have to be one, rustc's "cannot infer an appropriate lifetime .. due to conflicting requirements" at the
 /// self type (traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs). Read from the headers' texts, of traits and
 /// types with lifetime parameters only, and impls whose headers bound none of their lifetimes
-fn supertrait_lifetime_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem]) -> Option<String> {
     // (a header's text without whitespace but between two identifier characters, comments blanked)
     fn norm(t: &str) -> String {
         let t = blank_comments(t);
@@ -15314,10 +15317,7 @@ fn supertrait_lifetime_error(src: &str, items: &[SrcItem], user: usize) -> Optio
     // (impls: trait name, its arguments, the self type's name, its arguments, the impl's lifetimes, the offset of the
     // self type in src)
     let mut impls: Vec<(String, Vec<String>, String, Vec<String>, Vec<String>, usize)> = vec![];
-    for it in &items[..user.min(items.len())] {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader | ItemKind::TraitHeader) || !may_head_trait_or_impl(src, it) {
-            continue;
-        }
+    for it in heads {
         let raw = src.get(it.start..it.end).unwrap_or("");
         let head_raw = &raw[..raw.find('{').unwrap_or(raw.len())];
         if !head_raw.contains('\'') {
