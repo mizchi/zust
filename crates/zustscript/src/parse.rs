@@ -110,16 +110,16 @@ impl Parser {
                 let start = self.here();
                 self.bump();
                 self.bump();
-                loop {
-                    if self.i < self.src.len() {
+                let mut depth = 1;
+                while depth > 0 {
+                    if self.i >= self.src.len() {
                         return Err((start, "unterminated block comment".into()));
                     }
-                    if self.at(0) == '*' && self.at(1) == '/' {
-                        self.bump();
-                        self.bump();
-                        break;
+                    match self.bump() {
+                        '/' if self.at(0) == '*' => { self.bump(); depth += 1; }
+                        '*' if self.at(0) == '/' => { self.bump(); depth -= 1; }
+                        _ => {}
                     }
-                    self.bump();
                 }
             } else {
                 return Ok(());
@@ -674,6 +674,23 @@ impl Parser {
                 return Err((pos, "unclosed `{`".into()));
             }
             let c = self.at(0);
+            if c == 'r' {
+                let hashes = self.src[self.i + 1..].iter().take_while(|&&c| c == '#').count();
+                if self.at(1 + hashes) == '"' {
+                    let lit = self.here();
+                    for _ in 0..hashes + 2 { self.bump(); }
+                    loop {
+                        if self.i >= self.src.len() {
+                            return Err((lit, "unterminated raw string".into()));
+                        }
+                        if self.bump() == '"' && (0..hashes).all(|j| self.at(j) == '#') {
+                            for _ in 0..hashes { self.bump(); }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             if c == '"' {
                 let lit = self.here();
                 self.bump();
@@ -1486,6 +1503,17 @@ fn callback_ty(s: &str) -> Option<WTy> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_comments_and_raw_strings_preserve_inline_rust() {
+        let body = r####"{ /* } /* } */ still a comment } */ let a = r##"a"# } /* "##; let b = br"\";
+    a.len() as i32 + b.len() as i32 }"####;
+        let source = format!("/* top /* nested */ }} */ wasm fn f() -> i32 {body}\nexport fn answer() -> i32 {{ 1 }}");
+        let items = Parser::new(&source).file().unwrap();
+        assert_eq!(items.len(), 2);
+        let Item::WasmFn { text, .. } = &items[0] else { panic!("expected embedded Rust") };
+        assert!(text.ends_with(body));
+    }
 
     #[test]
     fn consecutive_tuple_fields_are_separate_projections() {
