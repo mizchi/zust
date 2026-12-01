@@ -7680,3 +7680,32 @@ fn part88_gat_where_clauses_under_binders_ask_static() {
     errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn trivial_bound<I>(_: I) where I: LendingIterator, for <'a> I::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    trivial_bound(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a spaced binder");
     errors_at("trait Plain {\n    type Item<'a>;\n    fn d(&self) -> &'static str { \"type Item<'a> where Self: 'a;\" }\n}\nimpl Plain for &str { type Item<'a> = (); }\nfn plain_bound<I>(_: I) where I: Plain, for<'a> I::Item<'a>: Sized {}\nfn ok(iter: &str) { plain_bound(iter); }\nfn main() {}\n", &[], "a declaration's text in a string");
 }
+
+#[test]
+fn part89_where_clauses_of_methods_under_binders_of_their_own() {
+    // (a method's where clause on a type under a binder of its own, of an impl or a trait (`fn need<T>(&self) where
+    // for<'a> &'a T: Foo2<'static>`): an obligation of each call, by method call or path, the binder's lifetimes
+    // placeholders. Each checked with rustc 1.97)
+    errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nstruct S;\nimpl S {\n    fn need<T>(&self) where for<'a> &'a T: Foo2<'static> {}\n}\ntrait Tr { fn need2<T>(&self) where for<'a> &'a T: Foo2<'static> {} }\nimpl Tr for S {}\nfn f(s: &S) { s.need::<u32>(); }\nfn g(s: &S) { s.need2::<u32>(); }\nfn h(s: &S) { S::need::<u32>(s); }\nfn main() {}\n", &[(9, "implementation of `Foo2` is not general enough"), (10, "not general enough"), (11, "not general enough")], "methods of an impl and a trait");
+    errors_at("trait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nstruct W<T>(T);\nimpl<T> W<T> {\n    fn m<U>(&self) where for<'a> &'a U: Any2<'a> {}\n    fn n<U>(&self) where for<'a> &'a U: Foo2<'a> {}\n}\ntrait Tr { fn t<U>(&self) where for<'a> &'a U: Any2<'a> {} }\nimpl<T> Tr for W<T> {}\nfn f(w: &W<u8>) { w.m::<u32>(); w.n::<u32>(); w.t::<u32>(); W::<u8>::m::<u8>(w); }\nfn main() { f(&W(1)) }\n", &[], "impls general enough, generic impls");
+}
+
+#[test]
+fn part89_gat_where_clauses_under_fn_pointer_binders() {
+    // (a fn pointer type's binder lifetime as a GAT's argument where the GAT asks `T: 'a` of it (`let _: for<'a>
+    // fn(<() as Foo<T>>::Type<'a>, &'a T)` with `type Type<'a> where T: 'a`): T outlives every lifetime, so 'static
+    // (generic-associated-types/issue-91139.rs). A 'static parameter, a concrete argument, a lifetime of the fn's are
+    // fine. Each checked with rustc 1.97)
+    errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\nfn foo<T>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn main() {}\n", &[(4, "`T` does not live long enough")], "a type parameter under the binder");
+    errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\ntrait Lend { type Item<'a> where Self: 'a; }\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok3<'b, T>() where T: 'b {\n    let _: fn(<() as Foo<T>>::Type<'b>) = |_| ();\n}\nfn ok4<T>() where T: 'static {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>) = |_| ();\n}\nfn main() {}\n", &[], "'static parameters, concrete arguments, the fn's lifetimes");
+}
+
+#[test]
+fn part89_gat_bindings_under_binders_at_closures() {
+    // (a where clause that binds a GAT under a binder, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
+    // 'a`: rustc proves it again at each closure of the body, for every 'a, so T must be 'static there
+    // (generic-associated-types/collectivity-regression.rs). No closure, a 'static T, a GAT without the clause are fine.
+    // Each checked with rustc 1.97)
+    errors_at("pub trait Get { type Value<'a> where Self: 'a; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn b<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn c<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let f = || 1; f(); }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn e<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || 1; }\nfn main() {}\n", &[(3, "`T` does not live long enough")], "a closure in the body");
+    errors_at("pub trait Get { type Value<'a> where Self: 'a; }\npub trait Plain { type Value<'a>; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn p<T>(x: T) where for<'a> T: Plain<Value<'a> = ()> { || { let _x = x; }; }\nfn main() {}\n", &[], "no closure, a 'static T, a GAT without the clause");
+}

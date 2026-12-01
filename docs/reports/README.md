@@ -186,3 +186,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-01 | [Region (lifetime) checking, part 86: where clauses of impls on types under binders of their own (higher-ranked bounds, 44)](2026-12-01-11-region-check-86.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 87: higher-ranked bounds of impl Trait results, where clauses of fns under binders of their own, unsafe fns as closures (higher-ranked bounds, 45)](2026-12-01-12-region-check-87.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 88: a GAT's `where Self: 'a` under a binder asks 'static of the type (higher-ranked bounds, 46)](2026-12-01-13-region-check-88.md) |
+| 2026-12-01 | [Region (lifetime) checking, part 89: where clauses of methods under binders of their own, GAT where clauses under fn pointer binders and at closures (higher-ranked bounds, 47)](2026-12-01-14-region-check-89.md) |
