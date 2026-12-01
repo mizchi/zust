@@ -1908,7 +1908,8 @@ impl Cx<'_> {
                 let v = v.ok_or("internal: fn pointer without a value")?;
                 let (rv, rt) = match self.prog.sigs[id as usize].params.first() {
                     // (`&self` of the receiver's type; `self` of an impl for `&[T; 3]` is the reference itself)
-                    Some(Ty::Ref(m, pi)) if std::mem::discriminant(*pi) == std::mem::discriminant(&ft) => {
+                    // (or of a trait's default method, its Self a parameter: fnptr_default)
+                    Some(Ty::Ref(m, pi)) if std::mem::discriminant(*pi) == std::mem::discriminant(&ft) || (matches!(pi, Ty::Param(0)) && self.prog.sigs[id as usize].self_ty.is_none()) => {
                         let tmp = self.temp(t);
                         self.b.ins().store(mf(), v, tmp, 0);
                         (tmp, Ty::Ref(*m, intern(t)))

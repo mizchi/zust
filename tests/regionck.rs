@@ -8250,3 +8250,12 @@ fn part102_type_parameters_from_where_clauses_only_candidate() {
     // (two impls (rustc's E0283), or none for the type (E0277): still not inferred)
     errors_at("trait Tr<S> {}\nstruct A;\nstruct C;\nstruct M;\nstruct N;\nimpl Tr<M> for A {}\nimpl Tr<N> for A {}\nimpl Tr<M> for C {}\nfn run<S>() where A: Tr<S> {}\nfn other<S>() where M: Tr<S> {}\npub fn f() {\n    run();\n}\npub fn g() {\n    other();\n}\nfn main() {}\n", &[(12, "cannot infer type parameter `S`"), (15, "cannot infer type parameter `S`")], "no single candidate");
 }
+
+#[test]
+fn part102_default_methods_of_impls_for_raw_and_fn_pointers() {
+    // (`p.get()` with `impl Tr for *mut String {}` and Tr's default `get(&self)`, in a generic body too, and of an impl
+    // for a fn pointer type (normalize-under-binder/issue-62529-6's `self.1.unpack()`); each checked against rustc 1.97)
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for *mut String { fn own(&self) -> u8 { 3 } }\ntrait Fp { fn twice(&self) -> u8 { 2 } }\nimpl Fp for fn() -> u8 {}\nfn g<U: Tr>(u: U) -> u8 { u.get() + u.own() }\nfn h() -> u8 { 1 }\npub fn f() -> u8 {\n    let mut s = String::new();\n    let p: *mut String = &mut s;\n    let k: fn() -> u8 = h;\n    p.own() + p.get() + g(p) + k.twice()\n}\nfn main() {}\n", &[], "pointer defaults");
+    // (a pointer type the impl is not for: rustc's E0599)
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } }\nimpl Tr for *mut String {}\npub fn f() -> u8 {\n    let s = String::new();\n    let q: *const String = &s;\n    q.get()\n}\nfn main() {}\n", &[(6, "raw pointer method `get`")], "other pointer type");
+}
