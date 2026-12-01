@@ -15128,6 +15128,13 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
     None
 }
 
+/// Whether an item's first character past its leading whitespace may start a trait's or an impl's header: `trait`,
+/// `impl`, `pub`, `unsafe`, `auto`, `default`, an attribute or a comment (a fn's `f` does not), so that the passes over
+/// every item look no further at the program's fns
+fn may_head_trait_or_impl(src: &str, it: &SrcItem) -> bool {
+    matches!(src.get(it.start..it.end).and_then(|t| t.bytes().find(|b| !b.is_ascii_whitespace())), Some(b't' | b'i' | b'p' | b'u' | b'a' | b'd' | b'#' | b'/'))
+}
+
 /// E0803: a fn's where clause on a qualified projection (`<() as Project<'a, 'b>>::Item: Eq`) whose impl requires an
 /// outlives of its lifetimes (`impl<'a, 'b> Project<'a, 'b> for () where 'a: 'b`) that the fn does not declare of the
 /// projection's (`fn bar<'a, 'b>()`): rustc's "cannot infer an appropriate lifetime .. due to conflicting requirements"
@@ -15170,7 +15177,7 @@ fn where_projection_outlives_error(src: &str, items: &[SrcItem], user: usize) ->
     // (impls: trait, its lifetime arguments, the self type, the outlives they require)
     let mut impls: Vec<(String, Vec<String>, String, Vec<(String, String)>)> = vec![];
     for it in &items[..user.min(items.len())] {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) || !may_head_trait_or_impl(src, it) {
             continue;
         }
         let raw = src.get(it.start..it.end).unwrap_or("");
@@ -15308,7 +15315,7 @@ fn supertrait_lifetime_error(src: &str, items: &[SrcItem], user: usize) -> Optio
     // self type in src)
     let mut impls: Vec<(String, Vec<String>, String, Vec<String>, Vec<String>, usize)> = vec![];
     for it in &items[..user.min(items.len())] {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader | ItemKind::TraitHeader) {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader | ItemKind::TraitHeader) || !may_head_trait_or_impl(src, it) {
             continue;
         }
         let raw = src.get(it.start..it.end).unwrap_or("");
