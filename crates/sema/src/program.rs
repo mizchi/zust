@@ -6306,6 +6306,11 @@ impl Program {
         match b {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
             Expr::Unary(op, x, _) if op == "*" => self.const_part(x, depth + 1, pick),
+            Expr::Field(x, f, _) => {
+                let (field, from_const) = self.const_field(x, f, depth + 1)?;
+                let (part, other) = self.const_part(&field, depth + 1, pick)?;
+                Ok((part, from_const || other))
+            }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let ci = *self.const_index.get(p.segs[0].name.as_str()).ok_or("unsupported expression in constant")?;
                 let e = crate::parse::parse_expr(&self.consts[ci as usize].expr)?;
@@ -6313,6 +6318,88 @@ impl Program {
             }
             x => Ok((pick(x).ok_or("unsupported expression in constant")?, false)),
         }
+    }
+
+    fn const_field(&self, expr: &crate::parse::Expr, field: &str, depth: u32) -> R<(crate::parse::Expr, bool)> {
+        use crate::parse::Expr;
+        self.const_part(expr, depth, &|x| match x {
+            Expr::Tuple(xs) | Expr::Call(_, xs) => field.parse::<usize>().ok().and_then(|i| xs.get(i).cloned()),
+            Expr::Struct(_, fields, _) => fields.iter().find(|x| x.0 == field).map(|x| x.1.clone()),
+            _ => None,
+        })
+    }
+
+    /// A nongeneric const method taking a shared receiver from a named constant and returning bool.
+    fn const_bool_method(&self, recv: &crate::parse::Expr, method: &str) -> Option<(&[String], &[String], &str)> {
+        let crate::parse::Expr::Path(None, p) = strip_parens(recv) else { return None };
+        if p.global || p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+            return None;
+        }
+        let decl = &self.consts[*self.const_index.get(p.segs[0].name.as_str())? as usize];
+        if decl.stat.is_some() {
+            return None;
+        }
+        let sid = match decl.ty {
+            Ty::Struct(sid) => sid,
+            Ty::Ref(false, Ty::Struct(sid)) => *sid,
+            _ => return None,
+        };
+        let name = format!("{}::{method}", self.structs[sid as usize].name);
+        let (params, body) = self.const_fns.get(&name)?;
+        let (param_types, ret) = self.const_fn_tys.get(&name)?;
+        (ret == "bool" && params.first().is_some_and(|n| n == "self"))
+            .then(|| (&params[1..], param_types.as_slice(), body.as_str()))
+    }
+
+    /// Evaluate a const predicate used as the operand of a cast to usize.
+    fn eval_cast_bool_method(&self, operand: &crate::parse::Expr, depth: u32) -> Option<R<i128>> {
+        use crate::parse::Expr;
+        let mut expr = strip_parens(operand);
+        let mut negate = false;
+        while let Expr::Unary(op, inner, _) = expr && op == "!" {
+            negate = !negate;
+            expr = strip_parens(inner);
+        }
+        let Expr::MethodCall(recv, method, generics, args, sp) = expr else { return None };
+        if !generics.is_empty() {
+            return None;
+        }
+        let (params, param_types, body) = self.const_bool_method(recv, method)?;
+        Some((|| {
+            if depth > 48 {
+                return Err("constant evaluation recursed too deeply".into());
+            }
+            if params.len() != args.len() || param_types.len() != args.len() {
+                return Err("wrong number of arguments in a constant call".into());
+            }
+            let mut env = vec![("self".to_string(), 0, None, Some((**recv).clone()))];
+            for ((name, ty), arg) in params.iter().zip(param_types).zip(args) {
+                let it = It::of_name(&self.prim_of_name(ty)).ok_or("unsupported parameter type in a constant method")?;
+                let Expr::Lit(s, _) = strip_parens(arg) else {
+                    return Err("unsupported argument in a constant method".into());
+                };
+                let integer = match self.static_ty(arg) {
+                    Some(t) => t.name() == it.name(),
+                    None => {
+                        let (digits, radix) = if let Some(digits) = s.strip_prefix("0x") { (digits, 16) }
+                            else if let Some(digits) = s.strip_prefix("0o") { (digits, 8) }
+                            else if let Some(digits) = s.strip_prefix("0b") { (digits, 2) }
+                            else { (s.as_str(), 10) };
+                        digits.chars().all(|c| c.is_digit(radix) || c == '_')
+                    }
+                };
+                let Some(value) = lit_int(s).filter(|&v| integer && (!it.signed || v >= 0) && it.wrap(v) == v) else {
+                    return Err("unsupported argument in a constant method".into());
+                };
+                env.push((name.clone(), value, Some(it), None));
+            }
+            let Expr::Block(_, _, b) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None).map_err(|e| placed_at(unplaced(e), sp.at))?;
+            match v {
+                0 | 1 => Ok(v ^ i128::from(negate)),
+                _ => Err("unsupported result in a constant method".into()),
+            }
+        })())
     }
 
     /// A block of `let x = ..;` statements and a tail expression, with the locals in env (typed: a `let` keeps its
@@ -6563,8 +6650,13 @@ impl Program {
             Expr::Paren(x) => self.eval_t(x, depth, want),
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {
+                let target = self.cast_prim(t);
+                let it = It::of_name(&target);
+                if target == "usize" && let Some(v) = self.eval_cast_bool_method(x, depth) {
+                    return Ok((v?, it));
+                }
                 let (v, _) = self.eval_t(x, depth, None)?;
-                Ok(match It::of_name(&self.cast_prim(t)) {
+                Ok(match it {
                     Some(it) => (it.wrap(v), Some(it)),
                     None => (v, None),
                 })
@@ -6707,6 +6799,10 @@ impl Program {
             // (`X[0]` / `T.1` of a const array, byte string, tuple or struct)
             Expr::Index(b, i, _) => {
                 let i = self.eval_t(i, depth, None)?.0;
+                let ty = self.const_ty_of(b);
+                if matches!(strip_parens(b), Expr::Field(..)) && let Some(Ty::Array(_, n)) = ty && !(0..n as i128).contains(&i) {
+                    return Err("array index is out of bounds in a constant".into());
+                }
                 let (part, other) = self.const_part(b, depth, &|x| match x {
                     Expr::Array(xs) => usize::try_from(i).ok().and_then(|i| xs.get(i).cloned()),
                     Expr::Repeat(x, _) => Some((**x).clone()),
@@ -6718,7 +6814,7 @@ impl Program {
                     _ => None,
                 })?;
                 // (an element of a typed constant array is its element type: `const A: [u8; 1] = [!0]`)
-                let et = match self.const_ty_of(b) {
+                let et = match ty {
                     Some(Ty::Array(e, _)) => It::of_ty(*e),
                     _ => self.early_part_ty(b, None),
                 };
@@ -6728,12 +6824,7 @@ impl Program {
                 if other { r.map_err(unplaced) } else { r }
             }
             Expr::Field(b, f, _) => {
-                let (part, other) = self.const_part(b, depth, &|x| match x {
-                    Expr::Tuple(xs) => f.parse::<usize>().ok().and_then(|k| xs.get(k).cloned()),
-                    Expr::Struct(_, fs, _) => fs.iter().find(|x| &x.0 == f).map(|x| x.1.clone()),
-                    Expr::Call(_, xs) => f.parse::<usize>().ok().and_then(|k| xs.get(k).cloned()),
-                    _ => None,
-                })?;
+                let (part, other) = self.const_field(b, f, depth)?;
                 // (a field of a typed constant is its field's type: `const T: (u8,) = (!0,)`)
                 let ft = match self.const_ty_of(b) {
                     Some(Ty::Struct(id)) => {
@@ -7023,6 +7114,10 @@ impl Program {
         use crate::parse::Expr;
         match e {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
+            Expr::Field(x, f, _) => match self.const_ty_of(x)? {
+                Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
+                _ => None,
+            },
             // (through references: `const R: &[u8; 1]` indexes as a `[u8; 1]`)
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let mut t = self.const_index.get(p.segs[0].name.as_str()).map(|&ci| self.consts[ci as usize].ty)?;
@@ -11197,7 +11292,6 @@ pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u32> {
     })
 }
 
-/// e without the parentheses around it
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one
 fn is_bool_expr(e: &crate::parse::Expr) -> bool {
     use crate::parse::Expr;
@@ -11210,6 +11304,7 @@ fn is_bool_expr(e: &crate::parse::Expr) -> bool {
     }
 }
 
+/// e without the parentheses around it
 fn strip_parens(e: &crate::parse::Expr) -> &crate::parse::Expr {
     match e {
         crate::parse::Expr::Paren(x) => strip_parens(x),
@@ -11265,6 +11360,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
+        Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
         Expr::If(c, t, els) => {
             let mut t = t.clone();
             for st in &mut t.stmts {
@@ -11420,5 +11516,62 @@ mod subst_tests {
         let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
         assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
         assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+
+    #[test]
+    fn const_method_array_length() {
+        let src = "
+            type Word = u32;
+            const BITS: usize = 8 * core::mem::size_of::<Word>();
+            struct Set { mask: [Word; 0x80 / BITS] }
+            impl Set {
+                const fn contains(&self, byte: u8) -> bool {
+                    let chunk = self.mask[byte as usize / BITS];
+                    let mask = 1 << (byte as usize % BITS);
+                    (chunk & mask) != 0
+                }
+                const fn negative(&self, number: i128) -> bool { number < 0 }
+                const fn small(&self, number: u64) -> bool { number < 16 }
+            }
+            const CONTROLS: &Set = &Set { mask: [!0u32, 0, 0, 1 << (0x7fu32 % 32)] };
+        ";
+        let items = crate::lexer::split(src).unwrap();
+        let mut sums = Vec::new();
+        for it in &items {
+            let owner = crate::ast_summary::owner_of(it, &sums);
+            sums.push(crate::ast_summary::parse_and_summarize(src, it, owner.as_ref()).unwrap());
+        }
+        let p = Program::build_with(&items, &mut sums, false, items.len()).unwrap();
+        let resolve_array = |expr: &str| {
+            let file = crate::parse::parse_file(&format!("type Assert = [u8; {expr}];")).unwrap();
+            let crate::parse::ItemKind::Type(_, _, _, Some(ty)) = &file.items[0].kind else { unreachable!() };
+            p.resolve(&crate::ast_types::tysyn(ty, None)?)
+        };
+        for (expr, len) in [
+            ("CONTROLS.contains(0x00) as usize", 1),
+            ("CONTROLS.contains(0x20) as usize", 0),
+            ("!CONTROLS.contains(0x7e) as usize", 1),
+            ("!!CONTROLS.contains(0x20) as usize", 0),
+            ("(CONTROLS.contains(0x7f)) as usize", 1),
+        ] {
+            assert_eq!(resolve_array(expr), Ok(Ty::Array(intern(Ty::U8), len)), "{expr}");
+        }
+        for expr in [
+            "CONTROLS.contains(0x00)",
+            "CONTROLS.contains(0x00) + 1",
+            "CONTROLS.contains(0x00) as bool",
+            "CONTROLS.contains(0x00) as i32",
+            "CONTROLS.contains(0x00) as char as usize",
+            "CONTROLS.contains(0x00) as *const () as usize",
+            "CONTROLS.contains(0x80) as usize",
+            "CONTROLS.contains(0x100) as usize",
+            "CONTROLS.contains(0u16) as usize",
+            "CONTROLS.contains(0f32) as usize",
+            "CONTROLS.negative(170141183460469231731687303715884105728i128) as usize",
+            "CONTROLS.small(1usize) as usize",
+        ] {
+            assert!(resolve_array(expr).is_err(), "{expr}");
+        }
+        assert_eq!(p.const_usize("2usize.pow(3)"), Ok(8));
     }
 }
