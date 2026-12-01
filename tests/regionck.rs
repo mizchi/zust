@@ -7598,3 +7598,12 @@ fn part84_projections_of_higher_ranked_bounds_told_apart_by_their_lifetimes() {
     errors_at("pub trait Foo<T> { type A; }\nfn bar<'a, 'b, I: for<'x> Foo<&'x isize>>(x: <I as Foo<&'a isize>>::A, y: <I as Foo<&'b isize>>::A, cond: bool) {\n    let z: I::A = if cond { x } else { y };\n}\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "parameters of two lifetimes into the shorthand");
     errors_at("fn make_any<T>() -> T { loop {} }\ntrait Trait<'a> { type Type; }\npub trait Foo<T> { type A; }\nfn m1<'a, 'b, T>(x: &'a T, y: &'b T) where T: for<'z> Trait<'z>, 'a: 'b {\n    let a: <T as Trait<'a>>::Type = make_any();\n    let b: <T as Trait<'b>>::Type = make_any();\n    let _c: <T as Trait<'a>>::Type = a;\n    let _d: <T as Trait<'b>>::Type = b;\n}\nfn m2<'a, T>(x: &'a T) where T: for<'z> Trait<'z> {\n    let a: <T as Trait<'static>>::Type = make_any();\n    let _c: <T as Trait<'static>>::Type = a;\n}\nfn foo<'a, I: for<'x> Foo<&'x isize>>(x: <I as Foo<&'a isize>>::A) {\n    let y: I::A = x;\n}\nfn m3<'a, 'b, T: Trait<'a>>(x: &'b T) {\n    let a: <T as Trait<'a>>::Type = make_any();\n    let _c: <T as Trait<'a>>::Type = a;\n}\nfn main() {}\n", &[], "the same lifetime, 'static, the shorthand, a bound that names the function's lifetime");
 }
+
+#[test]
+fn part85_nested_impl_trait_in_higher_ranked_bindings() {
+    // (a nested `impl Trait` in a higher-ranked bound's associated type binding (`-> impl for<'a> Trait<'a, Assoc =
+    // impl Sized>`): its hidden type, the associated type's value in the impl the result's hidden type selects, may
+    // not name the binder's lifetime (E0700, impl-trait/nested-rpit-hrtb-2.rs). Each checked with rustc 1.97)
+    errors_at("trait Trait<'a> { type Assoc; }\nimpl<'a> Trait<'a> for () { type Assoc = &'a str; }\nfn test() -> impl for<'a> Trait<'a, Assoc = impl Sized> {}\nfn main() {}\n", &[(3, "(E0700)")], "a value that names the binder's lifetime");
+    errors_at("trait Trait<'a> { type Assoc; }\nstruct S;\nimpl<'a> Trait<'a> for S { type Assoc = u8; }\nfn t1() -> impl for<'a> Trait<'a, Assoc = impl Sized> { S }\nfn t3() -> impl for<'a> Trait<'a, Assoc = impl Sized + 'static> { S }\nfn main() {}\n", &[], "values that name none");
+}

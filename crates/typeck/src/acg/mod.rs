@@ -2237,6 +2237,17 @@ impl Cx<'_> {
         // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
         // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
         self.rg.member_lts = None;
+        // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
+        // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
+        // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
+        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                if let Some(m) = self.nested_opaque_binder_capture(f, bs, sig.ret) {
+                    let sp = crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default();
+                    return Err(self.at(sp, m));
+                }
+            }
+        }
         if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.prog.edition < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 let prog = self.prog;
@@ -2545,6 +2556,46 @@ impl Cx<'_> {
             Ok(l) if has_loc(&e) => format!("{}:{rest}", self.line_base + l),
             _ => e,
         }
+    }
+
+    /// The message of a nested `impl Trait` that is an associated type binding of a bound whose binder lifetime the
+    /// value of that associated type names, in the impl the hidden type `hidden` selects (nested_opaque check above).
+    /// A binder lifetime is one the bound names that the function does not declare
+    fn nested_opaque_binder_capture(&self, f: &ItemFn, bs: &[crate::parse::Bound], hidden: Ty) -> Option<String> {
+        let prog = self.prog;
+        let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        for b in bs {
+            let crate::parse::Bound::Trait(_, p) = b else { continue };
+            let Some(seg) = p.segs.last() else { continue };
+            let lts: Vec<&str> = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+            let bound: Vec<usize> = lts.iter().enumerate().filter(|(_, l)| **l != "'static" && **l != "'_" && !own.contains(l)).map(|(j, _)| j).collect();
+            if bound.is_empty() {
+                continue;
+            }
+            for a in &seg.args {
+                let crate::parse::GArg::Bind(name, crate::parse::Ty::Impl(_)) = a else { continue };
+                let mut found = None;
+                for (i, ad) in prog.assocs.iter().enumerate() {
+                    if ad.name != *name || ad.ngat != 0 || ad.trait_name.rsplit("::").next() != Some(seg.name.as_str()) {
+                        continue;
+                    }
+                    if prog.match_ty(ad.self_ty, hidden, &mut vec![None; ad.ngen]) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(i as u32);
+                    }
+                }
+                let Some((codes, _, _, trait_lts)) = found.and_then(|ai| prog.assoc_regions.get(&ai)) else { continue };
+                if trait_lts.len() != lts.len() {
+                    continue;
+                }
+                if bound.iter().any(|&j| trait_lts[j] < crate::types::R_STATIC && codes.contains(&trait_lts[j])) {
+                    return Some("hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string());
+                }
+            }
+        }
+        None
     }
 
     pub fn at(&self, sp: Sp, m: String) -> String {
