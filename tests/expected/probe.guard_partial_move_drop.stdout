@@ -1,0 +1,7 @@
+fallback 1 2
+drop S(2)
+drop S(1)
+end false
+drop S(1)
+end true
+drop S(2)

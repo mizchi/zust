@@ -3878,9 +3878,15 @@ fn a_parse_error_in_a_macro_expansion_is_at_the_token_of_the_rule() {
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let x = 5 \"\";\n    }}\n}\nfn main() {\n    m!();\n}\n"), Some((3, 19)));
     assert_eq!(at("macro_rules! t {\n    () => ( String ; );\n}\nfn main() {\n    let _i: Vec<t!()>;\n}\n").map(|p| p.0), Some(2));
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let xs = 1;\n        let y = 5 x;\n    }}\n}\nfn main() {\n    m!();\n}\n"), Some((4, 19)));
-    // (a token the arguments could have brought, or one the rules have twice: at the call)
+    // (a token the arguments could have brought stays at the call)
     assert_eq!(at("macro_rules! m {\n    ($e:tt) => {{\n        let x = 5 $e;\n    }}\n}\nfn main() {\n    m!(x);\n}\n").map(|p| p.0), Some(7));
-    assert_eq!(at("macro_rules! m {\n    () => {{ let y = 5 x; }};\n    (a) => {{ let x = 1; }};\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(6));
+    assert_eq!(at("macro_rules! m {\n    () => {{ let y = 5 x; }};\n    (a) => {{ let x = 1; }};\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(2));
+    assert_eq!(at(r#"macro_rules! bad { () => { let _ = ";"; let x = ; } }
+fn main() { bad!{} }"#), Some((1, 49)));
+    assert_eq!(at("macro_rules! bad { (ok) => { let other = 1; }; () => { let y = 1;\n    let x = ; } }\nfn main() { bad!{} }"), Some((2, 13)));
+    let src = "macro_rules! bad { () => { let _ = \"éé\"; let x = ; } }\nfn main() { bad!{} }";
+    let col = src[..src.find("= ;").unwrap() + 2].chars().count() + 1;
+    assert_eq!(at(src), Some((1, col)));
     // (other characters than ASCII in the rules)
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let \u{e9} = 5 \"\";\n    }}\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(3));
 }

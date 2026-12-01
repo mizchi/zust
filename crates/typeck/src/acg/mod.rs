@@ -2913,7 +2913,7 @@ impl Cx<'_> {
                         // (the holes are what inference found, as for a plain `let`: `let (Ok(y) | Err(y)): Result<_, _>
                         // = Ok(1);`)
                         Some(Ok(a)) => Some(match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
-                            Some(inf) if self.fills_holes(a, inf) => written_muts(inf, a),
+                            Some(inf) => self.fill_let_holes(a, inf),
                             _ => a,
                         }),
                         Some(Err(e)) if e.contains(crate::traits::SOLVED_NO) => return Err(e),
@@ -2947,6 +2947,10 @@ impl Cx<'_> {
                         diverged = true;
                         continue;
                     };
+                    if let Some(a) = ann.filter(|&a| has_hole(self.prog, a)) {
+                        let want = self.fill_let_holes(a, place.ty());
+                        if !has_hole(self.prog, want) { self.same(value_pos(init), place.ty(), want)?; }
+                    }
                     // (the temporary that holds the value, when it is no place: what a `ref` binding refers to)
                     let value_flag = self.last_scrut;
                     // (`let (y, _): (&'a u32, u32) = ..;`: the pattern binds from a value of the annotation's type)
@@ -3095,6 +3099,9 @@ impl Cx<'_> {
                         Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) => return Err(e),
                         _ => None,
                     };
+                    let ann = ann.map(|a| {
+                        if has_hole(self.prog, a) { self.peek(init).map_or(a, |t| self.fill_let_holes(a, t)) } else { a }
+                    });
                     let full = ann.filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a));
                     // (a place of another type than the annotation's is coerced: a value, read)
                     let coerced = || full.is_some_and(|a| self.peek(init).is_some_and(|pt| pt != a));
@@ -3123,6 +3130,7 @@ impl Cx<'_> {
                             }
                             continue;
                         }
+                        let full = full.or_else(|| ann.map(|a| self.fill_let_holes(a, t)).filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a)));
                         if let Some(a) = full.filter(|&a| a != t) {
                             if self.bk_on() && mut_through_shared(t, a) {
                                 return Err(self.at(expr_start(init), MUT_THROUGH_SHARED.to_string()));
@@ -3187,15 +3195,7 @@ impl Cx<'_> {
                                 }
                             }
                             match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
-                                // (`&[_]` that inference unified with the array it is initialized from: the slice of its elements)
-                                Some(Ty::Ref(_, Ty::Array(e, _))) if matches!(a, Ty::Ref(_, Ty::Slice(_))) => {
-                                    let Ty::Ref(m, _) = a else { unreachable!() };
-                                    Some(Ty::Ref(m, intern(Ty::Slice(*e))))
-                                }
-                                // (only an instance of the annotation: `Box<_>` is not filled with a `bool`)
-                                // (a reference's mutability as written: inference does not unify `&mut T` with the `&T` of
-                                // its initializer (`let y: &mut [_] = &x[..];` is a mismatch))
-                                Some(inf) if self.fills_holes(a, inf) => Some(written_muts(inf, a)),
+                                Some(inf) => Some(self.fill_let_holes(a, inf)),
                                 _ => Some(a),
                             }
                         }
@@ -3388,7 +3388,7 @@ impl Cx<'_> {
                             return Err(self.at(expr_start(init), m));
                         }
                     }
-                    let mut ann = ann.filter(|&a| !has_hole(self.prog, a));
+                    let mut ann = ann.map(|a| self.fill_let_holes(a, t)).filter(|&a| !has_hole(self.prog, a));
                     // (型推論の結果 (注釈なし) と違う: `&&str` → `&str` は deref の強制変換、それでも違えば実際の型)
                     if let Some(a) = ann.filter(|&a| a != t) {
                         if self.bk_on() && mut_through_shared(t, a) {
@@ -4479,14 +4479,29 @@ pub(crate) fn pat_binds_ref_mut(p: &Pat) -> bool {
 }
 
 impl Cx<'_> {
-    /// inf, what inference found for a `let`, fills the holes of its annotation a: an instance of it, with none left
-    /// (`Box<_>` is not filled with a `bool`)
-    fn fills_holes(&self, a: Ty, inf: Ty) -> bool {
-        has_hole(self.prog, a)
-            && !has_hole(self.prog, inf)
-            && !self.prog.has_param(inf)
-            && std::mem::discriminant(&inf) == std::mem::discriminant(&a)
-            && !matches!((inf, a), (Ty::Struct(x), Ty::Struct(y)) if self.prog.base_of(x) != self.prog.base_of(y))
+    /// Fill each written underscore from the corresponding part of the initializer, preserving
+    /// concrete types and mutability even when the initializer disagrees with them.
+    fn fill_let_holes(&self, written: Ty, inferred: Ty) -> Ty {
+        if !has_hole(self.prog, written) || self.prog.has_param(inferred) { return written; }
+        let inner = |w: &Ty, i: &Ty| intern(self.fill_let_holes(*w, *i));
+        match (written, inferred) {
+            (Ty::Param(crate::program::HOLE), t) => t,
+            (Ty::Ref(m, w), Ty::Ref(_, i)) => Ty::Ref(m, inner(w, i)),
+            (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
+            (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
+            (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
+            (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
+            (Ty::Struct(w), Ty::Struct(i)) if self.prog.base_of(w) == self.prog.base_of(i) => {
+                let (wargs, iargs) = (&self.prog.structs[w as usize].args, &self.prog.structs[i as usize].args);
+                let args = wargs.iter().zip(iargs).map(|(&w, &i)| self.fill_let_holes(w, i)).collect();
+                self.prog.instantiate(self.prog.base_of(w), args).map(Ty::Struct).unwrap_or(written)
+            }
+            (Ty::Fn(w), Ty::Fn(i)) if w.params.len() == i.params.len() => {
+                let params = w.params.iter().zip(&i.params).map(|(&w, &i)| self.fill_let_holes(w, i)).collect();
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret: self.fill_let_holes(w.ret, i.ret) }))
+            }
+            _ => written,
+        }
     }
 }
 
@@ -4497,15 +4512,5 @@ pub(crate) fn raw_ptr_coerces(t: Ty, want: Ty) -> bool {
         (Ty::Ptr(true, i), Ty::Ptr(false, w)) => i == w,
         (Ty::Ref(m, i), Ty::Ptr(wm, w)) => i == w && (m || !wm),
         _ => false,
-    }
-}
-
-/// inf with the mutabilities of the references a writes where inf has references too (`&[i32]` for `&mut [_]`:
-/// `&mut [i32]`)
-fn written_muts(inf: Ty, a: Ty) -> Ty {
-    match (inf, a) {
-        (Ty::Ref(_, i), Ty::Ref(m, j)) => Ty::Ref(m, intern(written_muts(*i, *j))),
-        (Ty::Ptr(_, i), Ty::Ptr(m, j)) => Ty::Ptr(m, intern(written_muts(*i, *j))),
-        _ => inf,
     }
 }

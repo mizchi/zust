@@ -1055,6 +1055,18 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) 
     Some(format!("{line}:{}: no rules expected `{what}`", col + 1))
 }
 
+/// The rule expansion selects, used to locate a parse error in the selected transcriber.
+pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
+    let args: Vec<_> = TokenStream::from_str(arguments).ok()?.into_iter().collect();
+    let rules = parse_rules(definition).ok()?;
+    FRAG_FATAL.with(|fatal| {
+        let previous = fatal.replace(false);
+        let selected = rules.iter().position(|r| !fatal.get() && match_pat(&r.pat, &args, &mut HashMap::default()));
+        fatal.set(previous);
+        selected
+    })
+}
+
 fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>) -> bool {
     match match_prefix(pat, toks, binds, None, true) {
         Some(n) => n == toks.len(),

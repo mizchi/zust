@@ -377,6 +377,7 @@ impl Cx<'_> {
             // (a pattern has no position of its own: an error in it is reported at the arm's body)
             self.pat_test(&arm.pat, place, next).map_err(|m| self.at(arm.pos, m))?;
             self.scopes.push(vec![]);
+            let owned_start = self.owned.len();
             let ob = self.owned_binds;
             let pm = self.bk.pat_moves;
             let bk_l0 = self.bk.locals.len() as u32;
@@ -395,12 +396,14 @@ impl Cx<'_> {
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
                 self.or_group_types(g, &arm.pat, &mut group_tys)?;
             }
-            if self.owned_binds > ob {
-                self.rel_parts = self.pat_parts(place, pv0);
-                let r = self.release_outer(scrut, sflag);
-                self.rel_parts = None;
-                r?;
-            } else if self.bk.pat_moves > pm {
+            let moved = (self.owned_binds > ob).then(|| self.pat_parts(place, pv0));
+            let owned_end = self.owned.len();
+            // Guard bindings can read their values. The scrutinee still owns them on
+            // every exit from the guard, including an early return.
+            if arm.guard.is_some() && moved.is_some() {
+                for j in owned_start..owned_end { self.clear_flag(self.owned[j].flag); }
+            }
+            if moved.is_none() && self.bk.pat_moves > pm {
                 self.deref_move_check(scrut)?;
             }
             // (a guard must not change what the match tests: rustc's fake borrows (E0510). The places the patterns
@@ -527,6 +530,16 @@ impl Cx<'_> {
             }
             if guard_place.is_some() {
                 self.bk_ev(borrowck::Ev::Guard(None));
+            }
+            if let Some(parts) = moved {
+                self.rel_parts = parts;
+                let result = self.release_outer(scrut, sflag);
+                self.rel_parts = None;
+                result?;
+                if arm.guard.is_some() {
+                    let one = self.b.ins().iconst(types::I8, 1);
+                    for j in owned_start..owned_end { self.b.ins().stack_store(one, self.owned[j].flag, 0); }
+                }
             }
             // (an arm that takes the whole scrutinee moves it: its drop holds nothing on this arm's path)
             if let Some(id) = scrut_drop.filter(|_| self.takes_whole(&arm.pat)) {
