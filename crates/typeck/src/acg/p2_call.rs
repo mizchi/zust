@@ -2295,11 +2295,18 @@ impl Cx<'_> {
                                     _ => None,
                                 };
                                 if is_place_expr(recv) {
-                                    let re: &Expr = match by_ref {
-                                        Some(m) => self.keep_expr(Expr::Ref(m, Box::new(recv.clone()))),
-                                        None => recv,
+                                    let (v, t) = if let Some(m) = by_ref {
+                                        if m { self.forget_variant(recv); }
+                                        self.borrow_resolved_place(recv, p_recv, m, None)?
+                                    } else {
+                                        self.bk_acc(recv, if matches!(p0_ty, Ty::Ref(true, _)) { borrowck::Acc::Move } else { borrowck::Acc::Read });
+                                        let (v, t) = self.read(p_recv);
+                                        if let Some(v) = v && t.is_agg() {
+                                            let copy = self.temp(t);
+                                            self.copy(copy, v, t);
+                                            (Some(copy), t)
+                                        } else { (v, t) }
                                     };
-                                    let (v, t) = self.expr(re, None)?;
                                     let Some(v) = v else { return Ok((None, Ty::Never)) };
                                     return self.call_fn(d, Some((v, t)), &args, tf, expected, SP);
                                 }

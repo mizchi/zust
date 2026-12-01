@@ -6,7 +6,20 @@ fn first<R: Read>(mut r: R) -> Result<u8> {
     r.read_exact(&mut b)?;
     Ok(b[0])
 }
+fn next_index(index: &mut usize) -> usize {
+    let current = *index;
+    *index += 1;
+    current
+}
 fn main() {
+    let mut readers = [&b"ab"[..], &b"XY"[..]];
+    let mut index = 0;
+    let first_byte = readers[next_index(&mut index)].bytes().next().unwrap().unwrap();
+    println!("{} {}", first_byte, index);
+    index = 0;
+    let mut byte = [0u8; 1];
+    readers[next_index(&mut index)].read_exact(&mut byte).unwrap();
+    println!("{} {} {}", index, byte[0], readers[0][0]);
     println!("{:?}", first(&b"xy"[..]).unwrap());
     let data: &[u8] = b"zz";
     println!("{:?}", first(data).unwrap());
