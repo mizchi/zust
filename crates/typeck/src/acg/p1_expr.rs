@@ -906,11 +906,20 @@ impl Cx<'_> {
                 if !seq {
                     return None;
                 }
+                // (the base is evaluated before the range, as rustc does: a base with effects is bound first where it is a
+                // reference; an owned one with effects, whose temporary the result would borrow, is left as written)
+                let mut stmts = vec![];
+                let b = if self.pure_place(b) {
+                    b.clone()
+                } else if matches!(self.peek(b), Some(Ty::Ref(..))) {
+                    stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some((**b).clone()), None, Default::default()));
+                    Box::new(path_expr("__exr_rb"))
+                } else {
+                    return None;
+                };
                 let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
-                let stmts = vec![
-                    Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()),
-                    Stmt::Expr(Expr::Ref(*m, Box::new(Expr::Index(b.clone(), Box::new(r), *sp))), false),
-                ];
+                stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()));
+                stmts.push(Stmt::Expr(Expr::Ref(*m, Box::new(Expr::Index(b, Box::new(r), *sp))), false));
                 Some(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }))
             }
             _ => None,
