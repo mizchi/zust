@@ -1389,7 +1389,7 @@ impl Inf<'_> {
             }
         }
         let previous = self.aggregate_expected;
-        if matches!(x, Expr::Tuple(_) | Expr::Array(_) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..)) {
+        if matches!(x, Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::MethodCall(..)) {
             self.aggregate_expected = expected.map(|t| (x as *const Expr as usize, t));
         }
         let v = self.expr(e);
@@ -1421,7 +1421,7 @@ impl Inf<'_> {
 
     /// Apply each known parameter before looking at the next argument. The normal inference
     /// path can unify them together; this ordering matters for the point of numeric lookup.
-    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>) -> Vec<u32> {
+    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>, expected: Option<Ty>) -> Vec<u32> {
         if !self.ordered_arguments || args.is_empty() {
             return args.iter().map(|a| self.expr(a)).collect();
         }
@@ -1435,14 +1435,40 @@ impl Inf<'_> {
                     if let Some(old) = vars[i] { self.unify(old, v); } else { vars[i] = Some(v); }
                 }
             }
+            if let Some(t) = expected {
+                let ret = self.known_g(sig.ret, &mut vars);
+                self.unify_written(ret, t);
+            }
             sig.params.iter().skip(usize::from(recv.is_some())).map(|&t| self.known_g(t, &mut vars)).collect()
         } else if let Some((ps, _)) = callable.and_then(|v| self.callable(v, args.len())) { ps } else { Vec::new() };
         args.iter().enumerate().map(|(i, a)| {
             let param = params.get(i).copied();
-            let expected = param.and_then(|v| self.resolve(v));
-            let v = self.expr_expected(a, expected);
-            if let Some(param) = param { self.unify(v, param); }
-            v
+            self.expr_for_param(a, param)
+        }).collect()
+    }
+
+    /// Constructor fields share the same generic variables. A field can fix a type
+    /// parameter for a later field, including when the constructor names a variant.
+    fn constructor_fields(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<Ty>) -> Vec<(String, u32)> {
+        if !self.ordered_arguments { return Vec::new(); }
+        let v = self.var();
+        if let Some(t) = expected { self.unify_written(v, t); }
+        if let Some(t) = self.variant_turbofish(p, sid) { self.unify_written(v, t); }
+        self.pat_fields(v, sid, vi)
+    }
+
+    fn expr_for_param(&mut self, e: &Expr, param: Option<u32>) -> u32 {
+        let expected = param.and_then(|v| self.resolve(v));
+        let v = self.expr_expected(e, expected);
+        if let Some(k) = param { self.unify(v, k); }
+        v
+    }
+
+    fn tuple_ctor_args(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<Ty>, args: &[Expr]) -> Vec<(String, u32)> {
+        let fields = self.constructor_fields(p, sid, vi, expected);
+        args.iter().enumerate().map(|(i, e)| {
+            let param = fields.get(i).map(|f| f.1);
+            (i.to_string(), self.expr_for_param(e, param))
         }).collect()
     }
 
@@ -1887,13 +1913,15 @@ impl Inf<'_> {
                 let element = match self.aggregate_type(e) { Some(Ty::Array(t, _)) => Some(*t), _ => None };
                 let el = match element { Some(t) => self.known(t), None => self.var() };
                 for x in xs {
-                    let v = self.expr_expected(x, element);
+                    let hint = if self.ordered_arguments && element.is_none() { self.resolve(el) } else { element };
+                    let v = self.expr_expected(x, hint);
                     self.unify(el, v);
                 }
                 self.with(Shape::Arr(el, xs.len() as u32))
             }
             Expr::Repeat(x, n) => {
-                let el = self.expr(x);
+                let element = match self.aggregate_type(e) { Some(Ty::Array(t, _)) => Some(*t), _ => None };
+                let el = self.expr_expected(x, element);
                 let n = match &**n {
                     Expr::Lit(t, _) if num_suffix(t).1.is_empty() && !num_suffix(t).0 => t.replace('_', "").parse::<u32>().ok(),
                     Expr::Lit(t, _) => {
@@ -2002,6 +2030,7 @@ impl Inf<'_> {
                 }
             }
             Expr::Match(x, arms) => {
+                let expected = self.aggregate_type(e);
                 let sv = self.expr(x);
                 let r = self.var();
                 for arm in arms {
@@ -2010,7 +2039,7 @@ impl Inf<'_> {
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }
-                    let t = self.expr(&arm.body);
+                    let t = self.expr_expected(&arm.body, expected);
                     self.unify(r, t);
                     self.scopes.pop();
                 }
@@ -2070,17 +2099,14 @@ impl Inf<'_> {
             }
             Expr::Struct(p, fs, base) => {
                 let mut args = vec![];
-                let sid = if self.ordered_arguments {
-                    match self.aggregate_type(e).or_else(|| self.struct_by_turbofish(p).and_then(|s| self.variant_turbofish(p, s))) {
-                        Some(Ty::Struct(s)) => Some(s),
-                        _ => self.struct_by(p),
-                    }
-                } else { None };
+                let fields = if self.ordered_arguments {
+                    self.variant_by(p).map(|(s, v)| (s, Some(v)))
+                        .or_else(|| self.struct_by_turbofish(p).or_else(|| self.struct_by(p)).map(|s| (s, None)))
+                        .map(|(s, v)| self.constructor_fields(p, s, v, self.aggregate_type(e))).unwrap_or_default()
+                } else { Vec::new() };
                 for (n, x) in fs {
-                    let field = sid.and_then(|s| self.prog.field(s, n)).map(|(t, _)| t).filter(|&t| !self.prog.has_param(t));
-                    let v = self.expr_expected(x, field);
-                    if let Some(t) = field { let k = self.known(t); self.unify(v, k); }
-                    args.push((n.clone(), v));
+                    let param = fields.iter().find(|(name, _)| name == n).map(|f| f.1);
+                    args.push((n.clone(), self.expr_for_param(x, param)));
                 }
                 // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
                 let aliased = || match p.segs.as_slice() {
@@ -2171,7 +2197,7 @@ impl Inf<'_> {
                 self.known(Ty::Never)
             }
             Expr::Continue(..) => self.known(Ty::Never),
-            Expr::Call(f, args) => self.call(f, args),
+            Expr::Call(f, args) => self.call(f, args, self.aggregate_type(e)),
             Expr::Closure(..) => self.closure(e),
             Expr::MethodCall(recv, name, tf, args, sp) => {
                 // These integer inherent methods need the receiver's type before their arguments
@@ -2187,7 +2213,7 @@ impl Inf<'_> {
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
                 }
-                self.method_call(recv, name, tf, args)
+                self.method_call(recv, name, tf, args, self.aggregate_type(e))
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
@@ -2533,12 +2559,12 @@ impl Inf<'_> {
         !self.prog.index.contains_key(n) || p.segs.len() >= 2
     }
 
-    fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+    fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<Ty>) -> u32 {
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if matches!(&**q, PTy::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
                 let target = self.ty_var(q);
-                let r = self.method_call(x, "try_into", &vec![], &[]);
+                let r = self.method_call(x, "try_into", &vec![], &[], expected);
                 let rb = self.prog.struct_index["Result"];
                 let ev = self.var();
                 let want = self.adt(rb, vec![target, ev]);
@@ -2580,7 +2606,7 @@ impl Inf<'_> {
                 inner = x;
             }
             if matches!(inner, Expr::Path(..)) {
-                return self.call(inner, args);
+                return self.call(inner, args, expected);
             }
         }
         // (`u32::max_value()`: the integer type's `MAX`, #265)
@@ -2597,7 +2623,7 @@ impl Inf<'_> {
                 self.keep.push(vec![tail]);
                 let f: *const Expr = &self.keep[ki][0];
                 // SAFETY: keep の要素は推論の終わりまで動かさない (外側の Vec が伸びても内側の要素は動かない)
-                return self.call(unsafe { &*f }, args);
+                return self.call(unsafe { &*f }, args, expected);
             }
         }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, #265)
@@ -2607,7 +2633,7 @@ impl Inf<'_> {
                 self.keep.push(vec![Expr::Path(None, np)]);
                 let f: *const Expr = &self.keep[ki][0];
                 // SAFETY: as above
-                return self.call(unsafe { &*f }, args);
+                return self.call(unsafe { &*f }, args, expected);
             }
         }
         // `HashMap::from([(1, 2), ..])`: 配列を Vec<要素> として `from(Vec)` を呼ぶ (syn 版は `vec![..]` に書き換える)
@@ -2805,11 +2831,7 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
-                    let mut xs = vec![];
-                    for (i, a) in args.iter().enumerate() {
-                        let v = self.expr(a);
-                        xs.push((i.to_string(), v));
-                    }
+                    let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
                     // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
                     // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
                     if let (Some(&cow), Some(&cs), Some(&(_, x))) = (self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr"), xs.first()) {
@@ -2833,11 +2855,7 @@ impl Inf<'_> {
                 if !local && self.fn_by(p).is_none() {
                     let plain = self.struct_by(p);
                     if let Some(sid) = plain.or_else(|| self.struct_by_turbofish(p)) {
-                        let mut xs = vec![];
-                        for (i, a) in args.iter().enumerate() {
-                            let v = self.expr(a);
-                            xs.push((i.to_string(), v));
-                        }
+                        let xs = self.tuple_ctor_args(p, sid, None, expected, args);
                         let v = self.adt_ctor(sid, None, xs);
                         // (`SomeStruct::<&u32>(&c)`: the instance the turbofish writes)
                         if plain.is_none() {
@@ -2896,7 +2914,7 @@ impl Inf<'_> {
             Expr::Path(None, p) => (p.segs.last().map_or(&[][..], |s| s.args.as_slice()), if self.ordered_arguments && callee.is_none() { ident(p).and_then(|n| self.lookup(n)) } else { None }),
             _ => (&[][..], None),
         };
-        let avs = self.argument_vars(args, callee, None, generics, callable);
+        let avs = self.argument_vars(args, callee, None, generics, callable, expected);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
@@ -3233,7 +3251,7 @@ impl Inf<'_> {
         })
     }
 
-    fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+    fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
@@ -3277,7 +3295,7 @@ impl Inf<'_> {
                     }
                     Some(crate::program::PrimPick::Own) => {
                         self.prim_own = true;
-                        let v = self.method_call_rest(recv, n, tf, args);
+                        let v = self.method_call_rest(recv, n, tf, args, expected);
                         self.pre_recv = None;
                         return v;
                     }
@@ -3291,11 +3309,11 @@ impl Inf<'_> {
             if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref()) {
                 return r;
             }
-            let r = self.method_call_rest(recv, n, tf, args);
+            let r = self.method_call_rest(recv, n, tf, args, expected);
             self.pre_recv = None;
             return r;
         }
-        self.method_call_rest(recv, n, tf, args)
+        self.method_call_rest(recv, n, tf, args, expected)
     }
 
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's
@@ -3427,7 +3445,7 @@ impl Inf<'_> {
         }
     }
 
-    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
         // (`it.flatten()` of the program's IntoIterator values: through their into_iter)
@@ -3770,7 +3788,7 @@ impl Inf<'_> {
             }
             return rv;
         }
-        let mut avs = self.argument_vars(args, callee, Some(rv), tf, None);
+        let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
         if matches!(n, "zip" | "chain") && avs.len() == 1 {
             let mut base = self.resolve(avs[0]);

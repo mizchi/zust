@@ -7,7 +7,22 @@ struct S<T> { value: T }
 impl<T> S<T> { fn take(&self, _: T, last: T) -> T { last } }
 fn by_ref(pair: &(u8, u8)) -> u8 { pair.1 }
 
+struct TuplePair<T>(T, T);
+enum E<T> { Pair(T, T) }
+
 fn main() {
+    let x = 1;
+    let from_result: u8 = generic(x, x.wrapping_add(1), x);
+    let y = 2;
+    let rows = [(0u8, 0u8), (y, y.wrapping_add(1))];
+    println!("{} {}", from_result, rows[1].1);
+    let one = 1;
+    let pair = TuplePair::<u8>(one, one.wrapping_add(1));
+    let two = 2;
+    let E::Pair(a, b): E<u8> = E::Pair(two, two.wrapping_add(1));
+    let three = 3;
+    let matched: (u8, u8) = match true { true => (three, three.wrapping_add(1)), false => (0, 0) };
+    println!("{} {} {} {} {} {}", pair.0, pair.1, a, b, matched.0, matched.1);
     let s = S { value: 0u8 };
     let n = 1;
     let m = 2;
