@@ -8558,6 +8558,17 @@ fn part106_bounds_apart_in_lifetimes_only() {
 }
 
 #[test]
+fn part107_arguments_flow_by_callee_outlives() {
+    // (`f(&x, &mut d)` with `fn f<'a, 'b: 'a>(x: &'b str, d: &mut &'a str)`: what x's borrow is may be stored in d's
+    // referent by the callee's `'b: 'a`, as with one lifetime for both: E0597 when d is used after x goes, also with the
+    // bound in a where clause; nothing when d is not used after, as rustc 1.97)
+    let body = "fn main() { let mut d: &str = \"hi\"; { let x = String::from(\"a\"); f(&x, &mut d); } println!(\"{}\", d); }\n";
+    errors_at(&format!("fn f<'a, 'b: 'a>(x: &'b str, d: &mut &'a str) {{ *d = x; }}\n{body}"), &[(2, "does not live long enough")], "outlives bound");
+    errors_at(&format!("fn f<'a, 'b>(x: &'b str, d: &mut &'a str) where 'b: 'a {{ *d = x; }}\n{body}"), &[(2, "does not live long enough")], "where clause");
+    errors_at("fn f<'a, 'b: 'a>(x: &'b str, d: &mut &'a str) { let _ = (x, d); }\nfn main() { let mut d: &str = \"hi\"; { let x = String::from(\"a\"); f(&x, &mut d); } }\n", &[], "not used after");
+}
+
+#[test]
 fn part107_fn_pointer_subjects_under_binders() {
     // (two where clauses on fn pointer types under binders of their own that differ in the binders' names only are
     // not E0283; one on a fn pointer type of a declared lifetime and one under a binder are, as rustc 1.97 reports)
