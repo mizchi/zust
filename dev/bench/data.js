@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796153867325,
+  "lastUpdate": 1796153871693,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -214609,6 +214609,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5669,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "mizchi",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "miz404@gmail.com",
+            "name": "mizchi",
+            "username": "mizchi"
+          },
+          "distinct": true,
+          "id": "ac20dfc7a6e2e3106f4083f66022082e3801e2d1",
+          "message": "Merge pull request #536 from mizchi/compat/rust-issues-276-76",
+          "timestamp": "2026-12-02T03:54:03+09:00",
+          "tree_id": "0aa93a54399467375cb450bf3095355e0e0377a5",
+          "url": "https://github.com/mizchi/zust/commit/ac20dfc7a6e2e3106f4083f66022082e3801e2d1"
+        },
+        "date": 1796153871110,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2016,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.19,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1617,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 79.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 107,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.79,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5672,
             "unit": "tests"
           }
         ]
