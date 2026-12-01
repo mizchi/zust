@@ -409,6 +409,7 @@ check-pass	associated-types/unioned-keys-with-associated-type-23442.rs
 compile-fail	associated-types/unspecified-assoc-type-in-trait-object.rs
 check-pass	associated-types/wf-cycle-2.rs
 check-pass	associated-types/wf-cycle.rs
+check-pass	async-await/argument-patterns.rs
 check-pass	async-await/async-assoc-fn-anon-lifetimes.rs
 compile-fail	async-await/async-block-control-flow-static-semantics.rs
 compile-fail	async-await/async-borrowck-escaping-closure-error.rs
@@ -2113,6 +2114,7 @@ run-pass	consts/const_let_eq.rs
 run-pass	consts/const_let_eq_float.rs
 check-pass	consts/const_prop_slice_pat_ice.rs
 run-pass	consts/const_refs_to_static.rs
+compile-fail	consts/const_refs_to_static_fail_invalid.rs
 check-pass	consts/const_short_circuit.rs
 run-pass	consts/const_unsafe_unreachable.rs
 run-pass	consts/consts-in-patterns.rs
@@ -4198,6 +4200,7 @@ compile-fail	let-else/let-else-missing-semicolon.rs
 compile-fail	let-else/let-else-no-double-error.rs
 run-pass	let-else/let-else-non-copy.rs
 compile-fail	let-else/let-else-non-diverging.rs
+check-pass	let-else/let-else-ref-bindings-pass.rs
 run-pass	let-else/let-else-run-pass.rs
 compile-fail	let-else/let-else-slicing-error.rs
 run-pass	let-else/let-else-source-expr-nomove-pass.rs
@@ -4264,6 +4267,7 @@ compile-fail	lifetimes/issue-107988.rs
 compile-fail	lifetimes/issue-17728.rs
 compile-fail	lifetimes/issue-19707.rs
 compile-fail	lifetimes/issue-26638.rs
+compile-fail	lifetimes/issue-34979.rs
 build-pass	lifetimes/issue-36744-without-calls.rs
 check-pass	lifetimes/issue-54378.rs
 compile-fail	lifetimes/issue-64173-unused-lifetimes.rs
@@ -8381,6 +8385,8 @@ compile-fail	trait-bounds/trait-selection-overflow-prevention-72839.rs
 compile-fail	trait-bounds/unsized-bound.rs
 compile-fail	traits/alias/generic-default-in-dyn.rs
 run-pass	traits/alignment-gep-tup-like-1.rs
+compile-fail	traits/ambiguous-trait-matching-distinct-lifetimes.rs
+compile-fail	traits/ambiguous-where-bounds-differ-by-lifetime.rs
 run-pass	traits/anon-static-method.rs
 compile-fail	traits/as-struct-constructor.rs
 run-pass	traits/assoc-type-in-supertrait.rs
@@ -8861,6 +8867,7 @@ compile-fail	type/type-check/coerce-result-return-value-2.rs
 compile-fail	type/type-check/coerce-result-return-value.rs
 compile-fail	type/type-check/issue-116967-cannot-coerce-returned-result.rs
 compile-fail	type/type-check/issue-22897.rs
+compile-fail	type/type-check/issue-40294.rs
 compile-fail	type/type-check/issue-41314.rs
 compile-fail	type/type-check/issue-67273-assignment-match-prior-arm-bool-expected-unit.rs
 compile-fail	type/type-check/missing_trait_impl.rs
