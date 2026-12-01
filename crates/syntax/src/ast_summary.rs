@@ -331,8 +331,12 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
     let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), n.as_str(), bs.as_slice(), Vec::new())) } else { None })
         .chain(g.preds.iter().enumerate().map(|(idx, (t, bs))| {
             let mut lts = Vec::new();
-            named_lifetimes_deep(t, &mut lts, 0);
             let original = g.predicate_subjects.iter().find(|(i, _)| *i == idx).map_or("", |(_, text)| text);
+            if original.is_empty() {
+                named_lifetimes_deep(t, &mut lts, 0);
+            } else if let Ok(tokens) = crate::parse::tokenize(original) {
+                lts.extend(tokens.into_iter().filter(|t| t.kind == crate::parse::TokKind::Lifetime).map(|t| t.text));
+            }
             (crate::parse::ty_text(t), original, bs.as_slice(), lts)
         }));
     for (subj, original, bs, mut subj_lts) in subjects {
