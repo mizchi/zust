@@ -70,40 +70,51 @@ fn main() {
 }
 
 fn append_unicode_tables(src: &mut String) {
-    let mut properties = Vec::new();
-    let mut property_index = Vec::new();
+    let mut alphanumeric = PropertyTable::default();
+    let mut case = PropertyTable::default();
     let mut uppercase = Vec::new();
     let mut lowercase = Vec::new();
-    let mut previous = u32::MAX;
-    let mut last = 0;
-    let mut ranges = 0;
     for (codepoint, c) in (0..=0x10FFFF).filter_map(|n| char::from_u32(n).map(|c| (n, c))) {
-        let flags = u32::from(c.is_alphabetic())
-            | (u32::from(c.is_numeric()) << 1)
-            | (u32::from(c.is_uppercase()) << 2)
-            | (u32::from(c.is_lowercase()) << 3);
-        if flags != previous {
-            if ranges % 16 == 0 {
-                push_u24(&mut property_index, (codepoint << 4) | flags);
-                let offset = u16::try_from(properties.len()).expect("Unicode property table exceeds u16");
-                property_index.extend(offset.to_le_bytes());
-            } else {
-                push_varint(&mut properties, ((codepoint - last) << 4) | flags);
-            }
-            ranges += 1;
-            last = codepoint;
-            previous = flags;
-        }
+        alphanumeric.push(codepoint, u32::from(c.is_alphabetic()) | (u32::from(c.is_numeric()) << 1));
+        case.push(codepoint, u32::from(c.is_uppercase()) | (u32::from(c.is_lowercase()) << 1));
         if !c.is_ascii() {
             record_case_mapping(&mut uppercase, c, c.to_uppercase());
             record_case_mapping(&mut lowercase, c, c.to_lowercase());
         }
     }
     writeln!(src, "\n// Unicode {:?} from the Rust build toolchain.", char::UNICODE_VERSION).unwrap();
-    append_byte_table(src, "__EXR_CHAR_PROPERTY_INDEX", &property_index);
-    append_byte_table(src, "__EXR_CHAR_PROPERTIES", &properties);
+    append_byte_table(src, "__EXR_CHAR_ALPHANUMERIC_INDEX", &alphanumeric.index);
+    append_byte_table(src, "__EXR_CHAR_ALPHANUMERIC_PROPERTIES", &alphanumeric.data);
+    append_byte_table(src, "__EXR_CHAR_CASE_INDEX", &case.index);
+    append_byte_table(src, "__EXR_CHAR_CASE_PROPERTIES", &case.data);
     append_case_table(src, "__EXR_CHAR_UPPERCASE", "__EXR_CHAR_UPPERCASE_MULTI", &uppercase);
     append_case_table(src, "__EXR_CHAR_LOWERCASE", "__EXR_CHAR_LOWERCASE_MULTI", &lowercase);
+}
+
+#[derive(Default)]
+struct PropertyTable {
+    index: Vec<u8>,
+    data: Vec<u8>,
+    ranges: usize,
+    last: Option<(u32, u32)>,
+}
+
+impl PropertyTable {
+    fn push(&mut self, codepoint: u32, flags: u32) {
+        if self.last.is_some_and(|(_, previous)| previous == flags) {
+            return;
+        }
+        if self.ranges % 16 == 0 {
+            push_u24(&mut self.index, (codepoint << 2) | flags);
+            let offset = u16::try_from(self.data.len()).expect("Unicode property table exceeds u16");
+            self.index.extend(offset.to_le_bytes());
+        } else {
+            let (last_codepoint, _) = self.last.unwrap();
+            push_varint(&mut self.data, ((codepoint - last_codepoint) << 2) | flags);
+        }
+        self.ranges += 1;
+        self.last = Some((codepoint, flags));
+    }
 }
 
 struct CaseRun {

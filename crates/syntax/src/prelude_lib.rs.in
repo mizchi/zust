@@ -18094,7 +18094,7 @@ fn __exr_str_parse<T: FromStr>(s: &str) -> Result<T, T::Err> {
     <T as FromStr>::from_str(s)
 }
 
-// char のメソッド (Unicode の表は持たないので、ASCII と Latin-1 / ギリシャ文字 / キリル文字 / 仮名・漢字の範囲で近似する)
+// char のメソッド
 // `char::is_ascii_digit` のような関数の値 (std では &self を取る)
 fn __exr_charfn_is_ascii_digit<G>(c: &char) -> bool {
     (*c).is_ascii_digit()
@@ -18144,43 +18144,29 @@ fn __exr_char_read_u24(table: &[u8], at: usize) -> u32 {
     (table[at] as u32) | ((table[at + 1] as u32) << 8) | ((table[at + 2] as u32) << 16)
 }
 
-fn __exr_char_properties(c: char) -> u32 {
-    let u = c as u32;
-    if u < 0x80 {
-        if u >= 65 && u <= 90 {
-            return 5;
-        }
-        if u >= 97 && u <= 122 {
-            return 9;
-        }
-        if u >= 48 && u <= 57 {
-            return 2;
-        }
-        return 0;
-    }
+fn __exr_char_properties(u: u32, index: &[u8], properties: &[u8]) -> u32 {
     // Each index row names the first range in a group of 16 and its byte offset.
     // Inside each group, the remaining ranges use variable-length start deltas.
     let mut lo = 0usize;
-    let mut hi = __EXR_CHAR_PROPERTY_INDEX.len() / 5;
+    let mut hi = index.len() / 5;
     while lo + 1 < hi {
         let mid = (lo + hi) / 2;
-        if __exr_char_read_u24(__EXR_CHAR_PROPERTY_INDEX, mid * 5) >> 4 <= u {
+        if __exr_char_read_u24(index, mid * 5) >> 2 <= u {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let start = __exr_char_read_u24(__EXR_CHAR_PROPERTY_INDEX, lo * 5);
-    let mut codepoint = start >> 4;
-    let mut flags = start & 15;
-    let mut at = (__EXR_CHAR_PROPERTY_INDEX[lo * 5 + 3] as usize)
-        | ((__EXR_CHAR_PROPERTY_INDEX[lo * 5 + 4] as usize) << 8);
+    let start = __exr_char_read_u24(index, lo * 5);
+    let mut codepoint = start >> 2;
+    let mut flags = start & 3;
+    let mut at = (index[lo * 5 + 3] as usize) | ((index[lo * 5 + 4] as usize) << 8);
     let mut ranges = 1;
-    while ranges < 16 && at < __EXR_CHAR_PROPERTIES.len() {
+    while ranges < 16 && at < properties.len() {
         let mut delta = 0u32;
         let mut shift = 0;
         loop {
-            let byte = __EXR_CHAR_PROPERTIES[at];
+            let byte = properties[at];
             at += 1;
             delta |= ((byte & 127) as u32) << shift;
             if byte < 128 {
@@ -18188,26 +18174,54 @@ fn __exr_char_properties(c: char) -> u32 {
             }
             shift += 7;
         }
-        codepoint += delta >> 4;
+        codepoint += delta >> 2;
         if codepoint > u {
             break;
         }
-        flags = delta & 15;
+        flags = delta & 3;
         ranges += 1;
     }
     flags
 }
 
+fn __exr_char_alphanumeric_properties(c: char) -> u32 {
+    let u = c as u32;
+    if u >= 0x80 {
+        return __exr_char_properties(u, __EXR_CHAR_ALPHANUMERIC_INDEX, __EXR_CHAR_ALPHANUMERIC_PROPERTIES);
+    }
+    if (u >= 65 && u <= 90) || (u >= 97 && u <= 122) {
+        return 1;
+    }
+    if u >= 48 && u <= 57 {
+        return 2;
+    }
+    0
+}
+
+fn __exr_char_case_properties(c: char) -> u32 {
+    let u = c as u32;
+    if u >= 0x80 {
+        return __exr_char_properties(u, __EXR_CHAR_CASE_INDEX, __EXR_CHAR_CASE_PROPERTIES);
+    }
+    if u >= 65 && u <= 90 {
+        return 1;
+    }
+    if u >= 97 && u <= 122 {
+        return 2;
+    }
+    0
+}
+
 fn __exr_char_is_alphabetic<G>(c: char) -> bool {
-    __exr_char_properties(c) & 1 != 0
+    __exr_char_alphanumeric_properties(c) & 1 != 0
 }
 
 fn __exr_char_is_numeric<G>(c: char) -> bool {
-    __exr_char_properties(c) & 2 != 0
+    __exr_char_alphanumeric_properties(c) & 2 != 0
 }
 
 fn __exr_char_is_alphanumeric<G>(c: char) -> bool {
-    __exr_char_properties(c) & 3 != 0
+    __exr_char_alphanumeric_properties(c) != 0
 }
 
 fn __exr_char_is_whitespace<G>(c: char) -> bool {
@@ -18222,11 +18236,11 @@ fn __exr_char_is_control<G>(c: char) -> bool {
 }
 
 fn __exr_char_is_uppercase<G>(c: char) -> bool {
-    __exr_char_properties(c) & 4 != 0
+    __exr_char_case_properties(c) & 1 != 0
 }
 
 fn __exr_char_is_lowercase<G>(c: char) -> bool {
-    __exr_char_properties(c) & 8 != 0
+    __exr_char_case_properties(c) & 2 != 0
 }
 
 fn __exr_char_to_digit<G>(c: char, radix: u32) -> Option<u32> {
