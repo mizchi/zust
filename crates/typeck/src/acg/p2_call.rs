@@ -1918,6 +1918,8 @@ impl Cx<'_> {
         // (the reference the struct is reached through last, for self_method_at: None by value, a Box or a deref; a
         // reference value that is not a place (`(&mut s).f()`) is taken off here already)
         let mut wrap: Option<bool> = None;
+        // (whether a `&` was among the references taken off: `r.count()` with `r: &&mut I` cannot take the inner `&mut`)
+        let mut shared_layer = false;
         let mut p = if is_place_expr(recv) {
             self.place(recv)?
         } else {
@@ -1951,6 +1953,7 @@ impl Cx<'_> {
                     }
                     if let Ty::Ref(m, _) = t {
                         wrap = Some(m);
+                        shared_layer |= !m;
                     }
                     Place::Mem(v, 0, *i)
                 }
@@ -2027,6 +2030,7 @@ impl Cx<'_> {
                     Ty::Struct(_) => wrap,
                     _ => None,
                 };
+                shared_layer |= matches!(p.ty(), Ty::Ref(false, _));
                 p = match p {
                     Place::Mem(a, o, Ty::Struct(sid)) => break (a, o, sid),
                     Place::Mem(a, o, rt @ (Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))) => {
@@ -2285,10 +2289,16 @@ impl Cx<'_> {
         // whose by-value methods (the trait's defaults) take the reference itself, Self = `&mut I`. So the adapter
         // advances what r points to, as does `iter.into_iter().sum()` of a generic fn given `&mut it`, and
         // `it.by_ref().take(2)`)
-        if through_ref && !via_deref && derefs == 0 && wrap == Some(true) {
+        // (not through a `&`, among the references taken off or in the receiver's place (`self.it.count()` in a `&self`
+        // method with `it: &mut I`): the `&mut` cannot be reborrowed from behind it (rustc's E0596), and the by-value
+        // method moves out (E0507, below))
+        let behind_shared = || shared_layer || (self.bk_on() && self.bk_place(recv).is_some_and(|(bp, _)| bp.proj.contains(&borrowck::Proj::Shr)));
+        if through_ref && !via_deref && derefs == 0 && wrap == Some(true) && !behind_shared() {
             let sg = &self.prog.sigs[id as usize];
             let default = sg.has_body && sg.impl_trait.is_none() && sg.trait_of.as_deref() == Some("Iterator") && matches!(sg.params.first(), Some(Ty::Param(0)));
-            if default && self.prog.method(sid, "next").is_some() && self.prog.implements(st, "Iterator") {
+            // (also a type parameter's placeholder, whose `next` is its bound's: `$v.count()` of `v: &mut L` written by a
+            // macro (either's `wrap_either!(&mut self.inner => .all(f))`))
+            if default && (self.prog.method(sid, "next").is_some() || self.prog.is_placeholder(sid)) && self.prog.implements(st, "Iterator") {
                 self.check_unsafe_call(id, msp.start)?;
                 // (not an adapter's type expected of it (`let t = r.take(2)`): the type inference's is of I's own
                 // method, `Take<I>`, whose Self is no `&mut I`; the receiver and the arguments give the adapter's)
@@ -2302,8 +2312,23 @@ impl Cx<'_> {
             let p0 = self.prog.sigs[id as usize].params.first().copied();
             // (a derived Copy of a generic type holds only when its arguments are Copy: `Option<String>` is not. A
             // written one holds by its own bounds: `impl<T: ?Sized> Copy for Unique<T> {}` of `Unique<str>`)
-            let derived = self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Copy"));
-            let copy = self.prog.implements(st, "Copy") && (!derived || self.prog.structs[sid as usize].args.iter().all(|&a| self.prog.implements(a, "Copy")));
+            // (the prelude's `NonNull` and `PhantomData` are Copy whatever T is, as std's impls are: hashlink's
+            // `(*node.as_ptr())` of a `&NonNull<Node<K, V>>`, and `self.values.as_ptr()` of an `Option<NonNull<..>>`)
+            fn copy_ty(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
+                let Ty::Struct(s) = t else { return prog.implements(t, "Copy") };
+                let base = prog.base_of(s);
+                if matches!(prog.structs[base as usize].name.as_str(), "NonNull" | "PhantomData") && prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from) {
+                    return true;
+                }
+                let derived = prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Copy"));
+                // (a derived Copy holds when the arguments are Copy, by this rule again)
+                if derived {
+                    depth < 8 && prog.structs[s as usize].args.iter().all(|&a| copy_ty(prog, a, depth + 1))
+                } else {
+                    prog.implements(t, "Copy")
+                }
+            }
+            let copy = copy_ty(self.prog, st, 0);
             if matches!(p0, Some(Ty::Struct(_) | Ty::Param(_))) && self.prog.sigs[id as usize].has_self && !copy {
                 // (the reference itself as Self, by an impl of the method's trait for references: `self.into_token_stream()`
                 // with `self: &T` of quote's `impl<T: ?Sized + ToTokens> ToTokens for &T`, rustc's by-value step on the

@@ -8043,3 +8043,38 @@ fn part97_two_phase_reborrows_in_generic_impls_and_nonnull_as_ref() {
     // (a write or a `&mut` of the place while it is reserved still conflicts (E0506, E0499))
     errors_at("pub struct L1<T> {\n    head: Option<T>,\n    n: usize,\n}\npub struct C1<'a, T> {\n    l: &'a mut L1<T>,\n    h: usize,\n}\nimpl<'a, T> C1<'a, T> {\n    fn new(l: &'a mut L1<T>, h: usize) -> Self {\n        C1 { l, h }\n    }\n    fn two(l: &'a mut L1<T>, _m: &mut usize) -> Self {\n        C1 { l, h: 0 }\n    }\n}\nimpl<T> L1<T> {\n    pub fn a(&mut self) -> C1<'_, T> {\n        C1::new(self, { self.n = 1; 0 })\n    }\n    pub fn b(&mut self) -> C1<'_, T> {\n        C1::two(self, &mut self.n)\n    }\n}\nfn main() {}\n", &[(19, "cannot assign to `self.n` because it is borrowed"), (22, "cannot borrow `*self` as mutable more than once at a time")], "reserved");
 }
+
+#[test]
+fn part98_iterator_methods_of_mut_references_to_type_parameters_in_macros() {
+    // (a by-value method of `Iterator` called on `&mut L` with `L: Iterator`, written by a macro: the impl for `&mut I`
+    // takes the reference (either's `wrap_either!(&mut self.inner => .all(f))`, rustc 1.97 accepts each))
+    errors_at("pub enum Either<L, R> {\n    Left(L),\n    Right(R),\n}\nuse Either::*;\nmacro_rules! wrap_either {\n    ($value:expr => $( $tail:tt )*) => {\n        match $value {\n            Left(inner) => inner.map(Left) $($tail)*,\n            Right(inner) => inner.map(Right) $($tail)*,\n        }\n    };\n}\npub struct IterEither<L, R> {\n    inner: Either<L, R>,\n}\nimpl<L, R> Iterator for IterEither<L, R>\nwhere\n    L: Iterator,\n    R: Iterator,\n{\n    type Item = Either<L::Item, R::Item>;\n    fn next(&mut self) -> Option<Self::Item> {\n        None\n    }\n    fn all<F>(&mut self, f: F) -> bool\n    where\n        F: FnMut(Self::Item) -> bool,\n    {\n        wrap_either!(&mut self.inner => .all(f))\n    }\n}\nmacro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn g<L: Iterator>(r: &mut L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[], "&mut L");
+    // (through a shared reference, the method still moves L out (E0507; rustc reports it in the macro, at line 3, from
+    // the call at line 7))
+    errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference")], "&L");
+    // (nor through a `&` above the `&mut`, among the receiver's references or in its place: the `&mut` cannot be
+    // reborrowed from behind it (rustc 1.97's E0596 at lines 7, 14 and 21; `&mut self` at line 17 is accepted))
+    errors_at("macro_rules! w0 {\n    ($v:expr) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &&mut L) -> usize {\n    w0!(r)\n}\npub struct S<'a, L> {\n    it: &'a mut L,\n}\nimpl<'a, L: Iterator> S<'a, L> {\n    pub fn k(&self) -> usize {\n        w0!(self.it)\n    }\n    pub fn m(&mut self) -> usize {\n        w0!(self.it)\n    }\n}\npub fn c(r: &&mut std::slice::Iter<'_, u8>) -> usize {\n    r.count()\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference"), (14, "cannot move out of a shared reference"), (21, "cannot move out of a shared reference")], "& &mut L");
+}
+
+#[test]
+fn part98_closures_that_copy_items_out() {
+    // (an adapter or a `find_map` whose closure takes the items' referents by value (`|&e| ..`, `|&(_, s)| s`, `|e| *e`):
+    // what it makes holds what the items point to, not the borrow of the collection (rustc 1.97 accepts each))
+    errors_at("pub fn a(v: Vec<&'static str>) -> Vec<&'static str> {\n    v.iter().map(|&e| e).collect()\n}\npub fn d(v: Vec<&'static str>) -> Option<&'static str> {\n    v.iter().find_map(|&e| Some(e))\n}\npub fn e(v: Vec<&'static str>) -> Option<(&'static str, u8)> {\n    v.iter().map(|&e| Some(1u8).map(|x| (e, x))).find_map(|p| p)\n}\npub fn f(v: Vec<&'static str>) -> Option<&'static str> {\n    v.iter().map(|e| *e).next()\n}\npub fn k(v: Vec<(u8, &'static str)>) -> Option<&'static str> {\n    v.iter().map(|&(_, s)| s).next()\n}\npub fn h(v: Vec<&'static str>, n: &str) -> Option<&'static str> {\n    v.iter().filter(|e| e.len() > n.len()).map(|&e| e).next()\n}\nfn main() {}\n", &[], "copies");
+    // (what the items point to is still checked, and a closure that keeps the item's reference, or borrows through it,
+    // still borrows the collection (E0515))
+    errors_at("pub fn n<'a>(_x: &'a u8) -> Option<&'a str> {\n    let s = String::from(\"a\");\n    let v = vec![s.as_str()];\n    v.iter().map(|&e| e).next()\n}\npub fn m<'a>(_x: &'a u8) -> Option<&'a &'a str> {\n    let v: Vec<&'static str> = vec![\"a\"];\n    v.iter().map(|e| e).next()\n}\npub fn g(v: Vec<String>) -> Option<&'static str> {\n    v.iter().map(|e| e.as_str()).next()\n}\nfn main() {}\n", &[(4, "`s` is dropped"), (8, "`v` is dropped"), (11, "`v` is dropped")], "borrows");
+    // (and what the copying closure captures by reference, its result holds (E0373, rustc 1.97 at lines 3 and 7))
+    errors_at("pub fn a<'a>() -> Vec<&'a u8> {\n    let v: Vec<u8> = vec![0, 1];\n    v.iter().map(|&e| &v[e as usize]).collect()\n}\npub fn b<'a>() -> Option<&'a u8> {\n    let v: Vec<u8> = vec![0, 1];\n    v.iter().find_map(|&e| v.get(e as usize))\n}\nfn main() {}\n", &[(3, "closure may outlive the current function"), (7, "closure may outlive the current function")], "captures");
+}
+
+#[test]
+fn part98_nonnull_and_phantomdata_are_copy_whatever_their_argument() {
+    // (a by-value method through a reference of `NonNull<T>`, or of an `Option<NonNull<T>>`, copies it: std's
+    // `NonNull<T>` is Copy whatever T is (hashlink's `(*node.as_ptr())` and `self.values.as_ptr()`, rustc 1.97 accepts
+    // each))
+    errors_at("use std::ptr::{self, NonNull};\npub struct Node<K> {\n    k: K,\n}\nimpl<K> Node<K> {\n    fn key(&self) -> &K {\n        &self.k\n    }\n}\npub fn f<'a, K>(node: &'a NonNull<Node<K>>) -> &'a K {\n    unsafe { (*node.as_ptr()).key() }\n}\ntrait OptNonNullExt<T> {\n    fn as_ptr(self) -> *mut T;\n}\nimpl<T> OptNonNullExt<T> for Option<NonNull<T>> {\n    fn as_ptr(self) -> *mut T {\n        match self {\n            Some(ptr) => ptr.as_ptr(),\n            None => ptr::null_mut(),\n        }\n    }\n}\npub struct E<'a, K> {\n    values: &'a mut Option<NonNull<Node<K>>>,\n}\nimpl<'a, K> E<'a, K> {\n    pub fn g(&mut self) -> *mut Node<K> {\n        self.values.as_ptr()\n    }\n}\nfn main() {}\n", &[], "copies");
+    // (an `Option<String>`, or a type of the program that is not Copy, still moves out (E0507))
+    errors_at("pub fn a(o: &Option<String>) -> usize {\n    o.unwrap().len()\n}\npub struct W<T>(T);\nimpl<T> W<T> {\n    fn take(self) -> T {\n        self.0\n    }\n}\npub fn b(w: &W<String>) -> String {\n    w.take()\n}\nfn main() {}\n", &[(2, "cannot move out of a shared reference"), (11, "cannot move out of a shared reference")], "moves");
+}
