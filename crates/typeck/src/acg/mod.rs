@@ -1900,31 +1900,50 @@ impl Cx<'_> {
     /// Whether t is a trait object type under a binder of its own (its text names lifetimes none of which is the
     /// fn's, `'static` or `'_`: the binder's, which the text keeps) and want the same with lifetimes written: one of
     /// its instances, as `dyn for<'a> Tr<&'a ()>` is a `dyn Tr<&'static ()>`
-    pub fn hr_dyn_instance(&self, t: Ty, want: Ty) -> bool {
-        let x = self.prog.tn(t);
-        if !x.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
-            return false;
-        }
-        let named = named_lifetimes(&x);
-        // (and want writes a lifetime where t names one: an elided one there is the object's own binder's
-        // (`dyn Fn(&u8, &u8)` is no instance of `dyn for<'b> Fn(&'b u8, &'b u8)`))
-        let wanted = self.prog.tn(want).matches('\'').count();
-        !named.is_empty() && named.iter().all(|l| l == "'static" || l != "'_" && !self.rg.lt_names.iter().any(|n| n == l))
-            && named.iter().any(|l| l != "'static")
-            && wanted >= named.len()
+    pub fn hr_dyn_instance(&mut self, t: Ty, want: Ty, sp: Sp) -> bool {
+        let Some((pattern, actual)) = dyn_lifetime_texts(t, want) else { return false };
+        if !self.apart_in_lifetimes(t, want) { return false; }
+        let caller = self.prog.sigs.get(self.rg.base as usize).and_then(|sig| sig.regions.as_deref());
+        let bound = |l: &str| l != "'static" && l != "'_" && !caller.is_some_and(|sig| sig.lts.iter().any(|s| s == l));
+        self.bind_dyn_lifetimes(pattern, actual, &mut Vec::new(), bound, sp)
     }
 
-    /// Whether want is a trait object type that names lifetimes of callee `id`'s own only (`fn g<'a>(x: &dyn
-    /// Bar<'a>)`), and t the same but in those lifetimes (`&dyn Bar<'b>`): the call's instance of them, as it is of
-    /// a reference's lifetime, which a type does not keep
-    pub fn callee_dyn_instance(&self, id: u32, t: Ty, want: Ty) -> bool {
-        let y = self.prog.tn(want);
-        if !y.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
-            return false;
+    /// All arguments must agree on a single instantiation of the callee's lifetimes.
+    fn callee_dyn_instance(&mut self, id: u32, t: Ty, want: Ty, bindings: &mut Vec<(&'static str, &'static str)>, sp: Sp) -> bool {
+        let Some((pattern, actual)) = dyn_lifetime_texts(want, t) else { return false };
+        let Some(regions) = self.prog.sigs[id as usize].regions.as_deref() else { return false };
+        if t != want && !self.apart_in_lifetimes(t, want) { return false; }
+        self.bind_dyn_lifetimes(pattern, actual, bindings, |l| regions.lts.iter().any(|s| s == l), sp)
+    }
+
+    fn bind_dyn_lifetimes(&mut self, pat: &'static str, actual: &'static str, bindings: &mut Vec<(&'static str, &'static str)>, bound: impl Fn(&str) -> bool, sp: Sp) -> bool {
+        let original = bindings.len();
+        let old_edges = self.rg.edges.len();
+        let mut actual = named_lifetimes(actual);
+        let mut pattern = named_lifetimes(pat);
+        let mut instantiated = false;
+        loop {
+            let slots = (pattern.next(), actual.next());
+            if slots == (None, None) && instantiated { return true; }
+            let (Some((pos, label)), Some((at, value))) = slots else { break };
+            if pos != at { break; }
+            let expected = if bound(label) {
+                instantiated = true;
+                if let Some(&(_, old)) = bindings.iter().find(|(name, _)| *name == label) { old }
+                else { bindings.push((label, value)); value }
+            } else { label };
+            if expected != value {
+                let region = |n: &str| if n == "'static" { Some(regionck::STATIC) } else {
+                    self.rg.lt_names.iter().position(|s| s == n).and_then(|i| self.rg.lts.get(i).copied())
+                };
+                let Some((a, b)) = region(expected).zip(region(value)).filter(|_| self.rg_on()) else { break };
+                self.rg.edge(a, b, sp);
+                self.rg.edge(b, a, sp);
+            }
         }
-        let Some(lts) = self.prog.sigs.get(id as usize).and_then(|s| s.regions.as_deref()).map(|r| &r.lts) else { return false };
-        let named = named_lifetimes(&y);
-        !named.is_empty() && named.iter().all(|l| lts.iter().any(|n| n == l || n.strip_prefix('\'').is_none() && l.strip_prefix('\'') == Some(n.as_str())))
+        bindings.truncate(original);
+        self.rg.edges.truncate(old_edges);
+        false
     }
 
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
@@ -3462,7 +3481,7 @@ impl Cx<'_> {
                     }
                     // (a higher-ranked closure trait object where one of its instances is written: `&dyn Fn(&i32) ->
                     // &i32` as a `&dyn Fn(&'static i32) -> &'static i32`, a subtype (codegen/sub-principals-in-codegen))
-                    if t != ty && (self.hr_dyn_subtype(t, ty) || self.hr_dyn_instance(t, ty)) {
+                    if t != ty && (self.hr_dyn_subtype(t, ty) || self.hr_dyn_instance(t, ty, value_pos(init))) {
                         t = ty;
                     }
                     // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
@@ -4570,23 +4589,36 @@ fn written_muts(inf: Ty, a: Ty) -> Ty {
     }
 }
 
-/// The lifetimes a type's text names, in order (`'a`, `'static`, `'_`)
-fn named_lifetimes(x: &str) -> Vec<String> {
-    let mut named = vec![];
-    let mut it = x.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        if c == '\'' {
-            let mut j = i + 1;
-            while let Some(&(k, d)) = it.peek() {
-                if d.is_alphanumeric() || d == '_' {
-                    j = k + d.len_utf8();
-                    it.next();
-                } else {
-                    break;
-                }
-            }
-            named.push(x[i..j].to_string());
+/// Pair the represented trait-object types without allocating formatted names for ordinary calls.
+fn dyn_lifetime_texts(mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
+    loop {
+        match (pat, value) {
+            (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => return Some((p, v)),
+            (Ty::Ref(m, p), Ty::Ref(n, v)) | (Ty::Ptr(m, p), Ty::Ptr(n, v)) if m == n => { pat = *p; value = *v; }
+            (Ty::Box(p), Ty::Box(v)) => { pat = *p; value = *v; }
+            _ => return None,
         }
     }
-    named
+}
+
+/// A lifetime's position in the type with whitespace and lifetimes removed distinguishes
+/// a written lifetime at one reference from an elided lifetime at another.
+fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut it = x.char_indices().peekable();
+    let mut position = 0;
+    std::iter::from_fn(move || {
+        while let Some((i, c)) = it.next() {
+            if c == '\'' {
+                let mut end = i + 1;
+                while let Some(&(at, d)) = it.peek() {
+                    if !(d.is_alphanumeric() || d == '_') { break; }
+                    it.next();
+                    end = at + d.len_utf8();
+                }
+                return Some((position, &x[i..end]));
+            }
+            if !c.is_whitespace() { position += 1; }
+        }
+        None
+    })
 }

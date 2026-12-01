@@ -2142,7 +2142,7 @@ impl Cx<'_> {
                     // (a trait object under a binder of its own, as one of its instances: `&dyn for<'a> Tr<&'a ()>` as
                     // `&dyn Tr<&'static ()>`, its text naming the binder's lifetime, none of the fn's
                     // (traits/trait-upcasting/multiple-supertraits-modulo-binder.rs))
-                    if t != to && self.hr_dyn_instance(t, to) {
+                    if t != to && self.hr_dyn_instance(t, to, value_pos(x)) {
                         return Ok((v, to));
                     }
                     self.same(SP, t, to)?;

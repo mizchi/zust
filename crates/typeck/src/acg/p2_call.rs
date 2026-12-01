@@ -4487,9 +4487,7 @@ impl Cx<'_> {
                         }))
                 }
                 // (only an impl of the trait the call named: `A::m(&0.0f32)` is not B's `f32::m`)
-                // (`()` too, whose impls' methods are `#tuple0`'s: `impl Bar<()> for ()`'s `cb` for a `dyn Bar<()>` made
-                // of a `()`)
-                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) => self.prog.index.get(&format!("{}::{m}", if t == Ty::Unit { "#tuple0".to_string() } else { self.prog.tn(t) })).copied().filter(|&i| {
+                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) => self.prog.index.get(&format!("{}::{m}", self.prog.tn(t))).copied().filter(|&i| {
                     let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
                     it.is_none() || it == sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim())
                 }),
@@ -4503,6 +4501,8 @@ impl Cx<'_> {
                             && sg.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sg.generics.len()]))
                     })
                 }
+                // Unit impls are indexed with the name of the empty tuple.
+                Ty::Unit => self.trait_candidate_where(&format!("#tuple0::{m}"), tr0.unwrap_or(""), |i| self.self_fits(i, Ty::Unit)),
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
                 // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this
@@ -6199,6 +6199,7 @@ impl Cx<'_> {
         } else {
             None
         };
+        let mut dyn_bindings = Vec::new();
         for (k, ((v, t, sp), &pt)) in vals.into_iter().zip(&sig.params).enumerate() {
             // (a value coerced to a `dyn` type with the names of the parameters not known then (dyn_unmarked): the
             // instance's type, as the parameters only name the trait's arguments)
@@ -6231,7 +6232,7 @@ impl Cx<'_> {
             };
             // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
             // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
-            let t = if t != pt && self.callee_dyn_instance(id, t, pt) { pt } else { t };
+            let t = if self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }

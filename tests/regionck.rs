@@ -8340,6 +8340,13 @@ fn part104_trait_objects_under_binders_as_their_instances() {
     // 1.97)
     errors_at("pub trait Tr<T> { fn hi(&self) -> u8 { 1 } }\nimpl<T> Tr<T> for () {}\npub fn a() -> u8 {\n    let a = &() as &'static dyn for<'a> Tr<&'a ()>;\n    let b = a as &'static dyn Tr<&'static ()>;\n    let c: &dyn Tr<&'static ()> = a;\n    b.hi() + c.hi()\n}\nfn main() {}\n", &[], "dyn binder instances");
     errors_at("pub trait Tr<T> { fn hi(&self) -> u8 { 1 } }\nimpl<T> Tr<T> for () {}\npub fn h(a: &'static dyn Tr<&'static ()>) -> u8 { let c: &dyn for<'x> Tr<&'x ()> = a; c.hi() }\nfn main() {}\n", &[(3, "mismatched types")], "dyn binder instances apart");
+    let trait_decl = "pub trait Pair<A, B> { fn hi(&self) {} }\n";
+    errors_at(&format!("{trait_decl}pub fn f<'x>(v: &'x dyn for<'a> Pair<&'a (), &'a ()>) {{ let p: &dyn Pair<&'x (), &'static ()> = v; p.hi(); }}\nfn main() {{}}\n"), &[(2, "lifetime may not live long enough")], "one bound lifetime in two slots");
+    errors_at(&format!("{trait_decl}pub fn f<'x>(v: &'x dyn for<'a> Pair<&'static (), &'a ()>) {{ let p: &dyn Pair<&'x (), &'x ()> = v; p.hi(); }}\nfn main() {{}}\n"), &[(2, "lifetime may not live long enough")], "fixed static slot");
+    let call = "pub trait Arg<'a> {}\nfn join<'a>(_: &dyn Arg<'a>, _: &dyn Arg<'a>) {}\n";
+    errors_at(&format!("{call}pub fn f<'x,'y>(a: &dyn Arg<'x>, b: &dyn Arg<'y>) {{ join(a, b); }}\nfn main() {{}}\n"), &[(3, "lifetime may not live long enough")], "one lifetime for both arguments");
+    errors_at(&format!("{call}pub fn f<'x:'y,'y:'x>(a: &dyn Arg<'x>, b: &dyn Arg<'y>) {{ join(a, b); }}\nfn main() {{}}\n"), &[], "equivalent argument lifetimes");
+
 }
 
 #[test]
