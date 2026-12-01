@@ -1,1 +1,1 @@
-[{"pr": 504, "title": "T0: regex-syntax 37→13 errors, aho-corasick slices and arrays (#256 #265)", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "a5489060", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 504, "title": "T0: regex-syntax 37→13 errors, aho-corasick slices and arrays (#256 #265)", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "10b9ee85", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
