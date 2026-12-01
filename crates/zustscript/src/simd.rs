@@ -142,6 +142,8 @@ enum VE {
     OuterElem(usize, IE),
     /// a scalar: (parameter or `let` index in `slots`)
     Scalar(usize),
+    InnerIndex,
+    OuterIndex,
     Const(f64),
     IConst(i32),
     Bin(&'static str, Box<VE>, Box<VE>),
@@ -196,25 +198,46 @@ fn no<X>(pos: Pos, what: &str) -> SResult<X> {
     Err((pos, format!("@simd: {what} (a kernel is a map / sum over an array or `range(0, n)`, or `range(0, m).map((r) => ..)` around one inner sum; arithmetic on one numeric type)")))
 }
 
+enum Binding {
+    Lane(Option<usize>),
+    Accumulator,
+    Outer,
+    Let(usize),
+    Param(usize),
+}
+
 struct Ctx<'a> {
     info: &'a Info,
     el: El,
     params: Vec<(String, PK)>,
-    /// element-typed scalars in scope → slot
+    /// preceding scalar lets → slot
     scalars: HashMap<String, usize>,
     nslots: usize,
     /// the outer loop's variable
     outer_var: Option<String>,
     /// in the inner loop: (lane variable, its array) or (index variable, None)
     lane: Option<(String, Option<usize>)>,
+    accumulator: Option<String>,
+    allow_inner_fold: bool,
     inner: Option<Inner>,
     reads: Vec<(usize, Option<IE>, Option<IE>)>,
 }
 
 impl Ctx<'_> {
+    fn binding(&self, e: &Expr) -> Option<Binding> {
+        let EK::Var(name) = &e.kind else { return None };
+        if let Some((lane, array)) = &self.lane && name == lane {
+            return Some(Binding::Lane(*array));
+        }
+        if self.accumulator.as_ref() == Some(name) { return Some(Binding::Accumulator); }
+        if self.outer_var.as_ref() == Some(name) { return Some(Binding::Outer); }
+        if let Some(&slot) = self.scalars.get(name) { return Some(Binding::Let(slot)); }
+        self.params.iter().position(|p| &p.0 == name).map(Binding::Param)
+    }
+
     fn array_param(&self, e: &Expr) -> Option<usize> {
-        match &e.kind {
-            EK::Var(n) => self.params.iter().position(|p| p.0 == *n && p.1 == PK::Array),
+        match self.binding(e) {
+            Some(Binding::Param(k)) if self.params[k].1 == PK::Array => Some(k),
             _ => None,
         }
     }
@@ -226,8 +249,8 @@ impl Ctx<'_> {
     fn count(&self, e: &Expr) -> SResult<Count> {
         match &e.kind {
             EK::Lit(Lit::Int(n)) => Ok(Count::Const(*n as i32)),
-            EK::Var(n) => match self.params.iter().position(|p| p.0 == *n && p.1 != PK::Array) {
-                Some(k) if self.int_param(k) => Ok(Count::Param(k)),
+            EK::Var(_) => match self.binding(e) {
+                Some(Binding::Param(k)) if self.int_param(k) => Ok(Count::Param(k)),
                 _ => no(e.pos, "a count other than an i32 parameter, a literal or `a.len()`"),
             },
             EK::Method(a, _, _) if self.info.builtin.get(&e.id) == Some(&Builtin::Len) => match self.array_param(a) {
@@ -242,9 +265,10 @@ impl Ctx<'_> {
     fn ie(&self, e: &Expr) -> SResult<IE> {
         Ok(match &e.kind {
             EK::Lit(Lit::Int(n)) => IE::Const(*n as i32),
-            EK::Var(n) if self.outer_var.as_deref() == Some(n.as_str()) => IE::Outer,
-            EK::Var(n) => match self.params.iter().position(|p| p.0 == *n) {
-                Some(k) if self.int_param(k) => IE::Param(k),
+            EK::Var(n) => match self.binding(e) {
+                Some(Binding::Outer) => IE::Outer,
+                Some(Binding::Param(k)) if self.int_param(k) => IE::Param(k),
+                Some(Binding::Accumulator) => return no(e.pos, "the sum term depends on the accumulator"),
                 _ => return no(e.pos, &format!("`{n}` in an index")),
             },
             EK::Bin("+", a, b) => IE::Add(Box::new(self.ie(a)?), Box::new(self.ie(b)?)),
@@ -254,7 +278,7 @@ impl Ctx<'_> {
     }
 
     fn is_index_var(&self, e: &Expr) -> bool {
-        matches!((&self.lane, &e.kind), (Some((x, None)), EK::Var(v)) if x == v)
+        matches!(self.binding(e), Some(Binding::Lane(None)))
     }
 
     fn ve(&mut self, e: &Expr) -> SResult<VE> {
@@ -266,17 +290,15 @@ impl Ctx<'_> {
                 _ => return no(pos, "an integer literal in a float kernel"),
             },
             EK::Lit(Lit::Float(f)) if float => VE::Const(f.parse().unwrap_or(0.0)),
-            EK::Var(n) => {
-                if let Some((x, Some(k))) = &self.lane
-                    && x == n
-                {
-                    return Ok(VE::Elem(*k, None));
-                }
-                match self.scalars.get(n) {
-                    Some(s) => VE::Scalar(*s),
-                    None => return no(pos, &format!("`{n}` as a value here")),
-                }
-            }
+            EK::Var(n) => match self.binding(e) {
+                Some(Binding::Lane(Some(k))) => VE::Elem(k, None),
+                Some(Binding::Lane(None)) if !float => VE::InnerIndex,
+                Some(Binding::Outer) if !float => VE::OuterIndex,
+                Some(Binding::Accumulator) => return no(pos, "the sum term depends on the accumulator"),
+                Some(Binding::Let(slot)) => VE::Scalar(slot),
+                Some(Binding::Param(k)) if self.params[k].1 == PK::Scalar => VE::Scalar(k),
+                _ => return no(pos, &format!("`{n}` as a value here")),
+            },
             EK::Index(a, i) => {
                 let Some(k) = self.array_param(a) else { return no(pos, "indexing something other than an array parameter") };
                 if self.lane.is_some() {
@@ -330,7 +352,7 @@ impl Ctx<'_> {
 
     /// The one inner fold of an outer map's body
     fn inner_fold(&mut self, e: &Expr) -> SResult<VE> {
-        if self.outer_var.is_none() || self.lane.is_some() || self.inner.is_some() {
+        if !std::mem::take(&mut self.allow_inner_fold) {
             return no(e.pos, "a fold here (one inner fold, in the body of `range(0, m).map((r) => ..)`)");
         }
         let inner = self.inner_loop(e)?;
@@ -370,10 +392,10 @@ impl Ctx<'_> {
             Some(Builtin::Fold) => {
                 let init = self.ve(&margs[0])?;
                 let (ps, body) = closure(1)?;
-                let acc = ps[0].0.clone();
+                self.accumulator = Some(ps[0].0.clone());
                 self.lane = Some((ps[1].0.clone(), lane_array));
                 let EK::Bin("+", l, r) = &body.kind else { return no(body.pos, "a fold other than a sum `acc + ..`") };
-                let is_acc = |x: &Expr| matches!(&x.kind, EK::Var(n) if *n == acc);
+                let is_acc = |x: &Expr| matches!(self.binding(x), Some(Binding::Accumulator));
                 let term = if is_acc(l) {
                     r
                 } else if is_acc(r) {
@@ -387,6 +409,7 @@ impl Ctx<'_> {
             _ => return no(e.pos, "a method other than `map` / `fold`"),
         };
         self.lane = None;
+        self.accumulator = None;
         // (the array a loop runs over is read at every index)
         if let Some(k) = lane_array {
             self.reads.push((k, None, None));
@@ -440,12 +463,7 @@ fn kernel(it: &Item, info: &Info) -> SResult<Kernel> {
         params.push((a.clone(), k));
     }
     let typed_result = matches!(sig.ret, Ty::Typed(_));
-    let mut cx = Ctx { info, el, params: params.clone(), scalars: HashMap::new(), nslots: params.len(), outer_var: None, lane: None, inner: None, reads: vec![] };
-    for (k, (a, pk)) in params.iter().enumerate() {
-        if *pk == PK::Scalar {
-            cx.scalars.insert(a.clone(), k);
-        }
-    }
+    let mut cx = Ctx { info, el, params: params.clone(), scalars: HashMap::new(), nslots: params.len(), outer_var: None, lane: None, accumulator: None, allow_inner_fold: false, inner: None, reads: vec![] };
     let (stmts, tail) = match &body.kind {
         EK::Block(s, Some(t)) => (s.as_slice(), &**t),
         _ => (&[][..], body),
@@ -482,6 +500,7 @@ fn kernel(it: &Item, info: &Info) -> SResult<Kernel> {
             let m = cx.count(&ra[1])?;
             let EK::Closure(ps, ob) = &margs[0].kind else { unreachable!() };
             cx.outer_var = Some(ps[0].0.clone());
+            cx.allow_inner_fold = true;
             let f = cx.ve(ob)?;
             let inner = cx.inner.take().ok_or_else(|| (ob.pos, "@simd: the outer map's body needs one inner fold".to_string()))?;
             if inner.fold.is_none() {
@@ -713,6 +732,8 @@ impl Code<'_> {
             VE::Const(f) => self.fconst(*f),
             VE::IConst(n) => self.i32c(*n),
             VE::Inner => self.get(self.acc),
+            VE::InnerIndex => self.get(self.i),
+            VE::OuterIndex => self.get(self.r),
             VE::Bin(op, a, b) => {
                 self.scalar(a);
                 self.scalar(b);
@@ -761,7 +782,16 @@ impl Code<'_> {
                 let l = self.splat[*s];
                 self.get(l);
             }
-            VE::Const(_) | VE::IConst(_) | VE::OuterElem(..) | VE::Inner => {
+            VE::InnerIndex => {
+                self.get(self.i);
+                self.simd(self.o.splat);
+                self.simd(0x0C); // v128.const [0, 1, 2, 3]
+                for lane in 0..4_i32 {
+                    self.c.extend_from_slice(&lane.to_le_bytes());
+                }
+                self.simd(self.o.add.1);
+            }
+            VE::Const(_) | VE::IConst(_) | VE::OuterElem(..) | VE::Inner | VE::OuterIndex => {
                 self.scalar(v);
                 self.simd(self.o.splat);
             }
@@ -1138,18 +1168,21 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
     let wasm = module(&ks);
     let mut g = String::from("// ---- @simd kernels: a v128 module written by zsc (no allocator: the glue lays out each call's arrays)\n");
     let _ = writeln!(g, "const $simdBytes = Uint8Array.from(atob({:?}), (c) => c.charCodeAt(0));", base64(&wasm));
-    g.push_str("const $simd = (await WebAssembly.instantiate($simdBytes)).instance.exports;\n");
+    g.push_str("const $simdModule = await WebAssembly.compile($simdBytes);\nlet $simdIdle = new WebAssembly.Instance($simdModule).exports;\n");
     g.push_str("function $simdArray(v) {\n  const r = new Array(v.length);\n  for (let i = 0; i < v.length; i++) r[i] = v[i];\n  return r;\n}\n");
-    g.push_str("// (an arena per call: the arrays from offset 0, 16-byte aligned; the memory grows when they do not fit)\nfunction $simdLayout(bytes) {\n  let at = 0;\n  const offs = bytes.map((b) => { const o = at; at += (b + 15) & ~15; return o; });\n  const have = $simd.memory.buffer.byteLength;\n  if (at > have) $simd.memory.grow(Math.ceil((at - have) / 65536));\n  return offs;\n}\n");
+    g.push_str("// (an arena per call: the arrays from offset 0, 16-byte aligned; the memory grows when they do not fit)\nfunction $simdLayout(memory, bytes) {\n  let at = 0;\n  const offs = bytes.map((b) => { const o = at; at += (b + 15) & ~15; return o; });\n  const have = memory.buffer.byteLength;\n  if (at > have) memory.grow(Math.ceil((at - have) / 65536));\n  return offs;\n}\n");
     g.push_str("function $simdBounds(len, lo, hi) {\n  if (lo < 0 || hi > len) throw new RangeError(\"index out of bounds: the len is \" + len + \" but the index is \" + (lo < 0 ? lo : hi - 1));\n}\n\n");
     for k in &ks {
         let (arr, sz) = (k.el.js_array(), k.el.size());
         let ps: Vec<&str> = k.params.iter().map(|p| p.0.as_str()).collect();
         let narrays = k.params.iter().filter(|p| p.1 == PK::Array).count();
         let _ = writeln!(g, "{}function {}({}) {{", if k.public { "export " } else { "" }, k.name, ps.join(", "));
-        let _ = writeln!(g, "  const $n = {};", k.inner.count.js(&k.params));
+        // An input getter or scalar conversion can call another kernel. Each active call owns its
+        // instance; keep just one idle instance for sequential calls, also after an exception.
+        g.push_str("  const $simd = $simdIdle ?? new WebAssembly.Instance($simdModule).exports;\n  $simdIdle = null;\n  try {\n");
+        let _ = writeln!(g, "    const $n = {};", k.inner.count.js(&k.params));
         if let Some((m, _)) = &k.outer {
-            let _ = writeln!(g, "  const $m = {};", m.js(&k.params));
+            let _ = writeln!(g, "    const $m = {};", m.js(&k.params));
         }
         // the bounds of every read (an offset / index is affine in r: its extremes are at r = 0 and r = m - 1)
         let r_hi = if k.outer.is_some() { "($m - 1)" } else { "0" };
@@ -1164,15 +1197,15 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
             let guard = if k.outer.is_some() { "$n > 0 && $m > 0" } else { "$n > 0" };
             match (off, outer_ix) {
                 (None, None) => {
-                    let _ = writeln!(g, "  if ({guard}) $simdBounds({an}.length, 0, $n);");
+                    let _ = writeln!(g, "    if ({guard}) $simdBounds({an}.length, 0, $n);");
                 }
                 (Some(o), _) => {
                     let (lo, hi) = (o.js(&k.params, "0"), o.js(&k.params, r_hi));
-                    let _ = writeln!(g, "  if ({guard}) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + $n);");
+                    let _ = writeln!(g, "    if ({guard}) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + $n);");
                 }
                 (None, Some(ix)) => {
                     let (lo, hi) = (ix.js(&k.params, "0"), ix.js(&k.params, r_hi));
-                    let _ = writeln!(g, "  if ($m > 0) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + 1);");
+                    let _ = writeln!(g, "    if ($m > 0) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + 1);");
                 }
             }
         }
@@ -1183,12 +1216,12 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
             sizes.push(format!("{out_len} * {sz}"));
         }
         let offs: Vec<String> = (0..sizes.len()).map(|j| format!("$o{j}")).collect();
-        let _ = writeln!(g, "  const [{}] = $simdLayout([{}]);", offs.join(", "), sizes.join(", "));
+        let _ = writeln!(g, "    const [{}] = $simdLayout($simd.memory, [{}]);", offs.join(", "), sizes.join(", "));
         let mut cargs = vec![];
         let mut ai = 0;
         for (p, pk) in &k.params {
             if *pk == PK::Array {
-                let _ = writeln!(g, "  new {arr}($simd.memory.buffer, $o{ai}, {p}.length).set({p});");
+                let _ = writeln!(g, "    new {arr}($simd.memory.buffer, $o{ai}, {p}.length).set({p});");
                 cargs.push(format!("$o{ai}"));
                 cargs.push(format!("{p}.length"));
                 ai += 1;
@@ -1198,17 +1231,17 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
         }
         if has_out {
             cargs.push(format!("$o{narrays}"));
-            let _ = writeln!(g, "  $simd.{}({});", k.name, cargs.join(", "));
+            let _ = writeln!(g, "    $simd.{}({});", k.name, cargs.join(", "));
             let view = format!("new {arr}($simd.memory.buffer, $o{narrays}, {out_len})");
             if k.typed_result {
-                let _ = writeln!(g, "  return {view}.slice();");
+                let _ = writeln!(g, "    return {view}.slice();");
             } else {
-                let _ = writeln!(g, "  return $simdArray({view});");
+                let _ = writeln!(g, "    return $simdArray({view});");
             }
         } else {
-            let _ = writeln!(g, "  return $simd.{}({});", k.name, cargs.join(", "));
+            let _ = writeln!(g, "    return $simd.{}({});", k.name, cargs.join(", "));
         }
-        g.push_str("}\n\n");
+        g.push_str("  } finally {\n    $simdIdle = $simd;\n  }\n}\n\n");
     }
     Ok(Some(Simd { glue: g, wasm }))
 }

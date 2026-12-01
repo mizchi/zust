@@ -177,6 +177,17 @@ fn is_iterator_trait(h: usize) -> bool {
     })[h]
 }
 
+/// Deprecated str trims are aliases of the directional string methods.
+pub fn str_method_name(name: &str) -> &str {
+    match name {
+        "trim_left" => "trim_start",
+        "trim_right" => "trim_end",
+        "trim_left_matches" => "trim_start_matches",
+        "trim_right_matches" => "trim_end_matches",
+        _ => name,
+    }
+}
+
 /// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
 fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
     static H: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
@@ -1751,9 +1762,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         let mut h: Vec<&'static str> = all.iter().filter_map(|x| x.1.as_deref()).collect();
         // `s.to_uppercase()` / `c.is_alphabetic()` are looked up by the `__exr_str_*` / `__exr_char_*` helper names
         h.extend(helper_suffixes().keys().copied());
+        h.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
         h.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
             "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
             "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
@@ -2124,6 +2136,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("CString") && need.contains("CStr") {
         need.insert("as_c_str");
     }
+    // A type-only projection such as `<str as ToOwned>::Owned` also needs String.
+    if need.contains("Owned") && need.contains("ToOwned") {
+        need.insert("String");
+    }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
         need.extend(["add", "add_assign"]);
@@ -2154,7 +2170,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
         })
-        .filter_map(|n| hs.get(n))
+        .filter_map(|n| hs.get(str_method_name(n)))
         .flatten()
         .copied()
         .collect();
@@ -2370,6 +2386,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`&*s` / `&**s` / `&s[..]` with s a String / &String: acg rewrites it to `s.as_str()`)
     if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
+        need.insert("as_str");
+    }
+    if need.contains("String") && need.iter().any(|name| str_method_name(name) != *name) {
         need.insert("as_str");
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
@@ -2965,8 +2984,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if !iter_lib && is_iterator_trait(h as usize) {
                     continue;
                 }
-                // Comparison trait declarations only when the user impls one by hand (derives and bounds need no declaration)
-                if !cmp_impl && is_cmp_trait(h as usize) {
+                // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
+                if !cmp_impl && is_cmp_trait(h as usize) && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop")) {
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
@@ -3256,4 +3275,18 @@ fn try_lock_selects_from_with_an_inferred_error_type() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(selected.contains("impl<T> From<PoisonError<T>> for TryLockError<T>"));
     assert!(selected.contains("pub trait From {"));
+}
+
+#[cfg(test)]
+#[test]
+fn manually_drop_clone_selects_its_trait() {
+    let src = "use std::mem::ManuallyDrop; fn main() { let value = ManuallyDrop::new(1u8); let _ = value.clone(); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
+    assert!(selected.contains("pub trait Clone {"));
+
+    let src = "use std::mem::ManuallyDrop; fn main() { let _ = ManuallyDrop::new(1u8); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
+    assert!(!selected.contains("pub trait Clone {"));
 }

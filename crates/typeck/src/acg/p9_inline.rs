@@ -16,8 +16,8 @@ use super::*;
 #[derive(Default)]
 pub struct Inline {
     pub bodies: crate::fxhash::FxMap<u32, ItemFn>,
-    /// For user fns, the item's start line - 1 (the base for panic locations). Prelude fns have none
-    pub user_lines: crate::fxhash::FxMap<u32, u32>,
+    /// For user fns, the item's line and first-column offsets. Prelude fns have none
+    pub user_origins: crate::fxhash::FxMap<u32, ItemOrigin>,
     /// The type inference result per callee (instance) (independent of the caller, so done only once)
     pub inferred: Mutex<crate::fxhash::FxMap<u32, Inferred>>,
     /// Check only (check / LSP): the instruction sequence is built but not turned into machine code (an empty Blob is returned)
@@ -112,11 +112,11 @@ impl<'p> Cx<'p> {
         let s_label = self.pending_label.take();
         let s_ret = std::mem::replace(&mut self.ret, sig.ret);
         let s_main = std::mem::replace(&mut self.is_main, false);
-        let user_lb = self.inl.user_lines.get(&body_id).copied();
-        let s_user = std::mem::replace(&mut self.user_code, user_lb.is_some());
-        let s_ovf = std::mem::replace(&mut self.overflow_checks, self.prog.overflow_checks && user_lb.is_some());
-        let lb0 = self.line_base;
-        let s_lbase = std::mem::replace(&mut self.line_base, user_lb.unwrap_or(lb0));
+        let user_origin = self.inl.user_origins.get(&body_id).copied();
+        let s_user = std::mem::replace(&mut self.user_code, user_origin.is_some());
+        let s_ovf = std::mem::replace(&mut self.overflow_checks, self.prog.overflow_checks && user_origin.is_some());
+        let caller_origin = self.origin;
+        self.origin = user_origin.unwrap_or(caller_origin);
         let s_ipb = self.index_panic_block.take();
         let s_caller = std::mem::replace(&mut self.caller_loc, false);
         let s_self = std::mem::replace(&mut self.self_sid, env.self_sid);
@@ -162,7 +162,7 @@ impl<'p> Cx<'p> {
         self.ret = s_ret;
         self.is_main = s_main;
         self.user_code = s_user;
-        self.line_base = s_lbase;
+        self.origin = caller_origin;
         self.overflow_checks = s_ovf;
         self.index_panic_block = s_ipb;
         self.caller_loc = s_caller;

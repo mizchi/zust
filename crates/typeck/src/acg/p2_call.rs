@@ -935,6 +935,35 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`b.m()` with b: `&Box<[T]>` (a `ref` binding of a boxed slice, regex-syntax's `Literal(ref bytes)`): the
+        // slice's method through `&**b`, a deref per reference and the Box's)
+        if let Some(t0 @ Ty::Ref(..)) = local_ty.or_else(|| self.peek(recv)) {
+            let (mut t, mut n, mut all_mut) = (t0, 0, true);
+            while let Ty::Ref(m, i) = t {
+                all_mut &= m;
+                t = *i;
+                n += 1;
+            }
+            if let Ty::Box(Ty::Slice(el)) = t {
+                if !matches!(method.as_str(), "clone" | "to_owned" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" | "borrow" | "as_ref" | "as_mut" | "borrow_mut") {
+                    let mutating = all_mut && crate::program::Program::slice_mut_self(method);
+                    let mut d = (**recv).clone();
+                    for _ in 0..=n {
+                        d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
+                    }
+                    let r = Expr::Ref(mutating, Box::new(d));
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(r)), method.to_string(), gargs.clone(), margs.clone(), msp));
+                    if let Expr::MethodCall(r, ..) = ne {
+                        let rt = Ty::Ref(mutating, intern(Ty::Slice(el)));
+                        self.lets.insert(&**r as *const Expr as usize, rt);
+                        if let Expr::Paren(i) = &**r {
+                            self.lets.insert(&**i as *const Expr as usize, rt);
+                        }
+                    }
+                    return self.expr(ne, expected);
+                }
+            }
+        }
         if let Some(Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
             // (into a `Box<[T; N]>`: the box itself)
             if method == "try_into" && margs.is_empty() {
@@ -3058,6 +3087,30 @@ impl Cx<'_> {
             (Some(dn), Some(bq)) => wanted.filter(|&w| w == bq || Some(w) == inst(dn)),
             _ => wanted,
         };
+        // (a receiver not declared with the parameter, `for p in it { p.borrow() }` of `I: IntoIterator<Item = P>,
+        // P: Borrow<Properties>` (regex-syntax's `Properties::union`): the Borrow bound of the fn's parameter whose
+        // instance its type is)
+        let bound = bound.or_else(|| {
+            if declared.is_some() {
+                return None;
+            }
+            let gens = &self.prog.sigs.get(self.root as usize)?.generics;
+            gens.iter().find_map(|(pn, bs)| {
+                let it = inst(pn)?;
+                if it != t && self.strip_refs(it) != base {
+                    return None;
+                }
+                bs.iter().find_map(|b| {
+                    let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                    let (tr, rest) = b.split_once('<')?;
+                    if tr.rsplit("::").next() != Some("Borrow") {
+                        return None;
+                    }
+                    let x = rest.strip_suffix('>')?;
+                    inst(x).or_else(|| self.prog.resolve_g(&crate::ast_summary::ty_of_text(x, None)?, &[]).ok())
+                })
+            })
+        });
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
     }
 
@@ -5028,6 +5081,18 @@ impl Cx<'_> {
                     Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: fs.params.clone(), ret: fs.ret })))
                 }
                 Some(_) => None,
+                // (a closure: its parameters' and result's types as the inference has them (`g(|_| 3)` with
+                // `fn g<O>(f: fn(u8) -> O)`), as the fn pointer it is coerced to)
+                None if matches!(strip_paren(a), Expr::Closure(..)) => {
+                    let Expr::Closure(_, ps, _, _, _) = strip_paren(a) else { unreachable!() };
+                    let pts: Option<Vec<Ty>> = ps.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
+                    match (pts, self.peek(a)) {
+                        (Some(pts), Some(r)) if !pts.iter().chain([&r]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)) => {
+                            Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: pts, ret: r })))
+                        }
+                        _ => None,
+                    }
+                }
                 None => self.peek(a).filter(|t| matches!(t, Ty::Fn(_)) && !self.prog.has_param(*t)),
             };
             if let Some(ft) = ft {
@@ -5132,11 +5197,20 @@ impl Cx<'_> {
                 }
                 // (a value of a type with an IntoIterator impl of the program's (proc-macro2's `debug_list().entries(
                 // self.clone())` of a TokenStream): its `into_iter(self)`, as std's `I: IntoIterator` takes it)
-                if let Ty::Struct(sid) = t {
-                    let own = self.prog.self_method(sid, "into_iter").is_some_and(|f| {
+                // (or of a reference to one, `impl<'a> IntoIterator for &'a Seq` (regex-syntax's `zip(self)` of a
+                // `&Utf8Sequence`): the impl whose self is the reference)
+                let (by_ref, st) = match t {
+                    Ty::Ref(_, Ty::Struct(sid)) => (true, Some(*sid)),
+                    Ty::Struct(sid) => (false, Some(sid)),
+                    _ => (false, None),
+                };
+                if let Some(sid) = st {
+                    // (an impl for the reference is indexed as `Seq::__ref_into_iter`)
+                    let m = self.prog.self_method(sid, if by_ref { "__ref_into_iter" } else { "into_iter" });
+                    let own = m.is_some_and(|f| {
                         let s = &self.prog.sigs[f as usize];
                         s.has_self
-                            && !matches!(s.params.first(), Some(Ty::Ref(..)))
+                            && (by_ref || !matches!(s.params.first(), Some(Ty::Ref(..))))
                             && self.prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
                     });
                     if own {

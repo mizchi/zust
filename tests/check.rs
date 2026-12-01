@@ -2,6 +2,25 @@
 use zustc::{Options, Session};
 
 #[test]
+fn body_error_column_on_an_items_first_line() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    for (prefix, body, expected) in [
+        ("fn f(x: u8) -> u8 { x } ", "fn g(y: u16) -> u16 { let q: u8 = y; 0 }", (1, 59)),
+        ("/* あ */  ", "fn g(y: u16) -> u16 { let q: u8 = y; 0 }", (1, 44)),
+        ("fn f() {} ", "fn g(y: u16) -> u16 {\n    let q: u8 = y; 0 }", (2, 17)),
+    ] {
+        let diagnostics = s.check(&format!("{prefix}{body}\nfn main() {{}}"));
+        let d = diagnostics.iter().find(|d| d.msg.contains("mismatched types")).unwrap();
+        assert_eq!((d.line, d.col), expected, "{prefix}{body}");
+    }
+    let src = "fn main() { fn inner() { let x = String::new(); drop(x); drop(x); } inner(); }";
+    let diagnostics = s.check(src);
+    let d = diagnostics.iter().find(|d| d.msg.contains("use of moved value")).unwrap();
+    assert_eq!((d.line, d.col), (1, 63));
+    assert!(d.msg.contains("(moved at 1:54)"), "{d:?}");
+}
+
+#[test]
 fn reports_all_errors_and_recovers() {
     let src = "enum E { A(i64), B }\nfn f(e: E) -> i64 {\n    match e {\n        E::A(x, y) => x,\n        E::B => 0,\n    }\n}\nfn g() -> bool { 1 }\nfn h() -> u8 { 2 }\nfn main() {}\n";
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
