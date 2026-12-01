@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796108941814,
+  "lastUpdate": 1796108946144,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -123964,6 +123964,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 175.34,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2cd3fbcce5f5d843812418b21914b04e60a90c9a",
+          "message": "Region check part 88: a GAT's where Self: 'a under a binder asks 'static of the type (higher-ranked bounds, 46) (#501)\n\nRegion check part 88: a GAT's where Self: 'a under a binder asks 'static of the type (higher-ranked bounds, 46)",
+          "timestamp": "2026-12-01T16:01:28+09:00",
+          "tree_id": "205bb31f7adef103e1d8d5ca926f41b20ef91ef6",
+          "url": "https://github.com/mizchi/zust/commit/2cd3fbcce5f5d843812418b21914b04e60a90c9a"
+        },
+        "date": 1796108945416,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.778,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.507,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.738,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.623,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.47,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.8,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.722,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 341.912,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 176.828,
             "unit": "MiB"
           }
         ]
