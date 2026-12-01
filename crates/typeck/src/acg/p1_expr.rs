@@ -3770,7 +3770,12 @@ impl Cx<'_> {
                         let (copy, refs) = self.bk_ty(lt);
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
-                        if (!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs) {
+                        // (or a local that is a shared reference, used through derefs of it only (`|&(a, b)|
+                        // &source.as_ref()[a..b]` with `source: &'a Source` bound by a match): edition 2021 captures
+                        // `*source` by reference, a reborrow of what it points to, which is what the local holds (the
+                        // summary takes a parameter so, Closure::deref))
+                        let deref_only = fs.is_empty() && matches!(lt, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, &name);
+                        if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {
                             self.bk.confined.insert(ln, sid);
                             if refs {
                                 self.bk.confined_as.insert(ln, local);

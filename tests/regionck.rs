@@ -8147,3 +8147,30 @@ fn part100_builtin_methods_through_mut_references_to_shared_references() {
     // still its own (rustc 1.97 at lines 2, 5 and 8))
     errors_at("pub fn a<'a, 'm>(s: &'m &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn b<'a, 'm>(s: &'m mut &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn c<'a>(v: &'a [u8]) -> &'static [u8] {\n    v.split_at(1).0\n}\npub fn d<'a, 'm>(s: &'m mut &'a str) -> &'m str {\n    s.trim()\n}\nfn main() {}\n", &[(2, "`'m` must outlive `'a`"), (5, "`'m` must outlive `'a`"), (8, "`'a` must outlive `'static`")], "mut");
 }
+
+#[test]
+fn part100_deref_only_captures_of_shared_reference_locals() {
+    // (a closure's capture of a local that is a shared reference, used through derefs only (`|&(a, b)| Name { source:
+    // &source.as_ref()[a..b] }` with `source: &'a Source` bound by a match): edition 2021 captures `*source` by
+    // reference, a reborrow of what it points to (mime's `Params::next`, rustc 1.97 accepts it))
+    errors_at("pub enum Source {\n    Atom(u8, &'static str),\n    Dynamic(String),\n}\nimpl Source {\n    fn as_ref(&self) -> &str {\n        match *self {\n            Source::Atom(_, s) => s,\n            Source::Dynamic(ref s) => s,\n        }\n    }\n}\npub struct Name<'a> {\n    source: &'a str,\n}\npub enum Inner<'a> {\n    Custom { source: &'a Source, params: std::slice::Iter<'a, (usize, usize)> },\n    None,\n}\npub struct Params<'a>(Inner<'a>);\nimpl<'a> Iterator for Params<'a> {\n    type Item = Name<'a>;\n    fn next(&mut self) -> Option<Name<'a>> {\n        match self.0 {\n            Inner::Custom { source, ref mut params } => params.next().map(|&(a, b)| Name { source: &source.as_ref()[a..b] }),\n            Inner::None => None,\n        }\n    }\n}\npub fn f<'a>(source: &'a Source, it: &mut std::slice::Iter<'a, (usize, usize)>) -> Option<&'a str> {\n    it.next().map(|&(a, b)| &source.as_ref()[a..b])\n}\nfn main() {}\n", &[], "deref");
+    // (a closure that uses the reference itself still borrows it (E0373), and what it points to is still checked
+    // (E0515, rustc 1.97 at lines 9 and 16))
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn a<'a>(o: Option<&'a S>, it: Option<u8>) -> Option<&'a &'a S> {\n    match o {\n        Some(source) => it.map(|_| &source),\n        None => None,\n    }\n}\npub fn b<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => it.map(|_| source.get()),\n        None => None,\n    }\n}\nfn main() {}\n", &[(9, "closure may outlive the current function, but it borrows `source`"), (16, "`st` is dropped")], "borrows");
+}
+
+#[test]
+fn part100_by_value_captures_of_adapter_closures() {
+    // (an adapter's closure that holds a capture by value (`it.map(|_| r)` with `r = st.as_str()`): its result holds
+    // what the capture holds (E0515, rustc 1.97 at lines 4, 9 and 14; the first was missed))
+    errors_at("pub fn e1<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = String::from(\"x\");\n    let r = st.as_str();\n    it.map(|_| r)\n}\npub fn e2<'a>(_x: &'a u8, it: Option<u8>) -> Option<(&'a str, u8)> {\n    let st = String::from(\"x\");\n    let r = st.as_str();\n    it.map(|x| (r, x))\n}\npub fn e3<'a>(_x: &'a u8) -> Option<(&'a str, u8)> {\n    let st = String::from(\"x\");\n    let r = st.as_str();\n    Some(1u8).map(|x| (r, x))\n}\nfn main() {}\n", &[(4, "`st` is dropped"), (9, "`st` is dropped"), (14, "`st` is dropped")], "held");
+}
+
+#[test]
+fn part100_returns_of_match_arms_at_their_values() {
+    // (a fn's tail `match` whose arm returns a borrow of a local: at the arm's value, as rustc 1.97 reports it, not
+    // at the match's scrutinee or the fn; the arm's closure holding the reference by value was missed)
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn b<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => {\n            let r = source;\n            it.map(|_| r.get())\n        }\n        None => None,\n    }\n}\npub fn c<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => {\n            let r = source.get();\n            it.map(|_| r)\n        }\n        None => None,\n    }\n}\nfn main() {}\n", &[(12, "`st` is dropped"), (22, "`st` is dropped")], "closures");
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn d<'a>(_x: &'a u8) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => {\n            let r = source.get();\n            Some(r)\n        }\n        None => None,\n    }\n}\npub fn e<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    let r = st.get();\n    it.map(|_| r)\n}\nfn main() {}\n", &[(12, "`st` is dropped"), (20, "`st` is dropped")], "blocks");
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn b<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    let source = &st;\n    it.map(|_| source.get())\n}\npub fn c<'a>(_x: &'a u8) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => Some(source.get()),\n        None => None,\n    }\n}\nfn main() {}\n", &[(10, "`st` is dropped"), (15, "`st`")], "lets");
+}
