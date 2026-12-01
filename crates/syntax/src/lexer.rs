@@ -6297,7 +6297,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     while f >= 1 && (is_id(f - 1, b"mut") || is_id(f - 1, b"ref")) {
                         f -= 1;
                     }
-                    if !is_def && is_shorthand_field(&toks, s, f, k, false) {
+                    if !is_def && is_shorthand_field(&toks, s, f, k, value_variant_aliases.contains(n)) {
                         let mut t = n.to_vec();
                         t.extend_from_slice(b": ");
                         for q in f..k {

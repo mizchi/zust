@@ -86,7 +86,15 @@ mod callable {
         f() + selected::<u8>() + x
     }
 }
+fn generic_field() -> u8 {
+    enum Choice { Hit = 4 }
+    use Choice::Hit as selected;
+    struct Record<T> { selected: T }
+    let record = Record::<Choice> { selected };
+    record.selected as u8
+}
 fn main() {
+    println!("{}", generic_field());
     println!("{}", callable::check());
     println!("{}", local_owner());
     println!("{}", imported_owner());
