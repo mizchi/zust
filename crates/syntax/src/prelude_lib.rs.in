@@ -18696,6 +18696,11 @@ pub fn escape_default(c: u8) -> AsciiEscape {
 // Match the Rust build toolchain's debug escapes, including nonprintable
 // Unicode scalars and grapheme extenders.
 fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
+    __exr_escape_debug_at::<()>(c, 1)
+}
+
+// (bit: 1 for a char or a str's first char, 2 for a str's later char, whose grapheme extender is itself)
+fn __exr_escape_debug_at<G>(c: char, bit: u32) -> CharEscape {
     let escaped = match c {
         '\0' => '0',
         '\t' => 't',
@@ -18705,7 +18710,7 @@ fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
         _ => {
             let v = c as u32;
             if v < 0x20 || v == 0x7f
-                || (v >= 0x80 && __exr_char_properties(v, __EXR_DEBUG_ESCAPE_INDEX, __EXR_DEBUG_ESCAPE_PROPERTIES) != 0)
+                || (v >= 0x80 && __exr_char_properties(v, __EXR_DEBUG_ESCAPE_INDEX, __EXR_DEBUG_ESCAPE_PROPERTIES) & bit != 0)
             {
                 return __exr_char_escape_unicode::<()>(c);
             }
@@ -18724,6 +18729,8 @@ fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
 pub struct EscapeDebug<'a> {
     rest: &'a str,
     escaped: CharEscape,
+    // (whether the first char is still to come: only it escapes a grapheme extender)
+    first: bool,
 }
 
 impl<'a> Iterator for EscapeDebug<'a> {
@@ -18735,7 +18742,8 @@ impl<'a> Iterator for EscapeDebug<'a> {
         }
         let c = self.rest.chars().next()?;
         self.rest = &self.rest[c.len_utf8()..];
-        self.escaped = __exr_char_escape_debug::<()>(c);
+        self.escaped = __exr_escape_debug_at::<()>(c, if self.first { 1 } else { 2 });
+        self.first = false;
         self.escaped.next()
     }
 
@@ -18758,7 +18766,7 @@ impl<'a> Display for EscapeDebug<'a> {
 }
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
-    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
+    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`

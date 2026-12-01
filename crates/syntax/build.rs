@@ -78,7 +78,10 @@ fn append_unicode_tables(src: &mut String) {
     for (codepoint, c) in (0..=0x10FFFF).filter_map(|n| char::from_u32(n).map(|c| (n, c))) {
         alphanumeric.push(codepoint, u32::from(c.is_alphabetic()) | (u32::from(c.is_numeric()) << 1));
         case.push(codepoint, u32::from(c.is_uppercase()) | (u32::from(c.is_lowercase()) << 1));
-        debug_escape.push(codepoint, u32::from(c.escape_debug().next() == Some('\\')));
+        // (bit 0: escaped as a char's or a str's first char; bit 1: as a str's later char, where a grapheme
+        // extender is not, as std's str::escape_debug)
+        let later = format!("a{c}").escape_debug().nth(1) == Some('\\');
+        debug_escape.push(codepoint, u32::from(c.escape_debug().next() == Some('\\')) | (u32::from(later) << 1));
         if !c.is_ascii() {
             record_case_mapping(&mut uppercase, c, c.to_uppercase());
             record_case_mapping(&mut lowercase, c, c.to_lowercase());
