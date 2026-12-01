@@ -76,7 +76,18 @@ fn local_owner() -> u8 {
     use E::A as selected;
     { enum E { A = 3 } selected as u8 }
 }
+mod callable {
+    enum E<T> { A { x: T } }
+    use self::E::A as selected;
+    fn selected<T>() -> u8 { 7 }
+    pub fn check() -> u8 {
+        let f = selected::<Option<u8>>;
+        let selected { x } = selected::<u8> { x: 1 };
+        f() + selected::<u8>() + x
+    }
+}
 fn main() {
+    println!("{}", callable::check());
     println!("{}", local_owner());
     println!("{}", imported_owner());
     println!("{}", owner_shadow());

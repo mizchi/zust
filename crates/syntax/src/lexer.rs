@@ -2846,36 +2846,39 @@ fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
     false
 }
 
+/// The closing `>` of generic arguments starting at `open`. Braced const arguments and
+/// function types may contain comparisons or arrows of their own.
+fn turbofish_end(toks: &[(u8, usize, usize)], s: &[u8], open: usize) -> Option<usize> {
+    let (mut angles, mut groups) = (0, 0);
+    for q in open..toks.len() {
+        if toks[q].0 != 1 { continue; }
+        match s[toks[q].1] {
+            b'{' | b'(' | b'[' => groups += 1,
+            b'}' | b')' | b']' if groups == 0 => return None,
+            b'}' | b')' | b']' => groups -= 1,
+            _ if groups > 0 => continue,
+            b'<' => angles += 1,
+            b'>' if q == 0 || &s[toks[q - 1].1..toks[q - 1].2] != b"-" => {
+                angles -= 1;
+                if angles == 0 { return Some(q); }
+            }
+            b';' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn hoist_name_namespace(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> u8 {
     let tok = |i: usize| &s[toks[i].1..toks[i].2];
     let prev = if k >= 1 { tok(k - 1) } else { b"" };
     let next = if k + 1 < toks.len() { tok(k + 1) } else { b"" };
     // (a turbofish, `m::<u8>`: a call after it, `m::<u8>()`, is a fn's; a path on, `m::<u8>::mk()`, a type's)
     let turbofish = k + 3 < toks.len() && next == b":" && tok(k + 2) == b":" && tok(k + 3) == b"<";
-    let after_turbofish = || -> &[u8] {
-        let mut d = 0i32;
-        for q in k + 3..toks.len() {
-            if toks[q].0 != 1 {
-                continue;
-            }
-            match tok(q) {
-                b"<" => d += 1,
-                b">" if !(toks[q - 1].0 == 1 && tok(q - 1) == b"-") => {
-                    d -= 1;
-                    if d == 0 {
-                        return if q + 1 < toks.len() { tok(q + 1) } else { b"" };
-                    }
-                }
-                b";" | b"{" | b"}" => break,
-                _ => {}
-            }
-        }
-        b""
-    };
     if matches!(prev, b"fn" | b"static" | b"const") {
         HOIST_NS_VALUE
     } else if turbofish {
-        match after_turbofish() {
+        match turbofish_end(toks, s, k + 3).filter(|&i| i + 1 < toks.len()).map(|i| tok(i + 1)).unwrap_or(b"") {
             b"(" => HOIST_NS_VALUE,
             b":" => HOIST_NS_TYPE,
             _ => HOIST_NS_BOTH,
@@ -6061,7 +6064,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
         // (a type's place looks only at types: `*mut stat` beside `fn stat` is the struct a glob brings. Not a path a `(`
         //  follows, after its last segment: a call, `0 < dep::f()`)
-        let call = j + 1 < toks.len() && (is_sym(j + 1, b'(') || is_sym(j + 1, b'!'));
+        let after = if !record_variant_paths.is_empty() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && is_sym(j + 3, b'<') {
+            turbofish_end(&toks, s, j + 3).map_or(j + 1, |end| end + 1)
+        } else { j + 1 };
+        let call = is_sym(after, b'(') || is_sym(after, b'!');
         // (a call's name is a value (a fn, a tuple struct's constructor); a type's place, a type)
         // (and so is a tuple struct's or variant's field, `struct SysInfo(libc::sysinfo);`, and a struct literal's
         //  name, `libc::stat { .. }`, not in an `if` / `while` / `match` / `for` head, whose `{` opens the block: nix's
@@ -6078,7 +6084,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let want = if call {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
-            || (j + 1 < toks.len() && is_sym(j + 1, b'{') && !in_cond_head(&toks, s, start))
+            || (is_sym(after, b'{') && !in_cond_head(&toks, s, start))
             || (field_like() && tuple_field_place(&toks, s, start, &variant_tok))
         {
             NS_TYPE
@@ -6275,8 +6281,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 let local_ns = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc)
                     .max_by_key(|b| b.0).map(|b| b.5);
                 if local_ns.or_else(|| import_ns.get(&(sc, n.to_vec())).copied()) == Some(NS_VALUE) { return true; }
-                if is_sym(k + 1, b':') && is_sym(k + 2, b':') && is_sym(k + 3, b'<') { return true; }
-                let Some(&end) = close_at.get(&(k + 1)) else { return false };
+                let Some(&end) = close_at.get(&after) else { return false };
                 // An or-pattern in an if-let or while-let ends at the assignment.
                 !in_cond_head(&toks, s, k) || k > 0 && is_id(k - 1, b"let")
                     || is_sym(end + 1, b'=') && !is_sym(end + 2, b'=')
