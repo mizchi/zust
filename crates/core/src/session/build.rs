@@ -1386,6 +1386,7 @@ impl Session {
             features: Some(c.features.clone()),
             cfgs: c.cfgs.clone(),
             env: c.env.clone(),
+            test_harness: c.test,
             dep_ranges: ranges,
         };
         src
@@ -1699,7 +1700,7 @@ impl Session {
             let c = &crates[i];
             // (a workspace's crates have no edition of their own here (zago gives each package's to rustc only): the
             // edition-dependent token checks stay off, as an edition 2018 package may write `m!(foo#bar)`)
-            let cfg = crate::cfg::CfgSet { edition: 0, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
+            let cfg = crate::cfg::CfgSet { edition: 0, test_harness: c.test || self.opts.test, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
             let (text, map) = match crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay) {
                 Ok(v) => v,
                 Err(e) if checking => {
@@ -1708,7 +1709,7 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
-            let text = if c.test { with_harness(&text, &c.display, &self.opts.cfg_of(&c.features, &c.cfgs, &c.env)) } else { text };
+            let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
             let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
             loaded[i] = Some((text, map));
         }
@@ -1971,7 +1972,8 @@ impl Session {
                     let mut full = text.clone();
                     full.push_str(marker);
                     full.push_str(&dd);
-                    let cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
+                    let mut cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
+                    cfg.test_harness |= crates[i].test;
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let expanded = crate::macros::expand_with(&full, Some(&cfg), &pms).and_then(|expanded| {
                         let own = match expanded {

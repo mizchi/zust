@@ -866,6 +866,7 @@ impl Options {
         crate::cfg::CfgSet {
             features: features.to_vec(),
             debug_assertions: !self.opt,
+            test_harness: self.test,
             wasm: self.module_writer.is_some(),
             cfgs: self.cfgs.iter().chain(cfgs).cloned().chain(self.test.then(|| ("test".to_string(), None))).collect(),
             env: env.to_vec(),
@@ -902,6 +903,8 @@ pub struct CrateCtx {
     /// このクレートの cfg と `env!` の環境 (ワークスペース: CrateSpec の cfgs / env)
     pub cfgs: Vec<(String, Option<String>)>,
     pub env: Vec<(String, String)>,
+    /// Whether this workspace crate is built as a test harness.
+    pub test_harness: bool,
     /// 依存するクレートのテキストの範囲 (結合したソースの行 [開始, 終わり)) と、そこから見えるクレート (この表の番号。自分も)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
 }
@@ -1177,7 +1180,8 @@ impl Session {
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
         let mut fix = vec![];
-        let cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.test_harness |= self.ctx.test_harness;
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
         crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take());

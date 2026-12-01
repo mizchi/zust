@@ -11,6 +11,8 @@
 pub struct CfgSet {
     pub features: Vec<String>,
     pub debug_assertions: bool,
+    /// Whether Rust's test harness is enabled. Merely passing `--cfg test` does not retain `#[test]` functions.
+    pub test_harness: bool,
     /// the target is wasm32-unknown-unknown (`target_arch = "wasm32"`, `target_family = "wasm"`, no `unix`).
     /// `target_pointer_width` stays "64": zustc's wasm32 output keeps 64-bit pointers and usize
     pub wasm: bool,
@@ -157,8 +159,7 @@ fn blank(out: &mut [u8], a: usize, b: usize) {
     }
 }
 
-/// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
-fn thing_end(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
+fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
     let t = |k: usize| -> &[u8] {
         match toks.get(k) {
             Some(&(_, a, b)) => &s[a..b],
@@ -169,15 +170,24 @@ fn thing_end(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
     while t(i) == b"#" && t(i + 1) == b"[" {
         i = matching(s, toks, i + 1) + 1;
     }
-    // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
-    let mut j = i;
-    while matches!(t(j), b"pub" | b"unsafe" | b"async" | b"extern") || t(j).first() == Some(&b'"') {
-        if t(j) == b"pub" && t(j + 1) == b"(" {
-            j = matching(s, toks, j + 1);
+    while matches!(t(i), b"pub" | b"unsafe" | b"async" | b"extern")
+        || (t(i) == b"const" && matches!(t(i + 1), b"fn" | b"unsafe" | b"extern"))
+        || t(i).first() == Some(&b'"')
+    {
+        if t(i) == b"pub" && t(i + 1) == b"(" {
+            i = matching(s, toks, i + 1);
         }
-        j += 1;
+        i += 1;
     }
-    let semi_item = matches!(t(j), b"const" | b"static" | b"use" | b"let" | b"type") && t(j + 1) != b"fn";
+    i
+}
+
+/// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
+fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
+    let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
+    let j = item_head(s, toks, i);
+    // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
+    let semi_item = matches!(t(j), b"const" | b"static" | b"use" | b"let" | b"type");
     // (an item with a keyword ends at its `;` or its block, not at a `,` of `<T, F>` or of its where clause)
     let keyword_item = matches!(t(j), b"fn" | b"struct" | b"enum" | b"union" | b"impl" | b"trait" | b"mod" | b"const" | b"static" | b"type" | b"use");
     // (a `:` that is not half of a `::` was passed: the type of a field or a parameter follows, `a: Map<K, V>,`)
@@ -533,11 +543,12 @@ pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut
 
 /// Also reports inserted bytes when a cfg_select! error message exceeds the space of the call.
 pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
-    if !src.contains("cfg") && !src.contains("extern crate") {
+    let may_test = !c.test_harness && may_have_test_attr(src);
+    if !may_test && !src.contains("cfg") && !src.contains("extern crate") {
         return None;
     }
     // (nothing the tokens below rewrite, and no `env` for the question of `env!`: its answer is no)
-    if !may_configure(src) && !src.contains("env") {
+    if !may_test && !may_configure(src) && !src.contains("env") {
         *env = Some(false);
         return None;
     }
@@ -566,10 +577,28 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
 /// may_configure says so (a program whose `cfg` is a variable's name, and the tokens of its whole text read on
 /// every edit)
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
-    if !may_configure(src) {
+    if !may_configure(src) && (c.test_harness || !may_have_test_attr(src)) {
         return None;
     }
     strip_noting(src, c, &mut None, externs)
+}
+
+pub(crate) fn may_have_test_attr(src: &str) -> bool {
+    src.contains("test") && src.match_indices('#').any(|(i, _)| {
+        trim_trivia(&src[i + 1..]).strip_prefix('[')
+            .is_some_and(|rest| trim_trivia(rest).strip_prefix("test").is_some_and(|after| trim_trivia(after).starts_with(']')))
+    })
+}
+
+fn attribute_sets_test(attr: &str, c: &CfgSet) -> bool {
+    let attr = trim_trivia(attr);
+    if attr.strip_prefix("test").is_some_and(|tail| trim_trivia(tail).is_empty()) {
+        return true;
+    }
+    let Some(args) = attr.strip_prefix("cfg_attr").map(trim_trivia)
+        .and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.strip_suffix(')')) else { return false };
+    let entries = attr_entries(args);
+    entries.split_first().is_some_and(|(pred, attrs)| cfg_holds(pred, c) && attrs.iter().any(|attr| attribute_sets_test(attr, c)))
 }
 
 /// Whether src may have what strip_toks rewrites: a `cfg` that a `(` or `!` follows (`#[cfg(..)]`, `cfg!(..)`, or
@@ -765,6 +794,21 @@ fn strip_toks(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs:
         }
         let rb = matching(s, &toks, lb);
         let name = t(lb + 1);
+        let inactive_test = !inner && !c.test_harness
+            && (name == b"test" && rb == lb + 2
+                || name == b"cfg_attr" && t(lb + 2) == b"(" && t(rb) == b"]"
+                    && src[toks[lb + 1].1..toks[rb - 1].2].contains("test")
+                    && attribute_sets_test(&src[toks[lb + 1].1..toks[rb - 1].2], c));
+        if inactive_test {
+            let head = item_head(s, &toks, rb + 1);
+            if t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
+                let e = thing_end(s, &toks, rb + 1);
+                blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
+                changed = true;
+                i = e + 1;
+                continue;
+            }
+        }
         if (name == b"cfg" || name == b"cfg_attr") && t(lb + 2) == b"(" {
             let pclose = matching(s, &toks, lb + 2);
             let (mut v, after) = eval(s, &toks, lb + 3, c);
@@ -823,6 +867,37 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn test_functions_require_the_harness() {
+        let src = concat!(
+            "/// Test only\n",
+            "#[allow(dead_code)] # /* spacing */ [test] pub(crate) const unsafe fn direct() {}\n",
+            "#[cfg_attr(all(), allow(dead_code), cfg_attr(all(), test))] fn configured() {}\n",
+            "#[cfg_attr(any(), test)] fn ordinary() {}\n",
+            "#[cfg(test)] fn cfg_only() {}\n",
+            "macro_rules! opaque { () => { #[test] fn generated() {} } }\n",
+        );
+        let mut cfg = CfgSet::default();
+        let configured = strip(src, &cfg).unwrap();
+        assert_eq!(configured.len(), src.len());
+        assert_eq!(configured.lines().count(), src.lines().count());
+        for removed in ["Test only", "fn direct", "fn configured", "fn cfg_only"] {
+            assert!(!configured.contains(removed), "{configured}");
+        }
+        assert!(configured.contains("fn ordinary") && configured.contains("#[test] fn generated"), "{configured}");
+
+        cfg.cfgs.push(("test".into(), None));
+        let configured = strip(src, &cfg).unwrap();
+        assert!(configured.contains("fn cfg_only") && !configured.contains("fn direct"), "{configured}");
+
+        cfg.test_harness = true;
+        let configured = strip(src, &cfg).unwrap();
+        assert!(configured.contains("fn direct") && configured.contains("fn configured"), "{configured}");
+
+        let only_test = "#[test] fn hidden() {}\nfn main() {}";
+        assert!(!strip_configured(only_test, &CfgSet::default(), &mut vec![]).unwrap().contains("hidden"));
     }
 
     #[test]
