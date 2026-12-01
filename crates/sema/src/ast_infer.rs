@@ -4098,6 +4098,21 @@ impl Inf<'_> {
         if n == "collect" {
             self.collects.push((rv, r));
         }
+        // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
+        // rustc's `Extend` impls give them; the prelude's `unzip<A, B>` does not say so, and a use that coerces an
+        // element (`classify(g)` of a `&&str` as a `&str`) then decided it (convert_case's split))
+        if n == "unzip" && args.is_empty() && self.prog.struct_index.contains_key("Vec") {
+            if let Some(item) = self.assoc_var(rv, "Item") {
+                let (a, b) = (self.var(), self.var());
+                let tb = self.prog.tuple_base(2);
+                let pair = self.adt(tb, vec![a, b]);
+                self.unify(item, pair);
+                let vb = self.prog.struct_index["Vec"];
+                let (va, vb2) = (self.adt(vb, vec![a]), self.adt(vb, vec![b]));
+                let res = self.adt(tb, vec![va, vb2]);
+                self.unify(r, res);
+            }
+        }
         r
     }
 
