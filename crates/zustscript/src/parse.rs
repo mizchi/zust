@@ -127,7 +127,7 @@ impl Parser {
         }
     }
 
-    fn lex(&mut self) -> PResult<Tok> {
+    fn lex(&mut self, allow_float: bool) -> PResult<Tok> {
         self.skip_ws()?;
         let pos = self.here();
         let start = self.i;
@@ -144,7 +144,7 @@ impl Parser {
         } else if c.is_ascii_digit() {
             let mut s = String::new();
             let mut float = false;
-            while self.at(0).is_ascii_digit() || self.at(0) == '_' || (self.at(0) == '.' && self.at(1).is_ascii_digit() && !float) {
+            while self.at(0).is_ascii_digit() || self.at(0) == '_' || (allow_float && self.at(0) == '.' && self.at(1).is_ascii_digit() && !float) {
                 if self.at(0) == '.' {
                     float = true;
                 }
@@ -154,7 +154,7 @@ impl Parser {
                 }
             }
             // (an exponent: `1.0e10`, `2e-3`)
-            if (self.at(0) == 'e' || self.at(0) == 'E')
+            if allow_float && (self.at(0) == 'e' || self.at(0) == 'E')
                 && (self.at(1).is_ascii_digit() || ((self.at(1) == '-' || self.at(1) == '+') && self.at(2).is_ascii_digit()))
             {
                 float = true;
@@ -214,7 +214,7 @@ impl Parser {
 
     fn peek(&mut self) -> PResult<&Tok> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.lex()?);
+            self.peeked = Some(self.lex(true)?);
         }
         Ok(self.peeked.as_ref().unwrap())
     }
@@ -1046,9 +1046,9 @@ impl Parser {
                     _ => {}
                 }
                 e = self.mk(pos, EK::Try(Box::new(e)));
-            } else if self.is(".")? {
-                self.next()?;
-                let t = self.next()?;
+            } else if self.eat(".")? {
+                // A numeric field ends before the next dot: `t.1.0` has two projections.
+                let t = self.lex(false)?;
                 let name = match t.t {
                     T::Ident(n) => n,
                     T::Int(n) => n.to_string(),
@@ -1481,4 +1481,25 @@ fn callback_ty(s: &str) -> Option<WTy> {
         None => return None,
     };
     Some(WTy::Callback(args, Box::new(ret), owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_tuple_fields_are_separate_projections() {
+        let mut parser = Parser::new("(0.125e1, t.12.0.1)");
+        let expr = parser.expr(false).unwrap();
+        assert_eq!(parser.peek().unwrap().t, T::Eof);
+        let EK::Tuple(parts) = &expr.kind else { panic!("expected a tuple") };
+        assert!(matches!(&parts[0].kind, EK::Lit(Lit::Float(f)) if f == "0.125e1"));
+        let mut field = &parts[1];
+        for index in ["1", "0", "12"] {
+            let EK::Field(base, name) = &field.kind else { panic!("expected field {index}") };
+            assert_eq!(name, index);
+            field = base;
+        }
+        assert!(matches!(&field.kind, EK::Var(n) if n == "t"));
+    }
 }
