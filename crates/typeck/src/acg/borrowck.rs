@@ -256,6 +256,9 @@ pub struct Bk {
     pub stmt_block: usize,
     /// Loan made for an expression (`&x`: the address of x; `x.m()` with a borrowed receiver: of the call)
     pub loan_of: HashMap<usize, u32>,
+    /// `*w` of an overloaded `Deref` that is borrowed (`&*w`): the deref's own borrow of w, which the reference holds
+    /// beside the loan of the place it reaches (shared, as through a `&`)
+    pub deref_loan: HashMap<usize, u32>,
     /// The next `&e` is an argument the call's result does not borrow from (its loan does not flow on)
     pub no_loan_src: bool,
     /// Hidden locals holding the loans of the arguments of the calls being lowered (live until the call)
@@ -3363,6 +3366,13 @@ impl Cx<'_> {
         let quiet = std::mem::take(&mut self.bk.no_loan_src);
         let Some((p, t)) = self.bk_place(e) else { return };
         let ln = self.bk.loans.len() as u32;
+        // (`&*w` with `w: Rc<u8>` or a type of the program: its deref borrows w itself (`Deref::deref(&w)`), which
+        // returning it from the function that owns w cannot outlive (E0515))
+        if p.proj.last() == Some(&Proj::Shr) && matches!(e, Expr::Unary(op, ..) if op == "*") {
+            if let Some(&dl) = self.bk.loan_of.get(&(e as *const Expr as usize)) {
+                self.bk.deref_loan.insert(e as *const Expr as usize, dl);
+            }
+        }
         self.bk.loan_of.insert(e as *const Expr as usize, ln);
         self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: false, capture: false });
         let l = p.local;
@@ -3499,7 +3509,7 @@ impl Cx<'_> {
 
     /// The type of the place of local type t through proj (None where it is not followed: an index of a slice's type
     /// is its element's)
-    fn place_ty(&self, t: Ty, proj: &[Proj]) -> Option<Ty> {
+    pub(crate) fn place_ty(&self, t: Ty, proj: &[Proj]) -> Option<Ty> {
         let mut t = t;
         for x in proj {
             t = match (x, t) {
@@ -5299,6 +5309,18 @@ impl Cx<'_> {
             Expr::Ref(_, x) => {
                 if let Some(&ln) = self.bk.loan_of.get(&(&**x as *const Expr as usize)) {
                     out.push(Src::Loan(ln));
+                }
+                if let Some(&ln) = self.bk.deref_loan.get(&(&**x as *const Expr as usize)) {
+                    out.push(Src::Loan(ln));
+                }
+            }
+            // (a copy out of an overloaded deref of a local (`*sc` with `Target = Cursor<'c>`): what the local holds, as
+            // Cx::expr's frames have it)
+            Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Struct(_))) && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0)) => {
+                if let Some((bp, _)) = self.bk_place(x).filter(|(bp, _)| bp.proj.iter().all(|p| matches!(p, Proj::Field(_)))) {
+                    if self.bk.locals[bp.local as usize].refs {
+                        out.push(Src::Local(bp.local));
+                    }
                 }
             }
             Expr::MethodCall(recv, name, _, args, _) => {

@@ -1065,6 +1065,23 @@ impl Cx<'_> {
                 if let Some(f) = self.bk.frames.last_mut() {
                     f.truncate(k);
                 }
+            } else if self.bk.frames.len() == n && self.bk_on() {
+                // (a copy out of an overloaded deref of a local (`let c = *sc;` with `sc: StepCursor<'c>`, `Target =
+                // Cursor<'c>`): what the target holds is what the local holds, not the borrow `deref(&sc)` takes of it
+                // (syn's `input.step(|cursor| { let mut cursor = *cursor; .. })`))
+                if let Expr::Unary(op, x, _) = strip_paren(e) {
+                    if op == "*" && matches!(self.peek(x), Some(Ty::Struct(_))) {
+                        if let Some((bp, _)) = self.bk_place(x).filter(|(bp, _)| bp.proj.iter().all(|p| matches!(p, borrowck::Proj::Field(_)))) {
+                            let refs = self.bk.locals[bp.local as usize].refs;
+                            if let Some(f) = self.bk.frames.last_mut() {
+                                f.truncate(k);
+                                if refs {
+                                    f.push(borrowck::Src::Local(bp.local));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if watched || at.is_some() {
@@ -3718,16 +3735,23 @@ impl Cx<'_> {
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
                     for ln in ls {
                         let Some(lo) = self.bk.loans.get(ln as usize) else { continue };
-                        if !lo.capture || !lo.place.proj.is_empty() {
+                        // (or of a field of a local, edition 2021's disjoint capture: `Cursor { s: self.s, .. }` with
+                        // `self: Cursor<'a>` and `s: &'a [u8]`)
+                        if !lo.capture || !lo.place.proj.iter().all(|x| matches!(x, borrowck::Proj::Field(_))) {
                             continue;
                         }
+                        let fs: Vec<String> = lo.place.proj.iter().filter_map(|x| match x {
+                            borrowck::Proj::Field(f) => Some(f.clone()),
+                            _ => None,
+                        }).collect();
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
+                        let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let (copy, refs) = self.bk_ty(lt);
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
-                        if (!refs || copy) && crate::ast_closure::value_uses_only(c, &name) {
+                        if (!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs) {
                             self.bk.confined.insert(ln, sid);
                             if refs {
                                 self.bk.confined_as.insert(ln, local);
