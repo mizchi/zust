@@ -1404,6 +1404,13 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
 
     /// Review of #147: many glob providers before the one with the name (no cut-off at 64 modules)
     #[test]
+    fn local_atomic_module_shadows_sync_glob() {
+        let src = "use std::sync::*; fn main() { mod atomic { pub fn value() -> u32 { 7 } } let _ = atomic::value(); }";
+        let out = super::rename_module_collisions_in(src, &[]).unwrap_or_else(|| src.to_string());
+        assert!(out.contains("mod atomic {") && out.contains("= atomic::value()"), "{out}");
+    }
+
+    #[test]
     fn glob_search_has_no_size_cutoff() {
         let mut src = String::from("mod d {\n");
         for i in 0..70 {
@@ -5378,7 +5385,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // name). The innermost block's wins over the module's items and imports)
     let mut block_imports: Vec<(usize, usize, Vec<u8>, Vec<u8>, usize, u8)> = vec![];
     // A block's own item takes precedence over a standard glob in its namespace.
-    if src.contains("spin_loop_hint") {
+    if src.contains("atomic") || src.contains("spin_loop_hint") {
         for at in 1..toks.len() {
             let imported_ns = match tok(at) { b"atomic" => NS_TYPE, b"spin_loop_hint" => NS_VALUE, _ => continue };
             let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
