@@ -2645,39 +2645,40 @@ impl Session {
             if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p')) {
                 continue;
             }
-            let t = src.get(it.start..it.end).unwrap_or("");
-            let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
-            let Some(rest) = t.strip_prefix("use ") else { continue };
-            let b = rest.as_bytes();
-            let mut k = 0;
-            while let Some(d) = rest[k..].find("::") {
-                let end = k + d;
-                let start = rest[..end].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
-                // (a lowercase enum's too, `use color::{red, green};`: only an enum's, not a module's, which a program
-                // with many `use`s has many of)
-                let lower_enum = || prog.struct_index.get(&rest[start..end]).is_some_and(|&id| prog.structs[id as usize].is_enum);
-                if start < end && (b[start].is_ascii_uppercase() || lower_enum()) {
-                    prog.use_prefixes.push(rest[start..end].to_string());
-                    // (the variants it brings of a lowercase enum: a glob, a list (not one renamed by `as`), or one)
-                    if !b[start].is_ascii_uppercase() || !prog.variant_binding_levels.is_empty() {
-                        let after = rest[end + 2..].trim_start();
-                        let enum_name = rest[start..end].to_string();
-                        let names: Vec<String> = if after.starts_with('*') {
-                            vec!["*".into()]
-                        } else if let Some(list) = after.strip_prefix('{').and_then(|l| l.split('}').next()) {
-                            list.split(',').map(str::trim).filter(|x| !x.is_empty() && !x.contains(' ')).map(String::from).collect()
-                        } else {
-                            // (`use color::red as renamed;` brings `renamed`, not `red`)
-                            let name = after.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
-                            let renamed = after[name.len()..].trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_')).next() == Some("as");
-                            if name.is_empty() || renamed { vec![] } else { vec![name.to_string()] }
-                        };
-                        for nm in names {
-                            prog.imported_variants.push((enum_name.clone(), nm));
-                        }
-                    }
+            let text = &src[it.start..it.end];
+            let mut ids = it.idents.iter().map(|&(a, b)| (a as usize, b as usize));
+            let Some((a, b)) = ids.next() else { continue };
+            // Only tokenize use declarations. In particular a public function may contain local imports.
+            let start = match &src[a..b] {
+                "use" => b,
+                "pub" => {
+                    let rest = text[b - it.start..].trim_start();
+                    let end = if rest.starts_with('(') { rest.find(')').map_or(b, |i| it.end - rest.len() + i + 1) } else { b };
+                    let Some((x, y)) = ids.find(|&(x, _)| x >= end) else { continue };
+                    if &src[x..y] != "use" { continue; }
+                    y
                 }
-                k = end + 2;
+                _ => continue,
+            };
+            let tree = src[start..it.end].as_bytes();
+            let toks = lexer::tokenize(tree);
+            let close = delimiter_ends(tree, &toks);
+            let mut leaves = Vec::new();
+            use_tree_names(tree, &toks, &close, 0, &mut Vec::new(), &mut leaves);
+            for (alias, path, _, module_only) in leaves {
+                if module_only { continue; }
+                let (owner, name) = if alias == b"*" {
+                    (path.last(), alias)
+                } else if let [.., owner, name] = path.as_slice() {
+                    (Some(owner), *name)
+                } else { continue };
+                let Some(owner) = owner.and_then(|o| std::str::from_utf8(o).ok()) else { continue };
+                let upper = owner.starts_with(|c: char| c.is_ascii_uppercase());
+                if !upper && !prog.struct_index.get(owner).is_some_and(|&id| prog.structs[id as usize].is_enum) { continue; }
+                prog.use_prefixes.push(owner.to_owned());
+                if alias == name && (!upper || !prog.variant_binding_levels.is_empty()) {
+                    prog.imported_variants.push((owner.to_owned(), std::str::from_utf8(name).unwrap().to_owned()));
+                }
             }
         }
         if deny_must_use {

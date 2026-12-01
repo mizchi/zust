@@ -46,7 +46,13 @@ mod records {
         x
     }
 }
+enum Light { Red, Yellow, Blue }
+use Light::{Red /* selected variant */, Yellow as Yellow};
+fn grouped(input: Light) -> u8 {
+    match input { Red => 1, Yellow => 3, _ => 2 }
+}
 fn main() {
+    println!("{} {}", grouped(Light::Blue), grouped(Light::Yellow));
     println!("{} {}", records::parameter(3), records::local());
     println!("{}", inherited(Color::red));
     println!("{}", generic::bound::<u8, u16>(Color::Green));
