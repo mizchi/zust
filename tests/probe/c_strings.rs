@@ -20,4 +20,7 @@ fn main() {
     println!("{:?}", CString::new("a\0b").is_err());
     let v = CString::new(vec![b'x', b'y']).unwrap().into_bytes();
     println!("{:?} {} {}", v, CString::default().as_bytes().len(), CString::default() == CString::new("").unwrap());
+    let copy: CString = lit.into();
+    let invalid = CString::new(vec![b'x', 0xff]).unwrap();
+    println!("{} {}", copy.to_string_lossy(), invalid.to_string_lossy());
 }

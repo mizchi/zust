@@ -390,6 +390,10 @@ impl Cx<'_> {
             });
         }
         let n = self.prog.structs[self.prog.base_of(sid) as usize].generics.len();
+        // `Wrapper::<'a> { item }` specifies a lifetime and leaves the types and consts to inference.
+        if ts.is_empty() && args.iter().all(|a| matches!(a, GArg::Lifetime(_))) {
+            return Ok(vec![None; n]);
+        }
         if ts.len() != n {
             let (ns, ks) = (if n == 1 { "" } else { "s" }, if ts.len() == 1 { " was" } else { "s were" });
             return err(SP, format!("struct takes {n} generic argument{ns} but {} generic argument{ks} supplied (E0107)", ts.len()));

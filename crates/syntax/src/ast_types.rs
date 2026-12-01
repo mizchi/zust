@@ -510,6 +510,13 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         return gat_app(base, &p.segs[1], self_ty);
     }
     let last = p.segs.last().ok_or("empty path")?;
+    if n == 3 && p.segs[0].name == "std" && p.segs[1].name == "process" {
+        match last.name.as_str() {
+            "ExitStatus" => return Ok(TySyn::Named("__ExitStatus".into())),
+            "Output" => return Ok(TySyn::Named("__ProcOutput".into())),
+            _ => {}
+        }
+    }
     // `io::Error` / `io::Result<T>` (the prelude's IoError)
     if n >= 2 && p.segs[n - 2].name == "io" && (last.name == "Result" || last.name == "Error") {
         let io_err = TySyn::Named("IoError".into());

@@ -1,7 +1,7 @@
 // std::path (Path / PathBuf / OsString) and std::process::Command, env::var_os / split_paths,
 // multiple From impls into the same type, closures that capture names inside format strings
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command, Output};
 
 struct Celsius(f64);
 impl From<i32> for Celsius {
@@ -25,9 +25,9 @@ fn main() {
     b.set_extension("md");
     println!("{} {}", b.display(), Path::new("/").join("etc").display());
     println!("{} {}", Path::new("/bin/sh").is_file(), Path::new("/").is_dir());
-    let o = Command::new("sh").arg("-c").arg("echo out; echo err 1>&2; exit 3").output().unwrap();
+    let o: Output = Command::new("sh").arg("-c").arg("echo out; echo err 1>&2; exit 3").output().unwrap();
     println!("{:?} {:?} {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr), o.status.success(), o.status);
-    let st = Command::new("true").status().unwrap();
+    let st: process::ExitStatus = Command::new("true").status().unwrap();
     println!("{} {}", st.success(), st);
     match Command::new("no-such-cmd-xyz").output() {
         Ok(_) => println!("ok?"),

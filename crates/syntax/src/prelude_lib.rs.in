@@ -4796,6 +4796,9 @@ impl Formatter {
         self.buf.push(c);
         Ok(())
     }
+    pub fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), __FmtError> {
+        self.write_str(args.__args_s.as_str())
+    }
 }
 
 // format! の書き込み先: 書く長さの見積もりだけ先に確保した String
@@ -8437,8 +8440,17 @@ impl CString {
     pub fn as_c_str(&self) -> &CStr {
         unsafe { &*(self as *const CString as *const CStr) }
     }
+    pub fn to_string_lossy(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.as_bytes())
+    }
     pub fn into_boxed_c_str(self) -> Box<CStr> {
         Box::new(CStr { b: self.b })
+    }
+}
+
+impl From<&CStr> for CString {
+    fn from(value: &CStr) -> CString {
+        value.to_owned()
     }
 }
 

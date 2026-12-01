@@ -22,7 +22,7 @@ struct Name(&'static str);
 
 impl Display for Name {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        f.write_str(self.0)
+        f.write_fmt(format_args!("{}", self.0))
     }
 }
 
@@ -81,6 +81,15 @@ mod errors {
     pub fn ok() -> Result<u8, Error> {
         Ok(7)
     }
+}
+
+mod facade {
+    mod shim { pub use core::*; }
+    pub use self::shim::fmt;
+}
+
+fn fmt_error_from_facade() -> core::fmt::Result {
+    Err(crate::facade::fmt::Error)
 }
 
 mod io_errors {
@@ -172,6 +181,7 @@ fn main() {
     println!("{:x} {:X}", hex::H(171), hex::H(205));
     println!("{}", hex::first(Ok(())));
     println!("{:?}", errors::ok());
+    println!("{:?}", fmt_error_from_facade());
     let r = io_errors::twice("/nonexistent/zust-probe");
     println!("{} {}", io_errors::kind(&r), io_errors::size("/nonexistent/zust-probe").is_err());
     println!("{} {} {}", glob_value::G, own_fn::F, own_alias::Q);

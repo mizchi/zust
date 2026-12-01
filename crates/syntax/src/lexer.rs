@@ -3637,6 +3637,9 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
                 return true;
             }
+            if words().any(|w| w == "process") {
+                return true;
+            }
         }
     }
     false
@@ -3652,6 +3655,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     match (module, name) {
         (b"fmt", b"Error") => NS_ANY,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
+        (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
         _ => 0,
     }
 }
@@ -4340,7 +4344,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // (and one under its own name that std_shadows names, `use core::fmt::Result;`, in that item's namespaces:
             //  beside the scope's own item of another namespace (a `fn Result`), and in a block beside the module's
             //  `type Result<T>` too, which it shadows there (at a module's level the two are an E0255))
-            let shadow_ns = if local == name[0] && mpath.len() >= 2 { std_shadows(&mpath[mpath.len() - 1], &name[0]) } else { 0 };
+            let shadow_ns = if local == name[0] { std_shadows(&mpath[mpath.len() - 1], &name[0]) } else { 0 };
             let clash = def_ns.get(&(sc, local.clone())).is_some_and(|&d| d & shadow_ns != 0);
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {
