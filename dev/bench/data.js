@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796146021137,
+  "lastUpdate": 1796146025198,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -212363,6 +212363,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1614,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5668,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "33fc37c8926231964b75e1cf61bf9137d8e00a0c",
+          "message": "Region check part 101: type parameters of fn pointer types solved by closures, under binders too (normalize-under-binder/issue-62529-2) (higher-ranked bounds, 59) (#557)\n\nRegion check part 101: type parameters of fn pointer types solved by closures, under binders too (normalize-under-binder/issue-62529-2) (higher-ranked bounds, 59)",
+          "timestamp": "2026-12-02T02:08:57+09:00",
+          "tree_id": "f44cff82434f7bdcc00321b2d533c5cbc5cc6c00",
+          "url": "https://github.com/mizchi/zust/commit/33fc37c8926231964b75e1cf61bf9137d8e00a0c"
+        },
+        "date": 1796146024571,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.08,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1615,
             "unit": "tests"
           },
           {
