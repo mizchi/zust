@@ -47,6 +47,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "checked_sub"
             | "checked_mul"
             | "checked_div"
+            | "checked_ilog10"
             | "wrapping_shl"
             | "wrapping_shr"
             | "checked_shl"
@@ -4460,6 +4461,10 @@ impl Inf<'_> {
             }
             "leading_ones" | "trailing_ones" => self.known(Ty::U32),
             "checked_abs" | "checked_neg" => self.option_of(rv),
+            "checked_ilog10" => {
+                let digits = self.known(Ty::U32);
+                self.option_of(digits)
+            }
             "wrapping_abs" | "saturating_abs" | "saturating_neg" => rv,
             "overflowing_neg" | "overflowing_abs" => {
                 let b = self.known(Ty::Bool);
