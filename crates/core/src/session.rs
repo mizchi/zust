@@ -3086,6 +3086,9 @@ impl Session {
         if let Some(e) = supertrait_lifetime_error(&src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = where_projection_outlives_error(&src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
             return Err(e);
         }
@@ -15119,6 +15122,137 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
                 let line = src[..abs].matches('\n').count() + 1;
                 let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
                 return Some(format!("{line}:{col}: lifetime bound not satisfied: `{g}` asks `{arg}: 'static` (E0478)"));
+            }
+        }
+    }
+    None
+}
+
+/// E0803: a fn's where clause on a qualified projection (`<() as Project<'a, 'b>>::Item: Eq`) whose impl requires an
+/// outlives of its lifetimes (`impl<'a, 'b> Project<'a, 'b> for () where 'a: 'b`) that the fn does not declare of the
+/// projection's (`fn bar<'a, 'b>()`): rustc's "cannot infer an appropriate lifetime .. due to conflicting requirements"
+/// at the bound (regions/regions-normalize-in-where-clause-list.rs). `'static` outlives every lifetime; one outliving
+/// 'static must be it. Read from the headers' texts: an impl with lifetime parameters only, the one of the trait for the
+/// self type
+fn where_projection_outlives_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    let tight = |t: &str| -> String { blank_comments(t).chars().filter(|c| !c.is_whitespace()).collect() };
+    // (the outlives pairs a header's generic list and where clause write: `'a:'b`, `'a:'b+'c`)
+    fn outlives(t: &str) -> Vec<(String, String)> {
+        let mut out = vec![];
+        let b = t.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' && (i == 0 || matches!(b[i - 1], b'<' | b',' | b'e' | b' ')) {
+                let j = (i + 1..b.len()).find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_')).unwrap_or(b.len());
+                let l = &t[i..j];
+                if b.get(j) == Some(&b':') && b.get(j + 1) != Some(&b':') {
+                    let mut k = j + 1;
+                    loop {
+                        if b.get(k) != Some(&b'\'') {
+                            break;
+                        }
+                        let e = (k + 1..b.len()).find(|&e| !(b[e].is_ascii_alphanumeric() || b[e] == b'_')).unwrap_or(b.len());
+                        out.push((l.to_string(), t[k..e].to_string()));
+                        if b.get(e) == Some(&b'+') {
+                            k = e + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+    // (impls: trait, its lifetime arguments, the self type, the outlives they require)
+    let mut impls: Vec<(String, Vec<String>, String, Vec<(String, String)>)> = vec![];
+    for it in &items[..user.min(items.len())] {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) {
+            continue;
+        }
+        let raw = src.get(it.start..it.end).unwrap_or("");
+        let head = &raw[..raw.find('{').unwrap_or(raw.len())];
+        if !head.contains('\'') || !head.trim_start().starts_with("impl") {
+            continue;
+        }
+        let h = tight(head);
+        let Some(r) = h.strip_prefix("impl") else { continue };
+        let (gens, r) = match r.strip_prefix('<') {
+            Some(g) => match g.find('>') {
+                Some(e) => (&g[..e], &g[e + 1..]),
+                None => continue,
+            },
+            None => continue,
+        };
+        if gens.split(',').any(|g| !g.starts_with('\'')) {
+            continue;
+        }
+        let Some(lt) = r.find('<') else { continue };
+        let tr = &r[..lt];
+        let Some(ge) = r[lt..].find('>').map(|e| lt + e) else { continue };
+        let targs: Vec<String> = r[lt + 1..ge].split(',').map(str::to_string).collect();
+        if !targs.iter().all(|a| a.starts_with('\'')) || !r[ge + 1..].starts_with("for") {
+            continue;
+        }
+        let rest = &r[ge + 4..];
+        let (st, wh) = match rest.find("where") {
+            Some(w) => (&rest[..w], &rest[w + 5..]),
+            None => (rest, ""),
+        };
+        let mut need = outlives(gens);
+        need.extend(outlives(&format!(",{wh}")));
+        if need.is_empty() || st.contains('\'') {
+            continue;
+        }
+        impls.push((tr.to_string(), targs, st.to_string(), need));
+    }
+    if impls.is_empty() {
+        return None;
+    }
+    for it in &items[..user.min(items.len())] {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+            continue;
+        }
+        let raw = src.get(it.start..it.end).unwrap_or("");
+        let head = &raw[..raw.find('{').unwrap_or(raw.len())];
+        if !head.contains("where") || !head.contains(" as ") || !head.contains("fn ") {
+            continue;
+        }
+        let h = tight(head);
+        let Some(w) = h.find("where") else { continue };
+        let declared = outlives(&h);
+        for (tr, targs, st, need) in &impls {
+            if impls.iter().filter(|o| &o.0 == tr && &o.2 == st).count() != 1 {
+                continue;
+            }
+            let pat = format!("<{st}as{tr}<");
+            let Some(p) = h[w..].find(&pat).map(|p| w + p) else { continue };
+            let a0 = p + pat.len();
+            let Some(ae) = h[a0..].find('>').map(|e| a0 + e) else { continue };
+            let args: Vec<&str> = h[a0..ae].split(',').collect();
+            if args.len() != targs.len() {
+                continue;
+            }
+            let map = |l: &str| -> String { targs.iter().position(|x| x == l).map_or(l.to_string(), |k| args[k].to_string()) };
+            for (x, y) in need {
+                let (x, y) = (map(x), map(y));
+                let holds = x == y || y != "'static" && x == "'static" || y == "'static" && x == "'static" || declared.iter().any(|d| d.0 == x && d.1 == y);
+                let holds = holds || (x == "'static");
+                if holds {
+                    continue;
+                }
+                // (at the bound: past the projection's `:` in the text as written)
+                let raw_w = head.find("where").unwrap_or(0);
+                let proj = head[raw_w..].find(" as ").map(|k| raw_w + k).unwrap_or(raw_w);
+                let colon = head[proj..].find(">::").and_then(|k| head[proj + k..].find(':').map(|c| proj + k + c)).and_then(|c| head[c + 3..].find(':').map(|d| c + 3 + d)).unwrap_or(proj);
+                let off = colon + 1 + head[colon + 1..].len() - head[colon + 1..].trim_start().len();
+                let abs = it.start + off;
+                let line = src[..abs].matches('\n').count() + 1;
+                let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
+                return Some(format!("{line}:{col}: cannot infer an appropriate lifetime for lifetime parameter `{x}` due to conflicting requirements: the impl of `{tr}` asks `{x}: {y}` (E0803)"));
             }
         }
     }
