@@ -913,6 +913,120 @@ pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
     ok && seen
 }
 
+/// Whether closure c's body uses its capture n only as a value it reads (`i + end`, `&s[i..end]`, `f(end)`): never
+/// borrowed (`&n`, a method's receiver, a field's or an index's base, a match's scrutinee, a `let`'s value), nor in a
+/// macro or a closure in it. A capture of a type that holds no reference, so used, is not what the closure's result
+/// borrows (Bk::confined)
+pub fn value_uses_only(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return false;
+    }
+    // (nor the value of a `let` that binds by reference (`let ref x = n;`), which borrows it)
+    if let_ref_of(body, n, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    value_walk(body, n, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+/// Whether a block in e has a `let` that binds by `ref` / `ref mut` whose value is n or a part of it
+fn let_ref_of(e: &Expr, n: &str, d: u32) -> bool {
+    if d > 64 {
+        return true;
+    }
+    fn block(b: &crate::parse::Block, n: &str, d: u32) -> bool {
+        b.stmts.iter().any(|s| match s {
+            Stmt::Let(p, _, init, els, ..) => {
+                (init.as_ref().is_some_and(|x| rooted_at(x, n)) && pat_binds_by_ref(p))
+                    || init.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1))
+                    || els.as_ref().is_some_and(|b| block(b, n, d + 1))
+            }
+            Stmt::Expr(x, _) => let_ref_of(x, n, d + 1),
+            _ => false,
+        })
+    }
+    match e {
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, d),
+        Expr::If(c, t, el) => let_ref_of(c, n, d + 1) || block(t, n, d) || el.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1)),
+        Expr::While(_, c, b) => let_ref_of(c, n, d + 1) || block(b, n, d),
+        Expr::For(_, _, it, b) => let_ref_of(it, n, d + 1) || block(b, n, d),
+        _ => {
+            let mut found = false;
+            each_child(e, &mut |c| found = found || let_ref_of(c, n, d + 1));
+            found
+        }
+    }
+}
+
+/// Whether pattern p binds a name by `ref` / `ref mut`
+fn pat_binds_by_ref(p: &Pat) -> bool {
+    match p {
+        Pat::Ident(by_ref, _, _, sub) => *by_ref || sub.as_deref().is_some_and(pat_binds_by_ref),
+        Pat::Ref(_, q) => pat_binds_by_ref(q),
+        Pat::Or(v, _) | Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) => v.iter().any(pat_binds_by_ref),
+        Pat::Struct(_, fs, _) => fs.iter().any(|f| pat_binds_by_ref(&f.1)),
+        _ => false,
+    }
+}
+
+/// e is the name n, or a field or an index of it (`n.f`, `n[i]`)
+fn rooted_at(e: &Expr, n: &str) -> bool {
+    match e {
+        Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => rooted_at(x, n),
+        x => is_name(x, n),
+    }
+}
+
+fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n) => *ok = false,
+        Expr::MethodCall(r, ..) if rooted_at(r, n) => *ok = false,
+        Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n) => *ok = false,
+        Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n) => *ok = false,
+        Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n) => *ok = false,
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(..) => {
+            let mut inner = false;
+            value_walk_any(e, n, &mut inner, d + 1);
+            if inner {
+                *ok = false;
+            }
+        }
+        x if is_name(x, n) => *seen = true,
+        _ => each_child(e, &mut |c| value_walk(c, n, ok, seen, d + 1)),
+    }
+}
+
+/// Whether e names n anywhere
+fn value_walk_any(e: &Expr, n: &str, found: &mut bool, d: u32) {
+    if *found || d > 64 {
+        *found = true;
+        return;
+    }
+    match e {
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *found = true;
+            }
+        }
+        x if is_name(x, n) => *found = true,
+        _ => each_child(e, &mut |c| value_walk_any(c, n, found, d + 1)),
+    }
+}
+
 fn is_name(e: &Expr, n: &str) -> bool {
     match e {
         Expr::Paren(x) => is_name(x, n),

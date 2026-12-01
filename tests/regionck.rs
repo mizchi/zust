@@ -7878,3 +7878,48 @@ fn part95_review_gat_checks_in_other_shapes() {
     errors_at("pub trait A {\n    type X<'a>;\n}\nimpl A for \n    &u8 {\n    type X<'a> = () where Self: 'a;\n}\nfn main() {}\n", &[(6, "impl has stricter requirements than trait")], "a header over lines");
     errors_at("pub type Erased<'s> = ();\npub trait A<T> {\n    type X<'a> where Self: 'a;\n}\nimpl<'s> A<&'s ()> for Erased<'s> {\n    type X<'a> = ();\n}\npub trait B<'x, T> {\n    type X<'a> where Self: 'x;\n}\nimpl<'s, 't> B<'s, &'s &'t ()> for &'t () {\n    type X<'a> = ();\n}\nfn main() {}\n", &[], "an alias, the trait's arguments");
 }
+
+#[test]
+fn part96_implied_bounds_of_an_impls_self_type() {
+    // (`&'a self` of `impl<K> M<K>` implies `K: 'a`, so a method's where clause may write `&'a K` (indexmap's
+    // `binary_search_by`); without it, `&'a Self` in a bound needs `K: 'a` (E0309, rustc 1.97))
+    errors_at("use std::cmp::Ordering;\npub struct M<K, V> {\n    k: Vec<K>,\n    v: Vec<V>,\n}\nimpl<K, V> M<K, V> {\n    pub fn bs<'a, F>(&'a self, f: F) -> usize\n    where\n        F: FnMut(&'a K, &'a V) -> Ordering,\n    {\n        let _ = f;\n        0\n    }\n}\nfn main() {}\n", &[], "a where clause");
+    errors_at("pub struct M2<'b, K> {\n    k: &'b Vec<K>,\n}\nimpl<'b, K> M2<'b, K> {\n    pub fn f<'a, F: Fn(&'a &'b u8)>(&'a self, f: F) {\n        let _ = f;\n    }\n}\nimpl<K: Clone> M<K> {\n    pub fn g<'a, F>(&'a self, f: F) where F: FnMut(&'a K) {\n        let _ = f;\n    }\n}\npub struct M<K> {\n    k: Vec<K>,\n}\nfn main() {}\n", &[], "a lifetime of the self type, a bounded impl");
+    errors_at("pub struct M<K> {\n    k: Vec<K>,\n}\nimpl<K> M<K> {\n    pub fn f<'a, F: Fn(&'a Self)>(f: F) {\n        let _ = f;\n    }\n}\nfn main() {}\n", &[(5, "the parameter type `K` may not live long enough")], "no receiver");
+}
+
+#[test]
+fn part96_self_assoc_types_of_trait_impl_methods() {
+    // (`fn next(&mut self) -> Option<Self::Item>` of `type Item = MutBorrowedBit<'a>`, invariant in 'a: the result is
+    // the impl's 'a, not the `&mut self` borrow's (bit-vec's IterMut; rustc 1.97 accepts it); a reference to a local
+    // returned as `Self::Item` is still E0515)
+    errors_at("use std::cell::RefCell;\npub struct MutBorrowedBit<'a> {\n    vec: RefCell<&'a mut Vec<u8>>,\n}\npub struct IterMut<'a> {\n    vec: &'a mut Vec<u8>,\n}\nimpl<'a> IterMut<'a> {\n    fn get(&mut self) -> Option<MutBorrowedBit<'a>> {\n        None\n    }\n}\nimpl<'a> Iterator for IterMut<'a> {\n    type Item = MutBorrowedBit<'a>;\n    fn next(&mut self) -> Option<Self::Item> {\n        self.get()\n    }\n}\nfn main() {}\n", &[], "an invariant item");
+    errors_at("pub struct It<'a> {\n    v: &'a [u8],\n}\nimpl<'a> Iterator for It<'a> {\n    type Item = &'a u8;\n    fn next(&mut self) -> Option<Self::Item> {\n        let x = 5u8;\n        Some(&x)\n    }\n}\nfn main() {}\n", &[(8, "E0515")], "a local");
+}
+
+#[test]
+fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
+    // (`|| Ok(f())` of `f: F` with `F: FnOnce() -> T` takes f by value, so the closure holds it and borrows nothing of
+    // the fn's (once_cell's get_or_init, rustc 1.97 accepts it); of `F: Fn() -> T` the closure borrows f, which a
+    // returned closure may not)
+    errors_at("pub struct C<T> {\n    v: Option<T>,\n}\nimpl<T> C<T> {\n    pub fn a<F: FnOnce() -> T>(&self, f: F) -> &T {\n        match self.b(|| Ok::<T, u8>(f())) {\n            Ok(v) => v,\n            Err(_) => loop {},\n        }\n    }\n    pub fn b<F: FnOnce() -> Result<T, E>, E>(&self, f: F) -> Result<&T, E> {\n        let _ = f;\n        Ok(self.v.as_ref().unwrap())\n    }\n}\npub fn make<T, F: FnOnce() -> T>(f: F) -> impl FnOnce() -> T {\n    || f()\n}\npub fn boxed<T: 'static, F: 'static>(f: F) -> Box<dyn FnOnce() -> T> where F: FnOnce() -> T {\n    Box::new(|| f())\n}\nfn main() {}\n", &[], "FnOnce");
+}
+
+#[test]
+fn part96_value_captures_are_not_what_a_closures_result_borrows() {
+    // (`o.map(|i| &s[i..end])` with `end: usize`: the closure borrows `end` but reads it as a value, so the result,
+    // which holds a reference, holds none to it (mime's `suffix`, rustc 1.97 accepts it); a `Map` that holds the
+    // closure, returned, still borrows it (E0373))
+    errors_at("pub fn f<'a>(s: &'a str, o: Option<usize>) -> Option<&'a str> {\n    let end = s.len();\n    o.map(|i| &s[i..end])\n}\npub struct M {\n    source: &'static str,\n    plus: Option<usize>,\n}\npub struct Name<'a> {\n    source: &'a str,\n}\nimpl M {\n    pub fn suffix<'a>(&'a self) -> Option<Name<'a>> {\n        let end = self.source.len();\n        self.plus.map(|idx| Name { source: &self.source[idx + 1..end] })\n    }\n}\nfn main() {}\n", &[], "a value capture");
+    errors_at("pub fn bad<'a>(v: &'a Vec<u8>) -> impl Iterator<Item = u8> + 'a {\n    let end = 3u8;\n    v.iter().map(|x| x + end)\n}\nfn main() {}\n", &[(3, "closure may outlive the current function, but it borrows `end`")], "a returned Map");
+}
+
+#[test]
+fn part96_review_captures_and_self_assoc_in_other_shapes() {
+    // (each checked with rustc 1.97: a `let ref` of the capture in the closure borrows it (E0506 after); a `FnOnce +
+    // Copy` parameter is copied by the call, so the returned closure borrows it; a GAT with lifetime arguments keeps
+    // them apart, `Self::Out<'a>` is no `Self::Out<'b>`)
+    errors_at("pub fn f() {\n    let mut n = 1u8;\n    let r = Some(()).map(|_| {\n        let ref x = n;\n        x\n    }).unwrap();\n    n = 2;\n    println!(\"{} {}\", r, n);\n}\nfn main() {}\n", &[(7, "cannot assign to `n` because it is borrowed")], "let ref");
+    errors_at("pub fn make<F: FnOnce() + Copy>(f: F) -> impl FnOnce() { || f() }\nfn main() {}\n", &[(1, "")], "FnOnce + Copy");
+    errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
+}

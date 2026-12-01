@@ -16,6 +16,9 @@ pub struct Known {
     /// The lifetimes and type parameters in scope
     pub lts: Vec<String>,
     pub tparams: Vec<String>,
+    /// What an impl's `Self` is made of, its lifetimes and type parameters (`impl<K> M<K>`: K), where the self type is
+    /// read whole: `&'a self` implies `K: 'a`. None: `Self` is vague (a trait's, or a self type with a trait object)
+    pub self_comps: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// A trait of this name may require Self to outlive a lifetime: not one of std's (Any aside, which no program
@@ -73,6 +76,20 @@ impl Known {
             }
             k.pairs.extend(r.wf_pairs.iter().cloned());
             k.vague.extend(r.wf_vague.iter().cloned());
+            // (an impl's self type: its lifetimes by its region slots, its type parameters by its names)
+            if !o.is_trait {
+                let lts: Option<Vec<String>> = r.self_slots.iter().map(|&c| name(c).filter(|_| c == R_STATIC || (c as usize) < r.lts.len())).collect();
+                let mut tps = vec![];
+                if let (Some(lts), true) = (lts, self_ty_params(&o.self_ty, &k.tparams, &mut tps, 0)) {
+                    k.self_comps = Some((lts, tps));
+                }
+            }
+        } else if !o.is_trait && !ty_has_ref(&o.self_ty, 0) {
+            // (a header with no lifetime and no reference: a self type without lifetimes)
+            let mut tps = vec![];
+            if self_ty_params(&o.self_ty, &k.tparams, &mut tps, 0) {
+                k.self_comps = Some((vec![], tps));
+            }
         }
         k
     }
@@ -200,7 +217,13 @@ impl Known {
                         return;
                     }
                     if s.name == "Self" {
-                        *vague = true;
+                        match &self.self_comps {
+                            Some((l, t)) if s.args.is_empty() => {
+                                ls.extend(l.iter().cloned());
+                                ts.extend(t.iter().cloned());
+                            }
+                            _ => *vague = true,
+                        }
                         return;
                     }
                 }
@@ -493,6 +516,39 @@ pub fn at(e: (Option<Pos>, String)) -> String {
     match e.0 {
         Some(p) => format!("{}:{}: {}", p.line, p.col + 1, e.1),
         None => e.1,
+    }
+}
+
+/// Whether a self type has a reference or a raw pointer in it (whose lifetime the header may elide)
+fn ty_has_ref(t: &crate::types::TySyn, depth: u32) -> bool {
+    use crate::types::TySyn;
+    depth > 12
+        || match t {
+            TySyn::Ref(..) | TySyn::Ptr(..) => true,
+            TySyn::Slice(i) | TySyn::Array(i, _) => ty_has_ref(i, depth + 1),
+            TySyn::App(_, args) | TySyn::Tuple(args) => args.iter().any(|a| ty_has_ref(a, depth + 1)),
+            _ => false,
+        }
+}
+
+/// The type parameters (among `tparams`) an impl's self type names, into out; false where a part of it is not read
+/// (a trait object, a fn pointer, a projection)
+fn self_ty_params(t: &crate::types::TySyn, tparams: &[String], out: &mut Vec<String>, depth: u32) -> bool {
+    use crate::types::TySyn;
+    if depth > 12 {
+        return false;
+    }
+    match t {
+        TySyn::Prim(_) | TySyn::Str => true,
+        TySyn::Named(n) => {
+            if tparams.contains(n) && !out.contains(n) {
+                out.push(n.clone());
+            }
+            true
+        }
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self_ty_params(i, tparams, out, depth + 1),
+        TySyn::App(_, args) | TySyn::Tuple(args) => args.iter().all(|a| self_ty_params(a, tparams, out, depth + 1)),
+        TySyn::Dyn(_) | TySyn::FnPtr(_) | TySyn::Assoc(..) | TySyn::Infer => false,
     }
 }
 
