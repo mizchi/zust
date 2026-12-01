@@ -3650,6 +3650,12 @@ impl Cx<'_> {
     /// (variance), so that `<T as Trait<'a>>::Type` is no `<T as Trait<'b>>::Type` unless 'a and 'b are one
     /// (associated-types/associated-types-subtyping-1.rs, -project-from-hrtb-in-fn-body.rs). Written as the shorthand
     /// (`I::A`), a fresh one. Only a trait path whose arguments name one lifetime of the function's, or 'static
+    /// A projection of a bound under a binder written as a type argument (`bar::<<T as MyTrait<'a>>::Output>()` with
+    /// `for<'x> T: MyTrait<'x>`), its placeholder with no region of the function's (rg.ph): its tree is a region that
+    /// T's and the trait's lifetimes outlive, so what the callee asks of it (`T: 'a` of `fn bar<'a, T: 'a>`) is asked of
+    /// them, as rustc's outlives components are. Or, where a where clause of the function bounds that very projection
+    /// (`<T as MyTrait<'a>>::Output: 'b`, by the trait's lifetime arguments: ty_outlives' `T::Output@'a`), that
+    /// clause's lifetime (nll/ty-outlives/projection-where-clause-env-wrong-lifetime.rs). None for any other type
     pub(crate) fn rg_hr_proj_ann(&mut self, ann: &PTy, t: Ty) -> Option<RT> {
         let (PTy::Path(q, path), Ty::Struct(asid)) = (ann, t) else { return None };
         let prog = self.prog;
@@ -5081,9 +5087,14 @@ impl Cx<'_> {
         // (type arguments written (`f::<&'a u8>()`): with the regions they name)
         if let Some(tf) = turbofish {
             let first = sig0.trait_of.is_some() as usize;
-            for (i, a) in tf.iter().enumerate() {
+            // (the type arguments only, by their place among them: `bar::<'static, X>` gives X for the first)
+            for (i, a) in tf.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).enumerate() {
                 let (GArg::Ty(pt), Some(Some(t))) = (a, sol.get(first + i)) else { continue };
                 if !crate::regions::names_lt(pt) {
+                    continue;
+                }
+                if let Some(tr) = hr_proj_targ(prog, rg, pt, *t, sp) {
+                    targs[first + i] = Some(tr);
                     continue;
                 }
                 let mut s = crate::regions::Slots { lts: rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
@@ -6807,4 +6818,51 @@ pub(crate) fn has_fn_ty(t: Ty, depth: u32) -> bool {
         Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => has_fn_ty(*i, depth + 1),
         _ => false,
     }
+}
+
+fn hr_proj_targ(prog: &Program, rg: &mut Rg, pt: &PTy, t: Ty, sp: Sp) -> Option<RT> {
+    let Ty::Struct(asid) = t else { return None };
+    let (base, _, name) = prog.assoc_placeholder_of(asid)?;
+    if rg.ph.iter().any(|x| x.0 == asid) || count(prog, t, 0) != Some(1) {
+        return None;
+    }
+    let PTy::Path(Some(q), path) = pt else { return None };
+    let PTy::Path(None, qp) = &**q else { return None };
+    let [qs] = qp.segs.as_slice() else { return None };
+    if !qs.args.is_empty() || path.segs.last().is_none_or(|l| l.name != name || !l.args.is_empty()) {
+        return None;
+    }
+    let tseg = path.segs.get(path.segs.len().checked_sub(2)?)?;
+    let ls: Vec<&str> = tseg.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+    if ls.is_empty() || ls.len() != tseg.args.len() {
+        return None;
+    }
+    let region = |rg: &Rg, l: &str| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| rg.lts.get(p).copied()) };
+    let rl: Vec<u32> = ls.iter().map(|l| region(rg, l)).collect::<Option<Vec<u32>>>()?;
+    let vt = rg.ph.iter().find(|x| x.0 == base).map(|x| x.1)?;
+    // (the trait's declaration bounding it by a lifetime (`type Output: 'a;`): not read here)
+    let short = tseg.name.rsplit("::").next().unwrap_or(&tseg.name).to_string();
+    if prog.assoc_bounds.get(&(short, name.clone())).is_some_and(|d| d.iter().any(|b| b.starts_with('\''))) {
+        return None;
+    }
+    let key = format!("{}::{name}", qs.name);
+    let exact = format!("{key}@{}", ls.join(","));
+    let rs = prog.sigs.get(rg.base as usize).and_then(|s| s.regions.clone());
+    let to = rs.as_deref().map(|r| r.ty_outlives.clone()).unwrap_or_default();
+    // (a where clause on the projection by its shorthand (`T::Output: 'a`), which does not tell the trait's
+    // lifetimes: as before)
+    let plain = to.iter().filter(|x| x.0 == key).count();
+    let qualified = to.iter().filter(|x| x.0.strip_prefix(&key).is_some_and(|r| r.starts_with('@'))).count();
+    if plain > qualified {
+        return None;
+    }
+    if let Some(r) = to.iter().find(|x| x.0 == exact).and_then(|x| if x.1 == R_STATIC { Some(STATIC) } else { rg.lts.get(x.1 as usize).copied() }) {
+        return Some(vec![r]);
+    }
+    let w = rg.var();
+    rg.edge(vt, w, sp);
+    for r in rl {
+        rg.edge(r, w, sp);
+    }
+    Some(vec![w])
 }

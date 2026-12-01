@@ -8322,3 +8322,13 @@ fn part103_struct_where_clauses_on_themselves_with_no_bounds() {
     // (with bounds, or of another type: no overflow)
     errors_at("pub struct Bar where for<'a> &'a Self: Sized;\npub struct Baz<T>(T) where Vec<T>:, for<'a> &'a mut T:;\nfn main() {}\n", &[], "no overflow");
 }
+
+#[test]
+fn part104_projections_of_bounds_under_binders_as_type_arguments() {
+    // (`bar::<<T as MyTrait<'a>>::Output>()` with `for<'x> T: MyTrait<'x>` and `fn bar<'a, T: 'a>`: the projection
+    // outlives what T and 'a both outlive, unless a where clause on that very projection gives more (one on `<T as
+    // MyTrait<'b>>::Output` does not): nll/ty-outlives/projection-where-clause-env-wrong-lifetime; each checked against
+    // rustc 1.97)
+    errors_at("trait MyTrait<'a> { type Output; }\nfn bar<'a, T>() -> &'a () where T: 'a { &() }\npub fn none<'a, T>() -> &'a () where for<'x> T: MyTrait<'x> { bar::<<T as MyTrait<'a>>::Output>() }\npub fn wrong<'a, 'b, T>() -> &'a () where for<'x> T: MyTrait<'x>, <T as MyTrait<'b>>::Output: 'a { bar::<<T as MyTrait<'a>>::Output>() }\npub fn stat<'a, T: 'a>() -> &'static () where for<'x> T: MyTrait<'x> { bar::<'static, <T as MyTrait<'a>>::Output>() }\nfn main() {}\n", &[(3, "may not live long enough"), (4, "may not live long enough"), (5, "lifetime may not live long enough")], "hr projection targs");
+    errors_at("trait MyTrait<'a> { type Output; }\nfn bar<'a, T>() -> &'a () where T: 'a { &() }\npub fn right<'a, 'b, T>() -> &'a () where for<'x> T: MyTrait<'x>, <T as MyTrait<'a>>::Output: 'a { bar::<<T as MyTrait<'a>>::Output>() }\npub fn tstat<'a, T: 'static>() -> &'a () where for<'x> T: MyTrait<'x> { bar::<<T as MyTrait<'a>>::Output>() }\npub fn ta<'a, T: 'a>() -> &'a () where for<'x> T: MyTrait<'x> { bar::<<T as MyTrait<'a>>::Output>() }\nfn main() {}\n", &[], "hr projection targs given");
+}
