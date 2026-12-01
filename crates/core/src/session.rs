@@ -2690,7 +2690,8 @@ impl Session {
             for id in 0..prog.sigs.len() {
                 let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
                 let sig = &prog.sigs[id];
-                if sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
+                // (a free fn, or a method of an impl or a trait: an item of its own, `ImplMember` / `TraitMember`)
+                if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) || (matches!(items[ii].kind, ItemKind::Normal) && (sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()))) {
                     continue;
                 }
                 // (a generic fn's header that writes a binder in a where clause; the comments are blanked only then)
@@ -2707,7 +2708,8 @@ impl Session {
                 let lts: Vec<String> = sig.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
                 let mut out = vec![];
                 for (subj, bounds) in &preds {
-                    if !subj.trim_start().starts_with("for") {
+                    // (`Self` in a method's subject: not read)
+                    if !subj.trim_start().starts_with("for") || subj.contains("Self") {
                         continue;
                     }
                     let Some((body, codes, binder)) = crate::regions::where_subject_codes(subj, &lts, &gn, &[]) else { continue };
