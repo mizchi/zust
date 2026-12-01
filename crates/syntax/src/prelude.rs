@@ -9,7 +9,7 @@ pub const BOX_FREE: &str = "__exr_free";
 pub const DROP_GLUE: &str = "__exr_drop_in_place";
 
 /// The prelude's text (in place of core / alloc, written in Rust). build.rs splits it into items ahead of time
-pub const PRELUDE: &str = include_str!("prelude_lib.rs.in");
+pub const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude_source.rs.in"));
 
 include!(concat!(env!("OUT_DIR"), "/prelude_items.rs"));
 

@@ -2,15 +2,16 @@
 into a one-file program.
 usage: python3 tests/selfhost/build_prelude.py > out/selfhost/prelude_main.rs
 For each argument file, main calls prelude::select with it as the user source and prints the selected prelude's length, line count and hash.
-(include_str! is rewritten to point at crates/syntax/src/prelude_lib.rs.in as seen from out/selfhost/, and the table that build.rs generates,
- PRELUDE_ITEMS (the newest target/release/build/zust-core-*/out/prelude_items.rs), is embedded as is)"""
+(include_str! is rewritten to point at the generated prelude source as seen from out/selfhost/, and the table that build.rs generates,
+ PRELUDE_ITEMS (the newest target/release/build/zust-syntax-*/out/prelude_items.rs), is embedded as is)"""
 import glob, os
 
 lexer = open("crates/syntax/src/lexer.rs").read()
 fx = open("crates/base/src/fxhash.rs").read()
 items = max(glob.glob("target/release/build/zust-syntax*/**/prelude_items.rs", recursive=True), key=os.path.getmtime)
+prelude_source = os.path.relpath(os.path.join(os.path.dirname(items), "prelude_source.rs.in"), "out/selfhost")
 prelude = (open("crates/syntax/src/prelude.rs").read()
-    .replace('include_str!("prelude_lib.rs.in")', 'include_str!("../../crates/syntax/src/prelude_lib.rs.in")')
+    .replace('include_str!(concat!(env!("OUT_DIR"), "/prelude_source.rs.in"))', f'include_str!("{prelude_source}")')
     .replace('include!(concat!(env!("OUT_DIR"), "/prelude_items.rs"));', open(items).read()))
 cache = open("crates/base/src/key.rs").read()
 a = cache.index("pub type Key = u128;")

@@ -10472,8 +10472,9 @@ impl Program {
         // Fns called from const expressions (`const N: u32 = sq(4);`: a const is expanded as an expression where used)
         for c in &self.consts {
             if c.expr.contains('(') {
-                for w in c.expr.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
-                    stack.extend(self.index.get(w).copied());
+                // A parenthesis inside a string literal does not introduce a call.
+                for (kind, start, end) in crate::lexer::tokenize(c.expr.as_bytes()) {
+                    if kind == 0 { stack.extend(self.index.get(&c.expr[start..end]).copied()); }
                 }
             }
         }
