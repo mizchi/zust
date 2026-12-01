@@ -91,8 +91,12 @@ impl<'p> Cx<'p> {
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
-                let ((lets, _, _), margs, texts) =
+                let ((lets, _, _), margs, texts, ambiguous) =
                     crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params_of(self.prog, f, root, body_id));
+                if ambiguous.is_some() {
+                    // Compile the callee at its own source location.
+                    return Ok(None);
+                }
                 // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)
                 self.inl.inferred.lock().unwrap().entry(target).or_insert((lets, std::sync::Arc::new(margs), texts)).clone()
             }

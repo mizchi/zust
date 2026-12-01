@@ -277,6 +277,8 @@ struct Inf<'p> {
     named_trait: Option<(String, String)>,
     /// the body is the program's own code, not the prelude's (the code generator's user_code)
     user: bool,
+    /// Earliest numeric method call that requires a concrete receiver during method lookup.
+    ambiguous_numeric: Option<(crate::parse::Pos, String)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -334,7 +336,7 @@ pub fn infer_ctx_margs(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
-) -> (Full, MacroArgs, TextTypes) {
+) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
 
     infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params)
 }
@@ -342,7 +344,7 @@ pub fn infer_ctx_margs(
 /// The concrete type before a static's pointee is coerced to a trait object.
 pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
     let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
-    let ((_, ty, _), _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
+    let ((_, ty, _), _, _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
     ty
 }
 
@@ -358,7 +360,7 @@ fn infer_block(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
-) -> (Full, MacroArgs, TextTypes) {
+) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -410,6 +412,7 @@ fn infer_block(
         pre_recv: None,
         prim_own: false,
         named_trait: None,
+        ambiguous_numeric: None,
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -544,7 +547,7 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
-    ((out, r, ps), margs, texts)
+    ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
 impl Inf<'_> {
@@ -2069,7 +2072,23 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => self.call(f, args),
             Expr::Closure(..) => self.closure(e),
-            Expr::MethodCall(recv, name, tf, args, _) => self.method_call(recv, name, tf, args),
+            Expr::MethodCall(recv, name, tf, args, sp) => {
+                // These integer inherent methods need the receiver's type before their arguments
+                // or result can be used. A trait method may instead select a concrete integer impl.
+                if self.user && sp.at.line != 0 && self.ambiguous_numeric.is_none() && self.named_trait.is_none()
+                    && matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg")
+                    && self.prog.user_trait_methods(name).is_empty()
+                {
+                    let r = self.expr(recv);
+                    let rv = self.deref_expr(r);
+                    let v = self.find(rv) as usize;
+                    if self.shape[v].is_none() && self.int_lit[v] {
+                        self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{integer}}` (E0689)")));
+                    }
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
+                }
+                self.method_call(recv, name, tf, args)
+            }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
                 match self.parse_ty(t) {
