@@ -3143,6 +3143,19 @@ impl Inf<'_> {
     }
 
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+        // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
+        // `__exr_cell_slice_of(s)`)
+        if n == "as_slice_of_cells" && args.is_empty() && self.prog.index.contains_key("__exr_cell_slice_of") {
+            if let (Some(x), Some(&cb)) = (cell_from_mut_arg(recv), self.prog.struct_index.get("Cell")) {
+                let xv = self.expr(x);
+                let d = self.deref_expr(xv);
+                if let Some(el) = self.elem_of(d) {
+                    let c = self.adt(cb, vec![el]);
+                    let sl = self.with(Shape::Slc(c));
+                    return self.with(Shape::Ref(false, sl));
+                }
+            }
+        }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
@@ -4691,3 +4704,15 @@ fn named_fmt_arg<'a>(g: &'a str, name: &str) -> Option<&'a str> {
 /// Whether type inference has met a range value where a range is read (`s[r]`, `b.get(r)`, #304): the lowering looks
 /// for one only then (set before the lowering of the fn that has it; it stays set)
 pub static RANGE_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `Cell::from_mut(x)` (also `std::cell::Cell::from_mut(x)`): x
+pub fn cell_from_mut_arg(e: &Expr) -> Option<&Expr> {
+    let mut e = e;
+    while let Expr::Paren(i) = e {
+        e = i;
+    }
+    let Expr::Call(f, args) = e else { return None };
+    let Expr::Path(None, p) = &**f else { return None };
+    let n = p.segs.len();
+    (n >= 2 && p.segs[n - 1].name == "from_mut" && p.segs[n - 2].name == "Cell" && args.len() == 1).then(|| &args[0])
+}

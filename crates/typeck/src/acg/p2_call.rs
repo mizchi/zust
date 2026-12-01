@@ -1062,6 +1062,13 @@ impl Cx<'_> {
             }
             return self.expr(ne, expected);
         }
+        // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: `__exr_cell_slice_of(s)`, zustc having no `Cell<[T]>`)
+        if method == "as_slice_of_cells" && margs.is_empty() && self.prog.index.contains_key("__exr_cell_slice_of") {
+            if let Some(x) = crate::ast_infer::cell_from_mut_arg(recv) {
+                let ne = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_cell_slice_of")), vec![x.clone()]));
+                return self.expr(ne, expected);
+            }
+        }
         // `let b: Box<_> = 22.into();` (`From<T> for Box<T>`): `Box::new(22)`
         // (the target annotated, or inferred from a later use: `let b = v.into(); consume(b)`)
         let into_box = if method == "into" && margs.is_empty() { expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()).filter(|t| matches!(t, Ty::Box(_))) } else { None };
