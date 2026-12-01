@@ -672,49 +672,47 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
     if rec_types {
         rec_begin();
     }
-    let mut cx = Cx {
-        bk: borrowck::Bk { on: bk_level > 0, level: bk_level, line_base, fnmut_ret, ..Default::default() },
-        // (a function's own body, not a generic one's instance nor a closure's: see regionck)
-        // (a generic function's instance: the generic signature, its type parameters' regions not followed)
-        // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
-        rg: regionck::Rg {
-            on: bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled(),
-            base: body_id,
-            inst_args: if clo_rg.is_some() { vec![] } else { inst_args.unwrap_or_default() },
-            closure: clo_rg,
-            force: force_rg,
-            ..Default::default()
-        },
-        ret: sig.ret,
-        is_main: sig.is_main,
-        user_code,
-        // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
-        unsafe_ok: (!user_code || sig.is_unsafe) as u32,
-        overflow_checks: prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks"))),
-        line_base,
-        caller_loc: caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id),
-        self_sid: env.self_sid,
-        env_rigid: prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty())))),
-        lets,
-        addr_taken: taken,
-        caps,
-        fake_reads: prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default(),
-        root,
-        generic_args: {
-            let mut g = generic_args_of(prog, &f.sig.params, root);
-            if root != body_id {
-                g.extend(capture_generic_args(prog, root, body_id));
-            }
-            g
-        },
-        gen_params,
-        closure_ix,
-        env,
-        texts,
-        // (a user fn's own body, or the placeholder instance of a generic one: its types name its parameters)
-        types_rec: rec_types,
-        ..Cx::new(prog, insts, inl, &clif_sig(&sig), margs)
+    let mut cx = Cx::new(prog, insts, inl, &clif_sig(&sig), margs);
+    cx.bk.on = bk_level > 0;
+    cx.bk.level = bk_level;
+    cx.bk.line_base = line_base;
+    cx.bk.fnmut_ret = fnmut_ret;
+    // (a function's own body, not a generic one's instance nor a closure's: see regionck)
+    // (a generic function's instance: the generic signature, its type parameters' regions not followed)
+    // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
+    cx.rg.on = bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled();
+    cx.rg.base = body_id;
+    cx.rg.inst_args = if clo_rg.is_some() { vec![] } else { inst_args.unwrap_or_default() };
+    cx.rg.closure = clo_rg;
+    cx.rg.force = force_rg;
+    cx.ret = sig.ret;
+    cx.is_main = sig.is_main;
+    cx.user_code = user_code;
+    // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
+    cx.unsafe_ok = (!user_code || sig.is_unsafe) as u32;
+    cx.overflow_checks = prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks")));
+    cx.line_base = line_base;
+    cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
+    cx.self_sid = env.self_sid;
+    cx.env_rigid = prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
+    cx.lets = lets;
+    cx.addr_taken = taken;
+    cx.caps = caps;
+    cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
+    cx.root = root;
+    cx.generic_args = {
+        let mut g = generic_args_of(prog, &f.sig.params, root);
+        if root != body_id {
+            g.extend(capture_generic_args(prog, root, body_id));
+        }
+        g
     };
+    cx.gen_params = gen_params;
+    cx.closure_ix = closure_ix;
+    cx.env = env;
+    cx.texts = texts;
+    // (a user fn's own body, or the placeholder instance of a generic one: its types name its parameters)
+    cx.types_rec = rec_types;
     let r = if prog.index.get(crate::prelude::DROP_GLUE) == Some(&body_id) {
         cx.drop_glue_body(&sig)
     } else if prog.index.get("__exr_hash") == Some(&body_id) {

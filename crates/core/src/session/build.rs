@@ -388,8 +388,14 @@ impl ObjectGraph {
                 }
                 continue;
             };
-            functions.extend(blob_fns(b).into_iter().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
-            statics.extend(b.relocs.iter().filter_map(|r| match r.target { Target::Static(ci) => Some(ci), _ => None }));
+            for r in &b.relocs {
+                match r.target {
+                    Target::Func(f) if f != u32::MAX && acg::vt_lit(f).is_none() => functions.push(f),
+                    Target::Static(ci) => statics.push(ci),
+                    _ => {}
+                }
+            }
+            functions.extend(b.vtables.iter().flatten().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
             while let Some(ci) = statics.pop() {
                 if self.statics.contains_key(&ci) || a.is_ext_static(ci) {
                     continue;
