@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796097891019,
+  "lastUpdate": 1796097894882,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -165342,6 +165342,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/09950d5602f01929b0717e21da1ae7a46abc8f31"
         },
         "date": 1796096601932,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 96.296,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.523,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7f990f2bfb6c0b4b031edce7c1f797b419450d3f",
+          "message": "Region check part 81: default object lifetimes of impl headers, default methods of impls for Boxes (higher-ranked bounds, 39) (#496)\n\nRegion check part 81: default object lifetimes of impl headers, default methods of impls for Boxes (higher-ranked bounds, 39)",
+          "timestamp": "2026-12-01T12:58:03+09:00",
+          "tree_id": "73a289d703fc078a984fbbca57b98fa243d4eb65",
+          "url": "https://github.com/mizchi/zust/commit/7f990f2bfb6c0b4b031edce7c1f797b419450d3f"
+        },
+        "date": 1796097894262,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
