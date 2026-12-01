@@ -929,7 +929,16 @@ pub struct File {
 
 // ---------------------------------------------------------------- Parsing
 
+/// Opening delimiters retained when parsing an item for unused_parens. The expression
+/// keys identify the inner boxes owned by the returned syntax tree.
+#[derive(Default)]
+pub struct ParsedParens {
+    pub expressions: crate::fxhash::FxMap<usize, usize>,
+    pub patterns: Vec<usize>,
+}
+
 pub struct Parser {
+    parens: Option<Box<ParsedParens>>,
     /// A macro may capture syntax and discard it. Name resolution, type checks and
     /// contextual diagnostics only apply when the transcriber emits that syntax.
     fragment: bool,
@@ -1053,8 +1062,17 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 }
 
 pub fn parse_file(src: &str) -> R<File> {
+    parse_file_recording(src, None).map(|(f, _)| f)
+}
+
+pub fn parse_file_with_parens(src: &str) -> R<(File, ParsedParens)> {
+    let (f, parens) = parse_file_recording(src, Some(Box::default()))?;
+    Ok((f, *parens.unwrap()))
+}
+
+fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize(src)?;
-    let mut p = Parser { fragment: false, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, fragment: false, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1066,7 +1084,7 @@ pub fn parse_file(src: &str) -> R<File> {
     if let Some(d) = p.deferred {
         return Err(format!("\u{7}{d}"));
     }
-    Ok(File { attrs: attrs, items: items })
+    Ok((File { attrs, items }, p.parens))
 }
 
 /// The source position of byte offset off in text (which starts at position base)
@@ -1098,7 +1116,7 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 
 fn parse_expression(src: &str, base: Pos, fragment: bool) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(true)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1113,7 +1131,7 @@ pub fn parse_pat_guard(src: &str) -> Option<(Pat, Option<Expr>)> {
 
 pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
@@ -2161,6 +2179,7 @@ impl Parser {
             return self.pat_ref_rest();
         }
         if self.is_open("(") {
+            let open = self.i;
             self.i += 1;
             // (a macro call in a pattern position, expanded as `({ p })`)
             if self.is_open("{") {
@@ -2181,7 +2200,26 @@ impl Parser {
             }
             self.expect_close(")")?;
             if v.len() == 1 && !comma {
-                return Ok(v.pop().unwrap());
+                let pattern = v.pop().unwrap();
+                if self.parens.is_some() {
+                    let prev = |n| open.checked_sub(n).map_or("", |i| self.toks[i].text.as_str());
+                    // A second enclosing group keeps an or-pattern grouped even if the
+                    // outer parentheses are dropped. Separate groups on each side of | do not.
+                    let nested = matches!(pattern, Pat::Or(..)) && self.toks[open + 1].text == "(" && self.toks[self.i - 2].text == ")"
+                        && self.toks[open + 2..self.i - 2].iter().try_fold(1i32, |depth, t| {
+                            let d = depth + i32::from(t.text == "(") - i32::from(t.text == ")");
+                            (d > 0).then_some(d)
+                        }) == Some(1);
+                    let prefix = matches!(prev(1), "&" | "@") || prev(1) == "mut" && prev(2) == "&";
+                    let needed = match &pattern {
+                        Pat::Range(..) | Pat::Rest => true,
+                        Pat::Or(..) => !nested && (prefix || !(self.punct_at(0, "=>") || self.is_ident("if") || prev(1) == "let" && matches!(prev(2), "if" | "while"))),
+                        Pat::Ident(false, true, _, _) => prev(1) == "&",
+                        _ => false,
+                    };
+                    if !needed { self.parens.as_mut().unwrap().patterns.push(self.toks[open].lo as usize); }
+                }
+                return Ok(pattern);
             }
             return Ok(Pat::Tuple(v));
         }
@@ -2296,7 +2334,8 @@ impl Parser {
             let r = self.assign_expr(ss)?;
             // (`_ = e;` too: `{ let _ = e; }`)
             if matches!(&l, Expr::Tuple(_) | Expr::Array(_)) || matches!(&l, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_") {
-                if let Some(e) = destructure_assign(&l, &r, start) {
+                // The parentheses lint needs the written assignment and its original operands.
+                if self.parens.is_none() && let Some(e) = destructure_assign(&l, &r, start) {
                     // (in parentheses: an assignment, not a block, so a statement of it still needs its `;`)
                     return Ok(Expr::Paren(Box::new(e)));
                 }
@@ -2813,7 +2852,11 @@ impl Parser {
                     }
                     self.expect_close(")")?;
                     if v.len() == 1 && !comma {
-                        return Ok(Expr::Paren(Box::new(v.pop().unwrap())));
+                        let inner = Box::new(v.pop().unwrap());
+                        if let Some(parens) = &mut self.parens {
+                            parens.expressions.insert(&*inner as *const Expr as usize, t.lo as usize);
+                        }
+                        return Ok(Expr::Paren(inner));
                     }
                     return Ok(Expr::Tuple(v));
                 }

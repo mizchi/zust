@@ -3,12 +3,11 @@
 //! `return` / `break` value, an assigned value, an index, an argument, a closure's body, a block's value, a const's
 //! value), and not where removing them would read differently (a struct literal in a condition, `({ 0 } + 1)`).
 //!
-//! The parser keeps no place for parentheses: the `(` is found from the first token inside, in the item's text, and
-//! when that has no place, they are left. Only a line the expansion left as written is reported: what a macro's
-//! expansion put there (`({ .. })`, a fragment in parentheses) is not the program's.
+//! During this lint's parse, the parser records the written opening delimiters. Report a delimiter only when its
+//! position still matches the original source after preprocessing.
 
 use crate::lexer::{ItemKind, SrcItem};
-use crate::parse::{Block, Expr, Pos, Stmt};
+use crate::parse::{Block, Expr, ParsedParens, Stmt};
 
 /// The places rustc's lint looks at
 #[derive(Clone, Copy, PartialEq)]
@@ -54,36 +53,10 @@ impl At {
     }
 }
 
-/// Parentheses rustc finds unnecessary, in the order its lint pass meets them: where the first token inside with a
-/// place is, the tokens before it back to the `(` around (that one included, nearest first: the inner's own `(`, a
-/// `&`, a keyword), and the place
-type Found = Vec<(Pos, Vec<&'static str>, At)>;
-
-/// Where an expression's first token with a place is, and the tokens of its own before that (nearest first); None
-/// when it has none
-fn lead(e: &Expr) -> Option<(Pos, Vec<&'static str>)> {
-    let with = |x: &Expr, before: &[&'static str]| {
-        lead(x).map(|(p, mut v)| {
-            v.extend_from_slice(before);
-            (p, v)
-        })
-    };
-    match e {
-        Expr::Paren(x) => with(x, &["("]),
-        Expr::Tuple(xs) => with(xs.first()?, &["("]),
-        Expr::Ref(m, x) => with(x, if *m { &["mut", "&"] } else { &["&"] }),
-        Expr::If(c, ..) => with(c, &["if"]),
-        Expr::Match(x, _) => with(x, &["match"]),
-        Expr::Call(x, _) | Expr::MethodCall(x, ..) | Expr::Field(x, ..) | Expr::Index(x, ..) | Expr::Cast(x, _) | Expr::Try(x) | Expr::Assign(x, _) | Expr::AssignOp(_, x, ..) | Expr::Range(Some(x), ..) => lead(x),
-        Expr::Unary(_, _, s) | Expr::Binary(_, _, _, s) | Expr::Macro(_, _, s) => Some((s.start, vec![])),
-        Expr::Lit(_, p) | Expr::Closure(.., p) | Expr::Return(_, p) => Some((*p, vec![])),
-        Expr::Path(None, p) | Expr::Struct(p, ..) => Some((p.pos, vec![])),
-        // (at the label, when there is one)
-        Expr::Break(l, _, p) => Some((*p, if l.is_some() { vec!["break"] } else { vec![] })),
-        Expr::Continue(l, p) => Some((*p, if l.is_some() { vec!["continue"] } else { vec![] })),
-        _ => None,
-    }
-    .filter(|(p, _)| p.line > 0)
+#[derive(Default)]
+struct Found {
+    positions: ParsedParens,
+    expressions: Vec<(usize, At)>,
 }
 
 /// Whether a struct literal is in e outside other brackets (rustc's contains_exterior_struct_lit; also through `&`,
@@ -158,9 +131,8 @@ fn check(v: &Expr, at: At, out: &mut Found) {
     if kept(inner, at) {
         return;
     }
-    if let Some((p, mut before)) = lead(inner) {
-        before.push("(");
-        out.push((p, before, at));
+    if let Some(&open) = out.positions.expressions.get(&(&**inner as *const Expr as usize)) {
+        out.expressions.push((open, at));
     }
 }
 
@@ -237,7 +209,9 @@ fn block(b: &Block, out: &mut Found) {
                 }
             }
             Stmt::Expr(e, _) => expr(e, out),
-            Stmt::Item(_) => {}
+            Stmt::Item(item) => {
+                if let crate::parse::ItemKind::Fn(_, Some(b)) = &item.kind { block(b, out); }
+            }
         }
     }
 }
@@ -332,8 +306,36 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
     // (the starts of the lines of the source as written, read once something is found)
     let mut lines0: Option<Vec<usize>> = None;
     let scope_marked = !around.is_empty();
+    let mut moved_lines: Vec<_> = crate::prep::hoist_marks(src).into_iter().map(|(_, line)| line).collect();
+    moved_lines.sort_unstable();
     for it in items.iter().filter(|it| own_lines == 0 || it.line <= own_lines) {
         let text = src.get(it.start..it.end).unwrap_or("");
+        // Hoisting blanks nested items in their enclosing function. Reparse the original
+        // function when its unchanged boundaries identify the same source range.
+        let mut start = it.start;
+        let mut end = it.end;
+        let mut source = src;
+        if !moved_lines.is_empty() && text.contains("fn ") {
+            let last = it.line + text.bytes().filter(|&c| c == b'\n').count();
+            if moved_lines.get(moved_lines.partition_point(|&line| line < it.line)).is_some_and(|&line| line <= last) {
+                let lines = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+                let column = |at| at - src[..at].rfind('\n').map_or(0, |i| i + 1);
+                if let Some((a, b)) = lines.get(it.line - 1).zip(lines.get(last - 1)) {
+                    let range = (a + column(start), b + column(end));
+                    if let Some(original) = src0.get(range.0..range.1)
+                        && original != text && !original.contains("#[cfg")
+                        && text.bytes().zip(original.bytes()).all(|(new, old)| new == old || new == b' ')
+                        && original.len() == text.len()
+                    {
+                        start = range.0;
+                        end = range.1;
+                        source = src0;
+                    }
+                }
+            }
+        }
+        let src = source;
+        let text = &src[start..end];
         let body = text[super::leading_attrs(text).len()..].trim_start();
         // (past the visibility: `pub`, `pub(crate)`)
         let body = match body.strip_prefix("pub").map(str::trim_start) {
@@ -357,10 +359,11 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         }
         let tokens = crate::lexer::tokenize(text.as_bytes());
         let types = type_parens(text, &tokens);
-        let mut found = vec![];
+        let mut found = Found::default();
         let mut function_body = false;
         if exprs {
-            if let Ok(f) = crate::parse::parse_file(text) {
+            if let Ok((f, positions)) = crate::parse::parse_file_with_parens(text) {
+                found.positions = positions;
                 match f.items.first().map(|i| &i.kind) {
                     Some(crate::parse::ItemKind::Fn(_, Some(b))) => {
                         function_body = true;
@@ -374,12 +377,12 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
                 }
             }
         }
-        if found.is_empty() && types.is_empty() {
+        if found.expressions.is_empty() && found.positions.patterns.is_empty() && types.is_empty() {
             continue;
         }
         let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
         let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
-        let first_col = it.start - src[..it.start].rfind('\n').map_or(0, |k| k + 1);
+        let first_col = start - src[..start].rfind('\n').map_or(0, |k| k + 1);
         let original_at = |o: usize| {
             let row = starts.partition_point(|&offset| offset <= o) - 1;
             let column = o - starts[row] + if row == 0 { first_col } else { 0 };
@@ -423,15 +426,15 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
             if first.is_some_and(|f| f.0 <= o) {
                 return;
             }
-            let abs = it.start + o;
+            let abs = start + o;
             let ls = src[..abs].rfind('\n').map_or(0, |k| k + 1);
             let le = src[abs..].find('\n').map_or(src.len(), |k| abs + k);
             let line = it.line + text[..o].matches('\n').count();
             let Some(&ls0) = l0.get(line - 1) else { return };
             // Module flattening can blank a header or closing brace beside the item on this line.
             // Verify the item's own part of the line at its original byte column.
-            let from = ls.max(it.start);
-            let to = le.min(it.end);
+            let from = ls.max(start);
+            let to = le.min(end);
             let original = ls0 + (abs - ls);
             if src0.get(ls0 + (from - ls)..ls0 + (to - ls)) == Some(&src[from..to]) && denied_at(original) {
                 *first = Some((o, what));
@@ -440,25 +443,17 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         for &(o, what) in &types {
             placed(o, what, &mut first);
         }
-        for (p, before, at) in found {
-            let Some(&ls) = starts.get(p.line as usize - 1) else { continue };
-            let Some((column, _)) = text[ls..].char_indices().nth(p.col as usize) else { continue };
-            // A labeled break/continue is positioned at its apostrophe, just before the lexer's label token.
-            let i = tokens.partition_point(|&(_, _, end)| end <= ls + column);
-            let Some(open) = i.checked_sub(before.len()) else { continue };
-            // The lexer already skipped whitespace and comments, including nested block comments.
-            if !tokens[open..i].iter().rev().zip(&before).all(|(&(_, a, b), &want)| &text[a..b] == want) {
-                continue;
-            }
-            let o = tokens[open].1;
-            // (on a line as written: not one an expansion, the moving of a nested item or a rewriting changed)
+        for o in found.positions.patterns {
+            placed(o, "pattern", &mut first);
+        }
+        for (o, at) in found.expressions {
             placed(o, at.what(), &mut first);
             if first.is_some_and(|f| f.0 == o) {
                 break;
             }
         }
         if let Some((o, what)) = first {
-            let abs = it.start + o;
+            let abs = start + o;
             let ls = src[..abs].rfind('\n').map_or(0, |k| k + 1);
             let line = it.line + text[..o].matches('\n').count();
             let col = src[ls..abs].chars().count() + 1;
