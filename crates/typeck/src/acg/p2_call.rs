@@ -7771,7 +7771,11 @@ impl Cx<'_> {
         let (Ty::Param(k), Some((bps, bret))) = (pt, fb) else { return false };
         let plain = |t: Ty| t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64);
         let shared = |t: Ty| matches!(t, Ty::Ref(false, _)) || plain(t);
-        plain(*bret) && bps.iter().all(|&t| shared(t)) && !names_param(self.prog, sig.ret, k, 0)
+        // A hidden result can contain the callback, even if its bounds only mention the callback's output.
+        sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && plain(*bret)
+            && bps.iter().all(|&t| shared(t))
+            && !names_param(self.prog, sig.ret, k, 0)
     }
 }
 

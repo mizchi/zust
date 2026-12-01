@@ -8013,7 +8013,7 @@ fn escapes() -> impl FnOnce() -> u8 {
     wrap(|| local)
 }
 fn main() { let _ = escapes()(); }
-"#, &[(1, "E0373")], "FnOnce wrapper holds a callback borrowing a local");
+"#, &[(4, "borrows `local`")], "FnOnce wrapper holds a callback borrowing a local");
     errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
 }
 
@@ -8269,4 +8269,52 @@ fn part102_unit_patterns_of_closure_parameters() {
     // (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`: the `()` pattern makes the parameter the unit type, not the
     // struct of an empty tuple (normalize-under-binder/issue-62529-2's `C::<Id<_>, _>(|()| 3)`, checked against rustc 1.97))
     errors_at("struct E<I>(fn(I) -> u8);\nstruct C<I, O>(fn(I) -> O);\nfn g<I>(f: fn(I) -> u8, i: I) -> u8 { f(i) }\npub fn f() -> String {\n    let e = E::<_>(|()| 3);\n    let e2: E<()> = E(|()| 4);\n    let r = g(|()| 5, ());\n    let c = |()| 6u8;\n    let d = C(|()| 7u8);\n    let h = C::<(), _>(|()| 8u16);\n    let k = |((), x): ((), u8)| x;\n    format!(\"{} {} {} {} {} {} {}\", (e.0)(()), (e2.0)(()), r, c(()), (d.0)(()), (h.0)(()), k(((), 9)))\n}\nfn main() {}\n", &[], "unit patterns");
+}
+
+#[test]
+fn owned_callable_capture_preserves_borrow_of_the_captured_value() {
+    let src = r#"
+struct Cell<T>(T);
+impl<T> Cell<T> {
+    fn try_init<F: FnOnce() -> Result<T, E>, E>(&self, f: F) -> Result<&T, E> {
+        let _ = f()?;
+        Ok(&self.0)
+    }
+    fn init<F: FnOnce() -> T>(&self, f: F) -> &T {
+        enum Void {}
+        match self.try_init(|| Ok::<T, Void>(f())) {
+            Ok(value) => value,
+            Err(error) => match error {},
+        }
+    }
+}
+fn main() {
+    let value = 42u32;
+    let cell = Cell(5u32);
+    assert_eq!(*cell.init(|| value), 5);
+    let first = 5u32;
+    let cell = Cell(&first);
+    assert_eq!(**cell.init(|| &value), 5);
+}
+"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for signature in [
+        "fn wrap<F: FnOnce() -> u32>(f: F) -> impl FnOnce() -> u32",
+        "fn wrap<F>(f: F) -> impl FnOnce() -> u32 where F: FnOnce() -> u32",
+        "fn wrap(f: impl FnOnce() -> u32) -> impl FnOnce() -> u32",
+    ] {
+        let body = r#"
+fn bad() -> impl FnOnce() -> u32 {
+    let value = 42u32;
+    wrap(|| value)
+}
+fn main() { println!("{}", bad()()); }
+"#;
+        let source = format!("{signature} {{ || f() }}\n{body}");
+        let errors = check(&source);
+        assert_eq!(errors.len(), 1, "{signature}: {errors:?}");
+        assert!(errors[0].1.contains("borrows `value`") && errors[0].1.contains("E0373"), "{signature}: {errors:?}");
+    }
 }

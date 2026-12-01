@@ -4089,7 +4089,7 @@ impl Cx<'_> {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
         let move_kw = matches!(c, Expr::Closure(true, ..));
-        if (by_move || move_kw) && self.bk.locals[l as usize].refs {
+        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -4239,14 +4239,8 @@ impl Cx<'_> {
                 // (`drop::<&mut U>(r)`): not followed)
                 // (a call of a parameter declared `F: FnOnce` consumes F in the generic body. Instantiating F
                 // with a Copy closure does not turn this capture into a borrow of the parameter's slot.)
-                // Keep the conservative loan for a parameter that may carry borrows: the result of a wrapper
-                // returning `impl FnOnce` does not always carry the loans from its argument. A captureless
-                // closure's return type can contain references, but its environment cannot hold any borrows.
-                let captureless = || match t {
-                    Ty::Struct(sid) => prog.closure_of_struct.get(&prog.base_of(sid)).and_then(|id| prog.closures.get(id)).is_some_and(|cd| cd.captures.is_empty()),
-                    _ => false,
-                };
-                let capture_by_value = move_kw || (consumes_param && (!self.bk.locals[l as usize].refs || captureless()));
+                // Any loans held by the captured value are tracked separately in cap_held.
+                let capture_by_value = move_kw || consumes_param;
                 let moved = move_kw || let_moved || mode == CapMode::ValMove;
                 let copy = pt.is_none_or(|t| self.bk_ty(t).0 && !(matches!(t, Ty::Ref(true, _)) && moved));
                 // (a copy a closure with no `move` holds of what it only reads: rustc's closure borrows it. Not of a
