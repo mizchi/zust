@@ -5476,6 +5476,12 @@ impl Program {
         }
     }
 
+    /// A path call to a user trait with a blanket impl must keep its receiver argument intact.
+    /// Rewriting it as a method call would let autoderef change the inferred `Self` (#370).
+    pub fn has_user_blanket_impl(&self, tr: &str) -> bool {
+        self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
+    }
+
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
     /// `self`: Some(None)); None when tr declares no method m taking self
     pub fn trait_recv_kind(&self, tr: &str, m: &str) -> Option<Option<bool>> {
