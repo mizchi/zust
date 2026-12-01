@@ -177,6 +177,7 @@ compile-fail	associated-type-bounds/bad-universal-in-dyn-in-where-clause.rs
 compile-fail	associated-type-bounds/bad-universal-in-impl-sig.rs
 compile-fail	associated-type-bounds/binder-on-bound.rs
 check-pass	associated-type-bounds/bounds-on-assoc-in-trait.rs
+compile-fail	associated-type-bounds/cant-see-copy-bound-from-child-rigid-2.rs
 check-pass	associated-type-bounds/dedup-normalized-1.rs
 check-pass	associated-type-bounds/entails-sized-dyn-compatibility.rs
 run-pass	associated-type-bounds/enum-bounds.rs
@@ -361,6 +362,7 @@ check-pass	associated-types/issue-50301.rs
 run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
 compile-fail	associated-types/issue-62200.rs
+compile-fail	associated-types/issue-64855-2.rs
 compile-fail	associated-types/issue-64855.rs
 check-pass	associated-types/issue-69398.rs
 check-pass	associated-types/issue-71113.rs
@@ -1594,6 +1596,7 @@ run-pass	codegen/issue-16602-1.rs
 run-pass	codegen/issue-16602-2.rs
 run-pass	codegen/issue-16602-3.rs
 run-pass	codegen/issue-27859.rs
+run-pass	codegen/issue-55976.rs
 build-pass	codegen/issue-64401.rs
 run-pass	codegen/match-enum-range-metadata-misopt.rs
 run-pass	codegen/mono-respects-abi-alignment.rs
@@ -1605,6 +1608,7 @@ run-pass	codegen/rvalue-mut-ref-box-drop.rs
 run-pass	codegen/shift-right-operand-mutation.rs
 run-pass	codegen/sret-aliasing-rules.rs
 run-pass	codegen/static-array-comparison-7012.rs
+build-pass	codegen/sub-principals-in-codegen.rs
 run-pass	codegen/trait-objects-slice-coercion.rs
 compile-fail	codemap_tests/bad-format-args.rs
 compile-fail	codemap_tests/coherence-overlapping-inherent-impl-trait.rs
@@ -2139,6 +2143,7 @@ check-pass	consts/issue-17718-references.rs
 run-pass	consts/issue-17756.rs
 compile-fail	consts/issue-19244-1.rs
 compile-fail	consts/issue-19244-2.rs
+run-pass	consts/issue-19244.rs
 build-pass	consts/issue-21562.rs
 run-pass	consts/issue-21721.rs
 run-pass	consts/issue-23833.rs
@@ -3502,8 +3507,10 @@ compile-fail	higher-ranked/hrtb-fn-ptr-impl-not-general-enough-57936.rs
 check-pass	higher-ranked/hrtb-projection-closure-62201.rs
 compile-fail	higher-ranked/hrtb-with-assoc-type-projection.rs
 check-pass	higher-ranked/leak-check/leak-check-in-selection-7-coherence.rs
+compile-fail	higher-ranked/leak-check/trait-object-assoc-type-bound-unsatisfied.rs
 compile-fail	higher-ranked/nested-binder-cmp-fn-sig-print.rs
 check-pass	higher-ranked/region-leak-rc-and-mut-ptr.rs
+compile-fail	higher-ranked/relate-bound-region-ice-144033.rs
 compile-fail	higher-ranked/structually-relate-aliases.rs
 compile-fail	higher-ranked/subtype/placeholder-pattern-fail.rs
 check-pass	higher-ranked/subtype/placeholder-pattern.rs
@@ -3555,6 +3562,7 @@ compile-fail	higher-ranked/trait-bounds/issue-59311.rs
 check-pass	higher-ranked/trait-bounds/issue-60283.rs
 check-pass	higher-ranked/trait-bounds/issue-88586-hr-self-outlives-in-trait-def.rs
 check-pass	higher-ranked/trait-bounds/issue-90177.rs
+compile-fail	higher-ranked/trait-bounds/issue-95230.rs
 compile-fail	higher-ranked/trait-bounds/normalize-under-binder/assoc-type-projection-in-dyn-and-fn.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-44005.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-56556.rs
@@ -4364,6 +4372,7 @@ check-pass	lifetimes/struct-lifetime-inference-15735.rs
 run-pass	lifetimes/struct-with-lifetime-parameters-9259.rs
 compile-fail	lifetimes/suggest-introducing-and-adding-missing-lifetime.rs
 compile-fail	lifetimes/tail-expr-in-nested-expr.rs
+run-pass	lifetimes/temporary-lifetime-extension.rs
 compile-fail	lifetimes/trait-impl-mismatch-elided-lifetime-issue-65866.rs
 run-pass	lifetimes/trait-method-lifetime-bounds.rs
 compile-fail	lifetimes/trait-method-lifetime-suggestion.rs
@@ -4637,6 +4646,7 @@ check-pass	lint/unreachable-async-fn.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
 check-pass	lint/unused-braces-while-let-with-mutable-value.rs
 check-pass	lint/unused-parens-labeled-break-issue-143256.rs
+compile-fail	lint/unused-parens-trailing-space-issue-158583.rs
 check-pass	lint/unused-qualifications-global-paths.rs
 check-pass	lint/unused-results-lint-triggered-by-derive-debug-29710.rs
 check-pass	lint/unused-visibilities.rs

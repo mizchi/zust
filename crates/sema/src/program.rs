@@ -7577,6 +7577,39 @@ impl Program {
         Some(s)
     }
 
+    /// Whether the bounds of a placeholder's associated type (assoc_placeholder) are all that may make it implement a
+    /// trait: the bounds the trait puts on it, and the owning fn's where clauses on it as `T::Out: Bound`. So where
+    /// the owning fn is a free fn none of whose other where clauses names the associated type (`<T as Tr>::Out:
+    /// Copy`, `for<'a> <&'a T as Tr>::Out: Copy`), and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`)
+    pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
+        fn names(t: &TySyn, n: &str, depth: u32) -> bool {
+            if depth > 16 {
+                return true;
+            }
+            match t {
+                TySyn::Assoc(b, a) => crate::ast_types::split_trait_assoc(a).0.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == n || names(b, n, depth + 1),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, n, depth + 1),
+                TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| names(x, n, depth + 1)),
+                TySyn::Dyn(d) => d.contains(n),
+                _ => false,
+            }
+        }
+        let Some((base, _, name)) = self.assoc_placeholder_of(s) else { return false };
+        let Some((id, k)) = self.placeholder_owner(base) else { return false };
+        let Some(sg) = self.sigs.get(id as usize) else { return false };
+        if sg.self_ty.is_some() || sg.impl_of.is_some() || sg.trait_of.is_some() || self.closures.contains_key(&id) {
+            return false;
+        }
+        let word = |x: &str| x.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
+        if self.structs[base as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| word(b))) {
+            return false;
+        }
+        let Some(gname) = sg.generics.get(k as usize).map(|g| g.0.as_str()) else { return false };
+        self.fn_preds.get(&id).is_none_or(|ps| {
+            ps.iter().all(|(t, q, _)| !names(t, &name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
+        })
+    }
+
     /// t is a placeholder or has one in it (`&G#`, `Vec<T#>`)
     pub fn holds_placeholder(&self, t: Ty, depth: u32) -> bool {
         if depth > 16 {
@@ -8358,6 +8391,12 @@ impl Program {
 
     /// The first of fn `base`'s where clauses on other than a parameter that its instance for `args` does not meet
     /// (`where T::A: Bar`), as the instance's error: none when they hold or cannot be told
+    /// Whether an impl of the program's of trait tr is for a reference (`impl Tr for &S`, `impl<T> Tr for &W<T>`,
+    /// `impl<T: Tr> Tr for &T`)
+    pub fn ref_impls_trait(&self, tr: &str) -> bool {
+        self.ref_impls.iter().any(|(_, t)| t == tr) || self.ref_impl_pats.iter().any(|(_, t, _, _)| t == tr) || self.ref_impls_of.contains_key(tr)
+    }
+
     pub fn fn_pred_error(&self, base: u32, args: &[Ty]) -> Option<String> {
         // (the where clauses on other than a parameter, `where T::A: Bar`: the type each names for these arguments,
         // normalized by the trait that gives it, must meet the bound. Bounds of the program's traits only, as for the
@@ -8371,6 +8410,17 @@ impl Program {
             // trait object in it; as for the supertraits and item bounds of impls)
             if self.opaque_to_impls(st) {
                 continue;
+            }
+            // (`for<'b> &'b I: Iterator<Item = &'b ()>` with I a Map: no impl of std's makes a shared reference an
+            // iterator, nor one of the program's but one for a reference. Whatever the reference is to, a placeholder's
+            // closure too (`self.bar(collection)` in bar's own body, relate-bound-region-ice-144033); not in the
+            // instance that checks the fn's own body, nor of a placeholder itself, which a where clause may give)
+            if let Ty::Ref(false, inner) = st {
+                let own_body = args.iter().all(|&a| matches!(a, Ty::Struct(s) if self.is_placeholder(s)));
+                let iter = bounds.iter().any(|tr| tr.split('<').next().unwrap_or(tr).trim() == "Iterator");
+                if iter && !own_body && !matches!(*inner, Ty::Struct(s) if self.is_placeholder(s)) && !self.ref_impls_trait("Iterator") {
+                    return Some(format!("`{}` is not an iterator: the trait `Iterator` is not implemented for it {}", self.tn(st), crate::traits::SOLVED_NO));
+                }
             }
             // (nor one with a placeholder in it: the instance checks the generic fn's own body, where its where
             // clauses are what it may assume, not what it must prove (`where &'max G: Get`))
