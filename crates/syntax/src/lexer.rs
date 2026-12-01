@@ -1227,6 +1227,17 @@ mod tests {
     }
 
     #[test]
+    fn lifted_impls_do_not_export_block_trait_imports() {
+        let src = r#"struct Writer; struct A; struct B;
+const _: () = { use std::fmt::Write as _; const N: u8 = 1; impl A { fn f() { Writer.write_fmt(format_args!("{}", N)).unwrap(); } } };
+const _: () = { use std::io::Write as Io; const N: u8 = 2; impl B { fn f() { Writer.write_fmt(format_args!("{}", N)).unwrap(); } } };"#;
+        let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
+        let out = hoist_nested_items(&flat).unwrap_or(flat);
+        assert!(out.contains("const _: () = { use std::fmt::Write as _;"), "{out}");
+        assert!(out.contains("const _: () = { use std::io::Write as Io;"), "{out}");
+    }
+
+    #[test]
     fn lifted_foreign_statics_keep_their_link_symbols() {
         let src = r#"struct A; struct B;
 const _: () = { const N: u8 = 1; unsafe extern "C" { static X: u8; } impl A { fn get() -> u8 { unsafe { X + N } } } };
@@ -1260,14 +1271,8 @@ const _: () = { const N: u8 = 2; unsafe extern "C" { #[link_name = "elsewhere"] 
         let src = "struct A; struct B;
 const _: () = { use std::mem::{size_of, align_of as align}; const N: usize = size_of::<u8>() + align::<u8>(); impl A { fn get() -> usize { N } } };
 const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B { fn get() -> usize { N } } };";
-        let out = hoist_nested_items(src).unwrap();
-        let names: Vec<_> = out.match_indices("size_of as ").map(|(i, prefix)| {
-            out[i + prefix.len()..].split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap()
-        }).collect();
-        assert_eq!(names.len(), 2, "{out}");
-        assert_ne!(names[0], names[1], "{out}");
-        assert!(out.contains(&format!("{}::<u8>()", names[0])), "{out}");
-        assert!(out.contains(&format!("{}::<u64>()", names[1])), "{out}");
+        let out = hoist_nested_items(src).unwrap_or_else(|| src.to_string());
+        assert_eq!(out, src);
     }
 
     fn ren(src: &str) -> String {
@@ -2352,6 +2357,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
     let mut names: Vec<&[u8]> = vec![];
     // (and the consts and statics, which stay too)
     let mut values: Vec<&[u8]> = vec![];
+    let mut scoped_import = false;
     let mut d = 0i32;
     let mut j = k + 1;
     while j < toks.len() {
@@ -2362,6 +2368,8 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
                 break;
             }
             d -= 1;
+        } else if d == 0 && ident(j) && tok(j) == b"use" {
+            scoped_import = true;
         } else if d == 0 && ident(j) && matches!(tok(j), b"struct" | b"enum" | b"union" | b"type") && j + 1 < toks.len() && ident(j + 1) && item_start(j) {
             names.push(tok(j + 1));
         } else if d == 0 && ident(j) && matches!(tok(j), b"const" | b"static") && j + 2 < toks.len() && item_start(j) {
@@ -2424,34 +2432,29 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         outer_impl |= kind == Some(b"impl") && !local_impl;
         depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
         if outer_impl && depends_on_local {
-            return Some(AnonBody::HoistTogether);
+            // An import can introduce trait methods without any reference to its binding name.
+            // Preserve the original block when lifting its items would change lexical resolution.
+            return Some(if scoped_import { AnonBody::Keep } else { AnonBody::HoistTogether });
         }
         i = end + 1;
     }
     Some(if depends_on_local { AnonBody::Keep } else { AnonBody::KeepTypes(names) })
 }
 
-fn lifted_anon_scope(s: &[u8], toks: &[(u8, usize, usize)], open: usize) -> bool {
-    open < toks.len() && open >= 5 && &s[toks[open - 1].1..toks[open - 1].2] == b"="
-        && anon_const_head(s, toks, open) && matches!(anon_body_types(s, toks, open), Some(AnonBody::HoistTogether))
-}
-
-/// A wildcard that still needs the block's import scope. The module pass resolves these before flattening.
-fn anon_glob(s: &[u8], toks: &[(u8, usize, usize)], open: usize) -> bool {
-    let mut k = open + 1;
-    while k < toks.len() && &s[toks[k].1..toks[k].2] != b"}" {
-        match &s[toks[k].1..toks[k].2] {
-            b"use" => {
-                k += 1;
-                while k < toks.len() && &s[toks[k].1..toks[k].2] != b";" {
-                    if &s[toks[k].1..toks[k].2] == b"*" { return true; }
-                    k += 1;
-                }
-            }
-            b"{" => k = brace_close(s, toks, k),
+fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let tok = |i: usize| &s[toks[i].1..toks[i].2];
+    if k == 0 || k + 1 >= toks.len() || tok(k + 1) != b":" || k + 2 < toks.len() && tok(k + 2) == b":"
+        || !matches!(tok(k - 1), b"{" | b"," | b"pub" | b"]" | b")") {
+        return false;
+    }
+    let mut depth = 0;
+    for j in (0..k).rev().filter(|&j| toks[j].0 == 1) {
+        match tok(j) {
+            b"}" | b")" | b"]" => depth += 1,
+            b"{" | b"(" | b"[" if depth == 0 => return tok(j) == b"{",
+            b"{" | b"(" | b"[" => depth -= 1,
             _ => {}
         }
-        k += 1;
     }
     false
 }
@@ -3078,10 +3081,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     let mut anons: Vec<(usize, Vec<&[u8]>)> = vec![];
     // Body openers whose items are moved together. Even a unique local name needs a scoped name.
     let mut lifted_anons = Vec::new();
-    // A block import's definition token, and whether it needs an explicit `as` when renamed.
-    let mut import_defs = LMap::default();
     let mut foreign_items = LMap::default();
-    let mut scoped_use_ranges = Vec::new();
     // (a top-level `const` / `static` whose initializer is a block, `const F: fn() = { fn broken() {..} broken };`: the
     // block's items are hoisted as a fn body's are. Set at the item's keyword, until its `;`)
     let mut init_item = false;
@@ -3339,18 +3339,6 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 // E0585. Between two tokens there are only whitespace and comments)
                 let from = doc_start(s, if st > 0 { toks[st - 1].2 } else { 0 }, toks[st].1);
                 moves.push((from, toks[e].2));
-                if redo == 0 && t == b"use" {
-                    let block = block_of(k);
-                    if lifted_anons.contains(&block) {
-                        scoped_use_ranges.push((ik, e));
-                        use_walk_in(&toks, s, ik + 1, e, vec![], &mut vec![], &mut vec![], &mut |token, implicit, name| {
-                            if name != b"_" {
-                                import_defs.insert(nested_names.len(), (token, implicit));
-                                nested_names.push((name.to_vec(), block, HOIST_NS_BOTH));
-                            }
-                        });
-                    }
-                }
                 let nk = if matches!(t, b"static") && tok(ik + 1) == b"mut" { ik + 2 } else { ik + 1 };
                 if nk < toks.len() && toks[nk].0 == 0 && t != b"use" && t != b"impl" && !extern_block {
                     let ns = match t {
@@ -3423,10 +3411,6 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         // expansion): its own rules, anon_body_types)
                         let anon = if k >= 5 && is_sym(k - 1, b"=") && anon_const_head(s, &toks, k) { anon_body_types(s, &toks, k) } else { None };
                         match anon {
-                            Some(AnonBody::HoistTogether) if anon_glob(s, &toks, k) => {
-                                k = brace_close(s, &toks, k) + 1;
-                                continue;
-                            }
                             Some(AnonBody::HoistTogether) => {
                                 fn_bodies.push((depth, k));
                                 lifted_anons.push(k);
@@ -3494,7 +3478,6 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     //  その関数の本体の中でだけ `TABLE__h1` などに名前を変えてからやり直す)
     let mut renames: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = vec![];
     let mut rename_ns: Vec<u8> = vec![];
-    let mut renamed_imports = LMap::default();
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
         if !dup && !(redo == 0 && lifted_anons.contains(b)) {
@@ -3525,9 +3508,6 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
             let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
             nn.extend_from_slice(format!("__h{first}").as_bytes());
-            if let Some(&def) = import_defs.get(&i) {
-                renamed_imports.insert(renames.len(), def);
-            }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
         }
@@ -3723,17 +3703,6 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             let anon_local = lifted_anons.contains(&r.0);
             let mut k = r.0 + 1;
             while k < r.1 {
-                if let Some(&(def, _)) = renamed_imports.get(&ri) {
-                    if k == def {
-                        at.push((k, ri));
-                        k += 1;
-                        continue;
-                    }
-                    if scoped_use_ranges.iter().any(|&(start, end)| start <= k && k < end && k != start + 1) {
-                        k += 1;
-                        continue;
-                    }
-                }
                 // A block-local item can start a path, but no module path leads into the block.
                 let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
                 if toks[k].0 == 0 && tok(k) == r.2 && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
@@ -3863,13 +3832,6 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 out.extend_from_slice(&s[last..toks[st].1]);
                 out.extend_from_slice(format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2)).as_bytes());
                 last = toks[st].1;
-            }
-            if renamed_imports.get(&ri) == Some(&(k, true)) {
-                out.extend_from_slice(&s[last..t.2]);
-                out.extend_from_slice(b" as ");
-                last = t.2;
-                out.extend_from_slice(&renames[ri].3);
-                continue;
             }
             let mut first = k;
             while first > 0 && matches!(tok(first - 1), b"ref" | b"mut") { first -= 1; }
@@ -4354,7 +4316,7 @@ pub(crate) fn use_walk(
     prefix: Vec<Vec<u8>>,
     out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
 ) -> usize {
-    use_walk_in(toks, s, j, end, prefix, out, &mut vec![], &mut |_, _, _| {})
+    use_walk_in(toks, s, j, end, prefix, out, &mut vec![])
 }
 
 /// use_walk, and the places in out of the `self` entries (`use a::m::{self};`), which bring the type namespace only:
@@ -4367,7 +4329,6 @@ fn use_walk_in(
     prefix: Vec<Vec<u8>>,
     out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
     selfs: &mut Vec<usize>,
-    binding: &mut impl FnMut(usize, bool, &[u8]),
 ) -> usize {
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut path = prefix.clone();
@@ -4383,7 +4344,6 @@ fn use_walk_in(
                 if as_x || !kw_prefix {
                     let local = if as_x { tk(j + 2).to_vec() } else { prefix.last().cloned().unwrap_or_default() };
                     selfs.push(out.len());
-                    binding(if as_x { j + 2 } else { j }, !as_x, &local);
                     out.push((prefix.clone(), local));
                     path = prefix.clone();
                     j += if as_x { 3 } else { 1 };
@@ -4394,7 +4354,6 @@ fn use_walk_in(
                 // 別名
                 if j + 1 < end {
                     let alias = tk(j + 1).to_vec();
-                    binding(j + 1, false, &alias);
                     out.push((path.clone(), alias));
                     path = prefix.clone();
                     j += 2;
@@ -4407,14 +4366,13 @@ fn use_walk_in(
             let next_is_as = j < end && toks[j].0 == 0 && tk(j) == b"as";
             if !next_is_sep && !next_is_as {
                 let last = path.last().cloned().unwrap_or_default();
-                binding(j - 1, true, &last);
                 out.push((path.clone(), last));
                 path = prefix.clone();
             }
         } else if t == b":" {
             j += 1;
         } else if t == b"{" {
-            j = use_walk_in(toks, s, j + 1, end, path.clone(), out, selfs, binding);
+            j = use_walk_in(toks, s, j + 1, end, path.clone(), out, selfs);
             path = prefix.clone();
         } else if t == b"}" {
             return j + 1;
@@ -4519,25 +4477,6 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
         _ => 0,
     }
-}
-
-/// An explicit field label sits directly in braces. An argument or a tuple pattern sits in parentheses.
-fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
-    let tok = |i: usize| &s[toks[i].1..toks[i].2];
-    if k == 0 || k + 1 >= toks.len() || tok(k + 1) != b":" || k + 2 < toks.len() && tok(k + 2) == b":"
-        || !matches!(tok(k - 1), b"{" | b"," | b"pub" | b"]" | b")") {
-        return false;
-    }
-    let mut depth = 0;
-    for j in (0..k).rev().filter(|&j| toks[j].0 == 1) {
-        match tok(j) {
-            b"}" | b")" | b"]" => depth += 1,
-            b"{" | b"(" | b"[" if depth == 0 => return tok(j) == b"{",
-            b"{" | b"(" | b"[" => depth -= 1,
-            _ => {}
-        }
-    }
-    false
 }
 
 // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
@@ -4834,9 +4773,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    let lifted = std::cell::OnceCell::new();
-    let has_lifted_imports = || *lifted.get_or_init(|| src.contains("use") && src.contains("const") && (0..toks.len()).any(|k| is_sym(k, b'{') && lifted_anon_scope(s, &toks, k)));
-    if renamed.is_empty() && !src.contains(" as ") && !(std_renames || renames_std(src)) && !has_lifted_imports() {
+    if renamed.is_empty() && !src.contains(" as ") && !(std_renames || renames_std(src)) {
         return None;
     }
     // (the definitions in the type namespace, a struct / enum / union / trait / type alias: (scope, name). A fn, const or
@@ -5141,8 +5078,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         None
     };
     // (the globs first, until no more resolve: a `use` may name a module that a later glob brings in)
-    // A glob of an anonymous const whose items must be lifted cannot also be a module-wide import.
-    let mut anon_globs = Vec::new();
     let mut glob_uses: Vec<(usize, usize, Vec<Vec<u8>>, bool, bool)> = vec![];
     {
         let mut k = 0;
@@ -5154,15 +5089,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 }
                 let mut items = vec![];
                 use_walk(&toks, s, k + 1, e, vec![], &mut items);
-                let mut stars = (k + 1..e).filter(|&q| is_sym(q, b'*'));
                 for (path, local) in items {
                     if local.as_slice() == b"*" {
-                        let star = stars.next();
-                        let open = block_of[k];
-                        if let Some(star) = star && lifted_anon_scope(s, &toks, open) {
-                            anon_globs.push((k, open, star, path));
-                            continue;
-                        }
                         glob_uses.push((scope_of(k), k, path, pub_before(&toks, s, k), use_lead(k)));
                     }
                 }
@@ -5219,7 +5147,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         use_ranges.push((k, e));
         let mut items = vec![];
         let mut selfs = vec![];
-        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs, &mut |_, _, _| {});
+        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         // (a `pub use`: a glob of this module brings what it imports)
         if pub_before(&toks, s, k) {
             import_pub.extend(items.iter().filter(|it| !matches!(it.1.as_slice(), b"*" | b"_")).map(|it| (sc, it.1.clone())));
@@ -5313,13 +5241,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 } else if !def_set.contains(&(m, name[0].clone())) {
                     // (`pub use` で取り込み直した名前かもしれない: 後で解く)
                     pending.push((sc, local, m, name[0].clone(), in_block, want));
-                } else if in_block.is_some_and(|(o, _)| lifted_anon_scope(s, &toks, o)) {
-                    // Protect even an unchanged flat name from the later renaming of the block's import.
-                    // A qualified path still names the definition after the module braces are flattened.
-                    let mut flat = b"crate::".to_vec();
-                    flat.extend_from_slice(&name[0]);
-                    add(local, flat, ns);
-                } else if local.as_slice() != name[0].as_slice() || (in_block.is_none() && pub_before(&toks, s, k) && has_lifted_imports()) {
+                } else if local.as_slice() != name[0].as_slice() && def_set.contains(&(m, name[0].clone())) {
                     // (`use crate::parse::{FnSig as PSig}`: 別名はそのモジュールの中で元の名前に)
                     add(local, name[0].clone(), ns);
                 }
@@ -5347,15 +5269,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             let mut hits = vec![];
             for p in std::mem::take(&mut pending) {
                 // (as module p.2 sees it: what its globs bring is what it imports)
-                let hit = match names.item_at(p.2, p.2, &p.3, p.5) {
-                    GlobHit::Own(m) if has_lifted_imports() => GlobHit::Item(p.3.clone(), def_ns.get(&(m, p.3.clone())).copied().unwrap_or(p.5)),
-                    hit => hit,
-                };
-                match hit {
-                    GlobHit::Item(mut nn, ns) => {
-                        if nn == p.3 && p.4.is_some_and(|(o, _)| lifted_anon_scope(s, &toks, o)) {
-                            nn.splice(0..0, b"crate::".iter().copied());
-                        }
+                match names.item_at(p.2, p.2, &p.3, p.5) {
+                    GlobHit::Item(nn, ns) => {
                         // (not for a `self` entry, which is the module (the type namespace) only)
                         let second = if p.5 == NS_ANY && p.4.is_none() { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
                         hits.push((p, nn, ns, second));
@@ -5398,7 +5313,43 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
         }
     }
-    let variant_toks = enum_variant_decls(s, &toks);
+    // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
+    let mut variant_toks: Vec<usize> = vec![];
+    let mut k = 0;
+    while k + 1 < toks.len() {
+        if is_id(k, b"enum") && toks[k + 1].0 == 0 {
+            let mut j = k + 2;
+            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
+                j += 1;
+            }
+            if j < toks.len() && is_sym(j, b'{') {
+                let mut d = 0i32;
+                let mut expect = true;
+                let mut m = j;
+                while m < toks.len() {
+                    if is_sym(m, b'{') || is_sym(m, b'(') || is_sym(m, b'[') {
+                        d += 1;
+                    } else if is_sym(m, b'}') || is_sym(m, b')') || is_sym(m, b']') {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    } else if d == 1 {
+                        if is_sym(m, b',') {
+                            expect = true;
+                        } else if is_sym(m, b'#') {
+                            // 属性はそのまま
+                        } else if expect && toks[m].0 == 0 {
+                            variant_toks.push(m);
+                            expect = false;
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+        k += 1;
+    }
     // 書き換え
     // (飛ばすトークン (use 文・バリアント名)、定義の名前のトークン、取り込んだ名前の表 (先のものが勝つ))
     let mut skip: Vec<bool> = vec![false; toks.len()];
@@ -5429,82 +5380,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let key = (i.0, i.1.clone());
         let ns = import_ns.get(&key).copied().unwrap_or(NS_ANY);
         imp_map.entry(key).or_insert((i.2.clone(), ns));
-    }
-    if !anon_globs.is_empty() {
-        let names = names_with!(&final_globs, &imp_map);
-        // Expand only names used by this block. Distinct globs may export the same unused name.
-        let mut groups = std::collections::BTreeMap::new();
-        for (at, open, star, path) in anon_globs {
-            groups.entry(open).or_insert_with(Vec::new).push((at, star, path));
-        }
-        let mut edits = vec![];
-        for (open, globs) in groups {
-            let Some(&close) = close_at.get(&open) else { continue };
-            let mut own = LSet::default();
-            let mut used = std::collections::BTreeSet::new();
-            let mut k = open + 1;
-            while k < close {
-                if is_id(k, b"use") {
-                    let end = (k + 1..close).find(|&i| is_sym(i, b';')).unwrap_or(close);
-                    if block_of[k] == open {
-                        use_walk_in(&toks, s, k + 1, end, vec![], &mut vec![], &mut vec![], &mut |_, _, n| {
-                            if n != b"*" { own.insert(n.to_vec()); }
-                        });
-                    }
-                    k = end + 1;
-                    continue;
-                }
-                if block_of[k] == open && matches!(tok(k), b"struct" | b"enum" | b"union" | b"type" | b"trait" | b"fn" | b"mod" | b"const" | b"static") && toks[k + 1].0 == 0 {
-                    let n = if is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
-                    own.insert(tok(n).to_vec());
-                }
-                if toks[k].0 == 0 && !is_sym(k - 1, b'.') && !(k > 1 && is_sym(k - 1, b':') && is_sym(k - 2, b':')) {
-                    used.insert(tok(k));
-                }
-                k += 1;
-            }
-            let mut block_edits = Vec::new();
-            let mut seen = LMap::default();
-            let mut resolved = true;
-            for (at, star, path) in globs {
-                let sc = scope_of(at);
-                let Some(m) = resolve_path(sc, &path, at, &names, use_lead(at)) else { resolved = false; break };
-                let mut imported = Vec::new();
-                for &n in &used {
-                    if own.contains(n) { continue }
-                    let mut found = false;
-                    for ns in [NS_TYPE, NS_VALUE, NS_MACRO] {
-                        let flat = match names.item_at(sc, m, n, ns) {
-                            GlobHit::Item(name, _) => name,
-                            GlobHit::Own(_) => n.to_vec(),
-                            GlobHit::Ambiguous => { resolved = false; break }
-                            GlobHit::None => continue,
-                        };
-                        found = true;
-                        if seen.insert((n, ns), flat.clone()).is_some_and(|prior| prior != flat) {
-                            resolved = false;
-                            break;
-                        }
-                    }
-                    let child = names.child(sc, m, n).or_else(|| match names.module_via_globs(sc, m, n) { ModHit::One(m) => Some(m), _ => None });
-                    if let Some(id) = child {
-                        found = true;
-                        let flat = id.to_le_bytes().to_vec();
-                        if seen.insert((n, NS_TYPE), flat.clone()).is_some_and(|prior| prior != flat) { resolved = false }
-                    }
-                    if !resolved { break }
-                    if found { imported.push(std::str::from_utf8(n).unwrap()); }
-                }
-                if !resolved { break }
-                block_edits.push((star, star, format!("{{{}}}", imported.join(",")).into_bytes()));
-            }
-            // Keep a genuinely ambiguous or unknown wildcard in its original lexical scope.
-            if resolved { edits.extend(block_edits); }
-        }
-        if !edits.is_empty() {
-            let expanded = module_replacements(s, &toks, edits, fix)?;
-            return Some(rename_module_collisions_fix(&expanded, crates, fix).unwrap_or(expanded));
-        }
     }
     // (変える名前・取り込んだ名前のハッシュ: 当たらない名前は表を引かない。偶然当たっても表を引くだけ)
     let mut interest: LSet<u64> = LSet::default();
@@ -5857,10 +5732,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             repl.push((*start, *start, t));
         }
     }
-    module_replacements(s, &toks, repl, fix)
-}
-
-fn module_replacements(s: &[u8], toks: &[(u8, usize, usize)], mut repl: Vec<(usize, usize, Vec<u8>)>, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
     if repl.is_empty() {
         return None;
     }
