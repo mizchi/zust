@@ -549,7 +549,7 @@ fn name_anon(t: &mut PTy, out: &mut Vec<String>) {
 }
 
 /// The lifetimes named anywhere in a path's arguments (with those of `Fn(..)` sugar)
-fn path_lts(p: &crate::parse::Path, out: &mut Vec<String>) {
+pub(crate) fn path_lts(p: &crate::parse::Path, out: &mut Vec<String>) {
     fn ty(t: &PTy, out: &mut Vec<String>) {
         match t {
             PTy::Ref(l, _, i) => {

@@ -204,7 +204,7 @@ fn impl_keyword_in(t: &str) -> bool {
     t.match_indices("impl").any(|(i, _)| (i == 0 || !(id(b[i - 1]) || b[i - 1] == b'#')) && b.get(i + 4).is_none_or(|&c| !id(c)))
 }
 
-fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()> {
+fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, outer_lts: &[String]) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
     for p in &g.params {
         if let GParam::Ty(_, bs, _) = p {
@@ -270,7 +270,7 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()>
             })),
         }
     }
-    if let Some(e) = ambiguous_bounds(g) {
+    if let Some(e) = ambiguous_bounds(g, outer_lts) {
         return Err(e);
     }
     for (t, bs) in &g.preds {
@@ -321,7 +321,7 @@ fn erase_lts(x: &str) -> String {
 /// Foo, &'static (): Foo`, `for<'x> Tr<'x> + Tr<'a>`): rustc's selection does not tell where clauses apart by
 /// regions, so proving either is ambiguous. Reported at the first that is not under a binder of its own, as rustc does
 /// (lifetimes/issue-34979.rs). Not a bound with bindings or `Fn(..)` sugar
-fn ambiguous_bounds(g: &Generics) -> Option<String> {
+fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
     // (only where two trait bounds name one trait: most generics have none, and nothing is written out for them)
     let mut names: Vec<&str> = vec![];
     let bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(g.preds.iter().map(|(_, bs)| bs.as_slice()));
@@ -340,12 +340,16 @@ fn ambiguous_bounds(g: &Generics) -> Option<String> {
     if !twice {
         return None;
     }
-    let declared: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
-    // ((subject, bound) erased, as written, where, whether under a binder of its own, as written with the binder's
-    // lifetimes by their order)
-    let mut seen: Vec<((String, String), String, crate::parse::Pos, bool, String)> = vec![];
-    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), bs.as_slice())) } else { None }).chain(g.preds.iter().map(|(t, bs)| (crate::parse::ty_text(t), bs.as_slice())));
-    for (subj, bs) in subjects {
+    let declared = |l: &str| l == "'static" || l == "'_" || outer_lts.iter().any(|n| n == l)
+        || g.params.iter().any(|p| matches!(p, GParam::Lifetime(n) if n == l));
+    let mut seen: Vec<((String, String), String, crate::parse::Pos, bool)> = vec![];
+    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), bs.as_slice(), Vec::new())) } else { None })
+        .chain(g.preds.iter().map(|(t, bs)| {
+            let mut lts = Vec::new();
+            named_lifetimes_deep(t, &mut lts, 0);
+            (crate::parse::ty_text(t), bs.as_slice(), lts)
+        }));
+    for (subj, bs, subj_lts) in subjects {
         if subj.starts_with('\'') {
             continue;
         }
@@ -361,43 +365,18 @@ fn ambiguous_bounds(g: &Generics) -> Option<String> {
                 continue;
             }
             let key = (erase_lts(&subj), erase_lts(&bound));
-            // (the binder's lifetimes (none declared, nor 'static or '_) by their order: `for<'a> T: Lifetime<'a>` and
-            // `T: for<'x> Lifetime<'x>` are one bound (dropck/dropck_traits.rs))
-            let mut binder: Vec<&str> = vec![];
-            let mut norm = String::with_capacity(written.len());
-            let mut it = written.char_indices().peekable();
-            while let Some((i, c)) = it.next() {
-                if c != '\'' {
-                    norm.push(c);
-                    continue;
-                }
-                let mut j = i + 1;
-                while let Some(&(k, d)) = it.peek() {
-                    if d.is_alphanumeric() || d == '_' {
-                        j = k + d.len_utf8();
-                        it.next();
-                    } else {
-                        break;
-                    }
-                }
-                let l = &written[i..j];
-                if l == "'static" || l == "'_" || declared.contains(&l) {
-                    norm.push_str(l);
-                } else {
-                    let k = binder.iter().position(|b| *b == l).unwrap_or_else(|| {
-                        binder.push(l);
-                        binder.len() - 1
-                    });
-                    norm.push_str(&format!("'#{k}"));
-                }
-            }
-            let hr = !binder.is_empty();
-            if let Some((_, w0, at0, hr0, _)) = seen.iter().find(|s| s.0 == key && s.4 != norm) {
+            let mut lts = Vec::new();
+            crate::regions::path_lts(p, &mut lts);
+            if lts.is_empty() && subj_lts.is_empty() { continue; }
+            let hr = lts.iter().chain(&subj_lts).any(|l| !declared(l));
+            // Two higher-ranked requirements can coexist even when their bound
+            // lifetimes have different equality patterns (Tr<'a, 'a> and Tr<'x, 'y>).
+            if let Some((_, w0, at0, hr0)) = seen.iter().find(|s| s.0 == key && s.1 != written && !(hr && s.3)) {
                 let (at, shown) = if *hr0 && !hr { (p.pos, written.clone()) } else { (*at0, w0.clone()) };
                 let m = format!("type annotations needed: cannot satisfy `{shown}` (E0283)");
                 return Some(if at.line != 0 { format!("{}:{}: {m}", at.line, at.col + 1) } else { m });
             }
-            seen.push((key, written, p.pos, hr, norm));
+            seen.push((key, written, p.pos, hr));
         }
     }
     None
@@ -522,7 +501,7 @@ fn adt_defaults(g: &Generics, names: &[String]) -> R<Vec<Option<TySyn>>> {
 
 fn adt_params(g: &Generics) -> R<Vec<String>> {
     let mut v = Vec::new();
-    collect_generics(g, &mut v)?;
+    collect_generics(g, &mut v, &[])?;
     Ok(v.into_iter().map(|x| x.0).collect())
 }
 
@@ -755,7 +734,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let mut generics = owner.map(|o| o.generics.clone()).unwrap_or_default();
     // (the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to: regions)
     let mut impl_lts: Vec<(String, String)> = vec![];
-    collect_generics(&sig.generics, &mut generics)?;
+    collect_generics(&sig.generics, &mut generics, owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts))?;
     if is_extern && !generics.is_empty() {
         return err("extern fns cannot be generic");
     }
@@ -3885,7 +3864,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
 /// [`summarize`] of a type alias (`type Key = u128;`)
 fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
     let mut gs = Vec::new();
-    collect_generics(g, &mut gs)?;
+    collect_generics(g, &mut gs, &[])?;
     let consts: Vec<&str> = g.params.iter().filter_map(|p| match p {
         GParam::Const(n, ..) => Some(n.as_str()),
         _ => None,
@@ -4032,7 +4011,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             }
         }
     }
-    collect_generics(g, &mut sm.trait_generics)?;
+    collect_generics(g, &mut sm.trait_generics, &[])?;
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
     for (t, bs) in &g.preds {
@@ -4218,7 +4197,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             }
         }
     }
-    collect_generics(g, &mut sm.impl_generics)?;
+    collect_generics(g, &mut sm.impl_generics, &[])?;
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
     // (E0207: a type parameter must appear in the self type or the trait; a where clause counts too)

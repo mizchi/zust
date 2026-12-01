@@ -8537,6 +8537,8 @@ fn part106_ref_mut_bindings_of_parameter_patterns() {
 
 #[test]
 fn part106_bounds_apart_in_lifetimes_only() {
+    errors_at("trait Tr<'a,'b> {}\nfn f<T:for<'x,'y> Tr<'x,'y> + for<'z> Tr<'z,'z>>() {}\nfn main() {}\n", &[], "different higher-ranked requirements");
+    errors_at("trait Tr<'a> {}\nstruct S<'a,'b>(&'a u8, &'b u8);\nimpl<'a,'b> S<'a,'b> { fn f<T:Tr<'a>+Tr<'b>>() {} }\nfn main() {}\n", &[(3, "cannot satisfy")], "method bounds name lifetimes from the impl");
     // (two bounds of one trait on one type that differ in lifetimes only, as parameters' bounds or where clauses, on a
     // struct, a fn or a trait's `Self` (lifetimes/issue-34979): E0283 at the first not under a binder of its own; the
     // same bound twice, or other types, is not; each checked against rustc 1.97)
