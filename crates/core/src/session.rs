@@ -10336,8 +10336,14 @@ fn after_word<'a>(t: &'a str, w: &str) -> Option<&'a str> {
 /// E0200: an impl of an unsafe trait (`Send`, `Sync`, or an `unsafe trait` of the program) must be an `unsafe impl`.
 /// Implementing `Send` for a type holding an `Rc` is how safe code would otherwise share it between threads
 fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
+    // (an item's first byte past its leading whitespace: a fn's `f` is no `unsafe trait` and no `impl`, nor is any item
+    // but one that starts with those, `pub`, an attribute or a comment)
+    let head = |it: &SrcItem| src.get(it.start..it.end).and_then(|t| t.bytes().find(|b| !b.is_ascii_whitespace())).unwrap_or(0);
     let mut unsafe_traits: Vec<&str> = vec!["Send", "Sync"];
     for it in items {
+        if !matches!(head(it), b'u' | b'p' | b'#' | b'/') {
+            continue;
+        }
         let (t, _) = after_attrs(src.get(it.start..it.end).unwrap_or(""));
         let t = after_word(t, "pub").map(|r| if r.starts_with('(') { r.find(')').map(|k| r[k + 1..].trim_start()).unwrap_or(r) } else { r }).unwrap_or(t);
         if let Some(r) = after_word(t, "unsafe").and_then(|r| after_word(r, "trait")) {
@@ -10348,7 +10354,7 @@ fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
         }
     }
     for it in items {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) || !matches!(head(it), b'i' | b'u' | b'#' | b'/') {
             continue;
         }
         let (t, skipped) = after_attrs(src.get(it.start..it.end).unwrap_or(""));
@@ -18332,6 +18338,10 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             let param_may = |t: Ty| matches!(t, Ty::Param(i) if gens.get(i as usize).is_some_and(|n| sig.own_unsized.contains(n)) && !implies_sized(&sig.generics[i as usize].1));
             let may = |t: Ty| prog.maybe_unsized_with(t, &param_may);
             for (k, t) in sig.params.iter().chain([&sig.ret]).enumerate() {
+                // (a primitive type is sized)
+                if matches!(t, crate::types::TySyn::Prim(_)) {
+                    continue;
+                }
                 let Ok(t) = prog.resolve_g(t, &gn) else { continue };
                 // (a value of the type itself: an argument, or the result)
                 let by_value = may(t) && !(k == sig.params.len() && matches!(t, Ty::Dyn(_)));
