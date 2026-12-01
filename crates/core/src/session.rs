@@ -14741,9 +14741,6 @@ fn trait_type_params(head: &str, tr: &str) -> Vec<String> {
 /// own (nor 'static) is the fn pointer's
 fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> R<Option<String>> {
     use crate::parse::{GArg, GParam, Stmt, Ty as P};
-    if !writes_binder(src) && !src.contains("fn(") {
-        return Ok(None);
-    }
     // ((trait, GAT), the subject: None for Self, else the trait's type parameter's index, the lifetime's position)
     let mut gats: Vec<(String, String, Option<usize>, usize)> = vec![];
     for ii in 0..user.min(items.len()) {
@@ -14866,9 +14863,6 @@ fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], use
 /// at the first closure (generic-associated-types/collectivity-regression.rs)
 fn gat_binding_closure_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> R<Option<String>> {
     use crate::parse::{Expr, GParam, Stmt};
-    if !writes_binder(src) || !src.contains('|') {
-        return Ok(None);
-    }
     let mut gats: Vec<(String, String, usize)> = vec![];
     for ii in 0..user.min(items.len()) {
         let ItemKind::TraitMember(h) = items[ii].kind else { continue };

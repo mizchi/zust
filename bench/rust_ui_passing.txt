@@ -3306,6 +3306,7 @@ check-pass	generic-associated-types/anonymize-bound-vars.rs
 compile-fail	generic-associated-types/bugs/hrtb-implied-3.rs
 check-pass	generic-associated-types/bugs/issue-80626.rs
 check-pass	generic-associated-types/bugs/issue-88460.rs
+compile-fail	generic-associated-types/collectivity-regression.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
@@ -3353,6 +3354,7 @@ check-pass	generic-associated-types/issue-88405.rs
 check-pass	generic-associated-types/issue-88459.rs
 check-pass	generic-associated-types/issue-89352.rs
 check-pass	generic-associated-types/issue-90729.rs
+compile-fail	generic-associated-types/issue-91139.rs
 check-pass	generic-associated-types/issue-92280.rs
 check-pass	generic-associated-types/issue-92954.rs
 check-pass	generic-associated-types/issue-93141.rs
