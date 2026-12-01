@@ -3720,8 +3720,15 @@ impl Cx<'_> {
                         }
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
-                        if !self.bk_ty(lt).1 && crate::ast_closure::value_uses_only(c, &name) {
+                        let local = lo.place.local;
+                        let (copy, refs) = self.bk_ty(lt);
+                        // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
+                        // result holds of it is what the local holds (Bk::confined_as))
+                        if (!refs || copy) && crate::ast_closure::value_uses_only(c, &name) {
                             self.bk.confined.insert(ln, sid);
+                            if refs {
+                                self.bk.confined_as.insert(ln, local);
+                            }
                         }
                     }
                 }

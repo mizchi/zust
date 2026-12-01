@@ -7981,3 +7981,65 @@ fn part96_review_captures_and_self_assoc_in_other_shapes() {
     errors_at("pub fn make<F: FnOnce() + Copy>(f: F) -> impl FnOnce() { || f() }\nfn main() {}\n", &[(1, "")], "FnOnce + Copy");
     errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
 }
+
+#[test]
+fn part97_copies_out_of_a_matched_reference() {
+    // (a Copy value holding references read out through a pattern's binding of a reference (`*next`), or bound by value
+    // where `mut` resets the binding mode (`Linked { mut next }`), holds what the place holds, not the loan of it: the
+    // place may be assigned after (anyhow's Chain::next_back, rustc 1.97 accepts each))
+    let state = "pub enum State<'a> {\n    Linked { next: Option<&'a u8> },\n    Other,\n}\npub struct Chain<'a> {\n    state: State<'a>,\n}\npub struct W<'a> {\n    next: Option<&'a u8>,\n}\npub struct C2<'a> {\n    state: W<'a>,\n}\n";
+    errors_at(&format!("{state}impl<'a> Chain<'a> {{\n    pub fn a(&mut self) -> Option<&'a u8> {{\n        match &mut self.state {{\n            State::Linked {{ next }} => {{\n                let n = *next;\n                self.state = State::Other;\n                n\n            }}\n            State::Other => None,\n        }}\n    }}\n    pub fn b(&mut self) -> Option<&'a u8> {{\n        match &mut self.state {{\n            State::Linked {{ mut next }} => {{\n                let n = next.take();\n                self.state = State::Other;\n                n\n            }}\n            State::Other => None,\n        }}\n    }}\n    pub fn c(&mut self) -> Option<&'a u8> {{\n        let r = &mut self.state;\n        let n = match r {{\n            State::Linked {{ next }} => *next,\n            State::Other => None,\n        }};\n        self.state = State::Other;\n        n\n    }}\n}}\nimpl<'a> C2<'a> {{\n    pub fn d(&mut self) -> Option<&'a u8> {{\n        let W {{ next }} = &mut self.state;\n        let n = *next;\n        self.state = W {{ next: None }};\n        n\n    }}\n}}\nfn main() {{}}\n"), &[], "copies");
+    // (a reference into the place itself still borrows it)
+    errors_at("pub struct W {\n    next: Option<u8>,\n}\npub struct C {\n    state: W,\n}\nimpl C {\n    pub fn f(&mut self) -> u8 {\n        let W { next } = &mut self.state;\n        let r = &*next;\n        self.state = W { next: None };\n        r.unwrap_or(0)\n    }\n}\nfn main() {}\n", &[(11, "cannot assign to `self.state` because it is borrowed")], "a reference into it");
+}
+
+#[test]
+fn part97_copy_captures_holding_references() {
+    // (a capture of a Copy type that holds references, which the closure only reads as a value: the result holds what
+    // the capture holds, not a borrow of it (jobserver's `.map(|&env| env::var_os(env).map(|var| (env, var)))`,
+    // chrono's `parsed.to_naive_date().map(|d| (d, remainder))`, rustc 1.97 accepts each))
+    errors_at("pub fn g(e: &'static str) -> Option<(&'static str, u8)> {\n    Some(1u8).map(|x| (e, x))\n}\npub fn h(e: &'static str) -> Option<(&'static str, u8)> {\n    let r = Some(1u8).map(|x| (e, x));\n    r\n}\npub fn f() -> Option<(&'static str, String)> {\n    [\"A\", \"B\"].iter().map(|&env| std::env::var(env).ok().map(|var| (env, var))).find_map(|p| p)\n}\npub fn p<'a>(s: &'a str) -> Result<(u8, &'a str), ()> {\n    let rem = &s[1..];\n    Ok::<u8, ()>(1).map(|d| (d, rem))\n}\nfn main() {}\n", &[], "value captures");
+    // (what the capture holds is still checked, and a borrow of the capture itself still borrows it)
+    errors_at("pub fn n<'a>(_: &'a u8) -> Option<(&'a str, u8)> {\n    let s = String::from(\"a\");\n    let e = s.as_str();\n    Some(1u8).map(|x| (e, x))\n}\npub fn m(e: &'static str) -> Option<(&'static &'static str, u8)> {\n    Some(1u8).map(|x| (&e, x))\n}\nfn main() {}\n", &[(4, "cannot return a reference to a local variable: `s`"), (7, "closure may outlive the current function, but it borrows `e`")], "what they hold");
+}
+
+#[test]
+fn part97_moves_of_values_whose_shared_references_are_borrowed() {
+    // (a borrow through a shared reference a value holds is not of the value: the value may be moved while it lives
+    // (lock_api's `let raw = &s.mutex.raw; mem::forget(s);`, rustc's ignore_borrow))
+    errors_at("pub struct M {\n    pub raw: u8,\n}\npub struct G<'a> {\n    pub m: &'a M,\n}\npub struct MG<'a> {\n    pub raw: &'a u8,\n}\npub fn map<'a>(s: G<'a>) -> MG<'a> {\n    let raw = &s.m.raw;\n    std::mem::forget(s);\n    MG { raw }\n}\nfn main() {}\n", &[], "shared");
+    // (not through a field it owns, nor through a `&mut` it holds (E0505))
+    errors_at("pub struct M {\n    pub raw: u8,\n}\npub struct G<'a> {\n    pub m: &'a M,\n    pub own: M,\n}\npub struct H<'a> {\n    pub m: &'a mut M,\n}\npub fn b<'a>(s: G<'a>) -> u8 {\n    let r = &s.own.raw;\n    drop(s);\n    *r\n}\npub fn c<'a>(s: H<'a>) -> u8 {\n    let r = &s.m.raw;\n    drop(s);\n    *r\n}\nfn main() {}\n", &[(13, "cannot move out of `s` because it is borrowed"), (18, "cannot move out of `s` because it is borrowed")], "owned and mutable");
+}
+
+#[test]
+fn part97_matches_of_a_borrow_of_a_shared_reference() {
+    // (`match &s` with `s: &B`, by a pattern that does not bind the whole: its bindings go through both references, so
+    // they reborrow `*s` (rustc's `&**tmp`), not the borrow of s (rustls-pki-types' BytesInner::as_ref, rustc 1.97
+    // accepts each))
+    errors_at("pub enum B<'a> {\n    Owned(Vec<u8>),\n    Borrowed(&'a [u8]),\n}\nimpl B<'_> {\n    pub fn as_ref(&self) -> &[u8] {\n        match &self {\n            B::Owned(vec) => vec.as_ref(),\n            B::Borrowed(slice) => slice,\n        }\n    }\n}\npub fn k<'a>(s: &'a B) -> &'a [u8] {\n    match &s {\n        &B::Owned(ref v) => v,\n        _ => &[],\n    }\n}\npub fn m<'a>(s: &'a B) -> &'a [u8] {\n    if let B::Owned(v) = &s { v } else { &[] }\n}\nfn main() {}\n", &[], "through both");
+    // (one that binds the whole, a `ref` binding of s itself, or through a `&mut`, borrows s (E0515))
+    errors_at("pub enum B {\n    Owned(Vec<u8>),\n    Other,\n}\npub fn f<'a>(s: &'a B) -> &'a &'a B {\n    match &s { x => x }\n}\npub fn g<'a>(s: &'a B) -> &'a &'a B {\n    match &s { &ref y => y }\n}\npub fn h<'a>(s: &'a mut B) -> &'a [u8] {\n    match &s { B::Owned(v) => v, _ => &[] }\n}\nfn main() {}\n", &[(6, "cannot return a reference to a local variable: `s`"), (9, "cannot return a reference to a local variable: `s`"), (12, "cannot return a reference to a local variable: `s`")], "s itself");
+}
+
+#[test]
+fn part97_mut_receivers_that_cannot_hold_an_arguments_borrow() {
+    // (a `&mut self` method of a type with no lifetime and no type parameter stores no borrow its arguments make but a
+    // 'static one: `dbg.field("description", &err)`, then `dbg.finish()` after err's buffer is gone (getrandom's
+    // `impl Debug for Error`, rustc 1.97 accepts it))
+    errors_at("use std::fmt;\npub struct E(u32);\nfn os_err(_e: i32, buf: &mut [u8]) -> Option<&str> {\n    core::str::from_utf8(&buf[..1]).ok()\n}\nimpl fmt::Debug for E {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        let mut dbg = f.debug_struct(\"Error\");\n        if self.0 > 0 {\n            dbg.field(\"os_error\", &self.0);\n            let mut buf = [0u8; 128];\n            if let Some(err) = os_err(1, &mut buf) {\n                dbg.field(\"description\", &err);\n            }\n        }\n        dbg.finish()\n    }\n}\nfn main() {}\n", &[], "no parameters");
+    // (one whose method asks a 'static argument, or whose type has a lifetime parameter the argument's borrow is
+    // for, still holds it (E0597))
+    errors_at("pub struct P {\n    n: Vec<&'static str>,\n}\nimpl P {\n    pub fn add(&mut self, s: &'static str) {\n        self.n.push(s);\n    }\n}\npub fn b() {\n    let mut p = P { n: vec![] };\n    let s = String::from(\"a\");\n    p.add(&s);\n}\npub struct Q<'a> {\n    v: Vec<&'a str>,\n}\nimpl<'a> Q<'a> {\n    pub fn add(&mut self, s: &'a str) {\n        self.v.push(s);\n    }\n    pub fn len(&self) -> usize {\n        self.v.len()\n    }\n}\npub fn c() -> usize {\n    let mut q = Q { v: vec![] };\n    {\n        let s = String::from(\"a\");\n        q.add(&s);\n    }\n    q.len()\n}\nfn main() {}\n", &[(12, "`s` does not live long enough"), (29, "`s` does not live long enough")], "a lifetime");
+}
+
+#[test]
+fn part97_two_phase_reborrows_in_generic_impls_and_nonnull_as_ref() {
+    // (an implicit reborrow of `&mut self` passed to a fn is two-phase with the region check on too: `self.head` is
+    // read while it is reserved (cordyceps' `CursorMut::new(self, self.head, 0)` in `impl<T> List<T>`); and
+    // `NonNull::as_ref`'s result, of a lifetime of its own, does not borrow the pointer (cordyceps' List::front, rustc
+    // 1.97 accepts each))
+    errors_at("use core::ptr::NonNull;\npub struct List<T> {\n    head: Option<NonNull<T>>,\n}\npub struct CursorMut<'a, T> {\n    list: &'a mut List<T>,\n    cur: Option<NonNull<T>>,\n    i: usize,\n}\nimpl<'a, T> CursorMut<'a, T> {\n    fn new(list: &'a mut List<T>, cur: Option<NonNull<T>>, i: usize) -> Self {\n        Self { list, cur, i }\n    }\n}\nimpl<T> List<T> {\n    pub fn cursor_front_mut(&mut self) -> CursorMut<'_, T> {\n        CursorMut::new(self, self.head, 0)\n    }\n    pub fn front(&self) -> Option<&T> {\n        let head = self.head?;\n        let r = unsafe { head.as_ref() };\n        Some(r)\n    }\n}\nfn main() {}\n", &[], "two-phase");
+    // (a write or a `&mut` of the place while it is reserved still conflicts (E0506, E0499))
+    errors_at("pub struct L1<T> {\n    head: Option<T>,\n    n: usize,\n}\npub struct C1<'a, T> {\n    l: &'a mut L1<T>,\n    h: usize,\n}\nimpl<'a, T> C1<'a, T> {\n    fn new(l: &'a mut L1<T>, h: usize) -> Self {\n        C1 { l, h }\n    }\n    fn two(l: &'a mut L1<T>, _m: &mut usize) -> Self {\n        C1 { l, h: 0 }\n    }\n}\nimpl<T> L1<T> {\n    pub fn a(&mut self) -> C1<'_, T> {\n        C1::new(self, { self.n = 1; 0 })\n    }\n    pub fn b(&mut self) -> C1<'_, T> {\n        C1::two(self, &mut self.n)\n    }\n}\nfn main() {}\n", &[(19, "cannot assign to `self.n` because it is borrowed"), (22, "cannot borrow `*self` as mutable more than once at a time")], "reserved");
+}
