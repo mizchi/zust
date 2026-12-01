@@ -710,7 +710,7 @@ impl Cx<'_> {
         // (regex-automata): the method of what `&haystack[span]` points to, `&mut` for a `&mut self` one)
         if let Expr::Index(b, k, _) = strip_paren(recv) {
             if let Some(rt @ (Ty::Slice(_) | Ty::Str)) = self.peek(recv).filter(|_| !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k)) {
-                let m = self.prog.prim_self_method(rt, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))));
+                let m = crate::program::Program::mut_self_inherent(rt, method) || self.prog.prim_self_method(rt, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(m, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
@@ -3884,14 +3884,25 @@ impl Cx<'_> {
             // array unsized to the slice, as rustc's probe reaches `[T]` after `[T; N]`. Not a name the slice has a
             // method of its own, which the probe takes first)
             let mut unsize = None;
-            let found = self.prog.prim_self_method(t, &name).or_else(|| match t {
-                Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
-                    let r = self.prog.prim_self_method(Ty::Slice(e), &name);
-                    unsize = r.map(|_| (Ty::Slice(e), n));
-                    r
-                }
+            let indexed = match name.as_str() {
+                "index" | "index_mut" => margs.first().and_then(|k| self.peek(k)).and_then(|key| self.prog.index_method(t, key, &name)),
                 _ => None,
-            });
+            };
+            let found = if let Some((id, matched, _)) = indexed {
+                if let Ty::Array(_, n) = t && matched != t {
+                    unsize = Some((matched, n));
+                }
+                Some(id)
+            } else {
+                self.prog.prim_self_method(t, &name).or_else(|| match t {
+                    Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
+                        let id = self.prog.prim_self_method(Ty::Slice(e), &name)?;
+                        unsize = Some((Ty::Slice(e), n));
+                        Some(id)
+                    }
+                    _ => None,
+                })
+            };
             let Some(id) = found else {
                 return Ok(None);
             };
@@ -3936,6 +3947,9 @@ impl Cx<'_> {
             let args: Vec<&Expr> = margs.iter().collect();
             // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for the other method calls)
             self.check_unsafe_call(id, msp.start)?;
+            if indexed.is_some() {
+                self.keep_overload.set(Some(id));
+            }
             return self.call_fn(id, Some((v, vt)), &args, tf, expected, SP).map(Some);
         }
         // (a vector of core::arch too: `impl Vector for __m128i`'s `v.movemask()`)

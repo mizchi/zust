@@ -2545,15 +2545,10 @@ impl Inf<'_> {
             if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks)))) {
                 // (an impl for `[u8]` or `str` whose Output is a slice of it, `impl Index<Span> for [u8] { type Output =
                 // [u8]; }` (regex-automata): that Output, by the impl whose Self is the base's)
-                let is_str = matches!(self.shape[r as usize], Some(Shape::Known(Ty::Str)));
-                let seq = self.elem_of(b).is_some();
-                let out = self.prog.fns_named("index").into_iter().flatten().find_map(|&f| {
-                    let sg = &self.prog.sigs[f as usize];
-                    let (Some(&Ty::Ref(_, st)), Ty::Ref(_, out)) = (sg.params.first(), sg.ret) else { return None };
-                    let fits = (is_str && *st == Ty::Str) || (seq && !is_str && matches!(st, Ty::Slice(_)));
-                    (sg.params.get(1) == Some(&Ty::Struct(ks)) && fits && matches!(out, Ty::Slice(_) | Ty::Str) && !self.prog.has_param(*out)).then_some(*out)
-                });
-                if let Some(out) = out {
+                if let Some(base) = self.resolve(d)
+                    && let Some((_, _, out)) = self.prog.index_method(base, Ty::Struct(ks), "index")
+                    && !self.prog.has_param(out)
+                {
                     return self.known(out);
                 }
                 if let Some(e) = self.elem_of(b) {

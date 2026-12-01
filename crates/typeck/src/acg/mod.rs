@@ -3895,7 +3895,11 @@ impl Cx<'_> {
                     None => self.callee(f).map(|(_, s)| s.ret),
                 }
             }
-            Expr::Path(None, p) => ident_of(p).and_then(|id| self.lookup(id)).map(|(_, t)| t).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
+            Expr::Path(None, p) => ident_of(p).and_then(|n| {
+                self.lookup(n).map(|(_, t)| t).or_else(|| {
+                    self.unit_struct_named(n).then(|| Ty::Struct(self.prog.struct_index[n]))
+                })
+            }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
             Expr::Call(f, _) => match self.callee(f) {
                 Some((_, s)) => Some(s.ret).filter(|&t| !self.prog.has_param(t)),
@@ -3916,6 +3920,12 @@ impl Cx<'_> {
             }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
+                if let Some(key @ Ty::Struct(_)) = self.peek(ix)
+                    && let Some((_, _, out)) = self.prog.index_method(t, key, "index")
+                    && !self.prog.has_param(out)
+                {
+                    return Some(out);
+                }
                 loop {
                     match t {
                         Ty::Array(e, _) => return Some(*e),
