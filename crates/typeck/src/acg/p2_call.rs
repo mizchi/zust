@@ -7155,7 +7155,8 @@ impl Cx<'_> {
         };
         // The written bound chooses the method even when the concrete struct supplies
         // an inherent method with the same name or implements multiple traits with it.
-        let struct_method = matches!(t, Ty::Struct(s) if self.prog.multi_trait_methods.contains(method) || self.prog.self_method(s, method).is_some());
+        let struct_method = matches!(t, Ty::Struct(s) if self.prog.multi_trait_methods.contains(method)
+            || self.prog.bound_inherent_methods.contains(method) && self.prog.self_method(s, method).is_some());
         // (or str / a slice behind the reference, `q: &Q` with `Q = str`, by a blanket impl of the bound's trait: Self is
         // Q, the str, as the bound says, not the `&str` the method's lookup would take for it (equivalent's
         // `q.equivalent(k)` of `Q: ?Sized + Equivalent<K>`))
@@ -7222,7 +7223,7 @@ impl Cx<'_> {
                     let types: Vec<_> = gens.iter().map(|g| self.env.params.iter().find(|p| p.0 == g.0).map_or(Ty::Unit, |p| p.1)).collect();
                     crate::traits::instantiate_bound(self.prog, b, &names, &types)
                 } else { None };
-                let path = format!("<{declared} as {}>::{method}", bound.as_deref().unwrap_or(tr));
+                let path = format!("<{} as {}>::{method}", self.prog.tn(t), bound.as_deref().unwrap_or(tr));
                 let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&path, expr_start(recv)) else { continue };
                 // (the call's own type arguments: `x.m::<u8>()`)
                 if let Some(last) = p.segs.last_mut() {
