@@ -2676,7 +2676,12 @@ impl Cx<'_> {
             }
             _ => true,
         };
-        let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && (matches!(recv_ty, Ty::Ref(true, _)) && holds_args() || !stores.is_empty());
+        // (not a `&mut self` method whose signature keeps its arguments out of self: none of their regions is one of the
+        // self type's own or is declared to outlive one, and none is a type parameter's. `fn new_output_buffer<'b>(&'b
+        // mut self, local: &'b mut [u8]) -> Out<'b>` of a `CallbackOut<'a>` (miniz_oxide): 'b is the reference's, so
+        // local stays out of self)
+        let kept_out = matches!(recv_ty, Ty::Ref(true, _)) && stores.is_empty() && self.args_kept_out_of_self(id);
+        let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && !kept_out && (matches!(recv_ty, Ty::Ref(true, _)) && holds_args() || !stores.is_empty());
         // (the arguments stored: their loans flow out of the call, as a result's that borrows them)
         let stores0 = std::mem::replace(&mut self.bk.store_args, stores);
         if into_recv {
@@ -4457,6 +4462,29 @@ impl Cx<'_> {
         let iid = g.request(self.prog, id, args).or_else(|e| err(span, e))?;
         self.requested.push(iid);
         Ok((iid, g.sig(self.prog, iid).clone()))
+    }
+
+    /// Whether the program's `&mut self` method id cannot store what its arguments borrow in self, by its signature's
+    /// regions: each argument region is 'static, elided (a fresh one), or a lifetime of the fn's own that is not in
+    /// the self type and is in no declared outlives; no argument names a type parameter
+    pub(crate) fn args_kept_out_of_self(&self, id: u32) -> bool {
+        use crate::types::{R_ELIDED, R_STATIC};
+        let s = &self.prog.sigs[id as usize];
+        if !s.has_self || !matches!(s.params.first(), Some(Ty::Ref(true, _))) || !self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
+            return false;
+        }
+        let Some(r) = s.regions.as_deref() else { return false };
+        let n = s.params.len();
+        if n < 2 || r.slots.len() < n || s.params[1..].iter().any(|&t| self.prog.has_param(t)) {
+            return false;
+        }
+        let inner: &[u8] = r.slots[0].get(1..).unwrap_or(&[]);
+        let fine = |a: u8| {
+            a == R_STATIC
+                || a == R_ELIDED
+                || (a >= r.outer && a < R_STATIC && !inner.contains(&a) && !r.outlives.iter().any(|&(x, y)| x == a || y == a))
+        };
+        r.slots[1..n].iter().flatten().all(|&a| fine(a))
     }
 
     /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
