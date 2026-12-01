@@ -6873,7 +6873,7 @@ impl Read for &[u8] {
         let mut read = 0;
         while i < bufs.len() && !self.is_empty() {
             let buf = &mut bufs[i];
-            read += self.read(&mut *buf.buf)?;
+            read += (*self).read(&mut *buf.buf)?;
             i += 1;
         }
         Ok(read)
