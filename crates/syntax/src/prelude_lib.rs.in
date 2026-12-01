@@ -18350,6 +18350,10 @@ impl Display for CharTryFromError {
     }
 }
 
+impl Error for CharTryFromError {
+    fn __err_mark(&self) {}
+}
+
 // (each source its own error, as std's impls: a u8's is Infallible, a u32's CharTryFromError)
 pub trait __CharCode {
     type Err;
