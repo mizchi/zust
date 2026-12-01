@@ -7794,3 +7794,13 @@ fn part93_gat_lifetimes_bounded_by_static() {
     errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn g<'a>(_x: <() as X>::Y<'a>) {}\nfn main() {}\n", &[(7, "lifetime bound not satisfied")], "a fn's parameter");
     errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nstruct D<'a: 'static> { f: <() as X>::Y<'a> }\nstruct E { f: <() as X>::Y<'static> }\nfn g<'a>(_x: <() as X>::Y<'a>) where 'a: 'static {}\nfn main() {}\n", &[], "lifetimes bounded by 'static, and 'static itself");
 }
+
+#[test]
+fn part94_impls_of_gats_bounded_by_static() {
+    // (an impl's value of `type Y<'a: 'static>;` whose own generic list or where clause does not repeat the bound: E0478
+    // at the value, whatever it names (rustc 1.97, generic-associated-types/unsatisfied-item-lifetime-bound.rs))
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a ();\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "a value naming the lifetime");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'b> = u8;\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "a value naming none");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn main() {}\n", &[], "the bound in a where clause");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a: 'static> = &'a ();\n}\nfn main() {}\n", &[], "the bound in the generic list");
+}

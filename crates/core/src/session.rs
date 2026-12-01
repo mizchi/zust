@@ -14999,8 +14999,10 @@ fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], use
 fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut gats: Vec<String> = vec![];
+    // (and the traits declaring them)
+    let mut of: Vec<&str> = vec![];
     for ii in 0..user.min(items.len()) {
-        let ItemKind::TraitMember(_) = items[ii].kind else { continue };
+        let ItemKind::TraitMember(h) = items[ii].kind else { continue };
         let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
         if !raw.contains("'static") {
             continue;
@@ -15015,10 +15017,42 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         // (`'a:'static`, alone)
         if g.starts_with('\'') && !g.contains(',') && g.split_once(':').is_some_and(|(_, b)| b.split('+').any(|x| x == "'static")) {
             gats.push(name);
+            of.push(sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()).unwrap_or(""));
         }
     }
     if gats.is_empty() {
         return None;
+    }
+    // (an impl's value of such a GAT, whose own generic list or where clause does not repeat the bound: `type Y<'a> =
+    // &'a ();` for `type Y<'a: 'static>;`, at the value, as rustc)
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::ImplMember(h) = items[ii].kind else { continue };
+        let Some(tr) = sums.get(h as usize).and_then(|sm| sm.impl_trait.as_deref()) else { continue };
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        let t = blank_comments(raw);
+        let Some(r) = t.trim_start().strip_prefix("type ") else { continue };
+        let r = r.trim_start();
+        let name: String = r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if !gats.iter().zip(&of).any(|(g, o)| *g == name && o.rsplit("::").next() == Some(tr)) {
+            continue;
+        }
+        let Some(g) = r[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let lt: String = g.split(['>', ',', ':']).next().unwrap_or("").trim().to_string();
+        if !lt.starts_with('\'') {
+            continue;
+        }
+        let tight: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+        if tight.contains(&format!("{lt}:'static")) {
+            continue;
+        }
+        let Some(eq) = t.find('=') else { continue };
+        let off = eq + 1 + t[eq + 1..].len() - t[eq + 1..].trim_start().len();
+        let abs = items[ii].start + off;
+        let line = src[..abs].matches('\n').count() + 1;
+        let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
+        return Some(format!("{line}:{col}: lifetime bound not satisfied: the impl's `{name}` does not ask `{lt}: 'static` as its trait's does (E0478)"));
     }
     for ii in 0..user.min(items.len()) {
         if items[ii].kind != ItemKind::Normal {
