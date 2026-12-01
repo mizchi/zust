@@ -7125,19 +7125,9 @@ impl Cx<'_> {
     /// The rewrite of `x.m(..)` when x's type is a primitive that a type parameter of this fn stands for, and a trait
     /// of that parameter's bounds has an impl of m for it: `<T as Tr>::m(&x, ..)` (or `x` for a `self` method)
     pub(crate) fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
-        if self.env.params.is_empty() || (self.generic_args.is_empty() && !self.prog.num_trait_methods.contains(method)) {
-            return None;
-        }
-        // (only a value of the type parameter: a parameter declared `x: T` / `x: &T`, not another value that happens to
-        // be of the type T stands for (`let n: i32` beside `T = i32`))
-        let Expr::Path(None, rp) = strip_paren(recv) else { return None };
-        let rn = ident_of(rp)?;
-        // (or a local of a type parameter, `let mut r = T::ZERO;`, for a method of the program's traits that a number
-        // has too: `r.checked_mul(radix)` of `T: Helper` is Helper's (#306))
-        let local_param = || -> Option<String> {
-            if !self.prog.num_trait_methods.contains(method) {
-                return None;
-            }
+        if self.env.params.is_empty() { return None; }
+        let declared_param = || -> Option<String> {
+            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) { return None; }
             let mut g = self.gen_ty(recv, 0)?;
             while let Ty::Ref(_, i) = g {
                 g = *i;
@@ -7145,32 +7135,39 @@ impl Cx<'_> {
             let Ty::Param(i) = g else { return None };
             self.prog.sigs.get(self.root as usize)?.generics.get(i as usize).map(|g| g.0.clone())
         };
-        let declared = match self.generic_args.iter().find(|a| a.0 == rn).map(|a| a.1.clone()) {
-            // (the parameter itself: its binding is the fn's outermost one, not a `let x = ..` shadowing it)
-            Some(d) if self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0) => d,
-            _ => local_param()?,
+        let param_name = match strip_paren(recv) { Expr::Path(None, p) => ident_of(p), _ => None };
+        let direct = param_name.and_then(|n| self.generic_args.iter().find(|a| a.0 == n)
+            .filter(|_| self.scopes.iter().rposition(|s| s.iter().any(|v| v.0 == n)) == Some(0)));
+        let declared = direct.map(|d| d.1.clone()).or_else(declared_param)?;
+        let t = self.env.params.iter().find(|p| p.0 == declared)?.1;
+        let mut actual = self.peek(recv)?;
+        let mut references = 0;
+        while actual != t {
+            let Ty::Ref(_, inner) = actual else { return None };
+            actual = *inner;
+            references += 1;
+        }
+        let by_ref = references != 0;
+        let adjusted = || {
+            let mut r = paren(recv.clone());
+            for _ in 1..references { r = Expr::Unary("*".into(), Box::new(r), Default::default()); }
+            r
         };
-        let t = self.peek(recv)?;
-        let (t, by_ref) = match t {
-            Ty::Ref(_, i) => (*i, true),
-            t => (t, false),
-        };
-        // (a primitive, `()` too (whose method of the name unit_trait_method would take by the name alone, whichever
-        // trait it is of); or a struct when two traits of the program's have the method, so that the bound decides which:
-        // `s.scaled()` of `S: S1` with S's instance implementing S0 and S1)
-        let multi = || matches!(t, Ty::Struct(_)) && self.prog.multi_trait_methods.contains(method);
+        // The written bound chooses the method even when the concrete struct supplies
+        // an inherent method with the same name or implements multiple traits with it.
+        let struct_method = matches!(t, Ty::Struct(s) if self.prog.multi_trait_methods.contains(method) || self.prog.self_method(s, method).is_some());
         // (or str / a slice behind the reference, `q: &Q` with `Q = str`, by a blanket impl of the bound's trait: Self is
         // Q, the str, as the bound says, not the `&str` the method's lookup would take for it (equivalent's
         // `q.equivalent(k)` of `Q: ?Sized + Equivalent<K>`))
         // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
-        if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || multi() || unsized_ref) {
+        if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
         for (g, bounds) in gens {
-            if *g != declared || self.env.params.iter().find(|p| &p.0 == g).map(|p| p.1) != Some(t) {
+            if *g != declared {
                 continue;
             }
             for b in bounds {
@@ -7194,7 +7191,7 @@ impl Cx<'_> {
                     if let Some(last) = p.segs.last_mut() {
                         last.args = gargs.to_vec();
                     }
-                    let mut args = vec![paren(recv.clone())];
+                    let mut args = vec![adjusted()];
                     args.extend(margs.iter().cloned());
                     return Some(Expr::Call(Box::new(Expr::Path(q, p)), args));
                 }
@@ -7220,12 +7217,18 @@ impl Cx<'_> {
                 let takes_ref = matches!(first, Some(Ty::Ref(..)));
                 let takes_mut = matches!(first, Some(Ty::Ref(true, _)));
                 // (at the receiver: an error of the call (a bound of the method's) is the method call's)
-                let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{method}", self.prog.tn(t)), expr_start(recv)) else { continue };
+                let bound = if b.contains('<') && b.split('<').next().unwrap_or(b).trim() == tr {
+                    let names: Vec<_> = gens.iter().map(|g| g.0.as_str()).collect();
+                    let types: Vec<_> = gens.iter().map(|g| self.env.params.iter().find(|p| p.0 == g.0).map_or(Ty::Unit, |p| p.1)).collect();
+                    crate::traits::instantiate_bound(self.prog, b, &names, &types)
+                } else { None };
+                let path = format!("<{declared} as {}>::{method}", bound.as_deref().unwrap_or(tr));
+                let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&path, expr_start(recv)) else { continue };
                 // (the call's own type arguments: `x.m::<u8>()`)
                 if let Some(last) = p.segs.last_mut() {
                     last.args = gargs.to_vec();
                 }
-                let r = paren(recv.clone());
+                let r = adjusted();
                 // (`&self` / `&mut self` of a value: borrowed as the method takes it; `self` of a `&T`: the value)
                 let a0 = match (takes_ref, by_ref) {
                     (true, false) => Expr::Ref(takes_mut, Box::new(r)),
