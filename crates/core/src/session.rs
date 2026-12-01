@@ -4326,6 +4326,12 @@ fn angle_parts(t: &[(u8, usize, usize)], text: &[u8], open: usize) -> Option<(Ve
     None
 }
 
+/// Tokenization omits a lifetime's apostrophe. A character literal includes its quotes
+/// and is a const argument even when it is the first token in an angle-list part.
+fn lifetime_arg(text: &[u8], token: (u8, usize, usize)) -> bool {
+    token.0 == 0 && token.1 > 0 && text[token.1 - 1] == b'\''
+}
+
 /// E0107 at an impl of one of the program's traits that gives it more generic (type / const) arguments than the
 /// trait declares, or fewer than it requires: `impl Seq<bool> for u32` with `trait Seq {}`. Read from the trait
 /// headers and the impl headers only (lifetimes and `Item = ..` bindings are not counted)
@@ -4347,7 +4353,7 @@ fn trait_arities<'a>(src: &'a str, items: &[SrcItem]) -> crate::fxhash::FxMap<&'
         let counts = if k + 2 < t.len() && t[k + 2].0 == 1 && b[t[k + 2].1] == b'<' {
             let Some((parts, _)) = angle_parts(&t, b, k + 2) else { continue };
             // (a lifetime, `'a`, whose token may start after its quote)
-            let lifetime = |q: usize| b[t[q].1] == b'\'' || (t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+            let lifetime = |q: usize| lifetime_arg(b, t[q]);
             let tys: Vec<&(usize, usize)> = parts.iter().filter(|p| !lifetime(p.0)).collect();
             // (braces, a const expression's `{ 1 > 0 }`, are skipped whole)
             let top_eq = |p: &(usize, usize)| {
@@ -4423,7 +4429,7 @@ fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
             let Some((parts, _)) = angle_parts(&t, b, nk + 1) else { continue };
             parts
                 .iter()
-                .filter(|p| !(b[t[p.0].1] == b'\'' || (t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'')) && !(t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=')))
+                .filter(|p| !(lifetime_arg(b, t[p.0])) && !(t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=')))
                 .count()
         } else {
             0
@@ -4476,7 +4482,7 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
                 .iter()
                 .filter(|p| {
                     // (a lifetime is an identifier after its `'`; a char literal, `Tag<'x'>`, is a literal token and a const argument)
-                    let lifetime = t[p.0].0 == 0 && t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'';
+                    let lifetime = lifetime_arg(b, t[p.0]);
                     // (`Type = ..`, `Type: ..`, and a generic associated type's `Assoc<'r> = ..` past its own arguments)
                     let mut q = p.0 + 1;
                     if t[p.0].0 == 0 && sym(q, b'<') {
@@ -4553,7 +4559,7 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
         let b = text.as_bytes();
         let t = crate::lexer::tokenize(b);
         let Some((parts, _)) = angle_parts(&t, b, 0) else { continue };
-        let lifetime = |q: usize| b[t[q].1] == b'\'' || (t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+        let lifetime = |q: usize| lifetime_arg(b, t[q]);
         let lts = parts.iter().filter(|p| lifetime(p.0)).count();
         gats.insert((tr, id(&it.idents[k + 1])), (lts, parts.len() - lts));
     }
@@ -4678,7 +4684,7 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
             }
             let (glts, gtys) = if let Some(open) = args {
                 let Some((parts, _)) = angle_parts(&t, b, open) else { continue };
-                let lifetime = |q: usize| b[t[q].1] == b'\'' || (t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+                let lifetime = |q: usize| lifetime_arg(b, t[q]);
                 let binding = |p: &(usize, usize)| t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=');
                 let l = parts.iter().filter(|p| lifetime(p.0)).count();
                 (Some(l), parts.iter().filter(|p| !lifetime(p.0) && !binding(p)).count())

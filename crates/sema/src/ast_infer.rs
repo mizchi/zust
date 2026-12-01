@@ -791,48 +791,65 @@ impl Inf<'_> {
         Some(ki)
     }
 
-    /// 書式マクロの引数 (`println!("{}", (1..4).map(..))`) も推論する (読んだ構文木の上で記録する)
-    fn fmt_args(&mut self, g: &str) {
+    /// Infer each supplied formatting argument once. A named width or precision constrains
+    /// its supplied expression to usize, or the captured local when no expression was supplied.
+    fn fmt_width_vars(&mut self, g: &str) {
         let Some(ki) = self.macro_args_kept(g) else { return };
-        let mut xs: Vec<*const Expr> = vec![];
-        for a in &self.keep[ki] {
-            match a {
+        let mut widths = Vec::new();
+        if g.contains(['$', '\\']) {
+            let fmt = self.keep[ki].iter().find_map(|e| match e {
+                Expr::Lit(t, _) => crate::ast_consteval::str_lit(t).map(|(_, b)| b),
+                _ => None,
+            });
+            if let Some(bytes) = fmt {
+                let text = String::from_utf8_lossy(&bytes);
+                let mut rest = text.as_ref();
+                while let Some((_, field)) = rest.split_once('{') {
+                    if let Some(escaped) = field.strip_prefix('{') {
+                        rest = escaped;
+                        continue;
+                    }
+                    let Some((field, after)) = field.split_once('}') else { break };
+                    rest = after;
+                    let Some((_, spec)) = field.split_once(':') else { continue };
+                    for (i, _) in spec.match_indices('$') {
+                        let before = &spec[..i];
+                        let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                        let name = word.trim_start_matches('0');
+                        if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+                            widths.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut args = vec![];
+        for arg in &self.keep[ki] {
+            match arg {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
-                Expr::Assign(_, r) => xs.push(&**r as *const Expr),
-                a => xs.push(a as *const Expr),
+                Expr::Assign(left, right) => {
+                    let name = match &**left { Expr::Path(None, p) => ident(p), _ => None };
+                    let is_width = name.is_some_and(|n| widths.iter().any(|w| w == n));
+                    if is_width {
+                        widths.retain(|w| Some(w.as_str()) != name);
+                    }
+                    args.push((&**right as *const Expr, is_width));
+                }
+                e => args.push((e as *const Expr, false)),
             }
         }
         self.pos_record += 1;
-        for x in xs {
-            // SAFETY: keep の要素は推論の終わりまで動かさない
-            self.expr(unsafe { &*x });
+        for (arg, is_width) in args {
+            // SAFETY: the cached argument trees stay allocated through inference.
+            let v = self.expr(unsafe { &*arg });
+            if is_width {
+                let u = self.known(Ty::Usize);
+                self.unify(v, u);
+            }
         }
         self.pos_record -= 1;
-    }
-
-    /// 書式文字列の幅・精度に名前で使う変数 (`{:w$}` / `{:.p$}`) は usize
-    fn fmt_width_vars(&mut self, g: &str) {
-        self.fmt_args(g);
-        let Ok(toks) = crate::parse::tokenize(g) else { return };
-        let Some(lit) = toks.iter().find(|t| t.kind == crate::parse::TokKind::Lit && t.text.starts_with('"')) else { return };
-        let Some((_, bytes)) = crate::ast_consteval::str_lit(&lit.text) else { return };
-        let s = String::from_utf8_lossy(&bytes).into_owned();
-        if !s.contains('$') {
-            return;
-        }
-        let b = s.as_bytes();
-        for (i, _) in s.match_indices('$') {
-            let mut k = i;
-            while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
-                k -= 1;
-            }
-            let name = &s[k..i];
-            if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
-                continue;
-            }
-            // (a named argument's name (`{r:rw$}` with `rw = width`): the variable it is given is the usize)
-            let var = named_fmt_arg(g, name).unwrap_or(name);
-            if let Some(v) = self.lookup(var) {
+        for name in widths {
+            if let Some(v) = self.lookup(&name) {
                 let u = self.known(Ty::Usize);
                 self.unify(v, u);
             }
@@ -4597,66 +4614,6 @@ fn lets_in_expr(e: &Expr, out: &mut Vec<*const Stmt>) {
         }
         _ => ast_closure::each_child_pub(e, &mut |c| lets_in_expr(c, out)),
     }
-}
-
-/// The variable a format macro's named argument `name = var` is given (`println!("{:w$}", x, w = width)`), when it is
-/// one: the arguments after the format string, at the top level of the call
-fn named_fmt_arg<'a>(g: &'a str, name: &str) -> Option<&'a str> {
-    let b = g.as_bytes();
-    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            // (a raw string, `r#".."#` / `br".."`, to its end: what it holds is no argument)
-            b'r' if (i == 0 || !id(b[i - 1]) || (b[i - 1] == b'b' && (i == 1 || !id(b[i - 2])))) && matches!(b.get(i + 1), Some(b'"' | b'#')) => {
-                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                if b.get(i + 1 + hashes) == Some(&b'"') {
-                    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-                    let from = i + 2 + hashes;
-                    i = b[from..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| from + p + close.len() - 1);
-                }
-            }
-            // (a char literal, `'"'`, `'('`, `'\''`: what it holds is no delimiter; a lifetime's quote is left alone)
-            b'\'' if b.get(i + 1) == Some(&b'\\') => {
-                if let Some(e) = b[i + 2..].iter().position(|&c| c == b'\'') {
-                    i += 2 + e;
-                }
-            }
-            b'\'' if {
-                let l = b.get(i + 1).map_or(1, |&c| if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 });
-                b.get(i + 1 + l) == Some(&b'\'')
-            } =>
-            {
-                let l = b.get(i + 1).map_or(1, |&c| if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 });
-                i += 1 + l;
-            }
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b',' if depth <= 1 => {
-                let rest = g[i + 1..].trim_start();
-                if let Some(r) = rest.strip_prefix(name).filter(|r| !r.starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())) {
-                    if let Some(r) = r.trim_start().strip_prefix('=').filter(|r| !r.starts_with('=')) {
-                        let r = r.trim_start();
-                        let n = r.bytes().take_while(|&c| id(c)).count();
-                        let after = r[n..].trim_start();
-                        if n > 0 && !r.as_bytes()[0].is_ascii_digit() && (after.is_empty() || after.starts_with([',', ')', ']', '}'])) {
-                            return Some(&r[..n]);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Whether type inference has met a range value where a range is read (`s[r]`, `b.get(r)`, #304): the lowering looks
