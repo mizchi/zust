@@ -839,11 +839,57 @@ fn bound_self_static(prog: &Program, memo: &mut HashMap<String, bool>, b: &str) 
     hit
 }
 
-/// The lifetimes the trait objects in t name in their traits' arguments (`dyn Animal<&'a i32>`: 'a), which a trait
-/// object's region tree (its own lifetime only) does not hold
-fn dyn_arg_lts(t: &PTy, out: &mut Vec<String>, depth: u32) {
+/// The lifetimes the trait objects in t name in their traits' arguments (`dyn Animal<&'a i32>`: 'a, `dyn Animal<fn(&'a
+/// i32)>` too), which a trait object's region tree (its own lifetime only) does not hold. Not those a type alias's
+/// arguments name, which its body may not use (`type Erased<'a> = u8`); a fn pointer's binder lifetimes are no
+/// function's lifetimes, which the caller looks the names up among
+fn dyn_arg_lts(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::TySyn)>, out: &mut Vec<String>, depth: u32) {
     if depth > 16 {
         return;
+    }
+    // (every lifetime t names, in a trait object's arguments)
+    fn named(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::TySyn)>, out: &mut Vec<String>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        match t {
+            PTy::Ref(l, _, i) => {
+                out.extend(l.iter().cloned());
+                named(i, aliases, out, depth + 1);
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => named(i, aliases, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().for_each(|x| named(x, aliases, out, depth + 1)),
+            PTy::Fn(ps, r) => {
+                ps.iter().for_each(|x| named(x, aliases, out, depth + 1));
+                named(r, aliases, out, depth + 1);
+            }
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    named(q, aliases, out, depth + 1);
+                }
+                if p.segs.len() == 1 && aliases.contains_key(&p.segs[0].name) {
+                    return;
+                }
+                for s in &p.segs {
+                    for a in &s.args {
+                        match a {
+                            GArg::Ty(x) | GArg::Bind(_, x) => named(x, aliases, out, depth + 1),
+                            GArg::Lifetime(l) => out.push(l.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    match b {
+                        crate::parse::Bound::Lifetime(l) => out.push(l.clone()),
+                        crate::parse::Bound::Trait(_, p) => named(&PTy::Path(None, p.clone()), aliases, out, depth + 1),
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     let args = |p: &crate::parse::Path, out: &mut Vec<String>, inside: bool| {
         for s in &p.segs {
@@ -851,9 +897,9 @@ fn dyn_arg_lts(t: &PTy, out: &mut Vec<String>, depth: u32) {
                 match a {
                     GArg::Ty(x) | GArg::Bind(_, x) => {
                         if inside {
-                            crate::regions::lifetimes_in(x, out);
+                            named(x, aliases, out, depth + 1);
                         }
-                        dyn_arg_lts(x, out, depth + 1);
+                        dyn_arg_lts(x, aliases, out, depth + 1);
                     }
                     GArg::Lifetime(l) if inside => out.push(l.clone()),
                     _ => {}
@@ -869,9 +915,9 @@ fn dyn_arg_lts(t: &PTy, out: &mut Vec<String>, depth: u32) {
                 }
             }
         }
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => dyn_arg_lts(i, out, depth + 1),
-        PTy::Tuple(ts) => ts.iter().for_each(|x| dyn_arg_lts(x, out, depth + 1)),
-        PTy::Path(_, p) => args(p, out, false),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => dyn_arg_lts(i, aliases, out, depth + 1),
+        PTy::Tuple(ts) => ts.iter().for_each(|x| dyn_arg_lts(x, aliases, out, depth + 1)),
+        PTy::Path(_, p) if !(p.segs.len() == 1 && aliases.contains_key(&p.segs[0].name)) => args(p, out, false),
         _ => {}
     }
 }
@@ -4892,14 +4938,18 @@ impl Cx<'_> {
         // Animal<X>` with `trait Animal<X>: 'static`): the type argument outlives 'static. Its tree's regions, and
         // the lifetimes a trait object written as the argument names in its trait's arguments, which the tree does
         // not hold (`foo::<dyn Animal<&'a i32>, &'a i32>()`, traits/object/issue-44454-1.rs))
-        if !through_trait && !prelude {
+        let self_static_any = || *prog.self_static_any.get_or_init(|| prog.trait_self_outlives.values().any(|v| v.iter().any(|c| c == "static")));
+        if !through_trait && !prelude && (turbofish.is_some() || self_static_any()) {
             let static_ty = |p: &str| rs.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(tp, c)| tp == p && *c == R_STATIC));
             let mut stat: Vec<bool> = Vec::with_capacity(sig0.generics.len());
             for (name, bs) in &sig0.generics {
                 let mut st = static_ty(name);
-                if !st && !prog.trait_self_outlives.is_empty() {
+                if !st && self_static_any() {
                     st = bs.iter().any(|b| bound_self_static(prog, &mut rg.self_static, b));
-                    if st {
+                    // (not of a trait object's own lifetime: an object of such a trait defaults to 'static in rustc,
+                    // where zustc's tree has the reference's around it (`take(x)` of `x: &'a dyn Animal`))
+                    let object = matches!(sol.get(stat.len()), Some(Some(Ty::Dyn(_))));
+                    if st && !object {
                         if let Some(Some(at)) = targs.get(stat.len()) {
                             for &x in at {
                                 rg.edge(x, STATIC, sp);
@@ -4917,7 +4967,7 @@ impl Cx<'_> {
                         continue;
                     }
                     let mut ls = vec![];
-                    dyn_arg_lts(pt, &mut ls, 0);
+                    dyn_arg_lts(pt, &prog.aliases, &mut ls, 0);
                     for l in ls.iter().filter(|l| *l != "'static") {
                         if let Some(g) = rg.lt_names.iter().position(|n| n == l).and_then(|p| rg.lts.get(p).copied()) {
                             rg.edge(g, STATIC, sp);

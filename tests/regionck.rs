@@ -7505,3 +7505,15 @@ fn part80_projections_in_fields_of_blanket_impls_that_ask_outlives() {
     errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K5<T>(<T as Dummy<'static>>::Out);\nfn main() {}\n", &[(4, "E0310")], "w8");
     errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K6<T: 'static>(<T as Dummy<'static>>::Out);\nfn main() {}\n", &[], "w9");
 }
+
+#[test]
+fn part80_review_cases() {
+    // (review of #495, each checked with rustc 1.97: a trait object of a 'static-bounded trait behind a reference, a
+    // bound through another lifetime, an alias that drops its lifetime, a fn pointer in a trait object's arguments, an
+    // alias written after the definition that uses it, an alias of an array)
+    errors_at("trait Animal: 'static {}\nfn take<T: Animal + ?Sized>(_: &T) {}\nfn g<'a>(x: &'a dyn Animal) { take(x); }\nfn main() {}\n", &[], "`take(x)` of `x: &'a dyn Animal`, the object 'static");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T: 'a> Dummy<'a> for T { type Out = (); }\nstruct S<'a, 'b: 'a, T: 'b>(<T as Dummy<'a>>::Out, &'b ());\nfn main() {}\n", &[], "`T: 'b` with `'b: 'a`");
+    errors_at("trait Animal<X>: 'static {}\ntype Erased<'a> = u8;\nfn baz<T: 'static + ?Sized>() {}\nfn g<'a>(x: &'a u8) { baz::<dyn Animal<Erased<'a>>>(); let _ = x; }\nfn h<'a>(x: &'a u8) { baz::<dyn Animal<fn(&'a i32)>>(); let _ = x; }\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "`dyn Animal<Erased<'a>>` (an alias to u8), `dyn Animal<fn(&'a i32)>`");
+    errors_at("trait Dummy<'a> { type Out; }\nenum E<'a, T> { V(RequireOutlives<'a, T>) }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype A<'x, X> = [<X as Dummy<'x>>::Out; 1];\nstruct S<'a, T>(A<'a, T>);\nfn main() {}\n", &[(2, "may not live long enough")], "an alias after the enum");
+    errors_at("trait Dummy<'a> { type Out; }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype A<'x, X> = [<X as Dummy<'x>>::Out; 1];\nstruct S<'a, T>(A<'a, T>);\nfn main() {}\n", &[(5, "may not live long enough")], "an alias of an array");
+}

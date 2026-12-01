@@ -600,6 +600,9 @@ pub struct Program {
     /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
     /// the solver reads those of a call only then (Solver::int_lit_by_preds)
     pub ref_preds: std::sync::OnceLock<bool>,
+    /// Whether some trait asks 'static of its `Self` (`trait Animal<X>: 'static`, trait_self_outlives), made once: a
+    /// call's region check reads its bounds' traits for it only then
+    pub self_static_any: std::sync::OnceLock<bool>,
     /// normalize's answers so far, by (type, trait, associated type)
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
@@ -1814,6 +1817,7 @@ impl Program {
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
             ref_preds: std::sync::OnceLock::new(),
+            self_static_any: std::sync::OnceLock::new(),
             normalized: Default::default(),
             overflow_checks: false,
             trait_supers: FxMap::default(),

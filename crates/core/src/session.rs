@@ -14654,7 +14654,7 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
         if items[i].kind != crate::lexer::ItemKind::Normal {
             continue;
         }
-        let Some(t) = text(i).filter(|t| qualified(t) && adt_like(t)) else { continue };
+        let Some(t) = text(i).filter(|t| adt_like(t) && qualified(t)) else { continue };
         for part in t.split(" as ").skip(1) {
             let name = part.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
             let name = name.rsplit("::").next().unwrap_or(name);
@@ -14713,32 +14713,35 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
     if impls.values().all(|r| r.is_none()) {
         return None;
     }
-    // (the program's type aliases: name, lifetime and type parameters, value)
+    // (the program's type aliases: name, lifetime and type parameters, value; read before the definitions, which may
+    // come first and name them)
     let mut aliases: crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)> = crate::fxhash::FxMap::default();
+    let head_of = |t: &str| t.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ").to_string();
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t) && head_of(t).starts_with("type ") && qualified(t)) else { continue };
+        let Ok(f) = crate::parse::parse_file(t) else { continue };
+        if let Some(ItemKind::Type(name, g, _, Some(v))) = f.items.into_iter().next().map(|it| it.kind) {
+            let lts = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+            let tys = g.params.iter().filter_map(|p| if let GParam::Ty(x, ..) = p { Some(x.clone()) } else { None }).collect();
+            aliases.insert(name, (lts, tys, v));
+        }
+    }
     let mut adts: Vec<(usize, crate::parse::Item)> = vec![];
     for i in 0..n {
         if items[i].kind != crate::lexer::ItemKind::Normal {
             continue;
         }
         let Some(t) = text(i).filter(|t| adt_like(t)) else { continue };
-        let head = t.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
-        // (a type alias only of a qualified path; a struct or an enum that writes one or names an alias)
-        if head.starts_with("type ") && !qualified(t) {
-            continue;
-        }
-        if !head.starts_with("type ") && !qualified(t) && !aliases.keys().any(|a| t.contains(a.as_str())) {
+        if head_of(t).starts_with("type ") || (!qualified(t) && !aliases.keys().any(|a| t.contains(a.as_str()))) {
             continue;
         }
         let Ok(f) = crate::parse::parse_file(t) else { continue };
         let Some(it) = f.items.into_iter().next() else { continue };
-        match &it.kind {
-            ItemKind::Type(name, g, _, Some(v)) => {
-                let lts = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
-                let tys = g.params.iter().filter_map(|p| if let GParam::Ty(x, ..) = p { Some(x.clone()) } else { None }).collect();
-                aliases.insert(name.clone(), (lts, tys, v.clone()));
-            }
-            ItemKind::Struct(..) | ItemKind::Enum(..) => adts.push((i, it)),
-            _ => {}
+        if matches!(it.kind, ItemKind::Struct(..) | ItemKind::Enum(..)) {
+            adts.push((i, it));
         }
     }
     // (a type with an alias's parameters replaced by its arguments)
@@ -14766,14 +14769,16 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
             PTy::Ref(l, m, i) => PTy::Ref(l.as_ref().map(lt), *m, Box::new(go(i))),
             PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(go(i))),
             PTy::Slice(i) => PTy::Slice(Box::new(go(i))),
+            PTy::Array(i, n) => PTy::Array(Box::new(go(i)), n.clone()),
             PTy::Tuple(v) => PTy::Tuple(v.iter().map(go).collect()),
             t => t.clone(),
         }
     }
     // (the projections of a type parameter in t, aliases expanded: (parameter, lifetime it must outlive, the path's
     // position); and the lifetimes t names elsewhere)
-    fn walk(t: &PTy, aliases: &crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)>, impls: &crate::fxhash::FxMap<String, Option<Vec<usize>>>, at: Option<crate::parse::Pos>, out: &mut Vec<(String, String, crate::parse::Pos)>, other: &mut Vec<String>, depth: u32) {
-        if depth > 16 {
+    fn walk(t: &PTy, aliases: &crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)>, impls: &crate::fxhash::FxMap<String, Option<Vec<usize>>>, at: Option<crate::parse::Pos>, out: &mut Vec<(String, String, crate::parse::Pos)>, other: &mut Vec<String>, depth: u32, expanded: u32) {
+        // (nesting and alias expansions counted apart: an alias that expands to itself stops at the second limit)
+        if depth > 16 || expanded > 8 {
             return;
         }
         match t {
@@ -14801,14 +14806,14 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
                     if la.len() == als.len() && ta.len() == ats.len() {
                         let ls: Vec<(String, String)> = als.iter().cloned().zip(la).collect();
                         let ts: Vec<(String, PTy)> = ats.iter().cloned().zip(ta).collect();
-                        walk(&subst(v, &ls, &ts, 0), aliases, impls, Some(at.unwrap_or(p.pos)), out, other, depth + 1);
+                        walk(&subst(v, &ls, &ts, 0), aliases, impls, Some(at.unwrap_or(p.pos)), out, other, depth, expanded + 1);
                         return;
                     }
                 }
                 for sg in &p.segs {
                     for a in &sg.args {
                         match a {
-                            GArg::Ty(x) | GArg::Bind(_, x) => walk(x, aliases, impls, at, out, other, depth + 1),
+                            GArg::Ty(x) | GArg::Bind(_, x) => walk(x, aliases, impls, at, out, other, depth + 1, expanded),
                             GArg::Lifetime(l) => other.push(l.clone()),
                             _ => {}
                         }
@@ -14819,10 +14824,10 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
                 if let Some(l) = l {
                     other.push(l.clone());
                 }
-                walk(i, aliases, impls, at, out, other, depth + 1);
+                walk(i, aliases, impls, at, out, other, depth + 1, expanded);
             }
-            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, aliases, impls, at, out, other, depth + 1),
-            PTy::Tuple(v) => v.iter().for_each(|x| walk(x, aliases, impls, at, out, other, depth + 1)),
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, aliases, impls, at, out, other, depth + 1, expanded),
+            PTy::Tuple(v) => v.iter().for_each(|x| walk(x, aliases, impls, at, out, other, depth + 1, expanded)),
             t => crate::regions::lifetimes_in(t, other),
         }
     }
@@ -14847,7 +14852,7 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
         let mut out = vec![];
         let mut other = vec![];
         for f in &fields {
-            walk(f, &aliases, &impls, None, &mut out, &mut other, 0);
+            walk(f, &aliases, &impls, None, &mut out, &mut other, 0, 0);
         }
         // (what the definition bounds its parameter by: lifetimes, or a trait, which its where clause may make hold)
         let bounds = |t: &str| -> Vec<&Bound> {
@@ -14871,7 +14876,9 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
                 continue;
             }
             let bs = bounds(&t);
-            if bs.iter().any(|b| matches!(b, Bound::Trait(..)) || matches!(b, Bound::Lifetime(x) if *x == l || x == "'static")) {
+            // (a lifetime bound of another lifetime may give it through the definition's outlives (`T: 'b` with `'b:
+            // 'a`), a trait bound through the trait's (`T: Any`): not followed here, so either keeps it from an error)
+            if bs.iter().any(|b| matches!(b, Bound::Trait(..) | Bound::Lifetime(_))) {
                 continue;
             }
             let (code, what) = if l == "'static" { ("E0310", "'static".to_string()) } else { ("E0309", l.clone()) };
