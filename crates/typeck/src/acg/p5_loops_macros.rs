@@ -1318,10 +1318,9 @@ impl Cx<'_> {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).map(|f| f.2),
             _ => None,
         };
-        let repeat = crate::ast_closure::vec_repeat_parts(g, self.mbase);
-        if let Some((x, n)) = repeat {
-            let x: &Expr = self.keep_expr(x);
-            let n: &Expr = self.keep_expr(n);
+        let body = self.macro_args_of(g).and_then(|args| args.first().copied())
+            .or_else(|| crate::ast_closure::vec_body_at(g, self.mbase).map(|e| &*self.keep_expr(e)));
+        if let Some(Expr::Repeat(x, n)) = body {
             let (xv, xt) = self.expr(x, elem)?;
             let (nv, nt) = self.expr(n, Some(Ty::Usize))?;
             self.same(SP, nt, Ty::Usize)?;
@@ -1399,8 +1398,10 @@ impl Cx<'_> {
             self.b.switch_to_block(done);
             return Ok((Some(v), vt));
         }
-        let args = self.macro_args(p, g)?;
-        let kept: Vec<&Expr> = args.into_iter().map(|a| &*self.keep_expr(a)).collect();
+        let kept: Vec<&Expr> = match body {
+            Some(Expr::Array(xs)) => xs.iter().collect(),
+            _ => self.macro_args(p, g)?.into_iter().map(|a| &*self.keep_expr(a)).collect(),
+        };
         // (elements that are distinct closures with no captures and one signature: their fn pointer, as for an array)
         let is_clo = |t: Option<Ty>| matches!(t, Some(Ty::Struct(s)) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(s)));
         let mut lubbed = false;

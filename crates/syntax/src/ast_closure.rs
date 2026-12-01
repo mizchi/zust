@@ -116,7 +116,6 @@ pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
     if let Some(es) = macro_args_at(g, base) {
         return es;
     }
-    let Some(inner) = strip_delims(g) else { return Vec::new() };
     // (`matches!(e, PAT if guard)`: the closures in the expression and the guard)
     if let Some((e, _, guard)) = matches_parts(g, base) {
         let mut out = vec![e];
@@ -124,10 +123,7 @@ pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
         return out;
     }
     // (`vec![x; n]`: parsed as an array expression, at the original position)
-    match parse_expr_at(&format!("[{inner}]"), base) {
-        Ok(e) => vec![e],
-        Err(_) => Vec::new(),
-    }
+    vec_body_at(g, base).into_iter().collect()
 }
 
 /// (e, PAT, guard) of `matches!(e, PAT if guard)`: one reading for type inference and codegen (same positions)
@@ -144,10 +140,15 @@ pub fn matches_parts(g: &str, base: Pos) -> Option<(Expr, Pat, Option<Expr>)> {
     Some((e, p, guard))
 }
 
-/// The x and n of `vec![x; n]` (read as macro_exprs_at reads them: the positions match too)
-pub fn vec_repeat_parts(g: &str, base: Pos) -> Option<(Expr, Expr)> {
+/// A vec! argument list or repetition as an array expression, at the original positions.
+pub fn vec_body_at(g: &str, base: Pos) -> Option<Expr> {
     let inner = strip_delims(g)?;
-    match parse_expr_at(&format!("[{inner}]"), base).ok()? {
+    parse_expr_at(&format!("[{inner}]"), base).ok()
+}
+
+/// The element and count of a `vec![x; n]` repetition.
+pub fn vec_repeat_parts(g: &str, base: Pos) -> Option<(Expr, Expr)> {
+    match vec_body_at(g, base)? {
         Expr::Repeat(x, n) => Some((*x, *n)),
         _ => None,
     }
