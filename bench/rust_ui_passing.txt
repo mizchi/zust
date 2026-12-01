@@ -2083,6 +2083,7 @@ compile-fail	consts/const-type-mismatch.rs
 run-pass	consts/const-unit-struct.rs
 run-pass	consts/const-unsafe-fn.rs
 compile-fail	consts/const-unsized.rs
+run-pass	consts/const-vec-of-fns.rs
 run-pass	consts/const-vec-syntax.rs
 run-pass	consts/const-vecs-and-slices.rs
 run-pass	consts/const_constructor/const_constructor_qpath.rs
@@ -4636,6 +4637,7 @@ check-pass	lint/unused/break-label-with-parens-147542.rs
 compile-fail	lint/unused/closure-body-issue-136741.rs
 check-pass	lint/unused/concat-in-crate-deprecated-issue-137687.rs
 check-pass	lint/unused/const-local-var.rs
+run-pass	lint/unused/for-loop-no-spurious-unused-variable-lint.rs
 run-pass	lint/unused/ignored-allow-unused_variables.rs
 check-pass	lint/unused/import_remove_line.rs
 check-pass	lint/unused/issue-103320-must-use-ops.rs
