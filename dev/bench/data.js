@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796147077053,
+  "lastUpdate": 1796147081089,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -212714,6 +212714,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/33fc37c8926231964b75e1cf61bf9137d8e00a0c"
         },
         "date": 1796146024571,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.08,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1615,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5668,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a1b2ad1213a387dae0ea3d66245e5b096acc8e3e",
+          "message": "Merge pull request #562 from mizchi/fix/zustscript-min-i64\n\nAccept the signed i64 minimum in zustscript expressions and patterns",
+          "timestamp": "2026-12-02T02:30:40+09:00",
+          "tree_id": "f1746dfa1e175ec1778fed683d7878243d508625",
+          "url": "https://github.com/mizchi/zust/commit/a1b2ad1213a387dae0ea3d66245e5b096acc8e3e"
+        },
+        "date": 1796147080523,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
