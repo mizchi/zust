@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796142381212,
+  "lastUpdate": 1796142384638,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -174552,6 +174552,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/25a0876e952153d6b7fd74eeeb84ca87f6133a16"
         },
         "date": 1796141951273,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 72.727,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.628,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3faa9c441285cff53f8f7c7e0d12516d33bb0bd1",
+          "message": "Merge pull request #537 from mizchi/fix/early-integer-alias-defaults\n\nResolve defaulted integer aliases before evaluating array layouts",
+          "timestamp": "2026-12-02T01:17:37+09:00",
+          "tree_id": "650d7bd729daced918368af77ac1ad789f809e20",
+          "url": "https://github.com/mizchi/zust/commit/3faa9c441285cff53f8f7c7e0d12516d33bb0bd1"
+        },
+        "date": 1796142384245,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
