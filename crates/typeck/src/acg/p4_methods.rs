@@ -315,7 +315,7 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name {
+                if str_method != name || name == "escape_debug" {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
                 let e: Expr = Expr::MethodCall(

@@ -673,7 +673,7 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
                         "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
-                        | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
+                        | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock"
@@ -1642,7 +1642,9 @@ impl<'a> PreludeScan<'a> {
     }
 
     fn has_text(&mut self, pat: &str) -> bool {
-        if self.src.len() < 1 << 18 {
+        // (the index costs two passes over the source; a selection asks ~100 patterns, each a whole pass without it:
+        // past a few pages, the index is the cheaper)
+        if self.src.len() < 1 << 14 {
             return self.src.contains(pat);
         }
         let src = self.src.as_bytes();
@@ -2297,7 +2299,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let iter_helper = found.iter().any(|f| {
         matches!(
             *f,
-            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
+            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_str_escape_debug" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
         )
     });
     // (codegen turns a char passed for a helper's &str argument into UTF-8)
@@ -2457,7 +2459,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
         need.insert("as_str");
     }
-    if need.contains("String") && need.iter().any(|name| str_method_name(name) != *name) {
+    if need.contains("String") && (need.contains("escape_debug") || need.iter().any(|name| str_method_name(name) != *name)) {
         need.insert("as_str");
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
