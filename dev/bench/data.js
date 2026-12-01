@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796083342635,
+  "lastUpdate": 1796083346639,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -197172,6 +197172,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5625,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "33a3cf5d168a50e7949d3f29abcac0ddc7097c47",
+          "message": "Region check part 75: unsized elements under fn pointer binders (E0277), loans of receivers of impls for primitives through &mut (E0499, E0506), fn pointer self types of projections (higher-ranked bounds, 33) (#490)\n\nRegion check part 75: unsized elements under fn pointer binders (E0277), loans of receivers of impls for primitives through &mut (E0499, E0506), fn pointer self types of projections (higher-ranked bounds, 33)",
+          "timestamp": "2026-12-01T08:55:35+09:00",
+          "tree_id": "90f6714b079a17b4fb2c8f3dadfd5ac294ea0c37",
+          "url": "https://github.com/mizchi/zust/commit/33a3cf5d168a50e7949d3f29abcac0ddc7097c47"
+        },
+        "date": 1796083345961,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2011,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1610,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5626,
             "unit": "tests"
           }
         ]
