@@ -8484,6 +8484,14 @@ fn part104_trait_objects_with_the_callees_lifetimes_and_impls_for_unit() {
 
 #[test]
 fn part105_trait_objects_eliding_the_callees_lifetimes() {
+    let bare = "trait T<'a> {} trait Api { fn visit<'a>(&self, x: &T<'a>); } struct S; impl Api for S { fn visit<'b>(&self, x: &T<'b>) {} } fn main() {}";
+    assert!(check_ed(bare, 2018).is_empty());
+    assert!(!check_ed(&bare.replace("x: &T<'b>", "x: &T<'static>"), 2018).is_empty());
+    let boxed = "trait T<'a> {}\nfn id<'a>(x: Box<dyn T<'a>>) -> Box<dyn T<'a>> { x }\n";
+    errors_at(&format!("{boxed}fn f(x: Box<dyn T<'_>>) {{ let _ = id(x); }}\nfn main() {{}}"), &[], "trait object returned and discarded");
+    errors_at(&format!("{boxed}fn f<'b>(x: Box<dyn T<'b>>) -> Box<dyn T<'b>> {{ id(x) }}\nfn main() {{}}"), &[], "return carries the caller's named trait argument");
+    errors_at(&format!("{boxed}fn f<'a>(x: Box<dyn T<'_>>) -> Box<dyn T<'a>> {{ id(x) }}\nfn main() {{}}"), &[(3, "mismatched types")], "caller and callee binders with the same spelling");
+
     // (`&dyn Bar` for `fn g<'a>(x: &dyn Bar<'a>)`, and `dyn Bar<()>` for `dyn Bar<'a, ()>`: an elided lifetime there is
     // the call's too; another type argument is still E0308; each checked against rustc 1.97)
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a, ()> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar<()>> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetimes for the callee's");
@@ -8491,6 +8499,7 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
     let borrows = "trait T<'a> {}\nfn get<'a>(_: &dyn T<'a>) -> Option<&'a u8> { None }\n";
     errors_at(&format!("{borrows}fn f<'o>(x: &'o dyn T) -> Option<&'o u8> {{ get(x) }}\nfn main() {{}}"), &[], "unnamed argument reaches the result");
+    errors_at(&format!("{borrows}fn f<'o>(x: &'o dyn T) -> Option<&'o u8> {{ let y = x; let z = y; get(z) }}\nfn main() {{}}"), &[], "a copied input keeps its outer lifetime");
     errors_at(&format!("{borrows}fn f(x: &dyn T<'_>) {{ let _ = get(x); }}\nfn main() {{}}"), &[], "discarding a result with a fixed unnamed lifetime");
     errors_at(&format!("{borrows}fn f(x: &dyn T) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "unnamed result cannot escape");
     errors_at(&format!("{borrows}fn f<'b>(x: &dyn T<'b>) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "named result cannot escape");
@@ -8498,8 +8507,13 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     let shared = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{shared}pub fn f(a: &dyn T, b: &dyn T) {{ take(a, b) }}\nfn main() {{}}\n"), &[(3, "mismatched types")], "distinct unnamed input lifetimes");
     errors_at(&format!("{shared}pub fn f(a: &dyn T) {{ take(a, a) }}\nfn main() {{}}\n"), &[], "repeated use of one unnamed input");
+    errors_at(&format!("{shared}fn f(x: &dyn T) {{ take(x, &*x) }}\nfn main() {{}}"), &[], "shared reborrow of one input");
+    errors_at(&format!("{shared}fn f(x: &dyn T, y: &dyn T) {{ take(x, &*y) }}\nfn main() {{}}"), &[(3, "mismatched types")], "shared reborrow of a distinct input");
     errors_at("trait T<'a, 'b> {}\nfn take<'a, 'b>(_: &dyn T<'a, 'b>, _: &dyn T<'b, 'a>) {}\npub fn f(x: &dyn T<'_, '_>) { take(x, x) }\nfn main() {}\n", &[(3, "mismatched types")], "reusing an input does not swap its lifetimes");
     errors_at("trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'a, 'static>) {}\npub fn f(x: &dyn T<'_, 'static>) { take(x) }\nfn main() {}\n", &[], "matching a fixed slot beside an elided slot");
+    let by_type = "trait T<'a, U> {}\nstruct S;\nimpl<'a> T<'a, ()> for S {}\nimpl T<'static, u8> for S {}\n";
+    errors_at(&format!("{by_type}fn f<'a>(s: &'a S) -> &'a dyn T<'a, ()> {{ let x: &dyn T<()> = s; x }}\nfn main() {{}}"), &[], "fresh lifetime of the impl selected by its type argument");
+    errors_at(&format!("{by_type}fn f<'a>(s: &'a S) -> &'a dyn T<'a, u8> {{ let x: &dyn T<u8> = s; x }}\nfn main() {{}}"), &[(5, "mismatched types")], "fixed lifetime of another impl for the same concrete type");
     let second = "trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'static, 'a>, _: &dyn T<'static, 'a>) {}\n";
     errors_at(&format!("{second}fn f(x: &dyn T<'static, '_>) {{ take(x, x) }}\nfn main() {{}}"), &[], "an elided trait argument after a static argument");
     errors_at(&format!("{second}fn f(x: &dyn T<'static, '_>, y: &dyn T<'static, '_>) {{ take(x, y) }}\nfn main() {{}}"), &[(3, "mismatched types")], "distinct inputs after a static argument");

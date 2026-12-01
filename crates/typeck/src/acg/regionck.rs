@@ -160,6 +160,8 @@ fn empty_st() -> &'static RgSt {
 pub struct RgSt {
     /// Immutable local trait objects made from an impl that accepts arbitrary trait lifetimes.
     pub fresh_dyn_locals: Vec<Loc>,
+    /// Immutable copies of trait objects and the original place carrying their trait arguments.
+    pub dyn_origins: Vec<(Loc, Loc)>,
     /// Fixed unnamed trait arguments of local values, by their position in the trait.
     dyn_lifetimes: Vec<(Loc, usize, u32)>,
     /// A closure's body (Rg::closure is set)
@@ -4996,10 +4998,7 @@ impl Cx<'_> {
         for (i, &arg) in args.iter().enumerate() {
             let index = i + skip;
             if !rs.slots.get(index).is_some_and(|p| p.contains(&R_DYN_ARGS)) { continue; }
-            let local = match super::strip_paren(arg) {
-                Expr::Path(None, path) => super::ident_of(path).and_then(|n| self.lookup(n)),
-                _ => None,
-            };
+            let local = self.dyn_input(arg);
             let tree = trees[index].0.as_ref();
             let Some(ty) = local.map(|l| l.1).or_else(|| tree.and_then(|t| t.0)).or_else(|| self.peek(arg)) else { continue };
             let formal = sig.params[index];
@@ -5023,7 +5022,8 @@ impl Cx<'_> {
                     let v = self.rg.var();
                     if !loc.is_some_and(|l| self.rg.fresh_dyn_locals.contains(&l)) {
                         self.rg.univ.push((v, "'_".into()));
-                        if matches!(ty, Ty::Ref(..)) && let Some(&outer) = tree.and_then(|t| t.1.first()) {
+                        let outer = loc.and_then(|l| self.rg.locals.get(&l)).and_then(|rt| rt.first()).or_else(|| tree.and_then(|t| t.1.first()));
+                        if matches!(ty, Ty::Ref(..)) && let Some(&outer) = outer {
                             self.rg.known.push((v, outer));
                         }
                     }

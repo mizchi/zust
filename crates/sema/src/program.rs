@@ -10421,6 +10421,9 @@ impl Program {
             // The vtable order (the trait's method order) is embedded in the code too
             Ty::Dyn(s) => {
                 h.add(&(108u8, s));
+                if let Some((tr, _)) = s.split_once('<') && let Some(defaults) = self.trait_object_defaults.get(tr.trim()) {
+                    h.add(defaults);
+                }
                 // (the trait's methods: of `Tr` for a `dyn Tr + Send`)
                 for &f in self.traits.get(crate::types::dyn_autos(s).0).map(|v| &v[..]).unwrap_or(&[]) {
                     h.add(&self.names[f as usize]);
@@ -11036,7 +11039,23 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
         return None;
     }
     let concrete = |t: Ty| !p.has_param(t) && !p.tn(t).contains("Self");
-    let differ = |a: Ty, b: Ty| a != b && concrete(a) && concrete(b);
+    // Trait-object text retains named lifetimes. Method binders are positional, so compare
+    // their occurrences under each signature's own names.
+    let canonical = |t: Ty, sig: &FnSig| {
+        let r = sig.regions.as_deref()?;
+        let name = p.tn(t);
+        if !name.contains("dyn ") || !name.contains('\'') { return None; }
+        let tokens = crate::parse::tokenize(&name).ok()?;
+        Some(tokens.into_iter().map(|t| {
+            if t.kind == crate::parse::TokKind::Lifetime
+                && let Some(i) = r.lts[r.outer as usize..].iter().position(|l| l == &t.text) {
+                return format!("#{i}");
+            }
+            t.text
+        }).collect::<Vec<_>>())
+    };
+    let differ = |a: Ty, b: Ty| a != b && concrete(a) && concrete(b)
+        && !canonical(a, ds).zip(canonical(b, ms)).is_some_and(|(a, b)| a == b);
     let k0 = usize::from(ds.has_self);
     if let Some(i) = (k0..ds.params.len()).find(|&i| differ(ds.params[i], ms.params[i])) {
         return Some(format!("p{i}"));

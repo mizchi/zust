@@ -6345,16 +6345,17 @@ impl Cx<'_> {
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
+        let result = super::dyn_call_result(sig.ret, &dyn_bindings);
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
-            return self.c_call(target, &sig, cv, sret, span);
+            return self.c_call(target, &sig, cv, sret, span).map(|(v, _)| (v, result));
         }
         // (-O: 小さい prelude の関数は呼ばずに本体を展開する)
         if let Some(r) = self.try_inline(target, &sig, &cv)? {
             if let Some(a) = sret {
-                return Ok((Some(a), sig.ret));
+                return Ok((Some(a), result));
             }
-            return Ok((r, sig.ret));
+            return Ok((r, result));
         }
         // (the location of the method call that reaches target, written before the receiver and the arguments
         // were evaluated, may have been overwritten by a call among them)
@@ -6404,10 +6405,10 @@ impl Cx<'_> {
             return Ok(self.dead());
         }
         if let Some(a) = sret {
-            return Ok((Some(a), sig.ret));
+            return Ok((Some(a), result));
         }
         let r = self.b.inst_results(call).first().copied();
-        Ok((r, sig.ret))
+        Ok((r, result))
     }
 
     /// The scalars at the leaves of a C struct: (offset, float, size). None: a type C cannot take by value (an enum ..)
