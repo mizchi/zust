@@ -3848,6 +3848,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt", b"Error") => NS_ANY,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        (b"process", b"abort") => NS_VALUE,
         _ => 0,
     }
 }

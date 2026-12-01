@@ -2482,6 +2482,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("process::exit") {
         need.insert("process_exit");
     }
+    if sc.has("abort") && sc.has("process") {
+        need.insert("process_abort");
+    }
     if sc.has("dbg!") {
         need.extend(FMT_NAMES.iter().copied());
         need.extend(["eprintln", "Debug", "__exr_eprint"]);

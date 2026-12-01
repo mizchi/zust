@@ -10272,6 +10272,7 @@ impl Program {
         stack.extend(self.index.get("String::from").copied());
         // (`process::exit` is called without its name: a root when present; the summaries leave it out when unused)
         stack.extend(self.index.get("__core_process_exit").copied());
+        stack.extend(self.index.get("__core_process_abort").copied());
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
@@ -11244,6 +11245,9 @@ impl Program {
         }
         if n >= 2 && name(n - 2) == "process" && name(n - 1) == "exit" {
             return self.index.get("__core_process_exit").copied();
+        }
+        if n == 3 && name(0) == "std" && name(1) == "process" && name(2) == "abort" {
+            return self.index.get("__core_process_abort").copied();
         }
         // (`alloc::alloc(layout)` after `use std::alloc;`, and the crate's `alloc::alloc::alloc(layout)`: std::alloc's
         // functions, the prelude's `__core_*`. `alloc` is kept as a path's head above, as it names the crate too; not

@@ -9836,6 +9836,11 @@ pub fn __core_process_exit(code: i32) -> ! {
     loop {}
 }
 
+pub fn __core_process_abort() -> ! {
+    unsafe { __exr_abort(); }
+    loop {}
+}
+
 fn __exr_eprint<G>(s: &String) {
     unsafe {
         __exr_write(2, s.vec.ptr as *const u8, s.vec.len);
