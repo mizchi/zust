@@ -2304,8 +2304,23 @@ impl Cx<'_> {
             let p0 = self.prog.sigs[id as usize].params.first().copied();
             // (a derived Copy of a generic type holds only when its arguments are Copy: `Option<String>` is not. A
             // written one holds by its own bounds: `impl<T: ?Sized> Copy for Unique<T> {}` of `Unique<str>`)
-            let derived = self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Copy"));
-            let copy = self.prog.implements(st, "Copy") && (!derived || self.prog.structs[sid as usize].args.iter().all(|&a| self.prog.implements(a, "Copy")));
+            // (the prelude's `NonNull` and `PhantomData` are Copy whatever T is, as std's impls are: hashlink's
+            // `(*node.as_ptr())` of a `&NonNull<Node<K, V>>`, and `self.values.as_ptr()` of an `Option<NonNull<..>>`)
+            fn copy_ty(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
+                let Ty::Struct(s) = t else { return prog.implements(t, "Copy") };
+                let base = prog.base_of(s);
+                if matches!(prog.structs[base as usize].name.as_str(), "NonNull" | "PhantomData") && prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from) {
+                    return true;
+                }
+                let derived = prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Copy"));
+                // (a derived Copy holds when the arguments are Copy, by this rule again)
+                if derived {
+                    depth < 8 && prog.structs[s as usize].args.iter().all(|&a| copy_ty(prog, a, depth + 1))
+                } else {
+                    prog.implements(t, "Copy")
+                }
+            }
+            let copy = copy_ty(self.prog, st, 0);
             if matches!(p0, Some(Ty::Struct(_) | Ty::Param(_))) && self.prog.sigs[id as usize].has_self && !copy {
                 // (the reference itself as Self, by an impl of the method's trait for references: `self.into_token_stream()`
                 // with `self: &T` of quote's `impl<T: ?Sized + ToTokens> ToTokens for &T`, rustc's by-value step on the
