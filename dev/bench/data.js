@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796145255978,
+  "lastUpdate": 1796145260954,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -130576,6 +130576,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 111.992,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fb5e42285c692b104b58733fc4c103fda6bb43fe",
+          "message": "Merge pull request #555 from mizchi/fix/zustscript-reentrant-simd\n\nIsolate active SIMD kernel calls from nested JS getters",
+          "timestamp": "2026-12-02T02:00:05+09:00",
+          "tree_id": "4c29d376293b831e7eb652efb3807e09fc0ba84d",
+          "url": "https://github.com/mizchi/zust/commit/fb5e42285c692b104b58733fc4c103fda6bb43fe"
+        },
+        "date": 1796145260211,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.474,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.187,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.322,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 7.923,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 6.111,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.397,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.094,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 276.021,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 112.449,
             "unit": "MiB"
           }
         ]
