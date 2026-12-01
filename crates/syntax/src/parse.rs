@@ -2624,6 +2624,46 @@ impl Parser {
 
     /// Keep the first validation error, at token `at` (see `deferred`)
     #[cold]
+    /// E0275 of a struct's where clause with no bounds whose type names the struct itself (`struct Bar where for<'a>
+    /// &'a mut Self:;`, `where Vec<Bar>:`): such a predicate asks that its type be well formed, which asks the struct's
+    /// where clauses again (rustc's "overflow evaluating whether `&'a mut Bar` is well-formed",
+    /// higher-ranked/trait-bounds/issue-95230.rs). The where clause read from token `from` to here
+    fn self_wf_overflow(&mut self, from: usize, n: &str) {
+        let end = self.i.min(self.toks.len());
+        if from >= end || self.toks[from].text != "where" {
+            return;
+        }
+        let mut depth = 0i32;
+        let mut start = from + 1;
+        for k in from + 1..end {
+            match self.toks[k].text.as_str() {
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                ">>" => depth -= 2,
+                "," if depth == 0 => start = k + 1,
+                ":" if depth == 0 => {
+                    let empty = self.toks.get(k + 1).is_none_or(|t| matches!(t.text.as_str(), "," | ";" | "{" | "(")) || k + 1 >= end;
+                    let names = self.toks[start..k].iter().any(|t| t.kind == TokKind::Ident && (t.text == "Self" || t.text == n));
+                    if empty && names {
+                        // (the type as rustc shows it: without the binder, `Self` by the struct's name)
+                        let mut a = start;
+                        if self.toks.get(a).is_some_and(|t| t.text == "for") && self.toks.get(a + 1).is_some_and(|t| t.text == "<") {
+                            while a < k && self.toks[a].text != ">" {
+                                a += 1;
+                            }
+                            a += 1;
+                        }
+                        let shown: Vec<String> = self.toks[a.min(k)..k].iter().map(|t| if t.text == "Self" { n.to_string() } else { t.text.clone() }).collect();
+                        let shown = norm_tokens(&shown.join(" ")).unwrap_or_else(|| shown.join(" "));
+                        self.defer(k, &format!("overflow evaluating whether `{shown}` is well-formed (E0275)"));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn defer(&mut self, at: usize, msg: &str) {
         if self.deferred.is_none() {
             if let Some(t) = self.toks.get(at) {
@@ -3755,9 +3795,13 @@ impl Parser {
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, true);
                 }
+                let w0 = self.i;
                 self.where_clause(&mut g)?;
+                self.self_wf_overflow(w0, &n);
                 let f = self.fields()?;
+                let w1 = self.i;
                 self.where_clause(&mut g)?;
+                self.self_wf_overflow(w1, &n);
                 self.eat_punct(";");
                 if kw == "union" {
                     return Ok(ItemKind::Union(n, g, f));

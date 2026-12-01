@@ -8311,3 +8311,14 @@ fn part103_moves_of_placeholders_associated_types() {
     // (Copy from the declaration, the trait's where clause, the fn's where clause, qualified or not; a reference)
     errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub trait Cpy { type Out: Copy; }\npub trait Wc where Self::Out: Copy { type Out; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn c1<B: Cpy>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c2<B: Wc>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c3<B: Beta>(g: B::Gamma) -> usize where B::Gamma: Copy { a(g) + a(g) }\npub fn c4<B: Beta>(g: <B as Beta>::Gamma) -> usize where <B as Beta>::Gamma: Copy { a(g) + a(g) }\npub fn c5<B: Beta>(g: &B::Gamma) -> usize { a(g) + a(g) }\nfn main() {}\n", &[], "projection copies");
 }
+
+#[test]
+fn part103_struct_where_clauses_on_themselves_with_no_bounds() {
+    // (`struct Bar where for<'a> &'a mut Self:;`: a predicate with no bounds asks its type to be well formed, which asks
+    // the struct's where clauses again: rustc's E0275 (higher-ranked/trait-bounds/issue-95230.rs); each checked against
+    // rustc 1.97)
+    errors_at("pub struct Bar\nwhere\n    for<'a> &'a mut Self:;\nfn main() {}\n", &[(3, "overflow evaluating whether")], "self wf");
+    errors_at("pub struct Bar(u8) where Vec<Bar>:;\nfn main() {}\n", &[(1, "overflow evaluating whether `Vec")], "self wf vec");
+    // (with bounds, or of another type: no overflow)
+    errors_at("pub struct Bar where for<'a> &'a Self: Sized;\npub struct Baz<T>(T) where Vec<T>:, for<'a> &'a mut T:;\nfn main() {}\n", &[], "no overflow");
+}
