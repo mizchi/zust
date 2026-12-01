@@ -2279,14 +2279,13 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         let mut names: Vec<(&[u8], &[u8])> = vec![];
         let mut twice = false;
         for (k, _) in text.match_indices("macro_rules!") {
-            let mut a = k + "macro_rules!".len();
-            while a < b.len() && b[a].is_ascii_whitespace() {
-                a += 1;
-            }
+            let rest = crate::cfg::trim_trivia(&text[k + "macro_rules!".len()..]);
+            let a = text.len() - rest.len();
             let mut e = a;
             while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
                 e += 1;
             }
+            if &b[a..e] == b"stringify" { twice = true; break; }
             let body = def_text(e);
             match names.iter().find(|(n, _)| *n == &b[a..e]) {
                 Some((_, t)) if *t == body => {}
@@ -2356,7 +2355,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         i += 1;
     }
     let mut dup: HashMap<&[u8], &Vec<usize>> =
-        defs.iter().filter(|(k, (v, ex))| v.len() > 1 && !ex && !used.contains(k)).map(|(k, (v, _))| (*k, v)).collect();
+        defs.iter().filter(|(k, (v, ex))| (v.len() > 1 || **k == b"stringify") && !ex && !used.contains(k)).map(|(k, (v, _))| (*k, v)).collect();
     if dup.is_empty() {
         return None;
     }
@@ -2418,7 +2417,12 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
     };
     // (a name defined twice in one scope (`macro_rules! m` redefined further down) is one binding shadowed in place:
     // it keeps its name, as before. Renamed are the names that different modules / blocks each define)
-    dup.retain(|_, ds| {
+    dup.retain(|name, ds| {
+        if *name == b"stringify" {
+            // Dependency macros were imported into the root and can be called before their appended definitions.
+            let dep = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
+            return ds.iter().all(|&d| !in_body[d] && toks[d].1 < dep);
+        }
         let mut scopes: Vec<usize> = ds.iter().map(|&d| encl[d]).collect();
         scopes.sort_unstable();
         scopes.windows(2).all(|w| w[0] != w[1])
@@ -2427,6 +2431,16 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         return None;
     }
     let ends: HashMap<usize, usize> = dup.values().flat_map(|v| v.iter().map(|&d| (d, scope_end(d)))).collect();
+    // A bare stringify emitted by another macro gets the binding at that macro's call site.
+    // Store ranges in original coordinates, before replacement changes any lengths.
+    if let Some(ds) = dup.get(&b"stringify"[..]) {
+        for (n, &d) in ds.iter().enumerate() {
+            let end = toks.get(ends[&d]).map_or(text.len(), |t| t.1);
+            let mut name = format!("stringify__zm{n}");
+            while text.contains(&name) { name.push('_'); }
+            origins.stringify_bindings.push((toks[d].1, end, name));
+        }
+    }
     // (a call has its brackets after the `!`: `m != 0` is a comparison; not a path's last segment `a::name!`)
     let is_call = |k: usize| sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) && !(k >= 1 && sym(k - 1, b':'));
     // (the block / module a definition is in contains k, up to the definition's scope's end)
@@ -2438,7 +2452,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
     for k in 0..toks.len() {
         if in_body[k] && toks[k].0 == 0 && !opaque[k] && is_call(k) {
             if let Some(ds) = dup.get(tk(k)) {
-                if !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
+                if tk(k) != b"stringify" && !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
                     unknown.push(tk(k));
                 }
             }
@@ -2458,7 +2472,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         // (a definition's name, or a call `name!`, not a path's last segment `a::name!`)
         let is_def = ds.contains(&k);
         let is_call = is_call(k);
-        if !is_def && !is_call {
+        if !is_def && (!is_call || tk(k) == b"stringify") {
             continue;
         }
         let n = if is_def {
@@ -2471,7 +2485,11 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         let Some(n) = n else { continue };
         out.push_str(&text[last..toks[k].1]);
         let start = out.len();
-        out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
+        if tk(k) == b"stringify" {
+            out.push_str(&origins.stringify_bindings[n].2);
+        } else {
+            out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
+        }
         origins.record(start, tk(k).len(), out.len() - start);
         last = toks[k].2;
     }
@@ -2558,10 +2576,7 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     let mut cands: Vec<(usize, usize)> = vec![];
     for (k, _) in src.match_indices("macro_rules") {
         let a = k + "macro_rules".len();
-        let mut e = a;
-        while e < b.len() && b[e].is_ascii_whitespace() {
-            e += 1;
-        }
+        let e = src.len() - crate::cfg::trim_trivia(&src[a..]).len();
         if e > a && e < b.len() && b[e] == b'!' {
             cands.push((k, e));
         }
@@ -2682,8 +2697,11 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             // (a label or a lifetime is no path segment: `break 'done ::std::stringify!(..)`. The tokens keep only its
             // name; the quote is the byte before it)
             let label = |k: usize| toks[k].1 > 0 && b[toks[k].1 - 1] == b'\'';
+            let bare_stringify = tk(i) == b"stringify" && !colons(i);
+            let key = if bare_stringify { origins.stringify_name(toks[i].1) } else { std::str::from_utf8(tk(i)).unwrap_or("") };
+            let mut rules = macros.get(key);
             if tk(i) == b"stringify"
-                && ((!colons(i) && !macros.contains_key("stringify"))
+                && ((bare_stringify && rules.is_none())
                     || (i >= 3
                         && toks[i - 3].0 == 0
                         && matches!(tk(i - 3), b"std" | b"core")
@@ -2691,7 +2709,6 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             {
                 inert_until = inert_until.max(close[i + 2]);
             }
-            let mut rules = macros.get(std::str::from_utf8(tk(i)).unwrap_or(""));
             // (in `stringify!(..)`: a `macro_rules!` call is kept as written, as rustc does: `stringify!(m!())` is
             // "m!()")
             if i < inert_until {
@@ -2914,7 +2931,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             pms.iter().any(|l| l.macros.iter().any(|(m, _)| t.contains(m.as_str())) || l.via.iter().any(|(_, a, _)| a != "*" && t.contains(a.as_str())))
                 || pm_scope.as_ref().is_some_and(|sc| sc.aliases().any(|a| t.contains(a)))
         };
-        let again = pm_done || reps.iter().any(|r| r.2.contains("macro_rules") || macros.keys().any(|m| r.2.contains(m.as_str())) || names_pm(&r.2));
+        let again = pm_done || reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2));
         let has_cfg = cfg.is_some_and(|c| {
             pm_done || reps.iter().any(|r| r.2.contains("cfg") || (!c.test_harness && crate::cfg::may_have_test_attr(&r.2)))
         });
@@ -2968,10 +2985,22 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
 /// offset in generated text maps to the beginning of the call that supplied that text.
 #[derive(Default)]
 struct ExpansionOrigins {
+    stringify_bindings: Vec<(usize, usize, String)>,
     edits: Vec<(usize, usize, usize)>,
 }
 
 impl ExpansionOrigins {
+    fn stringify_name(&self, at: usize) -> &str {
+        if self.stringify_bindings.is_empty() { return "stringify"; }
+        let pos = self.source_offset(at);
+        self.stringify_bindings.iter().rev().find(|(start, end, _)| *start <= pos && pos < *end)
+            .map_or("stringify", |(_, _, name)| name.as_str())
+    }
+
+    fn has_macro(&self, text: &str, macros: &HashMap<String, Vec<Rule>>) -> bool {
+        !self.stringify_bindings.is_empty() && text.contains("stringify") || macros.keys().any(|name| text.contains(name.as_str()))
+    }
+
     fn record(&mut self, start: usize, old_len: usize, new_len: usize) {
         self.edits.push((start, old_len, new_len));
     }
@@ -3034,6 +3063,8 @@ fn too_deep(src: &str, deep: Option<(String, usize)>, limit: usize) -> String {
 /// 前の版の expand (ソース全体を proc_macro2 で読む)。expand と結果が同じかを確かめるため
 #[doc(hidden)]
 pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
+    let joined = join_macro_rules_bang(src);
+    let src = joined.as_deref().unwrap_or(src);
     if !src.contains("macro_rules!") {
         return Ok(None);
     }
@@ -3127,7 +3158,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     for round in 0..=depth_limit {
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
-        find_calls(ts, &macros, &text, 0, false, true, &mut reps)?;
+        find_calls(ts, &macros, &origins, &text, 0, false, true, &mut reps)?;
         if reps.is_empty() {
             return Ok(Some(text));
         }
@@ -3139,7 +3170,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             }
         }
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
-        let again = reps.iter().any(|r| r.2.contains("macro_rules") || macros.keys().any(|m| r.2.contains(m.as_str())));
+        let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros));
         for (a, e, rep) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -3179,6 +3210,7 @@ fn std_path_tt(toks: &[TokenTree], i: usize) -> bool {
 fn find_calls(
     ts: TokenStream,
     macros: &HashMap<String, Vec<Rule>>,
+    origins: &ExpansionOrigins,
     text: &str,
     depth: usize,
     brace: bool,
@@ -3193,7 +3225,10 @@ fn find_calls(
             if let (TokenTree::Ident(name), TokenTree::Punct(p), TokenTree::Group(g)) = (&toks[i], &toks[i + 1], &toks[i + 2]) {
                 if p.as_char() == '!' {
                     // (as expand_joined: `::core::assert!` is core's, not a `macro_rules! assert`)
-                    if let Some(rules) = macros.get(&name.to_string()).filter(|_| !std_path_tt(&toks, i)) {
+                    let name_text = name.to_string();
+                    let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
+                    let key = if bare { origins.stringify_name(name.span().byte_range().start) } else { &name_text };
+                    if let Some(rules) = macros.get(key).filter(|_| !std_path_tt(&toks, i)) {
                         let args: Vec<TokenTree> = g.stream().into_iter().collect();
                         let mut done = false;
                         FRAG_FATAL.with(|c| c.set(None));
@@ -3330,7 +3365,7 @@ fn find_calls(
             && punct(i - 1, '!')
             && {
                 let s = i - 2;
-                (!colons(s) && !macros.contains_key("stringify"))
+                (!colons(s) && !macros.contains_key(origins.stringify_name(toks[s].span().byte_range().start)))
                     || (s >= 3
                         && matches!(&toks[s - 3], TokenTree::Ident(x) if x == "std" || x == "core")
                         && !(colons(s - 3)
@@ -3341,7 +3376,7 @@ fn find_calls(
         if let (TokenTree::Group(g), false) = (&toks[i], inert) {
             let r = g.span().byte_range();
             let inner = if r.start <= r.end && r.end <= text.len() { &text[r.start..r.end] } else { "" };
-            if inner.is_empty() || macros.keys().any(|m| inner.contains(m.as_str())) {
+            if inner.is_empty() || origins.has_macro(inner, macros) {
                 let brace = g.delimiter() == proc_macro2::Delimiter::Brace;
                 // (a place of items, as expand_cfg's item_scope reads it: the body of a `mod`, `impl`, `trait` or
                 // `extern` block, going back over its head to the item before it; not a fn's or a struct's body)
@@ -3374,7 +3409,7 @@ fn find_calls(
                     }
                     found
                 };
-                find_calls(g.stream(), macros, text, depth + 1, brace, module, out)?;
+                find_calls(g.stream(), macros, origins, text, depth + 1, brace, module, out)?;
             }
         }
         i += 1;
@@ -4036,6 +4071,31 @@ fn main() { println!("{}", <(u8,) as Field<fn() -> u32, 0, 3>>::get()); }
         assert!(both(call).contains("::std::stringify!(m!())"), "{call}");
         for call in ["re::stringify!(m!())", "re::std::stringify!(m!())", "::re::core::stringify!(m!())"] {
             assert!(!both(call).contains("m!()"), "{call}");
+        }
+    }
+
+    #[test]
+    fn stringify_resolves_at_the_textual_call_site() {
+        let src = r#"
+macro_rules! wrap { () => { stringify!(ident) }; }
+fn f() {
+    let before = wrap!();
+    {
+        macro_rules /* gap */ ! /* name */ stringify { ($($x:tt)*) => { 41 }; }
+        let local = wrap!();
+        macro_rules! stringify { ($($x:tt)*) => { 42 }; }
+        let shadow = stringify!(missing!());
+        let qualified = ::core::stringify!(missing!());
+    }
+    let sibling = stringify!(missing!());
+}"#;
+        for expand in [expand, expand_reference] {
+            let flat: String = expand(src).unwrap().unwrap().chars().filter(|c| !c.is_whitespace()).collect();
+            let flat = flat.replace("({", "").replace("})", "");
+            for expected in ["before=stringify!(ident)", "local=41", "shadow=42",
+                "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())"] {
+                assert!(flat.contains(expected), "{expected}: {flat}");
+            }
         }
     }
 
