@@ -381,16 +381,38 @@ fn str_lit_body(t: &str) -> Option<&str> {
     t.strip_prefix('"')?.strip_suffix('"')
 }
 
-struct Free {
+pub(crate) struct ClosureCaptures {
+    pub(crate) vars: Vec<String>,
+    pub(crate) fake_reads: Vec<String>,
+}
+
+type CapturesByPosition = crate::fxhash::FxMap<Pos, ClosureCaptures>;
+
+/// The local bindings used by each closure, limited to its enclosing lexical scopes.
+pub(crate) fn local_closure_captures(body: &Block, params: Vec<String>) -> CapturesByPosition {
+    let mut captures = CapturesByPosition::default();
+    let mut walk = Free::new(params, false);
+    walk.captures = Some(&mut captures);
+    walk.block(body);
+    captures
+}
+
+struct Free<'a> {
     scopes: Vec<Vec<String>>,
     out: Vec<String>,
     /// Where each name of `out` is first used
     at: Vec<Pos>,
     /// Count `let _ = s;` as a use of s (fake_reads)
     keep_wild: bool,
+    /// When set, record captures at closure expressions instead of collecting free variables of this body.
+    captures: Option<&'a mut CapturesByPosition>,
 }
 
-impl Free {
+impl Free<'_> {
+    fn new(params: Vec<String>, keep_wild: bool) -> Self {
+        Self { scopes: vec![params], out: Vec::new(), at: Vec::new(), keep_wild, captures: None }
+    }
+
     fn bound(&self, n: &str) -> bool {
         self.scopes.iter().any(|s| s.iter().any(|x| x == n))
     }
@@ -401,7 +423,7 @@ impl Free {
     }
     fn name(&mut self, n: &str, at: Pos) {
         // (`_` as an expression is an inference hole (syn's Expr::Infer), not a variable)
-        if n != "_" && !self.bound(n) && !self.out.iter().any(|x| x == n) {
+        if self.captures.is_none() && n != "_" && !self.bound(n) && !self.out.iter().any(|x| x == n) {
             self.out.push(n.to_string());
             self.at.push(at);
         }
@@ -437,7 +459,12 @@ impl Free {
                 }
             }
             Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => self.block(b),
-            Expr::Closure(_, ps, _, body, _) => {
+            Expr::Closure(_, ps, _, body, pos) => {
+                if self.captures.is_some() {
+                    let local = |names: Vec<String>| names.into_iter().filter(|n| self.bound(n)).collect();
+                    let capture = ClosureCaptures { vars: local(free_vars(e)), fake_reads: local(fake_reads(e)) };
+                    self.captures.as_deref_mut().unwrap().insert(*pos, capture);
+                }
                 self.scopes.push(vec![]);
                 for (p, _) in ps {
                     self.bind(p);
@@ -483,7 +510,23 @@ impl Free {
                 self.block(b);
                 self.scopes.pop();
             }
-            Expr::Macro(mp, g, sp) if mp.segs.len() == 1 && mp.segs[0].name == "matches" => {
+            Expr::Macro(mp, g, sp) if self.captures.is_some() => {
+                // Use the same macro argument expressions as closures_of. A matches! guard has its own bindings.
+                if mp.segs.last().is_some_and(|s| s.name == "matches") {
+                    if let Some((arg, pat, Some(guard))) = matches_parts(g, sp.at) {
+                        self.expr(&arg);
+                        self.scopes.push(vec![]);
+                        self.bind(&pat);
+                        self.expr(&guard);
+                        self.scopes.pop();
+                        return;
+                    }
+                }
+                for arg in macro_exprs_at(g, sp.at) {
+                    self.expr(&arg);
+                }
+            }
+            Expr::Macro(mp, g, sp) if mp.segs.last().is_some_and(|s| s.name == "matches") => {
                 // `matches!(e, pat if guard)`: walk e and guard (the pattern binds only within the guard), with positions
                 // from the macro arguments' position (matches_parts: read as type inference reads it)
                 let Some((e, pat, guard)) = matches_parts(g, sp.at) else { return };
@@ -545,14 +588,14 @@ fn wild_read_only(e: &Expr) -> bool {
 
 /// A closure's free variables (in order of use)
 pub fn free_vars(c: &Expr) -> Vec<String> {
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: false };
+    let mut v = Free::new(Vec::new(), false);
     v.expr(c);
     v.out
 }
 
 /// free_vars with `let _ = place;` a use of the place's variable (the unused-variable lint: rustc counts it as one)
 pub fn used_vars(c: &Expr) -> Vec<String> {
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: true };
+    let mut v = Free::new(Vec::new(), true);
     v.expr(c);
     v.out
 }
@@ -560,7 +603,7 @@ pub fn used_vars(c: &Expr) -> Vec<String> {
 /// used_vars, each with where it is first used free (the path that names it; for a name only a format string's
 /// `{x}` names, the string)
 pub fn used_vars_at(c: &Expr) -> Vec<(String, Pos)> {
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: true };
+    let mut v = Free::new(Vec::new(), true);
     v.expr(c);
     v.out.into_iter().zip(v.at).collect()
 }
@@ -572,7 +615,7 @@ pub fn fake_reads(c: &Expr) -> Vec<String> {
     if !wild_fake_reads() || !has_wild_read(c) {
         return vec![];
     }
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: true };
+    let mut v = Free::new(Vec::new(), true);
     v.expr(c);
     let caps = free_vars(c);
     v.out.into_iter().filter(|n| !caps.contains(n)).collect()
