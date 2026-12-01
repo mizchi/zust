@@ -2696,7 +2696,7 @@ impl Session {
                 // (a generic fn's header that writes a binder in a where clause; the comments are blanked only then)
                 let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
                 let rh = raw.split('{').next().unwrap_or("");
-                if sig.generics.is_empty() || !rh.contains("for<") || !rh.contains("where") {
+                if sig.generics.is_empty() || !writes_binder(rh) || !rh.contains("where") {
                     continue;
                 }
                 let text = blank_comments(raw);
@@ -2725,6 +2725,84 @@ impl Session {
                 }
                 if !out.is_empty() {
                     prog.fn_where_hr.insert(id as u32, out);
+                }
+            }
+        }
+        // (a fn's where clause on a projection of its type parameter's GAT under a binder (`for<'a> I::Item<'a>: Sized`),
+        // where the GAT asks `Self: 'a` of that lifetime: it must hold for every 'a, so the parameter outlives 'static,
+        // as rustc takes it ("due to a current limitation of the type system", generic-associated-types/bugs/
+        // hrtb-implied-3.rs): its signature gets `I: 'static`)
+        // (the fns first: a generic free fn whose header writes such a clause; the traits' members are read only then)
+        let mut cands: Vec<(usize, usize, Vec<(String, Vec<String>)>)> = vec![];
+        for id in 0..prog.sigs.len() {
+            let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
+            let sig = &prog.sigs[id];
+            if sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() {
+                continue;
+            }
+            let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+            let rh = raw.split('{').next().unwrap_or("");
+            if !writes_binder(rh) || !rh.contains("where") || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
+                continue;
+            }
+            let text = blank_comments(raw);
+            let Some(preds) = where_preds(text.split('{').next().unwrap_or("")) else { continue };
+            if preds.iter().any(|(subj, _)| gat_projection_under_binder(subj).is_some()) {
+                cands.push((id, ii, preds));
+            }
+        }
+        let mut gat_self: Vec<(String, String, usize)> = vec![];
+        // (a trait's members are items of their own, `TraitMember(header)`)
+        for ii in 0..if cands.is_empty() { 0 } else { user.min(items.len()) } {
+            let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+            let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+            let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+            if raw.contains("Self") && raw.contains("where") && raw.contains("type") {
+                // (a member that is an associated type's declaration, not a method whose body writes one's text)
+                let text = blank_comments(raw);
+                let Some(decl) = assoc_type_decl(&text) else { continue };
+                for (g, k) in gat_self_outlives(decl) {
+                    gat_self.push((tr.rsplit("::").next().unwrap_or(tr).to_string(), g, k));
+                }
+            }
+        }
+        if !gat_self.is_empty() {
+            for (id, ii, preds) in cands {
+                let sig = &prog.sigs[id];
+                let bounded = |p: &str, tr: &str| sig.generics.iter().any(|(g, bs)| g == p && bs.iter().any(|b| bound_text_trait(b) == tr)) || preds.iter().any(|(s, bs)| s.trim() == p && bs.iter().any(|b| bound_text_trait(b) == tr));
+                let mut statics: Vec<String> = vec![];
+                for (subj, _) in &preds {
+                    let Some((binder, p, tr, g, lts)) = gat_projection_under_binder(subj) else { continue };
+                    if !sig.generics.iter().any(|x| x.0 == p) || statics.contains(&p) {
+                        continue;
+                    }
+                    let hit = gat_self.iter().any(|(t, n, k)| *n == g && tr.as_deref().map_or_else(|| bounded(&p, t), |q| q == t) && lts.get(*k).is_some_and(|l| binder.contains(l)));
+                    if hit {
+                        statics.push(p);
+                    }
+                }
+                if statics.is_empty() {
+                    continue;
+                }
+                let sig = &mut prog.sigs[id];
+                match sig.regions.as_mut() {
+                    Some(r) => {
+                        let r = std::sync::Arc::make_mut(r);
+                        for p in statics {
+                            r.ty_outlives.push((p, crate::types::R_STATIC));
+                        }
+                    }
+                    None => {
+                        let Some(mut f) = parse_fn(&src, &items[ii])? else { continue };
+                        for gp in f.sig.generics.params.iter_mut() {
+                            if let crate::parse::GParam::Ty(n, bs, _) = gp {
+                                if statics.contains(n) {
+                                    bs.push(crate::parse::Bound::Lifetime("'static".to_string()));
+                                }
+                            }
+                        }
+                        sig.regions = crate::regions::sig_regions(&f.sig, None, &[], &[]).map(|b| std::sync::Arc::new(*b));
+                    }
                 }
             }
         }
@@ -14567,6 +14645,87 @@ fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
 }
 
 /// The where clause of an item's header text: (subject, bounds) of each predicate, split at depth 0 (None: no where)
+/// Whether a text writes a binder, `for<` or `for <` (a prefilter: the binder's parse decides)
+fn writes_binder(t: &str) -> bool {
+    t.match_indices("for").any(|(i, _)| t[i + 3..].trim_start().starts_with('<'))
+}
+
+/// A trait member's text that declares an associated type, after its attributes (`#[..] type Item<'a> where ..;`):
+/// that declaration, up to its `;`. None for a method or a constant
+fn assoc_type_decl(text: &str) -> Option<&str> {
+    let mut t = text.trim_start();
+    while let Some(r) = t.strip_prefix("#[") {
+        t = r[r.find(']')? + 1..].trim_start();
+    }
+    if !t.starts_with("type ") {
+        return None;
+    }
+    Some(&t[..t.find(';').map_or(t.len(), |e| e + 1)])
+}
+
+/// The trait a bound's text names, its last segment (`for<'a> Tr<'a>`: `Tr`)
+fn bound_text_trait(b: &str) -> &str {
+    let mut b = b.trim();
+    if let Some(r) = b.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')) {
+        b = r.find('>').map_or(r, |i| r[i + 1..].trim_start());
+    }
+    let n = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
+    n.rsplit("::").next().unwrap_or(n)
+}
+
+/// The GATs a trait's text declares with `where Self: 'l` on one of their lifetimes (`type Item<'a> where Self: 'a;`):
+/// (name, the lifetime's position among the GAT's lifetimes)
+fn gat_self_outlives(text: &str) -> Vec<(String, usize)> {
+    let mut out = vec![];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(k) = text[i..].find("type ") {
+        let at = i + k;
+        i = at + 5;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+            continue;
+        }
+        let rest = &text[i..];
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some(gl) = rest[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let Some(close) = gl.find('>') else { continue };
+        let lts: Vec<&str> = gl[..close].split(',').map(|x| x.trim()).filter(|x| x.starts_with('\'')).map(|x| x.split(':').next().unwrap_or(x).trim()).collect();
+        let end = gl[close..].find(';').map_or(gl.len(), |e| close + e);
+        let Some(w) = gl[close..end].find("where") else { continue };
+        for pred in gl[close + w + 5..end].split(',') {
+            let Some(r) = pred.trim().strip_prefix("Self").map(str::trim_start).and_then(|r| r.strip_prefix(':')) else { continue };
+            for l in r.split('+') {
+                if let Some(p) = lts.iter().position(|x| *x == l.trim()) {
+                    out.push((name.clone(), p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A where clause's subject that is a projection of a GAT under a binder of its own (`for<'a> I::Item<'a>`,
+/// `for<'a> <I as Tr>::Item<'a>`): (the binder's lifetimes, the self type's text, the trait's name when written, the
+/// GAT's name, its lifetime arguments)
+fn gat_projection_under_binder(subj: &str) -> Option<(Vec<String>, String, Option<String>, String, Vec<String>)> {
+    let r = subj.trim().strip_prefix("for")?.trim_start().strip_prefix('<')?;
+    let close = r.find('>')?;
+    let binder: Vec<String> = r[..close].split(',').map(|l| l.trim().to_string()).filter(|l| l.starts_with('\'')).collect();
+    let body = r[close + 1..].trim();
+    let (p, tr, rest) = if let Some(q) = body.strip_prefix('<') {
+        let (p, t) = q.split_once(" as ")?;
+        let (t, rest) = t.split_once(">::")?;
+        (p.trim().to_string(), Some(t.split('<').next()?.trim().rsplit("::").next()?.to_string()), rest)
+    } else {
+        let (p, rest) = body.split_once("::")?;
+        (p.trim().to_string(), None, rest)
+    };
+    let (g, args) = rest.split_once('<')?;
+    let args = args.strip_suffix('>')?;
+    let lts: Vec<String> = args.split(',').map(|a| a.trim().to_string()).filter(|a| a.starts_with('\'')).collect();
+    Some((binder, p, tr, g.trim().to_string(), lts))
+}
+
 fn where_preds(head: &str) -> Option<Vec<(String, Vec<String>)>> {
     let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
     let (w, _) = head.match_indices("where").find(|(i, _)| ok(head[..*i].chars().next_back()) && ok(head[i + 5..].chars().next()))?;

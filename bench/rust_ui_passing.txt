@@ -3303,6 +3303,7 @@ run-pass	functions-closures/fn-type-infer.rs
 run-pass	functions-closures/implied-bounds-closure-arg-outlives.rs
 run-pass	functions-closures/return-from-closure.rs
 check-pass	generic-associated-types/anonymize-bound-vars.rs
+compile-fail	generic-associated-types/bugs/hrtb-implied-3.rs
 check-pass	generic-associated-types/bugs/issue-80626.rs
 check-pass	generic-associated-types/bugs/issue-88460.rs
 check-pass	generic-associated-types/construct_with_other_type.rs

@@ -7666,3 +7666,17 @@ fn part87_unsafe_fns_are_no_closures() {
     // rustc 1.97)
     errors_at("unsafe fn square(x: &isize) -> isize { *x * *x }\nfn safe(x: &isize) -> isize { *x }\nfn call_it<F: Fn(&isize) -> isize>(_: &F, _: isize) -> isize { 0 }\nfn call_it_once<F: FnOnce(&isize) -> isize>(_: F, _: isize) -> isize { 0 }\nfn a() { let _x = call_it(&safe, 22); let _y = call_it_once(safe, 1); let _z = unsafe { square(&2) }; }\nfn b() { let _x = call_it_once(square, 22); }\nfn main() { a() }\n", &[(6, "found `unsafe fn` `square` (E0277)")], "an unsafe fn as FnOnce");
 }
+
+#[test]
+fn part88_gat_where_clauses_under_binders_ask_static() {
+    // (a fn's where clause on a projection of its parameter's GAT under a binder (`for<'a> I::Item<'a>: Sized`), where
+    // the GAT asks `Self: 'a`: for every 'a, so the parameter must outlive 'static, as rustc takes it
+    // (generic-associated-types/bugs/hrtb-implied-3.rs). A GAT that asks nothing of Self, and 'static arguments, are fine.
+    // Each checked with rustc 1.97)
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn trivial_bound<I>(_: I) where I: LendingIterator, for<'a> I::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    trivial_bound(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "the shorthand projection");
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn qualified<I>(_: I) where I: LendingIterator, for<'a> <I as LendingIterator>::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    qualified(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a qualified projection");
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\ntrait Plain { type Item<'a>; }\nimpl Plain for &str { type Item<'a> = (); }\nfn plain_bound<I>(_: I) where I: Plain, for<'a> I::Item<'a>: Sized {}\nfn trivial_bound<I>(_: I) where I: LendingIterator, for<'a> I::Item<'a>: Sized {}\nfn qualified<I>(_: I) where I: LendingIterator, for<'a> <I as LendingIterator>::Item<'a>: Sized {}\nfn ok(iter: &str) { plain_bound(iter); trivial_bound(\"lit\"); qualified(\"lit\"); }\nfn main() { ok(\"x\") }\n", &[], "a GAT without the clause, 'static arguments");
+    // (a binder written `for <'a>`; a method whose body writes a declaration's text (review of #501))
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn trivial_bound<I>(_: I) where I: LendingIterator, for <'a> I::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    trivial_bound(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a spaced binder");
+    errors_at("trait Plain {\n    type Item<'a>;\n    fn d(&self) -> &'static str { \"type Item<'a> where Self: 'a;\" }\n}\nimpl Plain for &str { type Item<'a> = (); }\nfn plain_bound<I>(_: I) where I: Plain, for<'a> I::Item<'a>: Sized {}\nfn ok(iter: &str) { plain_bound(iter); }\nfn main() {}\n", &[], "a declaration's text in a string");
+}
