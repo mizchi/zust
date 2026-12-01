@@ -5,7 +5,16 @@ macro_rules! pass { ($b:block) => { $b }; }
 macro_rules! twice { ($b:block) => {{ pass!($b); pass!($b); }}; }
 macro_rules! quote_code { ($b:block) => { ::core::stringify!($b) }; }
 
+macro_rules! tokens { ($($t:tt)*) => { $($t)* }; }
+fn shadow_after_forwarding() {
+    tokens!(macro_rules! stringify { () => { "outer" }; });
+    {
+        macro_rules! stringify { () => { "inner" }; }
+        println!("{}", tokens!(stringify!()));
+    }
+}
 fn main() {
+    shadow_after_forwarding();
     twice!({
         macro_rules! stringify { ($($t:tt)*) => { "forwarded" }; }
         println!("{} {}", stringify!(token), wrapper!());

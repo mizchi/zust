@@ -3020,12 +3020,21 @@ impl ExpansionOrigins {
         if self.stringify_bindings.is_empty() { return "stringify"; }
         let mut pos = at;
         let mut through = self.edits.len();
+        let mut chosen: Option<(usize, &str)> = None;
         for (epoch, start, end, name) in self.stringify_bindings.iter().rev() {
-            pos = Self::before_edits(pos, &self.edits[*epoch..through]);
+            let edits = &self.edits[*epoch..through];
+            pos = Self::before_edits(pos, edits);
+            if let Some((previous, _)) = &mut chosen {
+                *previous = Self::before_edits(*previous, edits);
+            }
             through = *epoch;
-            if *start <= pos && pos < *end { return name; }
+            // Among scopes containing the call, the last definition in textual order wins.
+            // Compare both starts in the same expansion, keeping a generated binding on a tie.
+            if *start <= pos && pos < *end && chosen.is_none_or(|(previous, _)| *start > previous) {
+                chosen = Some((*start, name));
+            }
         }
-        "stringify"
+        chosen.map_or("stringify", |(_, name)| name)
     }
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str) {
@@ -4142,12 +4151,20 @@ fn f() {
         let qualified = ::core::stringify!(missing!());
     }
     let sibling = stringify!(missing!());
+}
+macro_rules! tokens { ($($t:tt)*) => { $($t)* }; }
+fn nested() {
+    tokens!(macro_rules! stringify { () => { 45 }; });
+    {
+        macro_rules! stringify { () => { 46 }; }
+        let narrow = tokens!(stringify!());
+    }
 }"#;
         for expand in [expand, expand_reference] {
             let flat: String = expand(src).unwrap().unwrap().chars().filter(|c| !c.is_whitespace()).collect();
             let flat = flat.replace("({", "").replace("})", "");
             for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
-                "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())"] {
+                "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46"] {
                 assert!(flat.contains(expected), "{expected}: {flat}");
             }
         }
