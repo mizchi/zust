@@ -59,7 +59,14 @@ fn item_shadow() -> u8 {
         match choice { Light::Blue => 9, _ => 0 }
     }
 }
+use Light::Red as red_light;
+fn owner_shadow() -> u8 {
+    struct Light;
+    impl Light { const Red: crate::Light = crate::Light::Blue; }
+    match red_light { crate::Light::Red => 7, _ => 0 }
+}
 fn main() {
+    println!("{}", owner_shadow());
     println!("{}", item_shadow());
     println!("{} {}", grouped(Light::Blue), grouped(Light::Yellow));
     println!("{} {}", records::parameter(3), records::local());
