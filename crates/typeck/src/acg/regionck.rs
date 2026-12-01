@@ -4994,7 +4994,7 @@ impl Cx<'_> {
     /// the callee's result. The ordinary object tree holds its bound, not its trait arguments.
     fn dyn_result_inputs(&mut self, sig: &crate::program::FnSig, args: &[&Expr], skip: usize, trees: &[(Option<(Option<Ty>, RT)>, Sp)], lts: &[u32]) {
         let Some(rs) = sig.regions.as_deref() else { return };
-        let Some(result) = rs.slots.last().filter(|r| !r.is_empty()) else { return };
+        let Some(result) = rs.slots.last() else { return };
         for (i, &arg) in args.iter().enumerate() {
             let index = i + skip;
             if !rs.slots.get(index).is_some_and(|p| p.contains(&R_DYN_ARGS)) { continue; }
@@ -5009,7 +5009,10 @@ impl Cx<'_> {
             if tr != other { continue; }
             for (pos, name) in pattern.iter().take_while(|s| s.starts_with('\'')).enumerate() {
                 let Some(code) = rs.lts.iter().position(|l| l == name) else { continue };
-                if !result.contains(&(code as u8)) { continue; }
+                // A shared input lifetime constrains fresh object locals across calls, even when
+                // the call returns unit. The same region variable is cached for each origin.
+                if !result.contains(&(code as u8)) && !rs.slots.iter().take(sig.params.len()).enumerate()
+                    .any(|(other, slots)| other != index && slots.contains(&R_DYN_ARGS) && slots.contains(&(code as u8))) { continue; }
                 let given = values.get(pos).filter(|s| s.starts_with('\'')).copied().unwrap_or("'_");
                 let loc = local.map(|l| l.0);
                 let fixed = match given {
@@ -5022,8 +5025,11 @@ impl Cx<'_> {
                     let v = self.rg.var();
                     if !loc.is_some_and(|l| self.rg.fresh_dyn_locals.contains(&l)) {
                         self.rg.univ.push((v, "'_".into()));
+                        // Only a reference origin ties the unnamed trait argument to its
+                        // outer borrow. A box's first slot is its object bound, often static.
+                        let ref_origin = loc.is_none_or(|l| self.scopes.iter().flatten().any(|&(_, bound, t)| bound == l && matches!(t, Ty::Ref(..))));
                         let outer = loc.and_then(|l| self.rg.locals.get(&l)).and_then(|rt| rt.first()).or_else(|| tree.and_then(|t| t.1.first()));
-                        if matches!(ty, Ty::Ref(..)) && let Some(&outer) = outer {
+                        if ref_origin && matches!(ty, Ty::Ref(..)) && let Some(&outer) = outer {
                             self.rg.known.push((v, outer));
                         }
                     }

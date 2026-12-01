@@ -8510,6 +8510,12 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at(&format!("{borrows}fn f<'b>(x: &dyn T<'b>) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "named result cannot escape");
     errors_at(&format!("{borrows}fn f(x: Box<dyn T<'_>>) -> Option<&'static u8> {{ get(&*x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "reborrowing a boxed object keeps its argument lifetime");
     let shared = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{shared}fn f(x: Box<dyn T<'_>>) {{ take(&*x, &*x); }}\nfn main() {{}}"), &[], "two shared reborrows of the same box");
+    errors_at(&format!("{shared}fn f(x: Box<dyn T<'_>>, y: Box<dyn T<'_>>) {{ take(&*x, &*y); }}\nfn main() {{}}"), &[(3, "mismatched types")], "different boxed objects retain their own origins");
+    let concrete = format!("{shared}struct S; impl<'a> T<'a> for S {{}}\n");
+    errors_at(&format!("{concrete}fn f(s: &S) {{ let x: &dyn T = s; let y: &dyn T = s; take(x, y); }}\nfn main() {{}}"), &[], "two independent concrete unsizings can share a lifetime");
+    errors_at(&format!("{concrete}fn f(s: &S, y: &dyn T) {{ let x: &dyn T = s; take(x, y); }}\nfn main() {{}}"), &[], "fresh and fixed lifetimes can unify");
+    errors_at(&format!("{concrete}fn f(s: &S, x: &dyn T, y: &dyn T) {{ let a: &dyn T = s; take(a, x); take(a, y); }}\nfn main() {{}}"), &[(4, "may not live long enough")], "a fresh lifetime stays bound across calls");
     errors_at(&format!("{shared}pub fn f(a: &dyn T, b: &dyn T) {{ take(a, b) }}\nfn main() {{}}\n"), &[(3, "mismatched types")], "distinct unnamed input lifetimes");
     errors_at(&format!("{shared}pub fn f(a: &dyn T) {{ take(a, a) }}\nfn main() {{}}\n"), &[], "repeated use of one unnamed input");
     errors_at(&format!("{shared}fn f(x: &dyn T) {{ take(x, &*x) }}\nfn main() {{}}"), &[], "shared reborrow of one input");

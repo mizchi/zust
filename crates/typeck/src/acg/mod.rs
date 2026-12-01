@@ -1918,7 +1918,11 @@ impl Cx<'_> {
         } else { false };
         let Expr::Path(None, path) = e else { return None };
         let (loc, ty) = self.lookup(ident_of(path)?)?;
-        if !matches!(ty, Ty::Ref(_, Ty::Dyn(_))) && (reborrow || !matches!(ty, Ty::Box(Ty::Dyn(_)))) { return None; }
+        let ty = match ty {
+            Ty::Ref(_, inner @ Ty::Dyn(_)) | Ty::Box(inner @ Ty::Dyn(_)) if reborrow => Ty::Ref(false, inner),
+            Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => ty,
+            _ => return None,
+        };
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
     }
@@ -4776,6 +4780,7 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
         || r.derived.iter().any(|(_, a,b)| *a == code || *b == code) || r.derived_ty.iter().any(|(_,_,b)| *b == code)
         || r.self_slots.contains(&code) { return false; }
     let local = |idx: usize| cx.dyn_input(args.get(idx.checked_sub(skip)?)?).map(|l| l.0);
+    let mut fixed_origin = local(slot).filter(|l| !cx.rg.fresh_dyn_locals.contains(l));
     for (idx, slots) in r.slots.iter().take(sig.params.len()).enumerate() {
         let mut i = 0;
         while i < slots.len() {
@@ -4790,7 +4795,14 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
                     let name = r.lts[code as usize].as_str();
                     if named_lifetimes(pat).filter(|&(_, l)| l == name).count() != 1
                         || !dyn_type_arguments(pat).is_some_and(|(_, a)| a.get(position) == Some(&name))
-                        || idx != slot && local(idx).zip(local(slot)).is_none_or(|(a, b)| a != b) { return false; }
+                    { return false; }
+                    if idx != slot {
+                        let Some((_, origin)) = local(slot).zip(local(idx)) else { return false };
+                        if !cx.rg.fresh_dyn_locals.contains(&origin) {
+                            if fixed_origin.is_some_and(|fixed| fixed != origin) { return false; }
+                            fixed_origin = Some(origin);
+                        }
+                    }
                 }
                 i += n as usize + 2;
             } else {
