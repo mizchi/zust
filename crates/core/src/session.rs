@@ -1242,7 +1242,7 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
-        if let Some(e) = export_beside_std_reexport(src0) {
+        if let Some(e) = export_beside_std_reexport(src0, self.opts.edition) {
             return Err(e);
         }
         if self.ctx.map.inputs.is_empty() {
@@ -8805,7 +8805,7 @@ struct DupDef<'a> {
 }
 
 /// The names a `use` tree from token k binds: (name, path, the first token of its part of the tree, whether it is a
-/// `self` of a list, which names a module only). A glob and `as _` bind none. Returns the token past the tree
+/// `self` of a list, which names a module only). An empty first segment records a leading `::`. A glob and `as _` bind none. Returns the token past the tree
 fn use_tree_names<'a>(
     b: &'a [u8],
     toks: &[(u8, usize, usize)],
@@ -8821,6 +8821,7 @@ fn use_tree_names<'a>(
     let mut k = k;
     // (a leading `::`)
     if t(k) == b":" && t(k + 1) == b":" {
+        prefix.push(b"");
         k += 2;
     }
     let end = loop {
@@ -9169,7 +9170,10 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 b"use" => {
                     uses.clear();
                     use_tree_names(b, &toks, &close, k + 1, &mut prefix, &mut uses);
-                    for (name, path, at, own) in uses.drain(..) {
+                    for (name, mut path, at, own) in uses.drain(..) {
+                        if path.first() == Some(&&b""[..]) {
+                            path.remove(0);
+                        }
                         names.push(DupDef { ns: 0, name, def: Def::Use, at, path, module_only: own });
                     }
                 }
@@ -13254,7 +13258,7 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport(src: &str) -> Option<String> {
+fn export_beside_std_reexport(src: &str, edition: u16) -> Option<String> {
     let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if exported.is_empty() || !src.contains("use") {
         return None;
@@ -13264,6 +13268,8 @@ fn export_beside_std_reexport(src: &str) -> Option<String> {
     let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
     let close = delimiter_ends(b, &toks);
     let mut imports = vec![];
+    let mut locals = vec![];
+    let mut externs = vec![];
     let mut definitions = vec![];
     let mut depth = 0usize;
     let mut export_attr = false;
@@ -13283,14 +13289,16 @@ fn export_beside_std_reexport(src: &str) -> Option<String> {
                 export_attr = false;
                 continue;
             }
+            b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == 0 => {
+                let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
+                locals.push(t(n));
+            }
+            b"extern" if depth == 0 && t(k + 1) == b"crate" => {
+                let name = if t(k + 3) == b"as" { t(k + 4) } else { t(k + 2) };
+                externs.push((name, t(k + 2)));
+            }
             b"use" if depth == 0 => {
-                let mut leaves = vec![];
-                k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
-                for (name, path, at, module_only) in leaves {
-                    if !module_only && std_macro_reexport(&path) {
-                        imports.push((name, toks[at].1));
-                    }
-                }
+                k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut imports);
                 export_attr = false;
                 continue;
             }
@@ -13308,7 +13316,35 @@ fn export_beside_std_reexport(src: &str) -> Option<String> {
     }
     // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
     // including a definition passed through an item macro. A synthesized name can point at its import.
-    let (name, import_at) = imports.into_iter().find(|(name, _)| exported.iter().any(|n| n.as_bytes() == *name))?;
+    let (name, _, at, _) = imports.iter().find(|(name, path, _, module_only)| {
+        if *module_only || !exported.iter().any(|n| n.as_bytes() == *name) {
+            return false;
+        }
+        let mut path = path.clone();
+        // Resolve the root after collecting all crate-level bindings, including later declarations.
+        for _ in 0..=imports.len() {
+            let absolute = path.first() == Some(&&b""[..]);
+            if absolute {
+                path.remove(0);
+            }
+            let Some(&root) = path.first() else { return false };
+            if !absolute || edition < 2018 {
+                if locals.contains(&root) {
+                    return false;
+                }
+                if let Some((_, alias, _, _)) = imports.iter().find(|(n, p, _, _)| *n == root && p.as_slice() != [root]) {
+                    path.splice(..1, alias.iter().copied());
+                    continue;
+                }
+            }
+            if let Some((_, krate)) = externs.iter().find(|(n, _)| *n == root) {
+                path[0] = krate;
+            }
+            return std_macro_reexport(&path);
+        }
+        false
+    })?;
+    let (name, import_at) = (*name, toks[*at].1);
     let at = definitions.into_iter().find(|(n, _)| *n == name).map(|(_, at)| at).or_else(|| {
         (0..toks.len()).find(|&i| t(i) == b"macro_rules" && t(i + 1) == b"!" && t(i + 2) == name).map(|i| toks[i].1)
     }).unwrap_or(import_at);

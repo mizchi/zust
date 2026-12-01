@@ -3564,6 +3564,26 @@ fn std_function_and_macro_reexports_in_check_and_build() {
 }
 
 #[test]
+fn macro_reexport_respects_local_root_modules() {
+    let mut session = Session::new(Options::default());
+    for (import, local, conflict) in [
+        ("std::write", "mod std { pub fn write() {} }", false),
+        ("{core::{write}}", "mod core { pub fn write() {} }", false),
+        ("alloc::format", "mod alloc { pub fn format() {} }", false),
+        ("std::write", "mod local { pub fn write() {} } use local as std;", false),
+        ("std::write", "use std;", true),
+        ("platform::write", "use std as platform;", true),
+        ("::std::{write}", "mod std { pub fn write() {} }", true),
+        ("{::core::write}", "mod core { pub fn write() {} }", true),
+    ] {
+        let name = if import.contains("format") { "format" } else { "write" };
+        let src = format!("use {import};\n{local}\n#[macro_export] macro_rules! {name} {{ () => {{}} }}\nfn main() {{}}");
+        let ds = session.check(&src);
+        assert_eq!(ds.iter().any(|d| d.msg.contains("E0255")), conflict, "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn macro_wrapper_reexport_collision() {
     let mut session = Session::new(Options::default());
     let wrap = "macro_rules! wrap { ($item:item) => { $item }; }";
