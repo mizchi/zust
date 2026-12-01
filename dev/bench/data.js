@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796154933177,
+  "lastUpdate": 1796154937417,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -178236,6 +178236,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ac20dfc7a6e2e3106f4083f66022082e3801e2d1"
         },
         "date": 1796153866739,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 95.148,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9988c3673184357dedfd0437da065b45d32ff861",
+          "message": "Merge pull request #581 from mizchi/codex/f32-binary-literal\n\nInfer unsuffixed float operands from f32 constants",
+          "timestamp": "2026-12-02T04:20:02+09:00",
+          "tree_id": "8c19841b0b5616b12246c77b5bb09f3a7630717e",
+          "url": "https://github.com/mizchi/zust/commit/9988c3673184357dedfd0437da065b45d32ff861"
+        },
+        "date": 1796154936734,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
