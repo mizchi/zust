@@ -697,6 +697,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         cx.drop_glue_body(&sig)
     } else if prog.index.get("__exr_hash") == Some(&body_id) {
         cx.hash_glue_body(&sig)
+    } else if prog.index.get("__exr_derived_hash") == Some(&body_id) {
+        cx.derived_hash_body(f, &sig)
     } else if prog.index.get("__exr_cmp") == Some(&body_id) {
         cx.cmp_glue_body(&sig)
     } else if prog.index.get("__exr_eq") == Some(&body_id) {

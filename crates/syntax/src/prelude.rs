@@ -2109,6 +2109,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    if sc.has("Hash") {
+        need.insert("__exr_derived_hash");
+    }
     if need.contains("HashSet") {
         need.extend(["HashMap", "keys", "into_iter", "contains_key", "next"]);
     }

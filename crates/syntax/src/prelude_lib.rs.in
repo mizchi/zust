@@ -14936,6 +14936,9 @@ fn __exr_min<T>(a: T, b: T) -> T {
 
 // --- HashMap<K, V> (オープンアドレス法・線形探索。ハッシュは型ごとに codegen が作る __exr_hash) --
 
+// The compiler lowers this body for each derived type and concrete state.
+fn __exr_derived_hash<T, H>(__hv: &T, __hs: &mut H) {}
+
 fn __exr_hash<T>(x: &T) -> u64 {
     0
 }

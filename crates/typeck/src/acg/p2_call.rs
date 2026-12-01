@@ -632,10 +632,8 @@ impl Cx<'_> {
         })
     }
 
-    /// The fmt trait a value of a type parameter takes from its bounds (`x: T` / `x: &T` with `T: Debug`), as
-    /// bound_method_call finds the parameter: a parameter of the fn itself, not a `let` shadowing it. None without one
-    /// such bound, or with both (rustc's E0034)
-    fn param_fmt_bound(&self, recv: &Expr) -> Option<&'static str> {
+    /// The trait bounds of a receiver which names a parameter of this function.
+    fn parameter_bounds(&self, recv: &Expr) -> Option<&[String]> {
         if self.env.params.is_empty() || self.generic_args.is_empty() {
             return None;
         }
@@ -645,7 +643,14 @@ impl Cx<'_> {
         if self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) != Some(0) {
             return None;
         }
-        let bounds = &self.prog.sigs.get(self.root as usize)?.generics.iter().find(|g| g.0 == declared)?.1;
+        Some(&self.prog.sigs.get(self.root as usize)?.generics.iter().find(|g| g.0 == declared)?.1)
+    }
+
+    /// The fmt trait a value of a type parameter takes from its bounds (`x: T` / `x: &T` with `T: Debug`), as
+    /// bound_method_call finds the parameter: a parameter of the fn itself, not a `let` shadowing it. None without one
+    /// such bound, or with both (rustc's E0034)
+    fn param_fmt_bound(&self, recv: &Expr) -> Option<&'static str> {
+        let bounds = self.parameter_bounds(recv)?;
         let has = |n: &str| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next().map(str::trim) == Some(n));
         match (has("Display"), has("Debug")) {
             (true, false) => Some("Display"),
@@ -1312,6 +1317,25 @@ impl Cx<'_> {
                 } else {
                     Expr::Ref(false, Box::new(paren(recv.clone())))
                 };
+                let base = self.prog.base_of(sid);
+                let derived = self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Hash"));
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "hash").map(|(_, t)| t.rsplit("::").next().unwrap_or(t));
+                let use_derive = match named {
+                    Some(tr) => tr == "Hash",
+                    None => self.prog.method(sid, "hash").is_none()
+                        || self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(|b| b.rsplit("::").next() == Some("Hash"))),
+                };
+                if derived && use_derive {
+                    let mut value = recv.clone();
+                    let mut ty = self.peek(recv);
+                    while let Some(Ty::Ref(_, inner)) = ty {
+                        value = Expr::Unary("*".into(), Box::new(paren(value)), Default::default());
+                        ty = Some(*inner);
+                    }
+                    let value = Expr::Ref(false, Box::new(paren(value)));
+                    let call = Expr::Call(Box::new(path_expr("__exr_derived_hash")), vec![value, st.clone()]);
+                    return self.expr(&call, expected);
+                }
                 if self.prog.method(sid, "hash").is_none() {
                     if self.prog.is_tuple(sid) {
                         let n = self.prog.structs[sid as usize].fields.len();
@@ -3325,6 +3349,52 @@ impl Cx<'_> {
         }
         let target = target.unwrap_or_else(|| if seq { "[T]".into() } else { "str".into() });
         Some((target, is_string, seq))
+    }
+
+    /// A separate generic function lets recursive fields call the same monomorphized Hash impl.
+    pub(crate) fn derived_hash_body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
+        use crate::parse::{Arm, Span};
+        use crate::types::VariantKind;
+        let Some(Ty::Ref(false, Ty::Struct(sid))) = sig.params.first() else { return err(SP, "internal: derived Hash receiver") };
+        let sd = &self.prog.structs[*sid as usize];
+        let base = &self.prog.structs[self.prog.base_of(*sid) as usize].name;
+        let bind = |s: &str| Pat::Ident(false, false, s.to_string(), None);
+        let mut stmts = Vec::new();
+        let hash = crate::parse::parse_expr("Hash::hash")?;
+        let field_hash = |value: Expr| {
+            let state = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), Span::default())));
+            Stmt::Expr(Expr::Call(Box::new(hash.clone()), vec![value, state]), true)
+        };
+        if sd.is_enum {
+            let repr = self.prog.reprs.get(base).copied().unwrap_or(Ty::Isize);
+            let mut arms = vec![];
+            for v in &sd.variants {
+                let mut path = path_of(base);
+                path.segs.extend(path_of(&v.name).segs);
+                let names: Vec<_> = (0..v.fields.len()).map(|i| format!("__hf{i}")).collect();
+                let pat = match v.kind {
+                    VariantKind::Unit => Pat::Path(path),
+                    VariantKind::Tuple => Pat::TupleStruct(path, names.iter().map(|n| bind(n)).collect()),
+                    VariantKind::Struct => Pat::Struct(path, v.fields.iter().zip(&names).map(|(f, n)| (f.0.clone(), bind(n))).collect(), false),
+                };
+                let mut fields = vec![];
+                if sd.variants.len() > 1 {
+                    let tag = crate::parse::parse_expr(&format!("({}i128 as {})", v.discr, self.prog.tn(repr)))?;
+                    fields.push(field_hash(Expr::Ref(false, Box::new(tag))));
+                }
+                fields.extend(names.iter().map(|n| field_hash(path_expr(n))));
+                arms.push(Arm { pat, pos: Default::default(), guard: None, body: Expr::Block(None, false, PBlock { stmts: fields, spos: Default::default() }) });
+            }
+            stmts.push(Stmt::Expr(Expr::Match(Box::new(path_expr("__hv")), arms), true));
+        } else {
+            for (name, _, _) in &sd.fields {
+                let f = Expr::Field(Box::new(path_expr("__hv")), name.clone(), Span::default());
+                stmts.push(field_hash(Expr::Ref(false, Box::new(f))));
+            }
+        }
+        let mut body = f.clone();
+        body.block = PBlock { stmts, spos: Default::default() };
+        self.body(&body, sig)
     }
 
     /// `a.eq(&b)` (and ne / lt / le / gt / ge) with a's type a struct or enum whose PartialEq (PartialOrd for the
@@ -7059,6 +7129,7 @@ impl Cx<'_> {
         let [ty, m] = &p.segs[..] else { return None };
         let tr = match m.name.as_str() {
             "clone" => "Clone",
+            "hash" => "Hash",
             "eq" | "ne" => "PartialEq",
             "partial_cmp" | "lt" | "le" | "gt" | "ge" => "PartialOrd",
             "cmp" => "Ord",

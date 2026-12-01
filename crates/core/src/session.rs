@@ -10609,7 +10609,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
     let p = &a.prog;
     let mut inl = acg::Inline::default();
     let special = [
-        crate::prelude::DROP_GLUE, "__exr_hash", "__exr_cmp", "__exr_eq", "__exr_clone", "__exr_default", "__exr_display", "__exr_debug",
+        crate::prelude::DROP_GLUE, "__exr_hash", "__exr_derived_hash", "__exr_cmp", "__exr_eq", "__exr_clone", "__exr_default", "__exr_display", "__exr_debug",
         "__exr_rt_init", "__exr_on_trap", "Option::unwrap", "Option::expect", "Result::unwrap", "Result::expect", "Result::unwrap_err", "Result::expect_err",
     ];
     // (read once: getenv scans the whole environment)
