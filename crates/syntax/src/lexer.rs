@@ -2846,15 +2846,80 @@ fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
     false
 }
 
+fn hoist_name_namespace(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> u8 {
+    let tok = |i: usize| &s[toks[i].1..toks[i].2];
+    let prev = if k >= 1 { tok(k - 1) } else { b"" };
+    let next = if k + 1 < toks.len() { tok(k + 1) } else { b"" };
+    // (a turbofish, `m::<u8>`: a call after it, `m::<u8>()`, is a fn's; a path on, `m::<u8>::mk()`, a type's)
+    let turbofish = k + 3 < toks.len() && next == b":" && tok(k + 2) == b":" && tok(k + 3) == b"<";
+    let after_turbofish = || -> &[u8] {
+        let mut d = 0i32;
+        for q in k + 3..toks.len() {
+            if toks[q].0 != 1 {
+                continue;
+            }
+            match tok(q) {
+                b"<" => d += 1,
+                b">" if !(toks[q - 1].0 == 1 && tok(q - 1) == b"-") => {
+                    d -= 1;
+                    if d == 0 {
+                        return if q + 1 < toks.len() { tok(q + 1) } else { b"" };
+                    }
+                }
+                b";" | b"{" | b"}" => break,
+                _ => {}
+            }
+        }
+        b""
+    };
+    if matches!(prev, b"fn" | b"static" | b"const") {
+        HOIST_NS_VALUE
+    } else if turbofish {
+        match after_turbofish() {
+            b"(" => HOIST_NS_VALUE,
+            b":" => HOIST_NS_TYPE,
+            _ => HOIST_NS_BOTH,
+        }
+    } else if matches!(prev, b"struct" | b"enum" | b"union" | b"trait" | b"type" | b"mod" | b"impl" | b"dyn")
+        // (`m<T>`, generic arguments: a fn's name is not compared)
+        || next == b"<"
+        // (`-> m` and `m::`: a symbol is a token of one byte)
+        || (k >= 2 && prev == b">" && tok(k - 2) == b"-")
+        || (k + 2 < toks.len() && next == b":" && tok(k + 2) == b":")
+    {
+        HOIST_NS_TYPE
+    } else if prev == b":"
+        && !(k >= 2 && tok(k - 2) == b":")
+        && next != b":"
+        && (matches!(next, b"=" | b";" | b")") || (k >= 3 && matches!(tok(k - 3), b"let" | b"mut" | b"(" | b"|")))
+    {
+        // (an annotation, `let a: m = ..` / `let mut a: m;` / `fn h(x: m)`: not a struct literal's field,
+        // `S { f: m, .. }`, which none of these tells)
+        HOIST_NS_TYPE
+    } else if next == b"(" {
+        HOIST_NS_VALUE
+    } else if next == b"{"
+        && (matches!(prev, b"(" | b"," | b"{" | b";" | b"}" | b"return")
+            || prev == b"=" && !(k >= 2 && toks[k - 2].0 == 1 && b"=!<>+-*/%&|^".contains(&s[toks[k - 2].1]))
+            || prev == b">" && k >= 2 && tok(k - 2) == b"=")
+    {
+        // (a struct literal, `let a = m { .. }` / `{ m { .. } }` / `=> m { .. }`: not `x == m {` or
+        // `if m {`, where `{` opens a block)
+        HOIST_NS_TYPE
+    } else {
+        HOIST_NS_BOTH
+    }
+}
+
 /// Tokens that a local or generic binding shadows when an item is renamed. Both renamers
 /// use the same type contexts, so a value binding cannot hide a type in a generic argument.
-fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], const_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool) -> Vec<bool> {
+fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], const_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool) -> Vec<u8> {
     let tok = |k: usize| &s[toks[k].1..toks[k].2];
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
     // (a name a fn binds itself, a parameter `guard: Self` or a `let guard = ..`, is that local in the fn's body, not
     // the item of that name: `fn into_inner(guard: Self) { ManuallyDrop::new(guard) }` next to `pub fn guard`)
-    let mut local_tok: Vec<bool> = vec![false; toks.len()];
+    let mut local_tok = vec![0; toks.len()];
     {
         let mut close: Vec<usize> = vec![usize::MAX; toks.len()];
         let mut st: Vec<usize> = vec![];
@@ -2888,7 +2953,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
         // (the names a generic parameter list `<..>` at g declares, of those, and the index of its `>`: `<C, const N:
         // usize, T: Tr<C>>` declares C, N and T)
         let has_const_aliases = const_aliases.is_some_and(|xs| !xs.is_empty());
-        let generics = |g: usize| -> (Vec<&[u8]>, usize) {
+        let generics = |g: usize| -> (Vec<(usize, u8)>, usize) {
             let mut names = vec![];
             let mut d = 0usize;
             let mut q = g;
@@ -2908,7 +2973,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && (is_renamed(tok(q)) || is_id(q - 1, b"const") && const_aliases.is_some_and(|xs| xs.contains(tok(q))))
                     && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
                 {
-                    names.push(tok(q));
+                    names.push((q, if is_id(q - 1, b"const") { NS_VALUE } else { NS_TYPE }));
                 }
                 q += 1;
             }
@@ -2917,6 +2982,31 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
         // (a generic parameter in its scope, where it is no later path segment: `C`, `x: C`, `C: Tr`, and a path's root,
         // `C::default()`; not `a::C`)
         let local_at = |q: usize| toks[q].0 == 0 && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':'));
+        // A const parameter occupies the value namespace and a type parameter the type
+        // namespace. The declaration itself and references in its namespace keep the name.
+        let generic_mask = |q: usize, decl: usize, ns: u8, typed: bool| {
+            if q == decl { return NS_ANY; }
+            let prev = if q > 0 { tok(q - 1) } else { b"" };
+            let next = if q + 1 < toks.len() { tok(q + 1) } else { b"" };
+            let explicit_type = hoist_name_namespace(toks, s, q) == HOIST_NS_TYPE && next != b"<"
+                || next == b"{" && !in_cond_head(toks, s, q)
+                || matches!(prev, b"as" | b"where");
+            // An array length or braced const expression in a type is a value.
+            let in_type = explicit_type || typed && !matches!(prev, b";" | b"{");
+            if ns == if in_type { NS_TYPE } else { NS_VALUE } { NS_ANY } else { ns }
+        };
+        // A signature may contain array lengths and braced const arguments before its body.
+        let body_start = |mut i: usize| {
+            let mut angle = 0usize;
+            while i < toks.len() {
+                if is_sym(i, b';') || is_sym(i, b'{') && angle == 0 { break; }
+                if is_sym(i, b'<') { angle += 1; }
+                else if is_sym(i, b'>') && (i == 0 || !is_sym(i - 1, b'-')) { angle = angle.saturating_sub(1); }
+                else if matches!(tok(i), b"(" | b"[" | b"{") && close[i] != usize::MAX { i = close[i]; }
+                i += 1;
+            }
+            i
+        };
         // (an item's generic parameters, in the whole item: `impl<C> X<C> { .. }`, `struct S<C>(C);`)
         // (from each `<`: an item's when `impl` or `struct S` / `enum E` / .. is before it)
         for &g in lts.iter().filter(|_| !renamed_names.is_empty() || has_const_aliases) {
@@ -2931,17 +3021,12 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             }
             let (names, ge) = generics(g);
             if !names.is_empty() {
-                let mut e = ge + 1;
-                while e < toks.len() && !is_sym(e, b'{') && !is_sym(e, b';') {
-                    if (is_sym(e, b'(') || is_sym(e, b'[')) && close[e] != usize::MAX {
-                        e = close[e];
-                    }
-                    e += 1;
-                }
+                let e = body_start(ge + 1);
                 let until = if e < toks.len() && is_sym(e, b'{') && close[e] != usize::MAX { close[e] } else { e.min(toks.len() - 1) };
                 for q in g + 1..until {
-                    if names.contains(&tok(q)) && local_at(q) {
-                        local_tok[q] = true;
+                    if local_at(q) && let Some(&(decl, ns)) = names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
+                        let fields = k >= 2 && matches!(tok(k - 2), b"struct" | b"enum" | b"union" | b"type");
+                        local_tok[q] = generic_mask(q, decl, ns, fields || q < e);
                     }
                 }
             }
@@ -2999,12 +3084,12 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let mut bound: Vec<(&[u8], usize, usize)> = vec![];
             // (the parameters: `(`, after the generics; a generic parameter is a path's root too, `C::default()`)
             let mut p = k + 2;
-            let mut generic_names: Vec<&[u8]> = vec![];
+            let mut generic_names = vec![];
             if is_sym(p, b'<') {
                 let (names, ge) = generics(p);
-                for n in names {
-                    bound.push((n, p + 1, usize::MAX));
-                    generic_names.push(n);
+                for (decl, ns) in names {
+                    bound.push((tok(decl), p + 1, usize::MAX));
+                    generic_names.push((decl, ns));
                 }
                 p = ge + 1;
             }
@@ -3014,10 +3099,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             }
             let pe = close[p];
             // (the body: the first `{` after the parameters, or none (`;`: then the signature's end))
-            let mut b = pe + 1;
-            while b < toks.len() && !is_sym(b, b'{') && !is_sym(b, b';') {
-                b += 1;
-            }
+            let b = body_start(pe + 1);
             let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
             let be = if body { close[b] } else { b.min(toks.len() - 1) };
             for q in parameter_names(p + 1, pe) {
@@ -3308,15 +3390,12 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     if in_item(q) {
                         continue;
                     }
-                    // (a generic parameter is a type: it stays the fn's there too, `fn id<C>(x: C) -> C`)
-                    if (type_only(q) || in_type_ctx(q)) && !generic_names.contains(&tok(q)) {
-                        continue;
-                    }
-                    if toks[q].0 == 0 && is_bound(q) && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':')) && !is_sym(q + 1, b':')
-                        || (toks[q].0 == 0 && is_bound(q) && q + 2 <= be && is_sym(q + 1, b':') && !is_sym(q + 2, b':'))
-                        || (generic_names.contains(&tok(q)) && is_bound(q) && local_at(q))
-                    {
-                        local_tok[q] = true;
+                    if !local_at(q) || !is_bound(q) { continue; }
+                    let typed = type_only(q) || in_type_ctx(q);
+                    if let Some(&(decl, ns)) = generic_names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
+                        local_tok[q] = generic_mask(q, decl, ns, typed || q < b);
+                    } else if !typed && !(is_sym(q + 1, b':') && is_sym(q + 2, b':')) {
+                        local_tok[q] = NS_ANY;
                     }
                 }
             }
@@ -4103,69 +4182,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         //  two would be renamed alike on each redo)
         // (in the namespace the token is in, where its neighbours tell: `m(` / `fn m` a value, `m::` / `struct m` /
         // `-> m` a type. `fn m` beside `{ struct m {} m() }`: the call takes the fn's name, not the struct's)
-        let tok_ns = |k: usize| -> u8 {
-            let prev = if k >= 1 { tok(k - 1) } else { b"" };
-            let next = if k + 1 < toks.len() { tok(k + 1) } else { b"" };
-            // (a turbofish, `m::<u8>`: a call after it, `m::<u8>()`, is a fn's; a path on, `m::<u8>::mk()`, a type's)
-            let turbofish = k + 3 < toks.len() && next == b":" && tok(k + 2) == b":" && tok(k + 3) == b"<";
-            let after_turbofish = || -> &[u8] {
-                let mut d = 0i32;
-                for q in k + 3..toks.len() {
-                    if toks[q].0 != 1 {
-                        continue;
-                    }
-                    match tok(q) {
-                        b"<" => d += 1,
-                        b">" if !(toks[q - 1].0 == 1 && tok(q - 1) == b"-") => {
-                            d -= 1;
-                            if d == 0 {
-                                return if q + 1 < toks.len() { tok(q + 1) } else { b"" };
-                            }
-                        }
-                        b";" | b"{" | b"}" => break,
-                        _ => {}
-                    }
-                }
-                b""
-            };
-            if matches!(prev, b"fn" | b"static" | b"const") {
-                HOIST_NS_VALUE
-            } else if turbofish {
-                match after_turbofish() {
-                    b"(" => HOIST_NS_VALUE,
-                    b":" => HOIST_NS_TYPE,
-                    _ => HOIST_NS_BOTH,
-                }
-            } else if matches!(prev, b"struct" | b"enum" | b"union" | b"trait" | b"type" | b"mod" | b"impl" | b"dyn")
-                // (`m<T>`, generic arguments: a fn's name is not compared)
-                || next == b"<"
-                // (`-> m` and `m::`: a symbol is a token of one byte)
-                || (k >= 2 && prev == b">" && tok(k - 2) == b"-")
-                || (k + 2 < toks.len() && next == b":" && tok(k + 2) == b":")
-            {
-                HOIST_NS_TYPE
-            } else if prev == b":"
-                && !(k >= 2 && tok(k - 2) == b":")
-                && next != b":"
-                && (matches!(next, b"=" | b";" | b")") || (k >= 3 && matches!(tok(k - 3), b"let" | b"mut" | b"(" | b"|")))
-            {
-                // (an annotation, `let a: m = ..` / `let mut a: m;` / `fn h(x: m)`: not a struct literal's field,
-                // `S { f: m, .. }`, which none of these tells)
-                HOIST_NS_TYPE
-            } else if next == b"(" {
-                HOIST_NS_VALUE
-            } else if next == b"{"
-                && (matches!(prev, b"(" | b"," | b"{" | b";" | b"}" | b"return")
-                    || prev == b"=" && !(k >= 2 && toks[k - 2].0 == 1 && b"=!<>+-*/%&|^".contains(&s[toks[k - 2].1]))
-                    || prev == b">" && k >= 2 && tok(k - 2) == b"=")
-            {
-                // (a struct literal, `let a = m { .. }` / `{ m { .. } }` / `=> m { .. }`: not `x == m {` or
-                // `if m {`, where `{` opens a block)
-                HOIST_NS_TYPE
-            } else {
-                HOIST_NS_BOTH
-            }
-        };
+        let tok_ns = |k| hoist_name_namespace(&toks, s, k);
         let fits = |k: usize, ri: usize| {
             let (a, b) = (tok_ns(k), rename_ns[ri]);
             a == HOIST_NS_BOTH || b == HOIST_NS_BOTH || a == b
@@ -4174,7 +4191,12 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // `n <`, which is a comparison of the local, `if n < 3`, unless an annotation's, `x: n<u8>`)
         at.retain(|&(k, ri)| {
             if lifted_anons.contains(&renames[ri].0) {
-                return !anon_bindings[k];
+                return match anon_bindings[k] {
+                    NS_ANY => false,
+                    NS_TYPE => rename_ns[ri] != HOIST_NS_TYPE,
+                    NS_VALUE => rename_ns[ri] != HOIST_NS_VALUE,
+                    _ => true,
+                };
             }
             !local_toks[k] || (tok_ns(k) == HOIST_NS_TYPE && !(k + 1 < toks.len() && tok(k + 1) == b"<" && !(k >= 1 && tok(k - 1) == b":")))
         });
@@ -5919,7 +5941,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut k = 0;
     while k < toks.len() {
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
-        if toks[k].0 != 0 || skip[k] || local_tok[k] || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
+        if toks[k].0 != 0 || skip[k] || local_tok[k] != 0 || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
             k += 1;
             continue;
         }
