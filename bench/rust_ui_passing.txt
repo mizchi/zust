@@ -1315,6 +1315,7 @@ compile-fail	cast/dyn-any-to-fn-with-missing-generics.rs
 check-pass	cast/dyn-tails-need-normalization.rs
 compile-fail	cast/enum-to-numeric-cast.rs
 compile-fail	cast/fat-ptr-cast.rs
+compile-fail	cast/func-pointer-issue-140491.rs
 compile-fail	cast/ice-cast-type-with-error-124848.rs
 compile-fail	cast/invalid-thin-to-fat-pointer-cast.rs
 compile-fail	cast/issue-106883-is-empty.rs
@@ -2939,6 +2940,7 @@ run-pass	extern/issue-10025.rs
 build-pass	extern/issue-10763.rs
 run-pass	extern/issue-10764-rpass.rs
 build-pass	extern/issue-1251.rs
+compile-fail	extern/issue-16250.rs
 compile-fail	extern/issue-18819.rs
 compile-fail	extern/issue-28324.rs
 compile-fail	extern/issue-36122-accessing-externed-dst.rs
@@ -3312,6 +3314,7 @@ compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
 check-pass	generic-associated-types/gat-bound-mismatch-106832.rs
 check-pass	generic-associated-types/gat-bounds-normalize-pred.rs
+compile-fail	generic-associated-types/gat-bounds-not-checked-with-right-substitutions.rs
 compile-fail	generic-associated-types/gat-in-trait-path-undeclared-lifetime.rs
 compile-fail	generic-associated-types/gat-trait-path-generic-type-arg.rs
 compile-fail	generic-associated-types/gat-trait-path-missing-lifetime.rs
@@ -3378,7 +3381,9 @@ compile-fail	generic-associated-types/projection-bound-cycle-generic.rs
 compile-fail	generic-associated-types/shadowing.rs
 compile-fail	generic-associated-types/static-lifetime-tip-with-default-type.rs
 run-pass	generic-associated-types/streaming_iterator.rs
+compile-fail	generic-associated-types/trait-objects.rs
 compile-fail	generic-associated-types/type-param-defaults.rs
+compile-fail	generic-associated-types/unsatisfied-item-lifetime-bound.rs
 check-pass	generic-associated-types/variance_constraints.rs
 compile-fail	generic-const-items/feature-gate-generic_const_items.rs
 compile-fail	generic-const-items/wfcheck_err_leak_issue_118179.rs
@@ -4632,6 +4637,9 @@ run-pass	lint/unused/ignored-allow-unused_variables.rs
 check-pass	lint/unused/import_remove_line.rs
 check-pass	lint/unused/issue-103320-must-use-ops.rs
 check-pass	lint/unused/issue-104397.rs
+compile-fail	lint/unused/issue-105061-array-lint.rs
+compile-fail	lint/unused/issue-105061-should-lint.rs
+compile-fail	lint/unused/issue-105061.rs
 check-pass	lint/unused/issue-117142-invalid-remove-parens.rs
 compile-fail	lint/unused/issue-119383-if-let-guard.rs
 compile-fail	lint/unused/issue-30730.rs
@@ -4670,6 +4678,7 @@ compile-fail	lint/unused/unused-macro-with-follow-violation.rs
 compile-fail	lint/unused/unused-mut-warning-captured-var.rs
 check-pass	lint/unused/unused-never-binding-issue-158783.rs
 compile-fail	lint/unused/unused-parens-assign-expr-in-ret-issue-131989.rs
+compile-fail	lint/unused/unused-parens-false-positive-issue-143653.rs
 check-pass	lint/unused/unused-parens-issue-106413.rs
 check-pass	lint/unused/unused-results-unit-and-uninhabited.rs
 run-pass	lint/unused/unused-trait-fn.rs
@@ -5673,6 +5682,7 @@ check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
 check-pass	object-lifetime/object-lifetime-default-trait-ref-lifetime-bound-on-assoc-ty.rs
+compile-fail	object-lifetime/object-lifetime-default-type-relative-gat.rs
 compile-fail	object-lifetime/undeclared-object-lifetime.rs
 compile-fail	offset-of/offset-of-arg-count.rs
 compile-fail	offset-of/offset-of-error-recovery.rs
@@ -7013,6 +7023,7 @@ compile-fail	regions/regions-nested-fns-2.rs
 compile-fail	regions/regions-nested-fns.rs
 run-pass	regions/regions-no-bound-in-argument-cleanup.rs
 check-pass	regions/regions-no-variance-from-fn-generics.rs
+compile-fail	regions/regions-normalize-in-where-clause-list.rs
 run-pass	regions/regions-nullary-variant.rs
 check-pass	regions/regions-outlives-nominal-type.rs
 compile-fail	regions/regions-outlives-projection-container-hrtb.rs
@@ -7320,6 +7331,7 @@ compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/match-requires-both-pa
 run-pass	rfcs/rfc-1445-restrict-constants-in-patterns/phantom-data-is-structurally-matchable.rs
 run-pass	rfcs/rfc-1445-restrict-constants-in-patterns/rfc1445/eq-allows-match-on-ty-in-macro.rs
 run-pass	rfcs/rfc-1445-restrict-constants-in-patterns/rfc1445/eq-allows-match.rs
+compile-fail	rfcs/rfc-1623-static/rfc1623-2.rs
 compile-fail	rfcs/rfc-1623-static/rfc1623-3.rs
 run-pass	rfcs/rfc-1623-static/rfc1623.rs
 compile-fail	rfcs/rfc-1937-termination-trait/issue-103052-1.rs
@@ -8363,6 +8375,7 @@ compile-fail	traits/bound/not-on-bare-trait.rs
 compile-fail	traits/bound/not-on-struct.rs
 compile-fail	traits/bound/on-structs-and-enums-in-fns.rs
 compile-fail	traits/bound/on-structs-and-enums-in-impls.rs
+compile-fail	traits/bound/on-structs-and-enums-locals.rs
 run-pass	traits/bound/on-structs-and-enums-rpass.rs
 compile-fail	traits/bound/on-structs-and-enums-static.rs
 compile-fail	traits/bound/on-structs-and-enums.rs
@@ -8450,6 +8463,7 @@ run-pass	traits/impl-implicit-trait.rs
 run-pass	traits/impl-inherent-prefer-over-trait.rs
 compile-fail	traits/impl-method-mismatch.rs
 run-pass	traits/impl-object-overlap-issue-23853.rs
+compile-fail	traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs
 check-pass	traits/impl_trait_as_trait_return_position.rs
 compile-fail	traits/incoherent-impl-ambiguity.rs
 compile-fail	traits/inductive-overflow/lifetime.rs
@@ -8876,6 +8890,7 @@ compile-fail	typeck/issue-105946.rs
 compile-fail	typeck/issue-106929.rs
 compile-fail	typeck/issue-107087.rs
 compile-fail	typeck/issue-110017-format-into-help-deletes-macro.rs
+compile-fail	typeck/issue-110052.rs
 compile-fail	typeck/issue-112252-ptr-arithmetics-help.rs
 compile-fail	typeck/issue-112385-while-assign-lhs-place-expr-ice.rs
 compile-fail	typeck/issue-114423-ice-regression-in-suggestion.rs
@@ -9251,6 +9266,7 @@ compile-fail	variance/variance-use-invariant-struct-1.rs
 compile-fail	variants/variant-result-noresult-used-as-type.rs
 compile-fail	variants/variant-used-as-type.rs
 run-pass	view-types/regression-156016.rs
+compile-fail	wf/closure-wf.rs
 compile-fail	wf/conflicting-impls.rs
 compile-fail	wf/ice-hir-wf-check-anon-const-issue-122199.rs
 compile-fail	wf/ice-hir-wf-check-anon-const-issue-122989.rs
@@ -9266,10 +9282,12 @@ compile-fail	wf/range-expr-root-of-constant-issue-40749.rs
 check-pass	wf/unnormalized-projection-guides-inference.rs
 compile-fail	wf/wf-array-elem-sized.rs
 compile-fail	wf/wf-associated-const.rs
+compile-fail	wf/wf-complex-assoc-type.rs
 check-pass	wf/wf-dyn-in-hrtb-bound-issue-157122.rs
 compile-fail	wf/wf-dyn-incompatible.rs
 compile-fail	wf/wf-fn-def-check-sig-2.rs
 compile-fail	wf/wf-impl-associated-type-region.rs
+compile-fail	wf/wf-impl-associated-type-trait.rs
 compile-fail	wf/wf-impl-self-type.rs
 compile-fail	wf/wf-in-fn-type-arg.rs
 compile-fail	wf/wf-in-fn-type-ret.rs

@@ -1417,6 +1417,7 @@ impl Inf<'_> {
                 | Expr::Struct(..)
                 | Expr::Call(..)
                 | Expr::MethodCall(..)
+                | Expr::Match(..)
                 | Expr::Path(..)
                 | Expr::Macro(..)
                 | Expr::Try(_)
@@ -1984,7 +1985,7 @@ impl Inf<'_> {
                 let b = self.expr(b);
                 self.field(b, name)
             }
-            Expr::Struct(p, fs, _) => {
+            Expr::Struct(p, fs, base) => {
                 let mut args = vec![];
                 for (n, x) in fs {
                     let v = self.expr(x);
@@ -1995,7 +1996,7 @@ impl Inf<'_> {
                     [s] if s.args.is_empty() => self.prog.alias_struct(&s.name),
                     _ => None,
                 };
-                if let Some((sid, vi)) = self.variant_by(p) {
+                let v = if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
                 } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
                     self.adt_ctor(sid, None, args)
@@ -2008,7 +2009,14 @@ impl Inf<'_> {
                     v
                 } else {
                     self.var()
+                };
+                // (`S { a, ..base }`: the base is the struct's type, `..input.parse()?` of `fn parse<T: Parse>` a
+                // TypeParam (syn's generics.rs))
+                if let Some(b) = base {
+                    let bv = self.expr(b);
+                    self.unify(bv, v);
                 }
+                v
             }
             Expr::Binary(op, l, r, _) => self.binary(op, l, r),
             // (構文木の AssignOp の演算子は `=` を除いたもの: `+=` は "+")

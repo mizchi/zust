@@ -7709,3 +7709,119 @@ fn part89_gat_bindings_under_binders_at_closures() {
     errors_at("pub trait Get { type Value<'a> where Self: 'a; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn b<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn c<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let f = || 1; f(); }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn e<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || 1; }\nfn main() {}\n", &[(3, "`T` does not live long enough")], "a closure in the body");
     errors_at("pub trait Get { type Value<'a> where Self: 'a; }\npub trait Plain { type Value<'a>; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn p<T>(x: T) where for<'a> T: Plain<Value<'a> = ()> { || { let _x = x; }; }\nfn main() {}\n", &[], "no closure, a 'static T, a GAT without the clause");
 }
+
+#[test]
+fn part90_method_calls_of_impls_with_where_clauses_under_binders() {
+    // (a method call of an impl whose where clause is under a binder of its own (`x.go()` with `impl<'s, T> Outer for
+    // &'s T where for<'a> (&'a (), Self): Need`): the impl's obligation of the receiver's type, as the qualified path's
+    // (part 86). Checked with rustc 1.97, which reports E0599 there)
+    errors_at("trait Need {}\nimpl<U> Need for (&'static (), U) {}\ntrait Outer { fn go(self) -> u8; }\nimpl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need { fn go(self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { x.go() }\nfn main() {}\n", &[(5, "implementation of `Need` is not general enough")], "a method call on a reference");
+}
+
+#[test]
+fn part90_trait_objects_with_binders_of_their_own() {
+    // (`dyn for<'a> Tr<..>`: the trait past the object's binder, for E0038 (a GAT) and E0191 (an associated type left
+    // without a value, shown with the binder and reported from its `for`, as rustc 1.97))
+    errors_at("trait StreamingIterator {\n    type Item<'a> where Self: 'a;\n    fn size_hint(&self) -> (usize, Option<usize>);\n}\n\nfn min_size(x: &mut dyn for<'a> StreamingIterator<Item<'a> = &'a i32>) -> usize {\n    x.size_hint().0\n}\n\nfn main() {}\n", &[(6, "the trait `StreamingIterator` is not dyn compatible (E0038)")], "a GAT under the object's binder");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\n\nfn f(x: &dyn for<'a> Tr<'a>) -> u8 {\n    x.get()\n}\n\nfn main() {}\n", &[(6, "the value of the associated type `Out` in `for<'a> Tr<'a>` must be specified (E0191)")], "an associated type left out");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\nstruct S;\nimpl<'a> Tr<'a> for S {\n    type Out = u8;\n    fn get(&self) -> u8 { 1 }\n}\ntrait Plain<'a> {\n    fn get(&self) -> u8;\n}\nimpl<'a> Plain<'a> for S {\n    fn get(&self) -> u8 { 2 }\n}\nfn f(x: &dyn for<'a> Tr<'a, Out = u8>) -> u8 {\n    x.get()\n}\nfn g(x: &dyn for<'a> Plain<'a>) -> u8 {\n    x.get()\n}\nfn h(x: &dyn for<'a> Fn(&'a u8) -> &'a u8) -> u8 {\n    *x(&3)\n}\nfn k(x: Box<dyn for<'a> Plain<'a> + Send>) -> u8 {\n    x.get()\n}\nfn main() {\n    let s = S;\n    println!(\"{} {} {} {}\", f(&s), g(&s), h(&|x| x), k(Box::new(S)));\n}\n", &[], "binders of objects whose types are given");
+}
+
+#[test]
+fn part90_associated_type_values_of_impls_are_well_formed() {
+    // (an impl's associated type value names a struct of the program's whose parameter's bound does not hold: at the
+    // struct's name in the value, as rustc 1.97 (wf/wf-impl-associated-type-trait.rs, wf/wf-complex-assoc-type.rs))
+    errors_at("pub trait MyHash { }\npub struct MySet<T: MyHash> {\n    data: Vec<T>\n}\npub trait Foo {\n    type Bar;\n}\nimpl<T> Foo for T {\n    type Bar = MySet<T>;\n}\nfn main() { }\n", &[(9, "the trait bound `T: MyHash` is not satisfied (E0277)")], "a parameter of a blanket impl");
+    errors_at("trait MyTrait {}\nstruct AssertMyTrait<T: MyTrait>(T);\ntrait HelperTrait {\n    type MyItem;\n}\nimpl HelperTrait for () {\n    type MyItem = Option<((AssertMyTrait<bool>, u8))>;\n}\nfn main() {}\n", &[(7, "the trait bound `bool: MyTrait` is not satisfied (E0277)")], "a concrete type in a tuple");
+    errors_at("pub trait MyHash { }\nimpl MyHash for u8 {}\n\npub struct MySet<T: MyHash> {\n    data: Vec<T>\n}\n\npub trait Foo {\n    type Bar;\n}\n\nimpl<T: MyHash> Foo for T {\n    type Bar = MySet<T>;\n}\n\npub trait Foo2 {\n    type Bar;\n}\n\nimpl<T> Foo2 for Vec<T> where T: MyHash {\n    type Bar = Option<(MySet<T>, u8)>;\n}\n\npub trait Foo3 {\n    type Bar;\n}\n\nimpl Foo3 for () {\n    type Bar = (MySet<u8>, Vec<MySet<u8>>);\n}\n\npub trait Lend {\n    type Item<'a> where Self: 'a;\n}\n\nimpl<T> Lend for Option<T> {\n    type Item<'a> = &'a T where Self: 'a;\n}\n\nfn main() { }\n", &[], "bounds that hold, by the impl's parameters, where clauses or impls; a GAT's own");
+}
+
+#[test]
+fn part90_closure_parameters_and_lets_are_well_formed() {
+    // (a closure's parameter whose type, as the callee's higher-ranked bound gives it, names a struct of the
+    // program's whose parameter's bound does not hold: rustc checks it at the closure, the binder keeping it from the
+    // callee's signature (wf/closure-wf.rs); written on the parameter, or on a `let`, the same (rustc 1.97))
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[(7, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a parameter the bound gives");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _: NeedsBound<u32>| ());\n}\n", &[(7, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a parameter written");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn main() {\n    let f = |_: NeedsBound<u32>| ();\n}\n", &[(5, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a closure's own parameter");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn main() {\n    let x: Option<NeedsBound<u32>> = None;\n}\n", &[(5, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a let's type");
+    errors_at("trait Bound {}\nimpl Bound for u32 {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[], "a bound that holds");
+    errors_at("trait Bound {}\nimpl Bound for u8 {}\nimpl<'a> Bound for &'a u16 {}\ntrait Blanket {}\nimpl<T: Copy> Blanket for T {}\ntrait Wide {}\nimpl<T> Wide for Vec<T> {}\nstruct NeedsBound<T: Bound>(T);\nstruct NeedsBlanket<T: Blanket>(T);\nstruct NeedsWide<T: Wide>(T);\nstruct NeedsClone<T: Clone>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn generic<T: Bound>(x: T) -> NeedsBound<T> {\n    let y: NeedsBound<T> = NeedsBound(x);\n    y\n}\n\nfn main() {\n    constrain_inner(1u8, |&(), _| ());\n    let a: NeedsBound<u8> = NeedsBound(1);\n    let b: Option<NeedsBound<&u16>> = None;\n    let c: NeedsBlanket<u32> = NeedsBlanket(3);\n    let d: NeedsWide<Vec<String>> = NeedsWide(vec![]);\n    let e: NeedsClone<String> = NeedsClone(String::new());\n    let f = |x: NeedsBound<u8>, y: &NeedsBlanket<char>| x.0 as u32 + y.0 as u32;\n    let g: Box<NeedsBound<u8>> = Box::new(generic(2u8));\n    println!(\"{} {} {} {} {} {}\", a.0, b.is_none(), c.0, d.0.len(), e.0, f(NeedsBound(1), &NeedsBlanket('a')) + g.0 as u32);\n}\n", &[], "bounds that hold, by impls, blanket impls, the fn's parameters; std's traits not read");
+}
+
+#[test]
+fn part90_gat_shorthands_of_higher_ranked_bounds() {
+    // (`T::Ty<dyn Inner>` of `T: for<'r> Outer<'r>`, a generic associated type applied to type arguments: the trait's
+    // lifetime is the binder's, which nothing infers there (E0212, object-lifetime/object-lifetime-default-type-relative-
+    // gat.rs, rustc 1.97))
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
+}
+
+#[test]
+fn part91_references_to_fn_items_are_no_references_to_fn_pointers() {
+    // (`&my_fn as _` where a `&for<'a, 'b> fn(&'a Event<'b>)` is expected: no coercion makes a reference to a fn item
+    // one to a fn pointer (E0605, cast/func-pointer-issue-140491.rs), in a constant used or not, and in a body (rustc
+    // 1.97))
+    errors_at("fn my_fn(event: &Event<'_>) {}\n\nstruct Event<'a>(&'a ());\n\nfn main() {\n    const ptr: &fn(&Event<'_>) = &my_fn as _;\n}\n", &[(6, "non-primitive cast")], "a constant's value");
+    errors_at("fn f(_: u8) {}\nfn main() {\n    let p = &f as &fn(u8);\n    let q: &fn(u8) = &f as _;\n}\n", &[(3, "non-primitive cast")], "a cast in a body");
+    errors_at("fn f(_: u8) {}\nconst P: fn(u8) = f as fn(u8);\nconst Q: &fn(u8) = &(f as fn(u8));\nfn main() {\n    let g: fn(u8) = f;\n    let r = &g as &fn(u8);\n    let p = f as fn(u8);\n    let q = &f as *const _ as usize;\n    r(1);\n    p(2);\n    P(3);\n    Q(4);\n    let _ = q;\n}\n", &[], "fn items cast to fn pointers first, and fn pointers' references");
+}
+
+#[test]
+fn part91_ambiguous_projections_at_their_place() {
+    // (E0223 of `<&'iter I>::Item` in a where clause under a binder: at the projection, not the impl (typeck/issue-110052.rs,
+    // rustc 1.97 at 5:30 here))
+    errors_at("pub trait Validator<T> {}\n\nimpl<I> Validator<I> for ()\nwhere\n    for<'iter> dyn Validator<<&'iter I>::Item>:,\n{}\n\nfn main() {}\n", &[(5, "ambiguous associated type `Item`")], "a projection in a where clause");
+}
+
+#[test]
+fn part91_gat_bounds_under_binders_of_their_own() {
+    // (`type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>` and `type Gat<'a> = &'a str;` with only `impl<'a> Lengthen<&'a str>
+    // for &'a str`: `&'a str: Lengthen<&'b str>` for every 'a and 'b, which the impl gives where they are one: "not
+    // general enough" at the value (generic-associated-types/gat-bounds-not-checked-with-right-substitutions.rs, rustc
+    // 1.97))
+    errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\n\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\n\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\n\nimpl Gat for () {\n    type Gat<'a> = &'a str;\n}\n\nfn main() {}\n", &[(14, "implementation of `Lengthen` is not general enough")], "an impl for one lifetime");
+    errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\nimpl<'a, 'b> Lengthen<&'b u8> for &'a u8 {\n    fn lengthen(self) -> &'b u8 { &0 }\n}\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\nimpl Gat for () {\n    type Gat<'a> = &'a u8;\n}\ntrait Plain {\n    type Gat<'a>: Lengthen<Self::Gat<'a>>;\n}\nimpl Plain for () {\n    type Gat<'a> = &'a str;\n}\nfn main() {}\n", &[], "an impl for two lifetimes, and a bound under no binder");
+}
+
+#[test]
+fn part93_gat_lifetimes_bounded_by_static() {
+    // (`type Y<'a: 'static>;` projected with a lifetime the struct or the fn does not bound by 'static: E0478 at the
+    // projection (generic-associated-types/unsatisfied-item-lifetime-bound.rs, rustc 1.97); the impl's `where 'a:
+    // 'static` is what the declaration's generic list asks, no stricter requirement (E0276))
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nstruct D<'a> { f: <() as X>::Y<'a> }\nfn main() {}\n", &[(7, "lifetime bound not satisfied")], "a struct's field");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn g<'a>(_x: <() as X>::Y<'a>) {}\nfn main() {}\n", &[(7, "lifetime bound not satisfied")], "a fn's parameter");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nstruct D<'a: 'static> { f: <() as X>::Y<'a> }\nstruct E { f: <() as X>::Y<'static> }\nfn g<'a>(_x: <() as X>::Y<'a>) where 'a: 'static {}\nfn main() {}\n", &[], "lifetimes bounded by 'static, and 'static itself");
+}
+
+#[test]
+fn part94_impls_of_gats_bounded_by_static() {
+    // (an impl's value of `type Y<'a: 'static>;` whose own generic list or where clause does not repeat the bound: E0478
+    // at the value, whatever it names (rustc 1.97, generic-associated-types/unsatisfied-item-lifetime-bound.rs))
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a ();\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "a value naming the lifetime");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'b> = u8;\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "a value naming none");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn main() {}\n", &[], "the bound in a where clause");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a: 'static> = &'a ();\n}\nfn main() {}\n", &[], "the bound in the generic list");
+}
+
+#[test]
+fn part94_supertraits_implemented_for_other_lifetimes() {
+    // (`impl<'a> T2<'static, 'a> for U<'a>` asks `U<'a>: T1<'static>` of `trait T2<'x, 'y>: T1<'x>`, and `impl<'a>
+    // T1<'a> for U<'a>` gives it where 'a is 'static: E0803 at the self type (rustc 1.97,
+    // traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs); impls that give it, by one lifetime or a free one, are
+    // fine)
+    errors_at("trait T1<'x> {\n    fn x(&self) -> &'x isize;\n}\ntrait T2<'x, 'y>: T1<'x> {\n    fn y(&self) -> &'y isize;\n}\nstruct S<'a, 'b> {\n    a: &'a isize,\n    b: &'b isize,\n}\nimpl<'a, 'b> T1<'b> for S<'a, 'b> {\n    fn x(&self) -> &'b isize { self.b }\n}\nimpl<'a, 'b> T2<'b, 'a> for S<'a, 'b> {\n    fn y(&self) -> &'a isize { self.a }\n}\nstruct U<'a>(&'a u8);\nimpl<'a> T1<'a> for U<'a> {\n    fn x(&self) -> &'a isize { &0 }\n}\nimpl<'a> T2<'static, 'a> for U<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nstruct V<'a>(&'a u8);\nimpl<'a, 'z> T1<'z> for V<'a> {\n    fn x(&self) -> &'z isize { &0 }\n}\nimpl<'a, 'q> T2<'q, 'a> for V<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nfn main() {}\n", &[(21, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "'static for a parameter");
+    errors_at("// Check that when we test the supertrait we ensure consistent use of\n// lifetime parameters. In this case, implementing T2<'a,'b> requires\n// an impl of T1<'a>, but we have an impl of T1<'b>.\n\ntrait T1<'x> {\n    fn x(&self) -> &'x isize;\n}\n\ntrait T2<'x, 'y> : T1<'x> {\n    fn y(&self) -> &'y isize;\n}\n\nstruct S<'a, 'b> {\n    a: &'a isize,\n    b: &'b isize\n}\n\nimpl<'a,'b> T1<'b> for S<'a, 'b> {\n    fn x(&self) -> &'b isize {\n        self.b\n    }\n}\n\nimpl<'a,'b> T2<'a, 'b> for S<'a, 'b> { //~ ERROR cannot infer an appropriate lifetime\n    fn y(&self) -> &'b isize {\n        self.b\n    }\n}\n\npub fn main() {\n}\n", &[(24, "cannot infer an appropriate lifetime for lifetime parameter `'b`")], "two parameters");
+    errors_at("trait T1<'x> {\n    fn x(&self) -> &'x isize;\n}\ntrait T2<'x, 'y>: T1<'x> {\n    fn y(&self) -> &'y isize;\n}\nstruct S<'a, 'b> {\n    a: &'a isize,\n    b: &'b isize,\n}\nimpl<'a, 'b> T1<'b> for S<'a, 'b> {\n    fn x(&self) -> &'b isize { self.b }\n}\nimpl<'a, 'b> T2<'b, 'a> for S<'a, 'b> {\n    fn y(&self) -> &'a isize { self.a }\n}\nstruct U<'a>(&'a u8);\nimpl<'a> T1<'a> for U<'a> {\n    fn x(&self) -> &'a isize { &0 }\n}\nimpl<'a> T2<'a, 'a> for U<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nstruct V<'a>(&'a u8);\nimpl<'a, 'z> T1<'z> for V<'a> {\n    fn x(&self) -> &'z isize { &0 }\n}\nimpl<'a, 'q> T2<'q, 'a> for V<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nfn main() {}\n", &[], "impls that give the supertrait");
+}
+
+#[test]
+fn part94_where_clauses_on_projections_whose_impl_asks_an_outlives() {
+    // (`<() as Project<'a, 'b>>::Item: Eq` in a fn's where clause, with `impl<'a, 'b> Project<'a, 'b> for () where 'a:
+    // 'b`: the fn must declare `'a: 'b`, E0803 at the bound otherwise (rustc 1.97,
+    // regions/regions-normalize-in-where-clause-list.rs); 'static outlives every lifetime)
+    errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn bar<'a, 'b>() where <() as Project<'a, 'b>>::Item: Eq {}\nfn main() {}\n", &[(10, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "two lifetimes");
+    errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn bar<'a>() where <() as Project<'a, 'static>>::Item: Eq {}\nfn main() {}\n", &[(10, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "a lifetime outliving 'static");
+    errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn f1<'a: 'b, 'b>() where <() as Project<'a, 'b>>::Item: Eq {}\nfn f2<'a, 'b>() where 'a: 'b, <() as Project<'a, 'b>>::Item: Eq {}\nfn f3<'a>() where <() as Project<'static, 'a>>::Item: Eq {}\nfn f4<'a>() where <() as Project<'a, 'a>>::Item: Eq {}\nfn main() {}\n", &[], "declared, 'static, or one lifetime");
+}

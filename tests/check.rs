@@ -4397,3 +4397,37 @@ fn bounds_imports_and_macro_error_places() {
     let src = "macro_rules! bad { () => { /* ; */ let x = ; } }\nfn main() { bad!{} }\n";
     assert_eq!(first(src).map(|d| (d.0, d.1)), Some((1, 44)), "{src}");
 }
+
+/// unused_parens around types, at rustc 1.97's places: a field's, a generic argument's, a where clause's subject (with a
+/// binder of the predicate's own; not a fn pointer type with a binder that is the whole subject without one, whose
+/// parentheses keep the binder the type's, rust-lang/rust#105061), an impl's self type, an array type's length (a const
+/// expression's); not `dyn` with bounds behind a reference, a tuple or `()`, nor without a deny
+#[test]
+fn unused_parens_around_types() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    let e = |line: usize, col: usize, what: &str| Some((line, col, format!("unnecessary parentheses around {what}")));
+    assert_eq!(first("#![deny(unused_parens)]\nstruct A { a: (u8) }\nfn main() {}\n"), e(2, 15, "type"));
+    assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\nstruct A(u8, Vec<(u16)>);\nfn main() {}\n"), e(3, 18, "type"));
+    assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\ntrait Tr {}\nimpl Tr for fn(&u8) {}\nfn f() where (for<'a> fn(&'a u8)): Tr {}\nfn main() {}\n"), None);
+    assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\ntrait Tr {}\nimpl Tr for fn(&u8) {}\nfn f() where for<'b> (for<'a> fn(&'a u8)): Tr {}\nfn main() {}\n"), e(5, 22, "type"));
+    assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\ntrait Tr {}\nfn f(_: &mut (dyn Tr + Send)) {}\nfn g(_: Box<(dyn Tr + Send)>) {}\nfn main() {}\n"), e(5, 13, "type"));
+    assert_eq!(first("#![deny(warnings)]\nfn main() {\n    let _x: [u8; (3)] = [0; 3];\n}\n"), e(3, 18, "const expression"));
+    assert_eq!(first("#![deny(warnings)]\n#![allow(dead_code)]\ntrait Tr {}\nimpl Tr for (u16) {}\nfn main() {}\n"), e(4, 13, "type"));
+    assert_eq!(first("#![allow(dead_code)]\nstruct A { a: (u8) }\nfn main() {}\n"), None);
+    assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\nstruct A { a: (u8,), b: (), c: (u8, u16) }\nfn f() -> u8 { 1u8 as u8 }\nfn main() {}\n"), None);
+}
+
+/// A constant's or a static's initializer is checked in a fn of its own (const_check_item): an error in it is at its place
+/// in the initializer, as rustc 1.97 reports it, not at the line the initializer starts on; a constant written in a fn
+/// (hoisted) keeps its line
+#[test]
+fn constant_errors_at_their_place() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col));
+    assert_eq!(first("fn f(x: u8) -> u8 { x }\nstatic Y: u8 = {\n    let a: u8 = 1;\n    f(\n        1u16\n    )\n};\nfn main() {}\n"), Some((5, 9)), "a static's block");
+    assert_eq!(first("const A: u8 = 1;\nconst C: u8 = 1u16;\nfn main() {}\n"), Some((2, 15)), "a constant's first line");
+    assert_eq!(first("pub const X: (u8, u16) = (1,\n    2u8);\nfn main() {}\n"), Some((2, 5)), "a constant's second line");
+    assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
+    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
+}

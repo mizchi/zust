@@ -9,6 +9,16 @@ enum T {
 #[derive(Debug)]
 struct W(i64);
 
+struct RefField<'a, T> {
+    item: &'a T,
+}
+
+struct RefTuple<'a, T>(&'a T);
+
+fn constructors<'a, T>(item: &'a T) -> (RefField<'a, T>, RefTuple<'a, T>) {
+    (RefField::<'a> { item }, RefTuple::<'a>(item))
+}
+
 #[derive(Debug)]
 enum G<X> {
     One(X),
@@ -52,4 +62,6 @@ fn main() {
     // as_slice on an array
     let arr = [1u8, 2, 3];
     println!("{} {}", arr.as_slice().len(), b"use".as_slice() == b"use".as_slice());
+    let (named, tuple) = constructors(&42u8);
+    println!("{} {}", named.item, tuple.0);
 }

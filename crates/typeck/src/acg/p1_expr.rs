@@ -47,6 +47,35 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
 }
 
 impl Cx<'_> {
+    /// A struct or enum of the program's in t (through its arguments, references, pointers, arrays and slices) whose
+    /// parameter's bound, a trait of the program's alone (`struct NeedsBound<T: Bound>`), does not hold of what t gives
+    /// the parameter: (that type, the trait). Only for types without type parameters or placeholders, by the trait
+    /// solver
+    pub(crate) fn unmet_adt_bound(&self, t: Ty, depth: u32) -> Option<(Ty, String)> {
+        let prog = self.prog;
+        if depth > 8 || prog.adt_trait_bounds.is_empty() {
+            return None;
+        }
+        match t {
+            Ty::Struct(sid) => {
+                let sd = &prog.structs[sid as usize];
+                let base = sd.base?;
+                for (k, tr) in prog.adt_trait_bounds.get(&base).into_iter().flatten() {
+                    let Some(&a) = sd.args.get(*k) else { continue };
+                    if prog.has_param(a) || prog.names_placeholder(a, 0) || !prog.tdb.user.contains(tr.as_str()) {
+                        continue;
+                    }
+                    if prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No {
+                        return Some((a, tr.clone()));
+                    }
+                }
+                sd.args.iter().find_map(|&a| self.unmet_adt_bound(a, depth + 1))
+            }
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.unmet_adt_bound(*i, depth + 1),
+            _ => None,
+        }
+    }
+
     /// `S::<'static>(..)` with `struct S<'a, 'b>`: E0107 for another number of lifetime arguments than the type has
     /// (none given is fine: they are inferred)
     pub(crate) fn lifetime_arity(&self, sid: u32, p: &crate::parse::Path, what: &str) -> R<()> {
@@ -361,6 +390,10 @@ impl Cx<'_> {
             });
         }
         let n = self.prog.structs[self.prog.base_of(sid) as usize].generics.len();
+        // `Wrapper::<'a> { item }` specifies a lifetime and leaves the types and consts to inference.
+        if ts.is_empty() && args.iter().all(|a| matches!(a, GArg::Lifetime(_))) {
+            return Ok(vec![None; n]);
+        }
         if ts.len() != n {
             let (ns, ks) = (if n == 1 { "" } else { "s" }, if ts.len() == 1 { " was" } else { "s were" });
             return err(SP, format!("struct takes {n} generic argument{ns} but {} generic argument{ks} supplied (E0107)", ts.len()));
@@ -1997,6 +2030,18 @@ impl Cx<'_> {
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;
+                // (`&my_fn as &fn(&Event<'_>)`, or `as _` where one is expected: a reference to a fn item is no reference
+                // to a fn pointer, and no coercion makes it one (E0605, cast/func-pointer-issue-140491.rs))
+                if let Expr::Ref(_, inner) = strip_paren(x) {
+                    let target = match (to, expected) {
+                        (Ty::Param(h), Some(e)) if h == crate::program::HOLE => e,
+                        _ => to,
+                    };
+                    if let (Ty::Ref(_, Ty::Fn(_)), Some(f)) = (target, self.fn_item(strip_paren(inner))) {
+                        let name = self.prog.names[f as usize].rsplit("::").next().unwrap_or("").to_string();
+                        return Err(self.at(borrowck::pos(x), format!("non-primitive cast: `&fn {{{name}}}` as `{}` (E0605): a reference to a fn item is not one to a fn pointer", self.prog.tn(target))));
+                    }
+                }
                 // `&x as &dyn Trait` is the same as evaluating with an expected type (a coercion)
                 // (`&mut a as &mut [u8]` (a: an array) is a coercion too)
                 if let Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)) = to {
@@ -3518,6 +3563,22 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a parameter's type, as written or as the callee's bound gives it, that names a struct of the program's whose
+        // parameter's bound does not hold (`|&(), _|` for `F: for<'a> FnOnce(&'a (), NeedsBound<T>)` with `T = u32`):
+        // E0277, as rustc's well-formedness check of the closure's signature. A bound under a binder is not checked
+        // where the callee declares it, so it is here (wf/closure-wf.rs))
+        if self.user_code && !prog.adt_trait_bounds.is_empty() {
+            for (i, p) in inputs.iter().enumerate() {
+                let t = match (p.1.as_ref(), sig0.params.get(i + 1), hint.as_ref().and_then(|h| h.0.get(i))) {
+                    (Some(_), Some(&at), _) => at,
+                    (None, _, Some(&h)) => h,
+                    _ => continue,
+                };
+                if let Some((a, tr)) = self.unmet_adt_bound(t, 0) {
+                    return Err(self.at(borrowck::pos(c), format!("the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(a))));
+                }
+            }
+        }
         let mut g = cd.n_parent + cd.captures.len();
         let mut pslots = vec![];
         for (i, p) in inputs.iter().enumerate() {
@@ -4068,7 +4129,10 @@ impl Cx<'_> {
                 };
                 let targs = self.dyn_decl_targs(d, tr, tr0, &targs);
                 let ds = &self.prog.sigs[d as usize];
-                if ds.generics.len() > 1 + targs.len() {
+                // (generics of its own past those of its trait's: a supertrait's `position<P>` of Iterator through a
+                // `dyn IterTrait<'a, T>` has none, whatever the object's arguments are)
+                let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();
+                if ds.generics.len() > 1 + targs.len() || own_from.is_some_and(|n| ds.generics.len() > n) {
                     fns.push(u32::MAX);
                     continue;
                 }
@@ -4463,7 +4527,9 @@ impl Cx<'_> {
                     // (the object's type arguments, its lifetimes left out: the trait's type parameters' order)
                     let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
                     let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn.as_str());
-                    if let Some(s) = sups.iter().find(named) {
+                    // (the method's own trait's first, then the others': `next_back` of DoubleEndedIterator reads the
+                    // `Item` that `Iterator<Item = &'a T>` binds, its own supertrait's)
+                    for s in sups.iter().filter(named).chain(sups.iter().filter(|s| !named(s))) {
                         let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
                             Some(i) => oargs.get(i).copied(),
                             None => Some(tok),
@@ -4498,6 +4564,12 @@ impl Cx<'_> {
             }
         }
         let ds = &self.prog.sigs[decls[idx] as usize];
+        // (generics of its own past those of its trait's (`Iterator::any` through a `dyn IterTrait<'a, T>`): no entry
+        // in the vtable (to_dyn), so no call)
+        let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();
+        if own_from.is_some_and(|n| ds.generics.len() > n) {
+            return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
+        }
         // (the trait's parameters are the arguments of `dyn Tr<A>`; Self appears in no argument or return (object safe))
         let mut sol: Vec<Option<Ty>> = vec![None; ds.generics.len()];
         for (k, a) in targs.iter().enumerate() {
@@ -6024,9 +6096,14 @@ impl Cx<'_> {
         // by the argument, `W::<u32>::from(1u16)`)
         let mut kept = false;
         let group = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or(""));
+        // (of its kind, inherent or a trait impl's: an inherent fn beside one trait impl's of the name for that type, or
+        // that impl's, which callee took through T's bound (`T::parse(self)` with T = syn's ReturnType beside its own
+        // `parse(input, allow_plus)`). Two traits' impls for the type (`It::iter` / `Both::iter` of `[u8]`) and one
+        // trait's with other arguments are still told apart after)
+        let inherent = |c: u32| self.prog.sigs[c as usize].impl_trait.is_none();
         let one_for = |st: Ty| {
             let exact = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty_exact(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
-            exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c)).count() == 1)
+            exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c) && inherent(c) == inherent(id)).count() == 1)
         };
         // (else the one of the impls for that self type whose parameters' bounds hold of it: `<Option<Label> as
         //  Parse>::parse` (or `T::parse` with T that type) beside `impl<T: Parse + Token> Parse for Option<T>` (syn))
@@ -6040,7 +6117,15 @@ impl Cx<'_> {
             }
         };
         let mut chosen = id;
-        if let (Some(st), Expr::Path(None, _)) = (self.seg_self, &**func) {
+        // (or the instance's type of a type parameter the path starts with, `T::parse(self)`: what callee took through
+        // T's bounds)
+        let seg_self = self.seg_self.or_else(|| match &**func {
+            Expr::Path(None, fp) if fp.segs.len() == 2 && fp.segs[0].args.is_empty() && self.env.params.iter().any(|(n, _)| *n == fp.segs[0].name) => {
+                self.parse_ty(&crate::parse::Ty::Path(None, path_of(&fp.segs[0].name))).ok().filter(|&t| !self.prog.has_param(t))
+            }
+            _ => None,
+        });
+        if let (Some(st), Expr::Path(None, _)) = (seg_self, &**func) {
             if one_for(st) {
                 self.keep_overload.set(Some(id));
                 kept = true;

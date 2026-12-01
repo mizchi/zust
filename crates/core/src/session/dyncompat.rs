@@ -235,8 +235,23 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMe
             if toks[k].0 != 0 || tk(k) != "dyn" {
                 continue;
             }
-            // (`dyn a::b::Name`: the last segment)
+            // (`dyn a::b::Name`: the last segment; `dyn for<'a> Name<..>` past its binder)
             let mut j = k + 1;
+            if j + 1 < toks.len() && tk(j) == "for" && tk(j + 1) == "<" {
+                j += 1;
+                let mut depth = 0;
+                while j < toks.len() {
+                    match tk(j) {
+                        "<" => depth += 1,
+                        ">" => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
             let mut name = None;
             while j < toks.len() && toks[j].0 == 0 {
                 name = Some((tk(j), toks[j].1));

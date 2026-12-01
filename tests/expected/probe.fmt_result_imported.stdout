@@ -4,6 +4,7 @@ name Ok(())
 ab CD
 true
 Ok(7)
+Err(Error)
 true true
 g7 f4 q3
 Ok(12) Err("invalid digit found in string")

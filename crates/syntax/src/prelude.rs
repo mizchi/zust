@@ -307,12 +307,16 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                 let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
                 match ws.as_slice() {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
+                    ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
                     // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
                     ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
                     // (`{:?}` of a range: only for a program that formats with Debug)
                     ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
+                    // (option::IntoIter / Iter's double-ended, exact-size and Clone methods: only for a program that wants
+                    // them (`__optiter_ext`), not for every one that iterates)
+                    ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
                     _ if ws.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
                     _ => None,
@@ -354,13 +358,24 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             }
             skip_ws(&mut j);
         }
-        let start = j;
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b':') {
-            j += 1;
+        // Macro expansion can put spaces around a path's `::` separators.
+        if b[j..].starts_with(b"::") {
+            j += 2;
         }
-        let name = src[start..j].rsplit("::").next().unwrap_or("");
+        let name = loop {
+            skip_ws(&mut j);
+            let start = j;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let segment = &src[start..j];
+            skip_ws(&mut j);
+            if !b[j..].starts_with(b"::") || segment.is_empty() {
+                break segment;
+            }
+            j += 2;
+        };
         // (skip the type arguments of `impl Mul<i32> for V`; a macro's expansion spaces them out, `Mul  < i32 > for V`)
-        skip_ws(&mut j);
         if j < b.len() && b[j] == b'<' {
             let mut depth = 0;
             while j < b.len() {
@@ -1972,7 +1987,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`option::IntoIter<T>` / `option::Iter<'a, T>` as types: the prelude's OptIter, what Option's iterators are)
     if sc.has("option::") && (sc.has("IntoIter") || sc.has("Iter<")) {
-        need.extend(["OptIter", "Option", "Iterator", "next"]);
+        need.extend(["OptIter", "Option", "Iterator", "next", "__optiter_ext"]);
     }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && box_fn_value(sc.src) {
@@ -1993,6 +2008,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // conversions, #303)
     if sc.has("from_utf8_lossy") {
         need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
+    }
+    if need.contains("process") {
+        if need.contains("ExitStatus") {
+            need.insert("__ExitStatus");
+        }
+        if need.contains("Output") {
+            need.extend(["__ProcOutput", "__ExitStatus"]);
+        }
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr"]
@@ -2658,6 +2681,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
+    if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
+        op_impls.push("From");
+        need.extend(["__cstring_from", "from"]);
+    }
     if need.contains("Mutex") {
         need.extend(["MutexGuard", "Deref", "deref", "Result"]);
     }
@@ -2803,6 +2830,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // `write_str`. Every impl has it and the trait's defaults call it, so it comes with the trait (#148). In the
         // loop, as the trait can come in through another prelude item too)
         // (`dyn Any` (a panic's payload): the trait, whose one member is type_id, which the name alone would not bring)
+        // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
+        if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
+            changed = true;
+            need.insert("__optiter_ext");
+        }
         if !any_trait && need.contains("Any") {
             any_trait = true;
             changed = true;
@@ -2927,11 +2959,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
-            if let (ItemKind::ImplMember(h), Some(n)) = (it.kind, name.as_deref()) {
-                let user_only = match owner(h as usize) {
-                    Some("String") => matches!(n, "reserve" | "reserve_exact" | "shrink_to_fit"),
-                    Some("Vec") => matches!(n, "shrink_to_fit" | "shrink_to" | "set_len"),
-                    _ => false,
+            if let (ItemKind::ImplMember(h), Some(n @ ("reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
+                let user_only = match n {
+                    "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
+                    "shrink_to_fit" => matches!(owner(h as usize), Some("String" | "Vec")),
+                    _ => owner(h as usize) == Some("Vec"),
                 };
                 if user_only && !sc.has(n) {
                     continue;
@@ -3127,4 +3159,13 @@ mod cstr_literal_tests {
         assert!(!super::has_cstr_literal("let abc\" = 1;"));
         assert!(!super::has_cstr_literal("let spec\"x\" = 1;"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn impl_trait_paths_with_spaced_separators() {
+    let src = "impl<T> :: core :: ops :: Index < U0 > for (T,) {}\n\
+               impl<T> core::ops::IndexMut<U0> for (T,) {}\n\
+               impl<T> Wrapper<T> {}";
+    assert_eq!(user_impl_traits(src), ["Index", "IndexMut"]);
 }

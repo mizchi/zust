@@ -260,16 +260,17 @@ enum AdtShape {
 
 /// The definition of a const / static
 impl ConstDef {
-    /// The type holds a fn pointer somewhere (written out: `fn(` in the type's name is enough for statics)
-    pub fn ty_has_fn(&self) -> bool {
+    /// Whether the static's type may contain a function address, including one cast to a raw pointer.
+    pub fn may_hold_fn_address(&self) -> bool {
         fn has(t: Ty, d: u32) -> bool {
             d < 8 && match t {
-                Ty::Fn(_) => true,
-                Ty::Array(e, _) | Ty::Ref(_, e) => has(*e, d + 1),
+                Ty::Fn(_) | Ty::Struct(_) => true,
+                Ty::Ptr(_, e) => !e.is_fat(),
+                Ty::Array(e, _) | Ty::Ref(_, e) | Ty::Slice(e) => has(*e, d + 1),
                 _ => false,
             }
         }
-        has(self.ty, 0) || matches!(self.ty, Ty::Struct(_))
+        has(self.ty, 0)
     }
 }
 
@@ -643,6 +644,9 @@ pub struct Program {
     pub struct_defaults: FxMap<u32, Vec<Option<TySyn>>>,
     /// A struct / enum / union of the program's: the places of its type parameters bounded by Copy (`union U<T: Copy>`)
     pub copy_params: FxMap<u32, Vec<usize>>,
+    /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
+    /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
+    pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
     /// A struct's type parameters declared `?Sized` (base ids: the places), which its last field may make unsized
     pub unsized_params: FxMap<u32, Vec<usize>>,
     /// A fn's own type parameters, by their index in its generics: those that must be sized (a call's type for one is
@@ -1914,6 +1918,7 @@ impl Program {
             struct_defaults: FxMap::default(),
             alias_defaults: FxMap::default(),
             copy_params: FxMap::default(),
+            adt_trait_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
@@ -2263,6 +2268,13 @@ impl Program {
                     }
                     if let (true, Some(k)) = (bs.iter().any(|b| b == "Copy" || b.ends_with("::Copy")), sm.adt_generics.iter().position(|g| g == pn)) {
                         p.copy_params.entry(sdefs.len() as u32).or_default().push(k);
+                    }
+                    if ii < user {
+                        if let Some(k) = sm.adt_generics.iter().position(|g| g == pn) {
+                            for b in bs.iter().filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')) {
+                                p.adt_trait_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
+                            }
+                        }
                     }
                 }
                 for pn in &sm.adt_unsized {
@@ -4127,12 +4139,15 @@ impl Program {
     /// A blanket impl of tr (`impl<T: Bar> Tr for T`) is for t when t meets its bounds, its where clauses' too: those
     /// of traits of the program's, nested goals of their own (goal); std's are taken to hold (issue #2)
     fn blanket_certainty(&self, t: Ty, tr: &str) -> Certainty {
-        let Some(bs) = self.blanket_bounds.get(tr) else { return Certainty::Yes };
+        // (a trait whose blanket impls are for references only, `impl<T: ?Sized + ToTokens> ToTokens for &T` (quote):
+        // none is for a type that is no reference, which its own impls decide (W<u8> is no ToTokens though it derefs
+        // to one))
         // (a trait object implements its trait's supertraits itself, whatever the blanket impl asks: `dyn Trait:
-        // Supertrait` with `trait Trait: Supertrait`)
+        // Supertrait` with `trait Trait: Supertrait`, also where tr's blanket impls are for references only)
         if matches!(t, Ty::Dyn(_)) {
             return Certainty::Yes;
         }
+        let Some(bs) = self.blanket_bounds.get(tr) else { return if matches!(t, Ty::Ref(..)) { Certainty::Yes } else { Certainty::No } };
         // (some one impl's bounds all hold)
         Certainty::any(bs.iter().map(|bs| {
             Certainty::all(bs.iter().map(|b| {

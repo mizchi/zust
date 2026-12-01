@@ -331,6 +331,11 @@ impl Solver<'_> {
         false
     }
 
+    fn can_infer_array_length(&mut self, generic_elem: u32, concrete_elem: u32) -> bool {
+        let elem = self.find(concrete_elem) as usize;
+        self.int_lit[elem] || self.float_lit[elem] || self.resolve(generic_elem).is_some()
+    }
+
     pub fn unify(&mut self, a: u32, b: u32) {
         let (a, b) = (self.find(a), self.find(b));
         if a == b {
@@ -467,12 +472,12 @@ impl Solver<'_> {
                 self.link(a, b);
                 self.unify(x, y);
             }
-            // (a const parameter's length (`[u8; N]` of a generic impl's self type) and a known one: N is that one. Only of
-            // a known element type, as there: `fn foo<F: FnOnce(&str) -> usize, const N: usize>(x: [F; N])` given a
-            // `[|s| s.len()]` is rustc's E0282, the closure's signature not inferred through `[F; N]`)
+            // `[T; N]` can take the length of a concrete array whose unsuffixed numeric elements get their type from
+            // a later argument (libc's `replace_array_items([0; N], values, start)`). An untyped closure still cannot
+            // get its signature through `[F; N]` (`[|s| s.len()]` for `F: FnOnce(&str) -> usize` gives E0282).
             (Some(Shape::Arr(x, n)), Some(Shape::Arr(y, m)))
-                if (n >= crate::types::CONST_LEN_BASE && m < crate::types::CONST_LEN_BASE && self.resolve(x).is_some())
-                    || (m >= crate::types::CONST_LEN_BASE && n < crate::types::CONST_LEN_BASE && self.resolve(y).is_some()) =>
+                if (n >= crate::types::CONST_LEN_BASE && m < crate::types::CONST_LEN_BASE && self.can_infer_array_length(x, y))
+                    || (m >= crate::types::CONST_LEN_BASE && n < crate::types::CONST_LEN_BASE && self.can_infer_array_length(y, x)) =>
             {
                 if n >= crate::types::CONST_LEN_BASE {
                     self.link(a, b);

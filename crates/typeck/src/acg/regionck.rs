@@ -4618,6 +4618,36 @@ impl Cx<'_> {
         self.rg_obligation(t, &tree, b, ga, Some(&targs), &[], &[], &scope, sp, 0);
     }
 
+    /// A method call of an impl of trait tr whose where clauses are under binders of their own (Pred::hr): the impl's
+    /// obligation of the receiver's type (or what it points to, for `&self`), as a qualified path's makes it
+    /// (rg_qpath_obligation): `x.go()` with `impl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need` and only
+    /// `impl<U> Need for (&'static (), U)` is not general enough
+    pub(crate) fn rg_method_impl_obligation(&mut self, recv: &Expr, tr: &str, sp: Sp) {
+        let prog = self.prog;
+        if !self.rg_on() || !self.rg.inst_args.is_empty() {
+            return;
+        }
+        let Some((mut t, mut tree)) = self.rt_expr(recv) else { return };
+        // (the self type the impl selects: the receiver's, or through its references)
+        for _ in 0..3 {
+            if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+                return;
+            }
+            if prog.tdb.select(prog, t, tr, None).is_some() {
+                break;
+            }
+            match t {
+                Ty::Ref(_, i) if !tree.is_empty() => {
+                    t = *i;
+                    tree = tree[1..].to_vec();
+                }
+                _ => return,
+            }
+        }
+        let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+        self.rg_obligation(t, &tree, tr, None, None, &[], &[], &scope, sp, 0);
+    }
+
     /// The region codes of a `let`'s annotation against the function's lifetimes, with those of an alias of a fn
     /// pointer type it writes without lifetimes (`let _: &mut F2 = a;`, `let y: B = x;`) spliced in
     pub(crate) fn rg_ann_codes(&self, ann: &PTy) -> Vec<u8> {
