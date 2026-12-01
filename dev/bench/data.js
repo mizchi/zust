@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796143580629,
+  "lastUpdate": 1796143586227,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -174859,6 +174859,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3faa9c441285cff53f8f7c7e0d12516d33bb0bd1"
         },
         "date": 1796142384245,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 72.727,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.628,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "774f63f621d88c15b40f3a78d9ffbb63368b5213",
+          "message": "Region check part 100: false borrow errors of real crates (reborrows through &mut &'a [u8], deref-only captures, derived clones of places) and missed returns (higher-ranked bounds, 58) (#543)\n\nRegion check part 100: false borrow errors of real crates (reborrows through &mut &'a [u8], deref-only captures, derived clones of places) and missed returns (higher-ranked bounds, 58)",
+          "timestamp": "2026-12-02T01:36:05+09:00",
+          "tree_id": "5bf80a4257a4edd00ea9aeceaab4554a961a39a3",
+          "url": "https://github.com/mizchi/zust/commit/774f63f621d88c15b40f3a78d9ffbb63368b5213"
+        },
+        "date": 1796143585304,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
