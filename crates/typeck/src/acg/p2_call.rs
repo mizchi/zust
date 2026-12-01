@@ -5802,6 +5802,12 @@ impl Cx<'_> {
             self.closure_bound = None;
             self.closure_prelude = false;
             self.closure_fn_only = false;
+            if let (Some((_, _, bound)), true) = (&fbt, self.user_code) {
+                if !self.rg_callable_accepts_any_borrow(a, t, bound) {
+                    let kind = bound.split('(').next().unwrap_or("FnOnce").trim();
+                    return Err(self.at(super::borrowck::pos(a), format!("implementation of `{kind}` is not general enough (the function must accept the reference for any lifetime)")));
+                }
+            }
             // (E0631: a fn item passed where the bound's signature takes another kind of reference, as the earlier
             // arguments solved it: `takes_mut` (`&mut isize`) for `F: FnOnce(T)` with T `&isize`
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
