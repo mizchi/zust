@@ -7023,6 +7023,7 @@ compile-fail	regions/regions-nested-fns-2.rs
 compile-fail	regions/regions-nested-fns.rs
 run-pass	regions/regions-no-bound-in-argument-cleanup.rs
 check-pass	regions/regions-no-variance-from-fn-generics.rs
+compile-fail	regions/regions-normalize-in-where-clause-list.rs
 run-pass	regions/regions-nullary-variant.rs
 check-pass	regions/regions-outlives-nominal-type.rs
 compile-fail	regions/regions-outlives-projection-container-hrtb.rs
@@ -8462,6 +8463,7 @@ run-pass	traits/impl-implicit-trait.rs
 run-pass	traits/impl-inherent-prefer-over-trait.rs
 compile-fail	traits/impl-method-mismatch.rs
 run-pass	traits/impl-object-overlap-issue-23853.rs
+compile-fail	traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs
 check-pass	traits/impl_trait_as_trait_return_position.rs
 compile-fail	traits/incoherent-impl-ambiguity.rs
 compile-fail	traits/inductive-overflow/lifetime.rs

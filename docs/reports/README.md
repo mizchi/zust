@@ -191,3 +191,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-01 | [Region (lifetime) checking, part 91: GAT bounds under binders against impl values, references to fn items cast to fn pointers, ambiguous projections at their place (higher-ranked bounds, 49)](2026-12-01-16-region-check-91.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 92: unused parentheses around types, and the binders they keep (higher-ranked bounds, 50)](2026-12-01-17-region-check-92.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 93: errors of constants' and statics' values at their place, GAT lifetimes bounded by 'static (higher-ranked bounds, 51)](2026-12-01-18-region-check-93.md) |
+| 2026-12-01 | [Region (lifetime) checking, part 94: impls of GATs bounded by 'static, supertraits implemented for other lifetimes, where clauses on projections whose impl asks an outlives (higher-ranked bounds, 52)](2026-12-01-19-region-check-94.md) |

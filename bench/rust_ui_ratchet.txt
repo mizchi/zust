@@ -3,4 +3,4 @@
 run-pass	2012
 check-pass	1612
 build-pass	106
-compile-fail	5598
+compile-fail	5600

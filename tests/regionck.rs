@@ -7794,3 +7794,34 @@ fn part93_gat_lifetimes_bounded_by_static() {
     errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn g<'a>(_x: <() as X>::Y<'a>) {}\nfn main() {}\n", &[(7, "lifetime bound not satisfied")], "a fn's parameter");
     errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nstruct D<'a: 'static> { f: <() as X>::Y<'a> }\nstruct E { f: <() as X>::Y<'static> }\nfn g<'a>(_x: <() as X>::Y<'a>) where 'a: 'static {}\nfn main() {}\n", &[], "lifetimes bounded by 'static, and 'static itself");
 }
+
+#[test]
+fn part94_impls_of_gats_bounded_by_static() {
+    // (an impl's value of `type Y<'a: 'static>;` whose own generic list or where clause does not repeat the bound: E0478
+    // at the value, whatever it names (rustc 1.97, generic-associated-types/unsatisfied-item-lifetime-bound.rs))
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a ();\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "a value naming the lifetime");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'b> = u8;\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "a value naming none");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn main() {}\n", &[], "the bound in a where clause");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a: 'static> = &'a ();\n}\nfn main() {}\n", &[], "the bound in the generic list");
+}
+
+#[test]
+fn part94_supertraits_implemented_for_other_lifetimes() {
+    // (`impl<'a> T2<'static, 'a> for U<'a>` asks `U<'a>: T1<'static>` of `trait T2<'x, 'y>: T1<'x>`, and `impl<'a>
+    // T1<'a> for U<'a>` gives it where 'a is 'static: E0803 at the self type (rustc 1.97,
+    // traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs); impls that give it, by one lifetime or a free one, are
+    // fine)
+    errors_at("trait T1<'x> {\n    fn x(&self) -> &'x isize;\n}\ntrait T2<'x, 'y>: T1<'x> {\n    fn y(&self) -> &'y isize;\n}\nstruct S<'a, 'b> {\n    a: &'a isize,\n    b: &'b isize,\n}\nimpl<'a, 'b> T1<'b> for S<'a, 'b> {\n    fn x(&self) -> &'b isize { self.b }\n}\nimpl<'a, 'b> T2<'b, 'a> for S<'a, 'b> {\n    fn y(&self) -> &'a isize { self.a }\n}\nstruct U<'a>(&'a u8);\nimpl<'a> T1<'a> for U<'a> {\n    fn x(&self) -> &'a isize { &0 }\n}\nimpl<'a> T2<'static, 'a> for U<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nstruct V<'a>(&'a u8);\nimpl<'a, 'z> T1<'z> for V<'a> {\n    fn x(&self) -> &'z isize { &0 }\n}\nimpl<'a, 'q> T2<'q, 'a> for V<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nfn main() {}\n", &[(21, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "'static for a parameter");
+    errors_at("// Check that when we test the supertrait we ensure consistent use of\n// lifetime parameters. In this case, implementing T2<'a,'b> requires\n// an impl of T1<'a>, but we have an impl of T1<'b>.\n\ntrait T1<'x> {\n    fn x(&self) -> &'x isize;\n}\n\ntrait T2<'x, 'y> : T1<'x> {\n    fn y(&self) -> &'y isize;\n}\n\nstruct S<'a, 'b> {\n    a: &'a isize,\n    b: &'b isize\n}\n\nimpl<'a,'b> T1<'b> for S<'a, 'b> {\n    fn x(&self) -> &'b isize {\n        self.b\n    }\n}\n\nimpl<'a,'b> T2<'a, 'b> for S<'a, 'b> { //~ ERROR cannot infer an appropriate lifetime\n    fn y(&self) -> &'b isize {\n        self.b\n    }\n}\n\npub fn main() {\n}\n", &[(24, "cannot infer an appropriate lifetime for lifetime parameter `'b`")], "two parameters");
+    errors_at("trait T1<'x> {\n    fn x(&self) -> &'x isize;\n}\ntrait T2<'x, 'y>: T1<'x> {\n    fn y(&self) -> &'y isize;\n}\nstruct S<'a, 'b> {\n    a: &'a isize,\n    b: &'b isize,\n}\nimpl<'a, 'b> T1<'b> for S<'a, 'b> {\n    fn x(&self) -> &'b isize { self.b }\n}\nimpl<'a, 'b> T2<'b, 'a> for S<'a, 'b> {\n    fn y(&self) -> &'a isize { self.a }\n}\nstruct U<'a>(&'a u8);\nimpl<'a> T1<'a> for U<'a> {\n    fn x(&self) -> &'a isize { &0 }\n}\nimpl<'a> T2<'a, 'a> for U<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nstruct V<'a>(&'a u8);\nimpl<'a, 'z> T1<'z> for V<'a> {\n    fn x(&self) -> &'z isize { &0 }\n}\nimpl<'a, 'q> T2<'q, 'a> for V<'a> {\n    fn y(&self) -> &'a isize { &0 }\n}\nfn main() {}\n", &[], "impls that give the supertrait");
+}
+
+#[test]
+fn part94_where_clauses_on_projections_whose_impl_asks_an_outlives() {
+    // (`<() as Project<'a, 'b>>::Item: Eq` in a fn's where clause, with `impl<'a, 'b> Project<'a, 'b> for () where 'a:
+    // 'b`: the fn must declare `'a: 'b`, E0803 at the bound otherwise (rustc 1.97,
+    // regions/regions-normalize-in-where-clause-list.rs); 'static outlives every lifetime)
+    errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn bar<'a, 'b>() where <() as Project<'a, 'b>>::Item: Eq {}\nfn main() {}\n", &[(10, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "two lifetimes");
+    errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn bar<'a>() where <() as Project<'a, 'static>>::Item: Eq {}\nfn main() {}\n", &[(10, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "a lifetime outliving 'static");
+    errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn f1<'a: 'b, 'b>() where <() as Project<'a, 'b>>::Item: Eq {}\nfn f2<'a, 'b>() where 'a: 'b, <() as Project<'a, 'b>>::Item: Eq {}\nfn f3<'a>() where <() as Project<'static, 'a>>::Item: Eq {}\nfn f4<'a>() where <() as Project<'a, 'a>>::Item: Eq {}\nfn main() {}\n", &[], "declared, 'static, or one lifetime");
+}
