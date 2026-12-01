@@ -2279,7 +2279,17 @@ impl Cx<'_> {
                     let by_ref = self.ref_blanket_fn(rt, &name, Some(&tr)).or_else(|| self.prog.ref_impl_default(rt, &name).filter(|&d| self.prog.sigs[d as usize].trait_of.as_deref() == Some(tr.as_str())));
                     if let Some(rid) = by_ref {
                         self.check_unsafe_call(rid, msp.start)?;
-                        return self.call_fn(rid, Some((recv_v, rt)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                        // (the reference held while the arguments are evaluated: `r.read({ drop(s); })` with `r = &s`
+                        // is E0505)
+                        let t0 = self.bk.call_temps.len();
+                        if self.bk_on() {
+                            if let Some((p, _)) = self.bk_place(recv) {
+                                self.bk_call_temp_all(&[borrowck::Src::Local(p.local)]);
+                            }
+                        }
+                        let r = self.call_fn(rid, Some((recv_v, rt)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                        self.bk_call_temps_end(t0);
+                        return r;
                     }
                 }
                 let sname = self.prog.tn(st);
