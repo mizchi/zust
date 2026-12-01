@@ -483,7 +483,7 @@ fn full_range(src: &str) -> bool {
             return false;
         }
         let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
-        lower.is_empty() || matches!(lower, "return" | "break" | "yield" | "in")
+        lower.is_empty() || matches!(lower, "return" | "break" | "yield" | "in" | "mut")
             || before[..before.len() - lower.len()].ends_with('\'')
     })
 }
@@ -3246,7 +3246,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
 #[cfg(test)]
 #[test]
 fn full_ranges_select_the_unit_struct_without_a_type_name() {
-    for src in ["fn f() { let r = ..; }", "fn f() { take(/* lower */ .. /* upper */); }"] {
+    for src in ["fn f() { let r = ..; }", "fn f() { take(/* lower */ .. /* upper */); }", "fn f() { let r = &mut ..; }"] {
         let items = crate::lexer::split(src).unwrap();
         assert!(select(src, &items).contains("struct RangeFull"), "{src}");
     }
