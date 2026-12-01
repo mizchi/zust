@@ -1904,6 +1904,11 @@ impl Cx<'_> {
                 _ => true,
             });
             if let Some(id) = id {
+                // (a fn item (`main.do_stuff()`) is not a fn pointer: a method of an impl for a fn pointer type, or of its
+                // trait, is not its, nor one whose where clause asks a trait only such impls give (rustc's E0599, E0277))
+                if matches!(ft, Ty::Fn(_)) && self.fn_item(strip_paren(recv)).is_some() {
+                    self.fn_item_method_error(id, ft, method)?;
+                }
                 let (v, t) = self.expr(recv, Some(ft))?;
                 let v = v.ok_or("internal: fn pointer without a value")?;
                 let (rv, rt) = match self.prog.sigs[id as usize].params.first() {
@@ -2890,6 +2895,26 @@ impl Cx<'_> {
             Some("Builder::spawn" | "__p_Builder::spawn") => self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from),
             _ => false,
         }
+    }
+
+    /// fn_item_method_error: a method call on a fn item whose method is that of an impl for a fn pointer type (or of
+    /// that impl's trait, a default), or asks of Self a trait that only impls for fn pointer types give
+    #[cold]
+    #[inline(never)]
+    fn fn_item_method_error(&self, id: u32, ft: Ty, method: &str) -> R<()> {
+        let sg = &self.prog.sigs[id as usize];
+        let shown = format!("fn item `{}`", self.prog.tn(ft));
+        let short = |b: &str| b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or("").to_string();
+        let only_fnptr = |tr: &str| self.prog.fnptr_impls.iter().any(|(_, t)| t == tr) && !self.prog.blanket_traits.contains(tr);
+        if matches!(sg.self_ty, Some(Ty::Fn(_))) || sg.self_ty.is_none() && sg.trait_of.as_deref().is_some_and(|t| only_fnptr(&short(t))) {
+            return err(SP, format!("no method named `{method}` found for {shown} in the current scope (E0599)"));
+        }
+        if let Some((_, bs)) = sg.generics.first() {
+            if let Some(b) = bs.iter().find(|b| only_fnptr(&short(b))) {
+                return err(SP, format!("the trait bound `{}: {}` is not satisfied (E0277): a fn item is not a fn pointer", self.prog.tn(ft), b.trim()));
+            }
+        }
+        Ok(())
     }
 
     /// A spawned closure given as a value, not written in the call (`spawn(f)`, `spawn({ move || .. })`,

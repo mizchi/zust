@@ -8258,6 +8258,10 @@ fn part102_default_methods_of_impls_for_raw_and_fn_pointers() {
     errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for *mut String { fn own(&self) -> u8 { 3 } }\ntrait Fp { fn twice(&self) -> u8 { 2 } }\nimpl Fp for fn() -> u8 {}\nfn g<U: Tr>(u: U) -> u8 { u.get() + u.own() }\nfn h() -> u8 { 1 }\npub fn f() -> u8 {\n    let mut s = String::new();\n    let p: *mut String = &mut s;\n    let k: fn() -> u8 = h;\n    p.own() + p.get() + g(p) + k.twice()\n}\nfn main() {}\n", &[], "pointer defaults");
     // (a pointer type the impl is not for: rustc's E0599)
     errors_at("trait Tr { fn get(&self) -> u8 { 7 } }\nimpl Tr for *mut String {}\npub fn f() -> u8 {\n    let s = String::new();\n    let q: *const String = &s;\n    q.get()\n}\nfn main() {}\n", &[(6, "raw pointer method `get`")], "other pointer type");
+    // (a fn item is not a fn pointer: an impl's method for a fn pointer type, its trait's default, or a where clause on
+    // Self that only such an impl gives (`main.do_stuff()`, traits/fn-pointer/suggest-wrap-parens-method.rs) is an error
+    // on it (rustc's E0599, E0277))
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for fn() -> u8 { fn own(&self) -> u8 { 3 } }\ntrait Foo {}\nimpl Foo for fn() {}\ntrait Bar { fn do_stuff(&self) where Self: Foo {} }\nimpl<T> Bar for T {}\nfn h() -> u8 { 1 }\nfn k() {}\npub fn a() -> u8 { h.own() }\npub fn b() -> u8 { h.get() }\npub fn c() { k.do_stuff() }\npub fn d() -> u8 { let p: fn() -> u8 = h; p.own() + p.get() }\nfn main() {}\n", &[(9, "no method named `own` found for fn item"), (10, "no method named `get` found for fn item"), (11, "`fn(): Foo` is not satisfied")], "fn items");
 }
 
 #[test]
