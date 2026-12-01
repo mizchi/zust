@@ -1711,9 +1711,29 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
     // only where some `crate::m::` names one of them are the tokens read)
     let b = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (nothing to do without a `crate::`: the `:`s found with memchr (`str::find` of an ASCII char), not a substring
+    // search, as this reads every program's whole text)
+    let mut from = 0;
+    let mut crate_path = false;
+    while let Some(k) = src[from..].find(':') {
+        let i = from + k;
+        from = i + 1;
+        if b.get(i + 1) == Some(&b':') && i >= 5 && &b[i - 5..i] == b"crate" && (i == 5 || !word(b[i - 6])) {
+            crate_path = true;
+            break;
+        }
+    }
+    if !crate_path {
+        return None;
+    }
     let mut names: Vec<&str> = vec![];
-    for (i, _) in src.match_indices("use ") {
-        if i > 0 && word(b[i - 1]) {
+    // (the `u`s found with memchr (`str::find` of an ASCII char), not a substring search: this pass reads every
+    // program's whole text)
+    let mut from = 0;
+    while let Some(k) = src[from..].find('u') {
+        let i = from + k;
+        from = i + 1;
+        if !b[i..].starts_with(b"use ") || (i > 0 && word(b[i - 1])) {
             continue;
         }
         let rest = &src[i + 4..];
@@ -1734,7 +1754,14 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
             }
         }
     }
-    if names.is_empty() || !names.iter().any(|m| src.contains(&format!("crate::{m}::"))) {
+    // (one pass over the `crate::`s: the name after one, followed by `::`)
+    let used = !names.is_empty()
+        && src.match_indices("crate::").any(|(i, m)| {
+            let r = &src[i + m.len()..];
+            let n = r.bytes().take_while(|&c| word(c)).count();
+            r[n..].starts_with("::") && names.contains(&&r[..n])
+        });
+    if !used {
         return None;
     }
     let s = src.as_bytes();
