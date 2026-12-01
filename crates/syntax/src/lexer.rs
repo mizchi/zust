@@ -1261,6 +1261,92 @@ mod dep {
         assert!(out.contains("let _ = cc__make();"), "{out}");
     }
 
+    #[test]
+    fn lifted_impls_do_not_export_block_trait_imports() {
+        let src = r#"struct Writer; struct A; struct B;
+const _: () = { use std::fmt::Write as _; const N: u8 = 1; impl A { fn f() { Writer.write_fmt(format_args!("{}", N)).unwrap(); } } };
+const _: () = { use std::io::Write as Io; const N: u8 = 2; impl B { fn f() { Writer.write_fmt(format_args!("{}", N)).unwrap(); } } };"#;
+        let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
+        let out = hoist_nested_items(&flat).unwrap_or(flat);
+        assert!(out.contains("const _: () = { use std::fmt::Write as _;"), "{out}");
+        assert!(out.contains("const _: () = { use std::io::Write as Io;"), "{out}");
+    }
+
+    #[test]
+    fn lifted_impls_keep_locally_declared_traits_in_scope() {
+        let src = r#"struct Writer; struct A; struct B;
+const _: () = { trait Value { fn value(&self) -> u8; } impl Value for Writer { fn value(&self) -> u8 { 3 } } const N: u8 = 1; impl A { fn f() -> u8 { Writer.value() + N } } };
+const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } trait Value { fn value(&self) -> u8; } impl Value for Writer { fn value(&self) -> u8 { 6 } } };"#;
+        let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
+        let out = hoist_nested_items(&flat).unwrap_or(flat);
+        assert!(out.contains("const _: () = { trait Value"), "{out}");
+        assert!(out.contains("const _: () = { const N: u8 = 2; impl B"), "{out}");
+    }
+
+    #[test]
+    fn anon_const_items_with_observable_names_keep_their_scope() {
+        let src = r##"struct A; struct B;
+const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };
+const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u8 { FLAG } } };"##;
+        let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
+        let out = hoist_nested_items(&flat).unwrap_or(flat);
+        assert!(out.contains("const _: () = { const N: usize = 7;"), "{out}");
+        assert!(out.contains("const _: () = { #[unsafe(no_mangle)] static FLAG"), "{out}");
+    }
+
+    #[test]
+    fn hoisted_names_leave_existing_identifiers_in_scope() {
+        let src = "const N__h0: u8 = 10; const N__h0_: u8 = 5; struct A; const _: () = { const N: u8 = 7; impl A { fn get() -> u8 { N + N__h0 + N__h0_ } } };";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("N__h0__ + N__h0 + N__h0_"), "{out}");
+    }
+
+    #[test]
+    fn scoped_extern_crates_stay_with_their_impls() {
+        for body in ["me::X", "me::X + N"] {
+            let src = format!("const X: u8 = 1; struct A; const _: () = {{ extern crate self as me; const N: u8 = 7; impl A {{ fn get() -> u8 {{ {body} }} }} }};");
+            let flat = flatten_modules(&src).unwrap_or(src);
+            let out = hoist_nested_items(&flat).unwrap_or(flat);
+            assert!(out.contains("extern crate self as me; const N: u8 = 7; impl A"), "{out}");
+        }
+    }
+
+    #[test]
+    fn lifted_type_names_preserve_associated_binding_keys() {
+        let src = "struct A; const _: () = { type Item = u8; impl A { fn get() -> impl Iterator<Item = Item> { [7u8].into_iter() } } };";
+        let out = hoist_nested_items(src).unwrap();
+        let name = out.split("type ").nth(1).unwrap().split_whitespace().next().unwrap();
+        assert_ne!(name, "Item");
+        assert!(out.contains(&format!("Iterator<Item = {name}>")), "{out}");
+        let bounds = "Tr<X, Item<'a> = Item, Other<Item = Y>, Item: Copy>";
+        let toks = tokenize(bounds.as_bytes());
+        let keys: Vec<_> = toks.iter().enumerate().filter(|(k,t)| t.0 == 0 && assoc_binding_key(&toks, bounds.as_bytes(), *k)).map(|(_,t)| &bounds[t.1..t.2]).collect();
+        assert_eq!(keys, ["Item", "Item", "Item"]);
+    }
+
+    #[test]
+    fn lifting_items_leaves_labels_and_lifetimes_alone() {
+        let src = "struct A; const _: () = { const N: u8 = 3; fn done() {} impl A { fn get<'done>(x: &'done u8) -> &'done u8 { 'done: loop { break 'done; } let _ = N; x } } };";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("fn get<'done>(x: &'done u8) -> &'done u8"), "{out}");
+        assert!(out.contains("'done: loop { break 'done; }"), "{out}");
+        assert!(!out.contains("'done__"), "{out}");
+    }
+
+    #[test]
+    fn lifted_foreign_statics_keep_their_link_symbols() {
+        let src = r#"struct A; struct B;
+const _: () = { const N: u8 = 1; unsafe extern "C" { static X: u8; } impl A { fn get() -> u8 { unsafe { X + N } } } };
+const _: () = { const N: u8 = 2; unsafe extern "C" { #[link_name = "elsewhere"] pub(crate) static mut X: u8; } impl B { fn get() -> u8 { unsafe { X + N } } } };"#;
+        let out = hoist_nested_items(src).unwrap();
+        assert_eq!(out.matches("#[link_name = \"X\"]").count(), 1, "{out}");
+        assert_eq!(out.matches("#[link_name = \"elsewhere\"]").count(), 1, "{out}");
+        let names: Vec<_> = out.match_indices("static ").map(|(i, _)| out[i + 7..].trim_start_matches("mut ").split(':').next().unwrap()).collect();
+        assert_eq!(names.len(), 2, "{out}");
+        assert_ne!(names[0], names[1], "{out}");
+        for name in names { assert!(out.contains(&format!("unsafe {{ {name} + ")), "{out}"); }
+    }
+
     /// A field's shorthand named like a renamed item (convert_case's `Custom { len, .. } => len` beside its module's
     /// `fn len`, which a crate's prefix renames): the field keeps its name and the binding is renamed as its uses are.
     /// A block of that one name, after a condition or a fn's return type, stays a block
@@ -1274,6 +1360,15 @@ mod dep {
         assert!(out.contains("let p = d__sep__P { len }; d__sep__P { len: p.len }"), "{out}");
         assert!(out.contains("let g = if b == X { d__sep__len } else { d__sep__len };"), "{out}");
         assert!(out.contains("-> d__sep__P { d__sep__P { len } }"), "{out}");
+    }
+
+    #[test]
+    fn lifted_const_imports_keep_each_scopes_binding() {
+        let src = "struct A; struct B;
+const _: () = { use std::mem::{size_of, align_of as align}; const N: usize = size_of::<u8>() + align::<u8>(); impl A { fn get() -> usize { N } } };
+const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B { fn get() -> usize { N } } };";
+        let out = hoist_nested_items(src).unwrap_or_else(|| src.to_string());
+        assert_eq!(out, src);
     }
 
     fn ren(src: &str) -> String {
@@ -2542,12 +2637,17 @@ fn anon_const_head(s: &[u8], toks: &[(u8, usize, usize)], k: usize) -> bool {
     false
 }
 
-/// The body of an anonymous const that opens at token k (`const _: () = {`), when it is on one line (a macro wrote
-/// it): the names of the types it defines at its top level, which stay in it. None when it is not on one line (read
-/// where it is, as before); Some(None) when it is skipped whole, as before this branch: an item that would go out names
-/// a type, const or static that stays (`const _: () = { type Local = u32; fn helper(_: Local) {} };` would lose `Local`)
+enum AnonBody<'a> {
+    Keep,
+    KeepTypes(Vec<&'a [u8]>),
+    HoistTogether,
+}
+
+/// How to expose impls from a one-line anonymous const (typical macro output).
+/// Keep compile-time items local when siblings that need to be visible outside can stand alone.
+/// An impl on an outer type may depend on the block's items, including through a helper.
 #[inline(never)]
-fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Option<Option<Vec<&'a [u8]>>> {
+fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Option<AnonBody<'a>> {
     let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
     let ident = |k: usize| toks[k].0 == 0;
@@ -2557,6 +2657,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
     let mut names: Vec<&[u8]> = vec![];
     // (and the consts and statics, which stay too)
     let mut values: Vec<&[u8]> = vec![];
+    let mut scoped_traits = false;
     let mut d = 0i32;
     let mut j = k + 1;
     while j < toks.len() {
@@ -2567,6 +2668,11 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
                 break;
             }
             d -= 1;
+        } else if d == 0 && ident(j) && tok(j) == b"extern" && j + 1 < toks.len() && tok(j + 1) == b"crate" {
+            // A block-local crate binding must stay visible to paths in its impls.
+            return Some(AnonBody::Keep);
+        } else if d == 0 && ident(j) && matches!(tok(j), b"use" | b"trait") {
+            scoped_traits = true;
         } else if d == 0 && ident(j) && matches!(tok(j), b"struct" | b"enum" | b"union" | b"type") && j + 1 < toks.len() && ident(j + 1) && item_start(j) {
             names.push(tok(j + 1));
         } else if d == 0 && ident(j) && matches!(tok(j), b"const" | b"static") && j + 2 < toks.len() && item_start(j) {
@@ -2581,10 +2687,12 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         return None;
     }
     if names.is_empty() && values.is_empty() {
-        return Some(Some(names));
+        return Some(AnonBody::KeepTypes(names));
     }
     // (its items at the top level, from their first word to their `;` or closing brace: one that goes out (a fn,
     // `use`, trait, extern block, or an impl for none of its types) must not name what stays)
+    let mut outer_impl = false;
+    let mut depends_on_local = false;
     let mut i = k + 1;
     while i < j {
         if is_sym(i, b'#') || is_sym(i, b';') {
@@ -2624,12 +2732,619 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             (start..h).any(|q| ident(q) && names.contains(&tok(q)))
         };
         let goes_out = matches!(kind, Some(b"fn" | b"use" | b"trait" | b"impl" | b"mod" | b"extern")) && !local_impl;
-        if goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q)))) {
-            return Some(None);
+        outer_impl |= kind == Some(b"impl") && !local_impl;
+        depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
+        if outer_impl && depends_on_local {
+            // A trait declaration or import can introduce methods without a reference to the trait name.
+            // Likewise, a linker symbol or a name observed by a macro cannot always be renamed as a Rust token.
+            let observes_names = scoped_traits || (k + 1..j).any(|q| {
+                if ident(q) {
+                    return matches!(tok(q), b"no_mangle" | b"stringify" | b"asm" | b"global_asm");
+                }
+                if toks[q].0 != 2 { return false; }
+                let lit = tok(q);
+                // Named format fields and widths can refer to block items, including unit constructors and
+                // helpers. Literal escapes can spell the delimiters or identifiers themselves.
+                if lit.windows(2).any(|w| matches!(w, b"\\x" | b"\\u")) { return true; }
+                lit.split(|&c| c == b'{').skip(1).any(|field| {
+                    let field = field.split(|&c| c == b'}').next().unwrap_or_default();
+                    field.split(|&c| !is_ident_cont(c)).any(|part| {
+                        // A zero-padding flag can precede a width name directly, as in "{:0N$}".
+                        let Some(start) = part.iter().position(|&c| is_ident_start(c)) else { return false };
+                        let word = &part[start..];
+                        names.contains(&word) || values.contains(&word) || (k + 1..j).any(|r| ident(r) && tok(r) == word
+                            && (matches!(tok(r - 1), b"fn" | b"static") || tok(r - 1) == b"mut" && r > k + 1 && tok(r - 2) == b"static"))
+                    })
+                })
+            });
+            return Some(if observes_names { AnonBody::Keep } else { AnonBody::HoistTogether });
         }
         i = end + 1;
     }
-    Some(Some(names))
+    Some(if depends_on_local { AnonBody::Keep } else { AnonBody::KeepTypes(names) })
+}
+
+/// The name on the left of an associated type binding or bound belongs to its
+/// trait. Its own generic arguments and the right-hand type still use local names.
+fn assoc_binding_key(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let sym = |i: usize| toks.get(i).filter(|t| t.0 == 1 && t.2 == t.1 + 1).map(|t| s[t.1]);
+    if k == 0 || !matches!(sym(k - 1), Some(b'<' | b',')) { return false; }
+    let mut end = k + 1;
+    if sym(end) == Some(b'<') {
+        let mut depth = 1;
+        end += 1;
+        while depth > 0 && end < toks.len() {
+            match sym(end) {
+                Some(b'<') => depth += 1,
+                Some(b'>') if sym(end - 1) != Some(b'-') => depth -= 1,
+                Some(b';') => return false,
+                _ => {}
+            }
+            end += 1;
+        }
+    }
+    let next = sym(end + 1);
+    match sym(end) {
+        Some(b'=') if !(matches!(next, Some(b'=' | b'>')) && toks[end + 1].1 == toks[end].2) => {}
+        Some(b':') if next != Some(b':') => {}
+        _ => return false,
+    }
+    // A comma in a value argument list or struct literal does not start a binding.
+    let mut depth = 0;
+    for i in (0..k).rev() {
+        match sym(i) {
+            Some(b'<') if depth == 0 => return true,
+            Some(b'(' | b'[' | b'{' | b';') if depth == 0 => return false,
+            Some(b'>') if i == 0 || sym(i - 1) != Some(b'-') => depth += 1,
+            Some(b')' | b']' | b'}') => depth += 1,
+            Some(b'<' | b'(' | b'[' | b'{') => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let tok = |i: usize| &s[toks[i].1..toks[i].2];
+    if k == 0 || k + 1 >= toks.len() || tok(k + 1) != b":" || k + 2 < toks.len() && tok(k + 2) == b":"
+        || !matches!(tok(k - 1), b"{" | b"," | b"pub" | b"]" | b")") {
+        return false;
+    }
+    let mut depth = 0;
+    for j in (0..k).rev() {
+        match tok(j) {
+            // A comma can also introduce the next type predicate in an item signature.
+            b"where" if depth == 0 && !s[..toks[j].1].ends_with(b"r#") => return false,
+            b";" if depth == 0 => return false,
+            b"}" | b")" | b"]" => depth += 1,
+            b"{" | b"(" | b"[" if depth == 0 => return tok(j) == b"{",
+            b"{" | b"(" | b"[" => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Tokens that a local or generic binding shadows when an item is renamed. Both renamers
+/// use the same type contexts, so a value binding cannot hide a type in a generic argument.
+fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], item_pattern: &dyn Fn(usize) -> bool) -> Vec<bool> {
+    let tok = |k: usize| &s[toks[k].1..toks[k].2];
+    let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
+    let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
+    // (a name a fn binds itself, a parameter `guard: Self` or a `let guard = ..`, is that local in the fn's body, not
+    // the item of that name: `fn into_inner(guard: Self) { ManuallyDrop::new(guard) }` next to `pub fn guard`)
+    let mut local_tok: Vec<bool> = vec![false; toks.len()];
+    {
+        let mut close: Vec<usize> = vec![usize::MAX; toks.len()];
+        let mut st: Vec<usize> = vec![];
+        // (and where the `<`s and the `fn`s are: the loops below start only there)
+        let mut lts: Vec<usize> = vec![];
+        let mut fns: Vec<usize> = vec![];
+        for (k, t) in toks.iter().enumerate() {
+            match t.0 {
+                1 if t.2 == t.1 + 1 => match s[t.1] {
+                    b'(' | b'{' | b'[' => st.push(k),
+                    b')' | b'}' | b']' => {
+                        if let Some(o) = st.pop() {
+                            close[o] = k;
+                        }
+                    }
+                    b'<' => lts.push(k),
+                    _ => {}
+                },
+                0 if t.2 == t.1 + 2 && &s[t.1..t.2] == b"fn" => fns.push(k),
+                _ => {}
+            }
+        }
+        // (asked of every parameter and `let` of every fn, and there may be hundreds of renamed names: by first byte and
+        // length, one or two comparisons each)
+        let rn_key = |w: &[u8]| (w[0] as usize).wrapping_mul(31).wrapping_add(w.len()) & 255;
+        let mut rn_buckets: Vec<Vec<&[u8]>> = vec![vec![]; if renamed_names.is_empty() { 0 } else { 256 }];
+        for &n in renamed_names.iter().filter(|n| !n.is_empty()) {
+            rn_buckets[rn_key(n)].push(n);
+        }
+        let is_renamed = |w: &[u8]| !w.is_empty() && !rn_buckets.is_empty() && rn_buckets[rn_key(w)].iter().any(|n| *n == w);
+        // (the names a generic parameter list `<..>` at g declares, of those, and the index of its `>`: `<C, const N:
+        // usize, T: Tr<C>>` declares C, N and T)
+        let generics = |g: usize| -> (Vec<&[u8]>, usize) {
+            let mut names = vec![];
+            let mut d = 0usize;
+            let mut q = g;
+            while q < toks.len() {
+                if is_sym(q, b'<') {
+                    d += 1;
+                } else if is_sym(q, b'>') && !(q >= 1 && is_sym(q - 1, b'-')) {
+                    d -= 1;
+                    if d == 0 {
+                        return (names, q);
+                    }
+                } else if (is_sym(q, b'(') || is_sym(q, b'[') || is_sym(q, b'{')) && close[q] != usize::MAX {
+                    // (`const B: bool = { 2 > 1 }`: its `>` is no end)
+                    q = close[q];
+                // (not a lifetime's name: `fn union<'union>()` binds no type `union`, which the item's `&'union union`
+                // still names)
+                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && is_renamed(tok(q))
+                    && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
+                {
+                    names.push(tok(q));
+                }
+                q += 1;
+            }
+            (names, toks.len() - 1)
+        };
+        // (a generic parameter in its scope, where it is no later path segment: `C`, `x: C`, `C: Tr`, and a path's root,
+        // `C::default()`; not `a::C`)
+        let local_at = |q: usize| toks[q].0 == 0 && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':'));
+        // (an item's generic parameters, in the whole item: `impl<C> X<C> { .. }`, `struct S<C>(C);`)
+        // (from each `<`: an item's when `impl` or `struct S` / `enum E` / .. is before it)
+        for &g in lts.iter().filter(|_| !renamed_names.is_empty()) {
+            let k = g;
+            if k == 0 || k + 1 >= toks.len() {
+                continue;
+            }
+            let item = is_id(k - 1, b"impl")
+                || (k >= 2 && toks[k - 1].0 == 0 && [&b"struct"[..], b"enum", b"union", b"trait", b"type"].iter().any(|w| is_id(k - 2, w)));
+            if !item {
+                continue;
+            }
+            let (names, ge) = generics(g);
+            if !names.is_empty() {
+                let mut e = ge + 1;
+                while e < toks.len() && !is_sym(e, b'{') && !is_sym(e, b';') {
+                    if (is_sym(e, b'(') || is_sym(e, b'[')) && close[e] != usize::MAX {
+                        e = close[e];
+                    }
+                    e += 1;
+                }
+                let until = if e < toks.len() && is_sym(e, b'{') && close[e] != usize::MAX { close[e] } else { e.min(toks.len() - 1) };
+                for q in g + 1..until {
+                    if names.contains(&tok(q)) && local_at(q) {
+                        local_tok[q] = true;
+                    }
+                }
+            }
+        }
+        // (whether the `|` at q opens a closure's parameters: after a `(` / `,` / `=` / `{` / `;` / `[` / `=>` / a field's
+        // `:`, or `move` / `return`; not an operator's or a pattern's `|`, which follows an operand)
+        let closure_opens = |q: usize| {
+            q >= 1
+                && (is_sym(q - 1, b'(') || is_sym(q - 1, b',') || is_sym(q - 1, b'{') || is_sym(q - 1, b';') || is_sym(q - 1, b'[')
+                    || (is_sym(q - 1, b'=') && !(q >= 2 && matches!(s[toks[q - 2].1], b'=' | b'!' | b'<' | b'>') && toks[q - 2].2 == toks[q - 1].1))
+                    || (is_sym(q - 1, b'>') && q >= 2 && is_sym(q - 2, b'=') && toks[q - 2].2 == toks[q - 1].1)
+                    || (is_sym(q - 1, b':') && !(q >= 2 && is_sym(q - 2, b':')))
+                    || is_id(q - 1, b"move")
+                    || is_id(q - 1, b"return"))
+        };
+        // Function and closure parameters use the same patterns. A field label, path, or
+        // type annotation never shadows a value elsewhere in the body.
+        let parameter_names = |start: usize, end: usize| {
+            let mut names = vec![];
+            let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
+            for j in start..end {
+                if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') { depth += 1; }
+                else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') { depth -= 1; }
+                else if ty && is_sym(j, b'<') { angle += 1; }
+                else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') { angle -= 1; }
+                else if depth == 0 && angle <= 0 && is_sym(j, b',') { ty = false; angle = 0; }
+                else if depth == 0 && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') { ty = true; }
+                else if !ty && toks[j].0 == 0 && is_renamed(tok(j)) && !item_pattern(j)
+                    && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
+                    && !(j >= 2 && is_sym(j - 1, b':') && is_sym(j - 2, b':'))
+                    && !(is_sym(j + 1, b':') && (depth > 0 || is_sym(j + 2, b':')))
+                    && !matches!(tok(j + 1), b"(" | b"{" | b"!" | b"<")
+                {
+                    names.push(j);
+                }
+            }
+            names
+        };
+        // (no name to bind: nothing for a function to make local)
+        let mut fi = if renamed_names.is_empty() { fns.len() } else { 0 };
+        let mut k = 0;
+        while fi < fns.len() {
+            // (the next `fn` at or after k: one inside a body that was read goes too, as before)
+            if fns[fi] < k {
+                fi += 1;
+                continue;
+            }
+            k = fns[fi];
+            fi += 1;
+            if k + 2 >= toks.len() || toks[k + 1].0 != 0 {
+                continue;
+            }
+            // (each name and where it is the local: a generic parameter or a parameter in the whole function, a `let`
+            // after its statement to the end of its block)
+            let mut bound: Vec<(&[u8], usize, usize)> = vec![];
+            // (the parameters: `(`, after the generics; a generic parameter is a path's root too, `C::default()`)
+            let mut p = k + 2;
+            let mut generic_names: Vec<&[u8]> = vec![];
+            if is_sym(p, b'<') {
+                let (names, ge) = generics(p);
+                for n in names {
+                    bound.push((n, p + 1, usize::MAX));
+                    generic_names.push(n);
+                }
+                p = ge + 1;
+            }
+            if p >= toks.len() || !is_sym(p, b'(') || close[p] == usize::MAX {
+                k += 1;
+                continue;
+            }
+            let pe = close[p];
+            // (the body: the first `{` after the parameters, or none (`;`: then the signature's end))
+            let mut b = pe + 1;
+            while b < toks.len() && !is_sym(b, b'{') && !is_sym(b, b';') {
+                b += 1;
+            }
+            let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
+            let be = if body { close[b] } else { b.min(toks.len() - 1) };
+            for q in parameter_names(p + 1, pe) {
+                bound.push((tok(q), q, q));
+                if body { bound.push((tok(q), b + 1, be)); }
+            }
+            for q in (b + 1..be).filter(|_| body) {
+                if is_id(q, b"let") {
+                    let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
+                    // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
+                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
+                    if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
+                        // (the end of the innermost block around the `let`)
+                        let mut d = 0usize;
+                        let mut o = q;
+                        let mut until = be;
+                        while o > b {
+                            o -= 1;
+                            if is_sym(o, b'}') {
+                                d += 1;
+                            } else if is_sym(o, b'{') {
+                                if d == 0 {
+                                    until = close[o];
+                                    break;
+                                }
+                                d -= 1;
+                            }
+                        }
+                        // (the name itself, then after its statement: `let release = release(1);` calls the item. An
+                        // `if let` / `while let` binds in its body only: from its `{`, not in its scrutinee)
+                        let cond = q > b + 1 && (is_id(q - 1, b"if") || is_id(q - 1, b"while") || is_sym(q - 1, b'&'));
+                        // (the scrutinee's own blocks are not the body: `= { 3 } {`, after an operator, and the block of
+                        // a `match` / `if` / `loop` .. in it)
+                        let mut pend = 0usize;
+                        let mut j = n + 1;
+                        while j < be && !is_sym(j, b';') {
+                            if cond && is_sym(j, b'{') {
+                                let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]);
+                                if (pend > 0 || after_op) && close[j] != usize::MAX {
+                                    pend = pend.saturating_sub(1);
+                                    j = close[j] + 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                            if cond && toks[j].0 == 0 && matches!(tok(j), b"match" | b"if" | b"while" | b"for" | b"loop" | b"unsafe" | b"async" | b"else") {
+                                pend += 1;
+                            }
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || (!cond && is_sym(j, b'{'))) && close[j] != usize::MAX {
+                                j = close[j];
+                            }
+                            j += 1;
+                        }
+                        let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
+                        bound.push((tok(n), n, n));
+                        bound.push((tok(n), j, until));
+                    }
+                } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
+                    // (a closure's parameters, `|from_ref: &u8| *from_ref`: in its body, to the end of the expression
+                    // (or of its block))
+                    let mut c = q + 1;
+                    while c < be && !is_sym(c, b'|') {
+                        if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
+                            c = close[c];
+                        }
+                        c += 1;
+                    }
+                    // (most closures' parameters have no such name: nothing more to read of them)
+                    if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                        continue;
+                    }
+                    let names = parameter_names(q + 1, c.min(be));
+                    if !names.is_empty() && c < be {
+                        let mut e = c + 1;
+                        if e + 1 < be && is_sym(e, b'-') && is_sym(e + 1, b'>') {
+                            while e < be && !is_sym(e, b'{') {
+                                e += 1;
+                            }
+                        }
+                        // (the body, after the parameters and the result type: their types are not in the binding's
+                        // scope, `|N: N| 42` names the import N in its type)
+                        let body_from = e;
+                        let until = if e < be && is_sym(e, b'{') && close[e] != usize::MAX {
+                            close[e]
+                        } else {
+                            // (an expression: to the `,` / `;` or the closing bracket it ends at)
+                            while e < be && !is_sym(e, b',') && !is_sym(e, b';') && !is_sym(e, b')') && !is_sym(e, b']') && !is_sym(e, b'}') {
+                                if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                            e
+                        };
+                        for j in names {
+                            bound.push((tok(j), j, j));
+                            bound.push((tok(j), body_from, until));
+                        }
+                    }
+                }
+            }
+            if !bound.is_empty() {
+                let is_bound = |q: usize| bound.iter().any(|&(nm, from, until)| nm == tok(q) && q >= from && q <= until);
+                // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
+                //  not the parameter)
+                let type_only = |q: usize| {
+                    q >= 2 && (is_id(q - 1, b"mut") || is_id(q - 1, b"const")) && is_sym(q - 2, b'*')
+                        || q >= 2 && is_sym(q - 1, b'>') && is_sym(q - 2, b'-')
+                        // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)
+                        || (type_place_before(toks, s, q) && !is_sym(q - 1, b':') && !is_sym(q - 1, b'<') && !is_id(q - 1, b"as"))
+                };
+                // (a `let`'s type annotation, `let v: N = ..` / `let v: Option<N>;`, and a turbofish's arguments,
+                // `f::<N>()`: types only, where no local is, so a bound name there is the item: `|N: u8| { let v: N = ..
+                // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value. A const expression in them, a
+                // `{ .. }` block or an array's length after its `;` (`f::<{ let n = 3; n }>()`, `[u8; { n }]`), is an
+                // expression, with its locals: not marked)
+                let mut type_ctx = vec![false; if body { be - b + 1 } else { 0 }];
+                let mark = |type_ctx: &mut Vec<bool>, from: usize, to: usize| {
+                    // (the brackets open around j, with their ends: an array's `;` ends its type)
+                    let mut open: Vec<(bool, usize)> = vec![];
+                    let mut j = from;
+                    while j < to {
+                        while open.last().is_some_and(|&(_, c)| j > c) {
+                            open.pop();
+                        }
+                        if is_sym(j, b'{') && close[j] != usize::MAX {
+                            j = close[j] + 1;
+                            continue;
+                        }
+                        if (is_sym(j, b'[') || is_sym(j, b'(')) && close[j] != usize::MAX {
+                            open.push((is_sym(j, b'['), close[j]));
+                        } else if is_sym(j, b';') && open.last().is_some_and(|&(sq, _)| sq) {
+                            j = open.pop().map_or(j, |(_, c)| c) + 1;
+                            continue;
+                        }
+                        type_ctx[j - b] = true;
+                        j += 1;
+                    }
+                };
+                // (and the items in the body, `fn inner(x: N)`, `struct W(N);`, `impl`, `use`, ..: they never see the
+                // fn's locals, so none of its bindings holds in them; their own fns are read on their own)
+                let mut in_item = vec![false; type_ctx.len()];
+                let item_at = |q: usize| -> Option<bool> {
+                    // (Some(true): the item ends at its `;` only (its `{ .. }` is a value in it); Some(false): at a `;` or
+                    // its `{ .. }` body)
+                    let id_after = q + 1 < be && toks[q + 1].0 == 0;
+                    if toks[q].0 != 0 {
+                        return None;
+                    }
+                    match tok(q) {
+                        b"fn" | b"struct" | b"enum" | b"trait" | b"mod" if id_after => Some(false),
+                        b"union" if id_after && q + 2 < be && (is_sym(q + 2, b'{') || is_sym(q + 2, b'<')) => Some(false),
+                        b"impl" if id_after || is_sym(q + 1, b'<') => Some(false),
+                        b"macro_rules" if is_sym(q + 1, b'!') => Some(false),
+                        b"type" | b"use" if id_after || is_sym(q + 1, b':') || is_sym(q + 1, b'{') => Some(true),
+                        // (a `const` / `static` item, not a `const { .. }` block, which sees the locals; `const fn` is a fn)
+                        b"const" if is_id(q + 1, b"fn") || is_id(q + 1, b"unsafe") => Some(false),
+                        b"const" | b"static" if id_after && q + 2 < be && (is_sym(q + 2, b':') || is_id(q + 1, b"mut")) => Some(true),
+                        _ => None,
+                    }
+                };
+                let mut q = b + 1;
+                while body && q < be {
+                    if let Some(semi_only) = item_at(q) {
+                        let mut j = q + 1;
+                        while j < be && !is_sym(j, b';') {
+                            if is_sym(j, b'{') && close[j] != usize::MAX {
+                                if !semi_only {
+                                    j = close[j];
+                                    break;
+                                }
+                                j = close[j];
+                            } else if (is_sym(j, b'(') || is_sym(j, b'[')) && close[j] != usize::MAX {
+                                j = close[j];
+                            }
+                            j += 1;
+                        }
+                        let j = j.min(be);
+                        in_item[q - b..=j - b].fill(true);
+                        q = j + 1;
+                        continue;
+                    }
+                    if is_id(q, b"let") {
+                        // (the pattern's own `:`, before its `=` / `;`: `let (a, b): (N, N)`, not `let S { x: px }`'s)
+                        let mut j = q + 1;
+                        let mut colon = None;
+                        while j < be && !is_sym(j, b'=') && !is_sym(j, b';') {
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j] + 1;
+                                continue;
+                            }
+                            if is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                colon = Some(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some(c0) = colon {
+                            // (to the `=` / `;` outside `<..>` (`Box<dyn Iterator<Item = N>>`) and brackets (`[u8; N]`))
+                            let mut angle = 0i32;
+                            let mut j = c0 + 1;
+                            while j < be {
+                                if is_sym(j, b'<') {
+                                    angle += 1;
+                                } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                    angle -= 1;
+                                } else if angle <= 0 && (is_sym(j, b'=') || is_sym(j, b';')) {
+                                    break;
+                                } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                    j = close[j];
+                                }
+                                j += 1;
+                            }
+                            mark(&mut type_ctx, c0 + 1, j.min(be));
+                        }
+                    } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
+                        let mut angle = 1i32;
+                        let mut j = q + 1;
+                        while j < be {
+                            if is_sym(j, b'<') {
+                                angle += 1;
+                            } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                                if angle == 0 {
+                                    break;
+                                }
+                            } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j];
+                            }
+                            j += 1;
+                        }
+                        mark(&mut type_ctx, q + 1, j.min(be));
+                    } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
+                        // (a closure's parameters' types, each from its pattern's `:` to the next `,` outside brackets and
+                        // `<..>`, and its result type, `-> T` to its body's `{`: `|x: &N, y: (N, u8)|`, `|x| -> Option<N>`)
+                        let mut c = q + 1;
+                        while c < be && !is_sym(c, b'|') {
+                            if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
+                                c = close[c];
+                            }
+                            c += 1;
+                        }
+                        let (mut j, mut from, mut angle) = (q + 1, None, 0i32);
+                        while j < c {
+                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
+                                j = close[j] + 1;
+                                continue;
+                            }
+                            if from.is_some() && is_sym(j, b'<') {
+                                angle += 1;
+                            } else if from.is_some() && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
+                                angle -= 1;
+                            } else if is_sym(j, b',') && angle <= 0 {
+                                if let Some(f) = from.take() {
+                                    mark(&mut type_ctx, f, j);
+                                }
+                                angle = 0;
+                            } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
+                                from = Some(j + 1);
+                            }
+                            j += 1;
+                        }
+                        if let Some(f) = from {
+                            mark(&mut type_ctx, f, c.min(be));
+                        }
+                        if c + 2 < be && is_sym(c + 1, b'-') && is_sym(c + 2, b'>') {
+                            let (mut e, mut angle) = (c + 3, 0i32);
+                            while e < be {
+                                if is_sym(e, b'<') {
+                                    angle += 1;
+                                } else if is_sym(e, b'>') {
+                                    angle -= 1;
+                                } else if is_sym(e, b'{') && angle <= 0 {
+                                    break;
+                                } else if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                            mark(&mut type_ctx, c + 3, e.min(be));
+                        }
+                    }
+                    q += 1;
+                }
+                let in_type_ctx = |q: usize| q > b && q - b < type_ctx.len() && type_ctx[q - b];
+                let in_item = |q: usize| q > b && q - b < in_item.len() && in_item[q - b];
+                for q in k + 2..be {
+                    if in_item(q) {
+                        continue;
+                    }
+                    // (a generic parameter is a type: it stays the fn's there too, `fn id<C>(x: C) -> C`)
+                    if (type_only(q) || in_type_ctx(q)) && !generic_names.contains(&tok(q)) {
+                        continue;
+                    }
+                    if toks[q].0 == 0 && is_bound(q) && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':')) && !is_sym(q + 1, b':')
+                        || (toks[q].0 == 0 && is_bound(q) && q + 2 <= be && is_sym(q + 1, b':') && !is_sym(q + 2, b':'))
+                        || (generic_names.contains(&tok(q)) && is_bound(q) && local_at(q))
+                    {
+                        local_tok[q] = true;
+                    }
+                }
+            }
+            k = b;
+        }
+    }
+    local_tok
+}
+
+/// Enum variant declarations are members of the enum. Their names stay put when a block or module item is renamed.
+fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
+    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
+    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
+    let mut variant_toks: Vec<usize> = vec![];
+    let mut k = 0;
+    while k + 1 < toks.len() {
+        if is_id(k, b"enum") && toks[k + 1].0 == 0 {
+            let mut j = k + 2;
+            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
+                j += 1;
+            }
+            if j < toks.len() && is_sym(j, b'{') {
+                let mut d = 0i32;
+                let mut expect = true;
+                let mut m = j;
+                while m < toks.len() {
+                    if is_sym(m, b'{') || is_sym(m, b'(') || is_sym(m, b'[') {
+                        d += 1;
+                    } else if is_sym(m, b'}') || is_sym(m, b')') || is_sym(m, b']') {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    } else if d == 1 {
+                        if is_sym(m, b',') {
+                            expect = true;
+                        } else if is_sym(m, b'#') {
+                            // 属性はそのまま
+                        } else if expect && toks[m].0 == 0 {
+                            variant_toks.push(m);
+                            expect = false;
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+        k += 1;
+    }
+    variant_toks
 }
 
 /// The token of the `}` that closes the `{` at token k (the last token when it is not closed)
@@ -2721,6 +3436,9 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     // consts and statics go out, as a fn body's do. Each one's `{` (token), and the types it defines, which stay in it:
     // an impl for one stays too)
     let mut anons: Vec<(usize, Vec<&[u8]>)> = vec![];
+    // Body openers whose items are moved together. Even a unique local name needs a scoped name.
+    let mut lifted_anons = Vec::new();
+    let mut foreign_items = LMap::default();
     // (a top-level `const` / `static` whose initializer is a block, `const F: fn() = { fn broken() {..} broken };`: the
     // block's items are hoisted as a fn body's are. Set at the item's keyword, until its `;`)
     let mut init_item = false;
@@ -2730,6 +3448,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     // 入れ子のアイテムの名前と、それを含む関数の本体 (開き括弧のトークン位置)。閉じた本体の (開き, 閉じ)
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
+    let mut pattern_items = Vec::new();
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
     // (an item's scope is its innermost block, `{ struct Bar; } { struct Bar; }` two: the `{` before its statement,
@@ -2859,7 +3578,8 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             let anon_keeps = in_anon && !extern_block && (!matches!(t, b"impl" | b"use" | b"fn" | b"trait") || (t == b"impl" && local_impl()));
             // (an anonymous const that stays, in another one's body: its own body is one too)
             // (its `{` is found as any anonymous const's is)
-            if anon_keeps && t == b"const" && ik + 1 < toks.len() && tok(ik + 1) == b"_" {
+            let nested_anon = t == b"const" && ik + 1 < toks.len() && tok(ik + 1) == b"_";
+            if nested_anon && (anon_keeps || fn_bodies.last().is_some_and(|&(_, open)| lifted_anons.contains(&open))) {
             } else if anon_keeps && item_kw && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && is_sym(ik + 1, b"<"))) {
                 // (another item that stays, `impl Section { fn len(&self) .. }`, `impl<T> Local<T> { .. }`: past its end,
                 // whose fns are its own)
@@ -3010,14 +3730,22 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         }
                         _ => HOIST_NS_BOTH,
                     };
-                    nested_names.push((tok(nk).to_vec(), block_of(k), ns));
+                    let block = block_of(k);
+                    if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
+                        pattern_items.push((tok(nk), block));
+                    }
+                    nested_names.push((tok(nk).to_vec(), block, ns));
                 }
-                // (an extern block's functions: names of the block's function, renamed like its other items when
-                // another function's block declares the name too; the declaration then keeps its symbol, link_name)
+                // Foreign items retain their link symbol if their Rust name changes.
                 if extern_block {
                     for q in ik + 1..e {
-                        if toks[q].0 == 0 && tok(q) == b"fn" && q + 1 < e && toks[q + 1].0 == 0 {
-                            nested_names.push((tok(q + 1).to_vec(), block_of(k), HOIST_NS_VALUE));
+                        if toks[q].0 != 0 || !matches!(tok(q), b"fn" | b"static") {
+                            continue;
+                        }
+                        let name = q + 1 + usize::from(q + 1 < e && tok(q) == b"static" && tok(q + 1) == b"mut");
+                        if name + 1 < e && toks[name].0 == 0 && matches!(tok(name + 1), b"(" | b":") {
+                            nested_names.push((tok(name).to_vec(), block_of(k), HOIST_NS_VALUE));
+                            foreign_items.insert(name, q);
                         }
                     }
                 }
@@ -3040,14 +3768,18 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         // expansion): its own rules, anon_body_types)
                         let anon = if k >= 5 && is_sym(k - 1, b"=") && anon_const_head(s, &toks, k) { anon_body_types(s, &toks, k) } else { None };
                         match anon {
-                            Some(Some(names)) => {
+                            Some(AnonBody::HoistTogether) => {
+                                fn_bodies.push((depth, k));
+                                lifted_anons.push(k);
+                            }
+                            Some(AnonBody::KeepTypes(names)) => {
                                 fn_bodies.push((depth, k));
                                 anons.push((k, names));
                             }
                             // (one skipped whole: past its closing brace, so that its items are not moved out of a
                             // body around it either, `const _: () = { const _: () = { type Local = u32; fn helper(_:
                             // Local) {} }; };`)
-                            Some(None) => {
+                            Some(AnonBody::Keep) => {
                                 k = brace_close(s, &toks, k) + 1;
                                 continue;
                             }
@@ -3103,9 +3835,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     //  その関数の本体の中でだけ `TABLE__h1` などに名前を変えてからやり直す)
     let mut renames: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = vec![];
     let mut rename_ns: Vec<u8> = vec![];
+    let mut existing_names: Option<LSet<&[u8]>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        if !dup {
+        if !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
@@ -3129,7 +3862,14 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         };
         if let Some((open, close)) = bodies.iter().find(|x| x.0 == *b).copied().or_else(|| close_of(*b).map(|c| (*b, c))) {
             let mut nn = n.clone();
-            nn.extend_from_slice(format!("__h{i}").as_bytes());
+            // Items with the same original name in one scope can occupy separate namespaces.
+            // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
+            let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
+            nn.extend_from_slice(format!("__h{first}").as_bytes());
+            // Avoid capturing any identifier already present in a declaration or a use.
+            let existing = existing_names.get_or_insert_with(|| toks.iter().filter(|t| t.0 == 0)
+                .map(|&(_, a, b)| &s[a..b]).collect());
+            while existing.contains(nn.as_slice()) { nn.push(b'_'); }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
         }
@@ -3138,13 +3878,24 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         // (名前を変えるトークン: その関数の本体の中だけを見る。外側の本体が先に来るので、内側のものが後で上書きする)
         // (a local binding of a renamed name, `let m = || 7;`: it and its uses, from the end of its statement to the
         // end of its block, are the local's and keep the name. Its initializer still sees the item)
+        let item_pattern = |k: usize| pattern_items.iter().any(|&(name, block)| name == tok(k)
+            && renames.iter().any(|r| r.0 == block && r.0 < k && k < r.1 && r.2 == name));
+        let anon_names: Vec<&[u8]> = renames.iter().filter(|r| lifted_anons.contains(&r.0)).map(|r| r.2.as_slice()).collect();
+        let anon_bindings = if anon_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &anon_names, &item_pattern) };
         let mut local_toks = vec![false; toks.len()];
         for k in 0..toks.len() {
             if !(toks[k].0 == 0 && tok(k) == b"let") {
                 continue;
             }
             let nk = if k + 1 < toks.len() && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
-            if nk >= toks.len() || toks[nk].0 != 0 || !renames.iter().any(|r| r.2.as_slice() == tok(nk)) {
+            if nk >= toks.len() || toks[nk].0 != 0 || !renames.iter().any(|r| !lifted_anons.contains(&r.0) && r.2.as_slice() == tok(nk)) {
+                continue;
+            }
+            // A constructor or a path in a pattern refers to the item, including on subsequent
+            // lines. Bare constants and unit constructors also take precedence over bindings.
+            let constructor = nk + 1 < toks.len() && matches!(tok(nk + 1), b"{" | b"(")
+                || nk + 2 < toks.len() && is_sym(nk + 1, b":") && is_sym(nk + 2, b":");
+            if constructor || item_pattern(nk) {
                 continue;
             }
             local_toks[nk] = true;
@@ -3209,7 +3960,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         let mut at: Vec<(usize, usize)> = vec![]; // (トークン, renames の番号)
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
-        let no_item = macro_ns_toks(&toks, s);
+        let mut no_item = macro_ns_toks(&toks, s);
+        if !lifted_anons.is_empty() {
+            for k in enum_variant_decls(s, &toks) { no_item[k] = true; }
+        }
         // (nor a primitive type's associated item or a method / field: `$i::MIN` beside a nested `const MIN`
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
@@ -3308,9 +4062,15 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 && (tok(k - 3) == b"Self" || tok(k - 3).first().is_some_and(|c| c.is_ascii_uppercase()))
         };
         for (ri, r) in renames.iter().enumerate() {
+            let anon_local = lifted_anons.contains(&r.0);
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && !member_ref(k) && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
+                // A block-local item can start a path, but no module path leads into the block.
+                let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
+                // Labels and lifetime parameters have their own namespace, including raw labels.
+                let before = &s[..toks[k].1];
+                if toks[k].0 == 0 && tok(k) == r.2 && !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
+                    && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) && !assoc_binding_key(&toks, s, k) {
                     at.push((k, ri));
                 }
                 k += 1;
@@ -3390,7 +4150,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         };
         // (a local's tokens keep the name, but for a type's use, `let _: n = n {};`: a `let` shadows no type. Not
         // `n <`, which is a comparison of the local, `if n < 3`, unless an annotation's, `x: n<u8>`)
-        at.retain(|&(k, _)| {
+        at.retain(|&(k, ri)| {
+            if lifted_anons.contains(&renames[ri].0) {
+                return !anon_bindings[k];
+            }
             !local_toks[k] || (tok_ns(k) == HOIST_NS_TYPE && !(k + 1 < toks.len() && tok(k + 1) == b"<" && !(k >= 1 && tok(k - 1) == b":")))
         });
         // (a candidate of the other namespace stays only where none fits)
@@ -3403,27 +4166,8 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         at.retain(|&(k, ri)| fits(k, ri) || !has_fit[k]);
         at.sort_by(|x, y| x.0.cmp(&y.0).then(renames[y.1].0.cmp(&renames[x.1].0)));
         at.dedup_by_key(|x| x.0);
-        // (a foreign function's declaration, `fn abs(x: i32) -> i32;` with no body, renamed: it keeps its symbol, a
-        // `#[link_name = "abs"]` before it unless it has one)
         let foreign_decl = |k: usize| -> Option<usize> {
-            if k < 1 || !(toks[k - 1].0 == 0 && tok(k - 1) == b"fn") {
-                return None;
-            }
-            let mut d = 0i32;
-            let mut j = k + 1;
-            while j < toks.len() {
-                if toks[j].0 == 1 {
-                    match tok(j) {
-                        b"(" | b"[" => d += 1,
-                        b")" | b"]" => d -= 1,
-                        b";" if d == 0 => break,
-                        b"{" if d == 0 => return None,
-                        _ => {}
-                    }
-                }
-                j += 1;
-            }
-            let mut st = k - 1;
+            let mut st = *foreign_items.get(&k)?;
             loop {
                 if st >= 1 && toks[st - 1].0 == 0 && matches!(tok(st - 1), b"unsafe" | b"safe" | b"pub") {
                     st -= 1;
@@ -3452,6 +4196,14 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 out.extend_from_slice(&s[last..toks[st].1]);
                 out.extend_from_slice(format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2)).as_bytes());
                 last = toks[st].1;
+            }
+            let mut first = k;
+            while first > 0 && matches!(tok(first - 1), b"ref" | b"mut") { first -= 1; }
+            if is_shorthand_field(&toks, s, first, k, true) {
+                out.extend_from_slice(&s[last..toks[first].1]);
+                out.extend_from_slice(tok(k));
+                out.extend_from_slice(b": ");
+                last = toks[first].1;
             }
             out.extend_from_slice(&s[last..t.1]);
             out.extend_from_slice(&renames[ri].3);
@@ -5005,31 +5757,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     for i in &block_imports {
         interest.insert(name_hash(&i.2));
     }
-    // (a name a fn binds itself, a parameter `guard: Self` or a `let guard = ..`, is that local in the fn's body, not
-    // the item of that name: `fn into_inner(guard: Self) { ManuallyDrop::new(guard) }` next to `pub fn guard`)
-    let mut local_tok: Vec<bool> = vec![false; toks.len()];
+    let local_tok;
     {
-        let mut close: Vec<usize> = vec![usize::MAX; toks.len()];
-        let mut st: Vec<usize> = vec![];
-        // (and where the `<`s and the `fn`s are: the loops below start only there)
-        let mut lts: Vec<usize> = vec![];
-        let mut fns: Vec<usize> = vec![];
-        for (k, t) in toks.iter().enumerate() {
-            match t.0 {
-                1 if t.2 == t.1 + 1 => match s[t.1] {
-                    b'(' | b'{' | b'[' => st.push(k),
-                    b')' | b'}' | b']' => {
-                        if let Some(o) = st.pop() {
-                            close[o] = k;
-                        }
-                    }
-                    b'<' => lts.push(k),
-                    _ => {}
-                },
-                0 if t.2 == t.1 + 2 && &s[t.1..t.2] == b"fn" => fns.push(k),
-                _ => {}
-            }
-        }
         // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
         // is the local)
         let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
@@ -5039,459 +5768,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| i.1.as_slice()))
             .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| i.2.as_slice()))
             .collect();
-        // (asked of every parameter and `let` of every fn, and there may be hundreds of renamed names: by first byte and
-        // length, one or two comparisons each)
-        let rn_key = |w: &[u8]| (w[0] as usize).wrapping_mul(31).wrapping_add(w.len()) & 255;
-        let mut rn_buckets: Vec<Vec<&[u8]>> = vec![vec![]; if renamed_names.is_empty() { 0 } else { 256 }];
-        for &n in renamed_names.iter().filter(|n| !n.is_empty()) {
-            rn_buckets[rn_key(n)].push(n);
-        }
-        let is_renamed = |w: &[u8]| !w.is_empty() && !rn_buckets.is_empty() && rn_buckets[rn_key(w)].iter().any(|n| *n == w);
-        // (the names a generic parameter list `<..>` at g declares, of those, and the index of its `>`: `<C, const N:
-        // usize, T: Tr<C>>` declares C, N and T)
-        let generics = |g: usize| -> (Vec<&[u8]>, usize) {
-            let mut names = vec![];
-            let mut d = 0usize;
-            let mut q = g;
-            while q < toks.len() {
-                if is_sym(q, b'<') {
-                    d += 1;
-                } else if is_sym(q, b'>') && !(q >= 1 && is_sym(q - 1, b'-')) {
-                    d -= 1;
-                    if d == 0 {
-                        return (names, q);
-                    }
-                } else if (is_sym(q, b'(') || is_sym(q, b'[') || is_sym(q, b'{')) && close[q] != usize::MAX {
-                    // (`const B: bool = { 2 > 1 }`: its `>` is no end)
-                    q = close[q];
-                // (not a lifetime's name: `fn union<'union>()` binds no type `union`, which the item's `&'union union`
-                // still names)
-                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && is_renamed(tok(q))
-                    && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
-                {
-                    names.push(tok(q));
-                }
-                q += 1;
-            }
-            (names, toks.len() - 1)
-        };
-        // (a generic parameter in its scope, where it is no later path segment: `C`, `x: C`, `C: Tr`, and a path's root,
-        // `C::default()`; not `a::C`)
-        let local_at = |q: usize| toks[q].0 == 0 && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':'));
-        // (an item's generic parameters, in the whole item: `impl<C> X<C> { .. }`, `struct S<C>(C);`)
-        // (from each `<`: an item's when `impl` or `struct S` / `enum E` / .. is before it)
-        for &g in lts.iter().filter(|_| !renamed_names.is_empty()) {
-            let k = g;
-            if k == 0 || k + 1 >= toks.len() {
-                continue;
-            }
-            let item = is_id(k - 1, b"impl")
-                || (k >= 2 && toks[k - 1].0 == 0 && [&b"struct"[..], b"enum", b"union", b"trait", b"type"].iter().any(|w| is_id(k - 2, w)));
-            if !item {
-                continue;
-            }
-            let (names, ge) = generics(g);
-            if !names.is_empty() {
-                let mut e = ge + 1;
-                while e < toks.len() && !is_sym(e, b'{') && !is_sym(e, b';') {
-                    if (is_sym(e, b'(') || is_sym(e, b'[')) && close[e] != usize::MAX {
-                        e = close[e];
-                    }
-                    e += 1;
-                }
-                let until = if e < toks.len() && is_sym(e, b'{') && close[e] != usize::MAX { close[e] } else { e.min(toks.len() - 1) };
-                for q in g + 1..until {
-                    if names.contains(&tok(q)) && local_at(q) {
-                        local_tok[q] = true;
-                    }
-                }
-            }
-        }
-        // (whether the `|` at q opens a closure's parameters: after a `(` / `,` / `=` / `{` / `;` / `[` / `=>` / a field's
-        // `:`, or `move` / `return`; not an operator's or a pattern's `|`, which follows an operand)
-        let closure_opens = |q: usize| {
-            q >= 1
-                && (is_sym(q - 1, b'(') || is_sym(q - 1, b',') || is_sym(q - 1, b'{') || is_sym(q - 1, b';') || is_sym(q - 1, b'[')
-                    || (is_sym(q - 1, b'=') && !(q >= 2 && matches!(s[toks[q - 2].1], b'=' | b'!' | b'<' | b'>') && toks[q - 2].2 == toks[q - 1].1))
-                    || (is_sym(q - 1, b'>') && q >= 2 && is_sym(q - 2, b'=') && toks[q - 2].2 == toks[q - 1].1)
-                    || (is_sym(q - 1, b':') && !(q >= 2 && is_sym(q - 2, b':')))
-                    || is_id(q - 1, b"move")
-                    || is_id(q - 1, b"return"))
-        };
-        // (no name to bind: nothing for a function to make local)
-        let mut fi = if renamed_names.is_empty() { fns.len() } else { 0 };
-        let mut k = 0;
-        while fi < fns.len() {
-            // (the next `fn` at or after k: one inside a body that was read goes too, as before)
-            if fns[fi] < k {
-                fi += 1;
-                continue;
-            }
-            k = fns[fi];
-            fi += 1;
-            if k + 2 >= toks.len() || toks[k + 1].0 != 0 {
-                continue;
-            }
-            // (each name and where it is the local: a generic parameter or a parameter in the whole function, a `let`
-            // after its statement to the end of its block)
-            let mut bound: Vec<(&[u8], usize, usize)> = vec![];
-            // (the parameters: `(`, after the generics; a generic parameter is a path's root too, `C::default()`)
-            let mut p = k + 2;
-            let mut generic_names: Vec<&[u8]> = vec![];
-            if is_sym(p, b'<') {
-                let (names, ge) = generics(p);
-                for n in names {
-                    bound.push((n, p + 1, usize::MAX));
-                    generic_names.push(n);
-                }
-                p = ge + 1;
-            }
-            if p >= toks.len() || !is_sym(p, b'(') || close[p] == usize::MAX {
-                k += 1;
-                continue;
-            }
-            let pe = close[p];
-            for q in p + 1..pe {
-                if toks[q].0 == 0 && q + 2 <= pe && is_sym(q + 1, b':') && !is_sym(q + 2, b':') && is_renamed(tok(q)) {
-                    bound.push((tok(q), p + 1, usize::MAX));
-                }
-            }
-            // (the body: the first `{` after the parameters, or none (`;`: then the signature's end))
-            let mut b = pe + 1;
-            while b < toks.len() && !is_sym(b, b'{') && !is_sym(b, b';') {
-                b += 1;
-            }
-            let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
-            let be = if body { close[b] } else { b.min(toks.len() - 1) };
-            for q in (b + 1..be).filter(|_| body) {
-                if is_id(q, b"let") {
-                    let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
-                    // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
-                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
-                    if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) {
-                        // (the end of the innermost block around the `let`)
-                        let mut d = 0usize;
-                        let mut o = q;
-                        let mut until = be;
-                        while o > b {
-                            o -= 1;
-                            if is_sym(o, b'}') {
-                                d += 1;
-                            } else if is_sym(o, b'{') {
-                                if d == 0 {
-                                    until = close[o];
-                                    break;
-                                }
-                                d -= 1;
-                            }
-                        }
-                        // (the name itself, then after its statement: `let release = release(1);` calls the item. An
-                        // `if let` / `while let` binds in its body only: from its `{`, not in its scrutinee)
-                        let cond = q > b + 1 && (is_id(q - 1, b"if") || is_id(q - 1, b"while") || is_sym(q - 1, b'&'));
-                        // (the scrutinee's own blocks are not the body: `= { 3 } {`, after an operator, and the block of
-                        // a `match` / `if` / `loop` .. in it)
-                        let mut pend = 0usize;
-                        let mut j = n + 1;
-                        while j < be && !is_sym(j, b';') {
-                            if cond && is_sym(j, b'{') {
-                                let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]);
-                                if (pend > 0 || after_op) && close[j] != usize::MAX {
-                                    pend = pend.saturating_sub(1);
-                                    j = close[j] + 1;
-                                    continue;
-                                }
-                                break;
-                            }
-                            if cond && toks[j].0 == 0 && matches!(tok(j), b"match" | b"if" | b"while" | b"for" | b"loop" | b"unsafe" | b"async" | b"else") {
-                                pend += 1;
-                            }
-                            if (is_sym(j, b'(') || is_sym(j, b'[') || (!cond && is_sym(j, b'{'))) && close[j] != usize::MAX {
-                                j = close[j];
-                            }
-                            j += 1;
-                        }
-                        let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
-                        bound.push((tok(n), n, n));
-                        bound.push((tok(n), j, until));
-                    }
-                } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
-                    // (a closure's parameters, `|from_ref: &u8| *from_ref`: in its body, to the end of the expression
-                    // (or of its block))
-                    let mut c = q + 1;
-                    while c < be && !is_sym(c, b'|') {
-                        if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
-                            c = close[c];
-                        }
-                        c += 1;
-                    }
-                    // (most closures' parameters have no such name: nothing more to read of them)
-                    if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
-                        continue;
-                    }
-                    // (only a parameter's pattern binds, not its type: `|x: (N,)|` names the import N, `|(a, b): (T, U)|`
-                    // binds a and b. A type runs from the pattern's `:` to the next `,` outside brackets, `<..>` too)
-                    let mut in_type = vec![false; c.saturating_sub(q)];
-                    {
-                        let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
-                        for j in q + 1..c {
-                            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') {
-                                depth += 1;
-                            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') {
-                                depth -= 1;
-                            } else if ty && is_sym(j, b'<') {
-                                angle += 1;
-                            } else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
-                                angle -= 1;
-                            } else if depth == 0 && angle <= 0 && is_sym(j, b',') {
-                                ty = false;
-                                angle = 0;
-                            } else if depth == 0 && !ty && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
-                                ty = true;
-                            }
-                            in_type[j - q] = ty;
-                        }
-                    }
-                    let names: Vec<usize> = (q + 1..c)
-                        .filter(|&j| {
-                            toks[j].0 == 0
-                                && !in_type[j - q]
-                                && is_renamed(tok(j))
-                                && (is_sym(j - 1, b'|') || is_sym(j - 1, b',') || is_sym(j - 1, b'(') || is_sym(j - 1, b'&') || is_id(j - 1, b"mut") || is_id(j - 1, b"ref"))
-                                && (is_sym(j + 1, b':') && !is_sym(j + 2, b':') || is_sym(j + 1, b',') || is_sym(j + 1, b'|') || is_sym(j + 1, b')'))
-                        })
-                        .collect();
-                    if !names.is_empty() && c < be {
-                        let mut e = c + 1;
-                        if e + 1 < be && is_sym(e, b'-') && is_sym(e + 1, b'>') {
-                            while e < be && !is_sym(e, b'{') {
-                                e += 1;
-                            }
-                        }
-                        // (the body, after the parameters and the result type: their types are not in the binding's
-                        // scope, `|N: N| 42` names the import N in its type)
-                        let body_from = e;
-                        let until = if e < be && is_sym(e, b'{') && close[e] != usize::MAX {
-                            close[e]
-                        } else {
-                            // (an expression: to the `,` / `;` or the closing bracket it ends at)
-                            while e < be && !is_sym(e, b',') && !is_sym(e, b';') && !is_sym(e, b')') && !is_sym(e, b']') && !is_sym(e, b'}') {
-                                if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
-                                    e = close[e];
-                                }
-                                e += 1;
-                            }
-                            e
-                        };
-                        for j in names {
-                            bound.push((tok(j), j, j));
-                            bound.push((tok(j), body_from, until));
-                        }
-                    }
-                }
-            }
-            if !bound.is_empty() {
-                let is_bound = |q: usize| bound.iter().any(|&(nm, from, until)| nm == tok(q) && q >= from && q <= until);
-                // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
-                //  not the parameter)
-                let type_only = |q: usize| {
-                    q >= 2 && (is_id(q - 1, b"mut") || is_id(q - 1, b"const")) && is_sym(q - 2, b'*')
-                        || q >= 2 && is_sym(q - 1, b'>') && is_sym(q - 2, b'-')
-                        // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)
-                        || (type_place_before(&toks, s, q) && !is_sym(q - 1, b':') && !is_sym(q - 1, b'<') && !is_id(q - 1, b"as"))
-                };
-                // (a `let`'s type annotation, `let v: N = ..` / `let v: Option<N>;`, and a turbofish's arguments,
-                // `f::<N>()`: types only, where no local is, so a bound name there is the item: `|N: u8| { let v: N = ..
-                // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value. A const expression in them, a
-                // `{ .. }` block or an array's length after its `;` (`f::<{ let n = 3; n }>()`, `[u8; { n }]`), is an
-                // expression, with its locals: not marked)
-                let mut type_ctx = vec![false; if body { be - b + 1 } else { 0 }];
-                let mark = |type_ctx: &mut Vec<bool>, from: usize, to: usize| {
-                    // (the brackets open around j, with their ends: an array's `;` ends its type)
-                    let mut open: Vec<(bool, usize)> = vec![];
-                    let mut j = from;
-                    while j < to {
-                        while open.last().is_some_and(|&(_, c)| j > c) {
-                            open.pop();
-                        }
-                        if is_sym(j, b'{') && close[j] != usize::MAX {
-                            j = close[j] + 1;
-                            continue;
-                        }
-                        if (is_sym(j, b'[') || is_sym(j, b'(')) && close[j] != usize::MAX {
-                            open.push((is_sym(j, b'['), close[j]));
-                        } else if is_sym(j, b';') && open.last().is_some_and(|&(sq, _)| sq) {
-                            j = open.pop().map_or(j, |(_, c)| c) + 1;
-                            continue;
-                        }
-                        type_ctx[j - b] = true;
-                        j += 1;
-                    }
-                };
-                // (and the items in the body, `fn inner(x: N)`, `struct W(N);`, `impl`, `use`, ..: they never see the
-                // fn's locals, so none of its bindings holds in them; their own fns are read on their own)
-                let mut in_item = vec![false; type_ctx.len()];
-                let item_at = |q: usize| -> Option<bool> {
-                    // (Some(true): the item ends at its `;` only (its `{ .. }` is a value in it); Some(false): at a `;` or
-                    // its `{ .. }` body)
-                    let id_after = q + 1 < be && toks[q + 1].0 == 0;
-                    if toks[q].0 != 0 {
-                        return None;
-                    }
-                    match tok(q) {
-                        b"fn" | b"struct" | b"enum" | b"trait" | b"mod" if id_after => Some(false),
-                        b"union" if id_after && q + 2 < be && (is_sym(q + 2, b'{') || is_sym(q + 2, b'<')) => Some(false),
-                        b"impl" if id_after || is_sym(q + 1, b'<') => Some(false),
-                        b"macro_rules" if is_sym(q + 1, b'!') => Some(false),
-                        b"type" | b"use" if id_after || is_sym(q + 1, b':') || is_sym(q + 1, b'{') => Some(true),
-                        // (a `const` / `static` item, not a `const { .. }` block, which sees the locals; `const fn` is a fn)
-                        b"const" if is_id(q + 1, b"fn") || is_id(q + 1, b"unsafe") => Some(false),
-                        b"const" | b"static" if id_after && q + 2 < be && (is_sym(q + 2, b':') || is_id(q + 1, b"mut")) => Some(true),
-                        _ => None,
-                    }
-                };
-                let mut q = b + 1;
-                while body && q < be {
-                    if let Some(semi_only) = item_at(q) {
-                        let mut j = q + 1;
-                        while j < be && !is_sym(j, b';') {
-                            if is_sym(j, b'{') && close[j] != usize::MAX {
-                                if !semi_only {
-                                    j = close[j];
-                                    break;
-                                }
-                                j = close[j];
-                            } else if (is_sym(j, b'(') || is_sym(j, b'[')) && close[j] != usize::MAX {
-                                j = close[j];
-                            }
-                            j += 1;
-                        }
-                        let j = j.min(be);
-                        in_item[q - b..=j - b].fill(true);
-                        q = j + 1;
-                        continue;
-                    }
-                    if is_id(q, b"let") {
-                        // (the pattern's own `:`, before its `=` / `;`: `let (a, b): (N, N)`, not `let S { x: px }`'s)
-                        let mut j = q + 1;
-                        let mut colon = None;
-                        while j < be && !is_sym(j, b'=') && !is_sym(j, b';') {
-                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
-                                j = close[j] + 1;
-                                continue;
-                            }
-                            if is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
-                                colon = Some(j);
-                                break;
-                            }
-                            j += 1;
-                        }
-                        if let Some(c0) = colon {
-                            // (to the `=` / `;` outside `<..>` (`Box<dyn Iterator<Item = N>>`) and brackets (`[u8; N]`))
-                            let mut angle = 0i32;
-                            let mut j = c0 + 1;
-                            while j < be {
-                                if is_sym(j, b'<') {
-                                    angle += 1;
-                                } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
-                                    angle -= 1;
-                                } else if angle <= 0 && (is_sym(j, b'=') || is_sym(j, b';')) {
-                                    break;
-                                } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
-                                    j = close[j];
-                                }
-                                j += 1;
-                            }
-                            mark(&mut type_ctx, c0 + 1, j.min(be));
-                        }
-                    } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
-                        let mut angle = 1i32;
-                        let mut j = q + 1;
-                        while j < be {
-                            if is_sym(j, b'<') {
-                                angle += 1;
-                            } else if is_sym(j, b'>') && !is_sym(j - 1, b'-') {
-                                angle -= 1;
-                                if angle == 0 {
-                                    break;
-                                }
-                            } else if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
-                                j = close[j];
-                            }
-                            j += 1;
-                        }
-                        mark(&mut type_ctx, q + 1, j.min(be));
-                    } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
-                        // (a closure's parameters' types, each from its pattern's `:` to the next `,` outside brackets and
-                        // `<..>`, and its result type, `-> T` to its body's `{`: `|x: &N, y: (N, u8)|`, `|x| -> Option<N>`)
-                        let mut c = q + 1;
-                        while c < be && !is_sym(c, b'|') {
-                            if (is_sym(c, b'(') || is_sym(c, b'[')) && close[c] != usize::MAX {
-                                c = close[c];
-                            }
-                            c += 1;
-                        }
-                        let (mut j, mut from, mut angle) = (q + 1, None, 0i32);
-                        while j < c {
-                            if (is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{')) && close[j] != usize::MAX {
-                                j = close[j] + 1;
-                                continue;
-                            }
-                            if from.is_some() && is_sym(j, b'<') {
-                                angle += 1;
-                            } else if from.is_some() && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
-                                angle -= 1;
-                            } else if is_sym(j, b',') && angle <= 0 {
-                                if let Some(f) = from.take() {
-                                    mark(&mut type_ctx, f, j);
-                                }
-                                angle = 0;
-                            } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
-                                from = Some(j + 1);
-                            }
-                            j += 1;
-                        }
-                        if let Some(f) = from {
-                            mark(&mut type_ctx, f, c.min(be));
-                        }
-                        if c + 2 < be && is_sym(c + 1, b'-') && is_sym(c + 2, b'>') {
-                            let (mut e, mut angle) = (c + 3, 0i32);
-                            while e < be {
-                                if is_sym(e, b'<') {
-                                    angle += 1;
-                                } else if is_sym(e, b'>') {
-                                    angle -= 1;
-                                } else if is_sym(e, b'{') && angle <= 0 {
-                                    break;
-                                } else if (is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{')) && close[e] != usize::MAX {
-                                    e = close[e];
-                                }
-                                e += 1;
-                            }
-                            mark(&mut type_ctx, c + 3, e.min(be));
-                        }
-                    }
-                    q += 1;
-                }
-                let in_type_ctx = |q: usize| q > b && q - b < type_ctx.len() && type_ctx[q - b];
-                let in_item = |q: usize| q > b && q - b < in_item.len() && in_item[q - b];
-                for q in k + 2..be {
-                    if in_item(q) {
-                        continue;
-                    }
-                    // (a generic parameter is a type: it stays the fn's there too, `fn id<C>(x: C) -> C`)
-                    if (type_only(q) || in_type_ctx(q)) && !generic_names.contains(&tok(q)) {
-                        continue;
-                    }
-                    if toks[q].0 == 0 && is_bound(q) && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':')) && !is_sym(q + 1, b':')
-                        || (toks[q].0 == 0 && is_bound(q) && q + 2 <= be && is_sym(q + 1, b':') && !is_sym(q + 2, b':'))
-                        || (generic_names.contains(&tok(q)) && is_bound(q) && local_at(q))
-                    {
-                        local_tok[q] = true;
-                    }
-                }
-            }
-            k = b;
-        }
+        local_tok = local_binding_tokens(s, &toks, &renamed_names, &|_| false);
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.
@@ -5587,11 +5864,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
         // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
         // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
-        let binding = k >= 1
-            && (is_sym(k - 1, b'<') || is_sym(k - 1, b','))
-            && k + 1 < toks.len()
-            && is_sym(k + 1, b'=')
-            && !(k + 2 < toks.len() && (is_sym(k + 2, b'=') || is_sym(k + 2, b'>')) && toks[k + 2].1 == toks[k + 1].2);
+        let binding = assoc_binding_key(&toks, s, k);
         if prev_dot || prev_path || assoc_def || method_def || binding {
             k += 1;
             continue;
