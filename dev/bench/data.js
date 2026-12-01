@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796162467300,
+  "lastUpdate": 1796162948851,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -93809,6 +93809,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 51.065,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "930c07d88a8a4a0b2b396c3a9236606b16dc5b86",
+          "message": "Preserve impls that depend on anonymous const items (#538)\n\n* Preserve impls that depend on anonymous const items\n\n* Keep field labels and imported names scoped when lifting const items\n\n* Leave unrelated qualified paths intact in lifted const blocks\n\n* Resolve scoped glob imports before lifting anonymous const items\n\n* Protect enum variant declarations when hoisting scoped items\n\n* Recognize constructors in destructuring let patterns during hoisting\n\n* Share namespace-aware local binding resolution with the module renamer\n\n* Preserve namespace pairs and foreign static symbols when lifting items\n\n* Keep anonymous const blocks with imports in their lexical scopes\n\n* Retain the lexical scope of traits declared in anonymous constants\n\n* Keep format captures and exported symbols in their anonymous const scope\n\n* Exclude labels and lifetimes from scoped item renaming\n\n* Release transient import names before scanning module bodies\n\n* Preserve associated binding keys when lifting local items\n\n* Keep scoped extern crates with dependent impls\n\n* Distinguish field labels from bindings in hoisted item parameters\n\n* Reserve existing identifiers before choosing hoisted names\n\n* Rename hoisted types in subsequent where predicates",
+          "timestamp": "2026-12-01T22:00:30Z",
+          "tree_id": "d27eba8f1202e9dfe8f27f1442315c3ace606679",
+          "url": "https://github.com/mizchi/zust/commit/930c07d88a8a4a0b2b396c3a9236606b16dc5b86"
+        },
+        "date": 1796162948011,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 135.322,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.711,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.937,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.381,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 25.461,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 150.225,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 806.649,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 604.898,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.727,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 71.057,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 196.045,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 58.91,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 640.731,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3974.287,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.125,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 88.099,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 41.438,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 55.229,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.028,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 148.447,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.171,
             "unit": "ms"
           }
         ]
