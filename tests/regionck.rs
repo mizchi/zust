@@ -8490,3 +8490,15 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m5(b: &dyn Bar<'_, u8>) -> u8 { g(b) }\nfn main() {}\n", &[(3, "mismatched types")], "elided dyn lifetimes, other type argument");
     errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
 }
+
+#[test]
+fn part105_placeholders_of_the_function_in_closures_under_binders() {
+    // (`takes(|x| need::<T>(x))` with `F: for<'hr> FnOnce(*mut &'hr ())` and `fn need<'a, T: 'a>(_: *mut &'a ())`:
+    // T must outlive the closure's own placeholder, so 'static (E0310,
+    // nll/closure-requirements/thread_scope_incorrect_implied_bound); not through a covariant `&'hr ()`, nor with
+    // `T: 'static`; each checked against rustc 1.97)
+    let decls = "fn takes<F: for<'hr> FnOnce(*mut &'hr ())>(_f: F) {}\nfn need<'a, T: 'a>(_: *mut &'a ()) {}\nfn takes2<F: for<'hr> FnOnce(&'hr ())>(_f: F) {}\nfn need2<'a, T: 'a>(_: &'a ()) {}\n";
+    errors_at(&format!("{decls}pub fn r<T>() {{ takes(|x| need::<T>(x)); }}\nfn main() {{}}\n"), &[(5, "may not live long enough")], "placeholder in a closure under a binder");
+    errors_at(&format!("{decls}pub fn r<T: 'static>() {{ takes(|x| need::<T>(x)); }}\npub fn r2<T>() {{ takes2(|x| need2::<T>(x)); }}\nfn main() {{}}\n"), &[], "placeholder in a closure under a binder, met");
+    errors_at("struct Outlives<'hr: 'scope, 'scope>(*mut (&'scope (), &'hr ()));\nimpl<'hr, 'scope> Outlives<'hr, 'scope> {\n    fn outlives_hr<T: 'hr>(self) {}\n}\nfn takes_closure_implied_bound<'scope>(_f: impl for<'hr> FnOnce(Outlives<'hr, 'scope>)) {}\npub fn requires_external_outlives_hr<T>() {\n    takes_closure_implied_bound(|proof| proof.outlives_hr::<T>());\n}\nfn main() {}\n", &[(7, "may not live long enough")], "thread_scope_incorrect_implied_bound");
+}
