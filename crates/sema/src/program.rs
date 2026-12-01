@@ -5513,7 +5513,10 @@ impl Program {
         // (by reference, `&mut self` for the methods that mutate)
         let by_ref = || Some(Some(MUT_SLICE_METHODS.contains(&m) || m.ends_with("_mut")));
         match u {
-            Ty::Str => (STR.contains(&m) || helper("__exr_str_")).then(by_ref).flatten(),
+            Ty::Str => {
+                let name = zust_syntax::prelude::str_method_name(m);
+                (STR.contains(&name) || self.index.contains_key(&format!("__exr_str_{name}"))).then(by_ref).flatten()
+            }
             // (the ASCII ones are `[u8]`'s only)
             Ty::Slice(e) if (m.contains("ascii") && *e != Ty::U8) => None,
             Ty::Slice(_) => (SLICE.contains(&m) || MUT_SLICE_METHODS.contains(&m) || helper("__exr_slice_")).then(by_ref).flatten(),
@@ -5675,7 +5678,7 @@ impl Program {
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
             ),
             Ty::Str => matches!(
-                name,
+                zust_syntax::prelude::str_method_name(name),
                 "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes"
                     | "split_whitespace" | "split_ascii_whitespace" | "lines" | "contains" | "starts_with" | "ends_with" | "find"
                     | "rfind" | "split" | "split_inclusive" | "rsplit" | "split_terminator" | "splitn" | "rsplitn" | "split_once"

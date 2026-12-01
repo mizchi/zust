@@ -5426,7 +5426,11 @@ impl Cx<'_> {
                                 }
                             }
                         }
-                    } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| matches!(t, Ty::Struct(s) if is_view(self.prog, s))) {
+                    } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| {
+                        matches!(t, Ty::Struct(s) if is_view(self.prog, s))
+                            || matches!((rt, t), (Some(Ty::Str), Ty::Ref(false, Ty::Str)))
+                                && crate::prelude::str_method_name(name) != name
+                    }) {
                         // (a view of a str / slice (`s.chars()`, `s.split(',')`): it holds what the receiver does)
                         self.bk_direct(recv, out);
                     }

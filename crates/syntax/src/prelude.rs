@@ -177,6 +177,17 @@ fn is_iterator_trait(h: usize) -> bool {
     })[h]
 }
 
+/// Deprecated str trims are aliases of the directional string methods.
+pub fn str_method_name(name: &str) -> &str {
+    match name {
+        "trim_left" => "trim_start",
+        "trim_right" => "trim_end",
+        "trim_left_matches" => "trim_start_matches",
+        "trim_right_matches" => "trim_end_matches",
+        _ => name,
+    }
+}
+
 /// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
 fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
     static H: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
@@ -1751,6 +1762,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         let mut h: Vec<&'static str> = all.iter().filter_map(|x| x.1.as_deref()).collect();
         // `s.to_uppercase()` / `c.is_alphabetic()` are looked up by the `__exr_str_*` / `__exr_char_*` helper names
         h.extend(helper_suffixes().keys().copied());
+        h.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
         h.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
             "to_owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
@@ -2154,7 +2166,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
         })
-        .filter_map(|n| hs.get(n))
+        .filter_map(|n| hs.get(str_method_name(n)))
         .flatten()
         .copied()
         .collect();
@@ -2370,6 +2382,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`&*s` / `&**s` / `&s[..]` with s a String / &String: acg rewrites it to `s.as_str()`)
     if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
+        need.insert("as_str");
+    }
+    if need.contains("String") && need.iter().any(|name| str_method_name(name) != *name) {
         need.insert("as_str");
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's

@@ -3984,6 +3984,7 @@ impl Inf<'_> {
         if callee.is_none() {
             if let Some(b) = sid {
                 if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
+                    let n = zust_syntax::prelude::str_method_name(n);
                     // (splitn's pattern is its second argument)
                     let k = (n == "splitn") as usize;
                     let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
@@ -4247,6 +4248,7 @@ impl Inf<'_> {
             _ => None,
         };
         if let Some(pre) = pre {
+            let name = if pre == "__exr_str_" { zust_syntax::prelude::str_method_name(name) } else { name };
             let k = (name == "splitn") as usize;
             let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
             let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
