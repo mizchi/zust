@@ -1772,7 +1772,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn",
+            "split_first", "split_last", "splitn", "split_at_checked",
             "cast_mut", "cast_const",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
@@ -2109,6 +2109,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    if sc.has("Hash") {
+        need.insert("__exr_derived_hash");
+    }
     if need.contains("HashSet") {
         need.extend(["HashMap", "keys", "into_iter", "contains_key", "next"]);
     }
@@ -2370,7 +2373,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`s.split_first()` / `s.split_last()`, and a slice's `to_owned()`, its to_vec: no iterator (#256))
-    for (m, f) in [("split_first", "__exr_slice_split_first"), ("split_last", "__exr_slice_split_last"), ("to_owned", "__exr_slice_to_vec")] {
+    for (m, f) in [
+        ("split_first", "__exr_slice_split_first"),
+        ("split_last", "__exr_slice_split_last"),
+        ("split_at_checked", "__exr_slice_split_at_checked"),
+        ("to_owned", "__exr_slice_to_vec"),
+    ] {
         if need.contains(m) {
             need.insert(f);
         }

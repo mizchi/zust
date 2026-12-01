@@ -1590,6 +1590,14 @@ fn __exr_slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) 
     unsafe { (core::slice::from_raw_parts_mut(p, mid), core::slice::from_raw_parts_mut(p.add(mid), n - mid)) }
 }
 
+fn __exr_slice_split_at_checked<T>(s: &[T], mid: usize) -> Option<(&[T], &[T])> {
+    if mid <= s.len() {
+        Some(__exr_slice_split_at(s, mid))
+    } else {
+        None
+    }
+}
+
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
 fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     if s.len() == 0 {
@@ -14927,6 +14935,9 @@ fn __exr_min<T>(a: T, b: T) -> T {
 }
 
 // --- HashMap<K, V> (オープンアドレス法・線形探索。ハッシュは型ごとに codegen が作る __exr_hash) --
+
+// The compiler lowers this body for each derived type and concrete state.
+fn __exr_derived_hash<T, H>(__hv: &T, __hs: &mut H) {}
 
 fn __exr_hash<T>(x: &T) -> u64 {
     0

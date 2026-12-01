@@ -663,6 +663,33 @@ fn feature_gated_attributes_and_abis() {
     assert_eq!(first("#[doc = \"x\"]\n#[repr(C)]\nstruct S;\nfn main() {}\n"), None);
 }
 
+#[test]
+fn linkage_attribute_argument_feature_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    for (attr, item, feat, line, col, message) in [
+        ("#[link(name = \"m\", /*注*/ cfg(false))]", "extern \"C\" {}", "link_cfg", 1, 26, "link cfg is unstable"),
+        ("#[used(linker)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(linker)]` is currently unstable"),
+        ("#[used(r#compiler,)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(compiler)]` is currently unstable"),
+        ("#[link(name = \"cfg(foo)\",\n  /* note */ cfg(any(unix, windows)))]", "extern \"C\" {}", "link_cfg", 2, 14, "link cfg is unstable"),
+    ] {
+        let src = format!("{attr}\n{item}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((line, col, format!("{message} (E0658)"))));
+        assert_eq!(first(&format!("#![feature({feat})]\n{src}")), None);
+    }
+    assert_eq!(first("#[used]\nstatic X: u8 = 0;\n#[link(name = \"cfg(foo)\")]\nextern \"C\" {}\nfn main() {}"), None);
+}
+
+#[test]
+fn gated_attr_stops_before_macro_input_in_a_function_body() {
+    let src = r##"#[doc = r#"]"#]
+#[doc = stringify!(#[used(linker)])]
+fn main() { let _ = stringify!(#[used(linker)]); }"##;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 /// unused_imports reads a `use` past its outer attributes: `#[deprecated] #[cfg(not(FALSE))] use std::fs;` is unused;
 /// a `cfg` that is false strips it, an allow of the lint leaves it alone
 #[test]
@@ -2559,6 +2586,30 @@ fn link_names_and_members_rustc_rejects() {
     assert_eq!(first("#[repr(i32)]\nenum Foo { A }\nenum Bar {}\nfn main() {}\n"), None, "an enum with a variant, one with no repr");
     assert_eq!(first("#[derive(\"Clone\")]\nstruct Foo;\nfn main() {}\n"), e(1, "expected path to a trait, found literal (E0777)"), "a literal in a derive");
     assert_eq!(first("#[derive(Copy, Clone)]\nstruct Foo;\nimpl Drop for Foo {\n    fn drop(&mut self) {}\n}\nfn main() {}\n"), e(2, "the trait `Copy` cannot be implemented for this type; the type has a destructor (E0184)"), "Copy and Drop");
+}
+
+#[test]
+fn documented_associated_type_in_macro_expansion() {
+    let src = r#"
+macro_rules! members {
+    () => {
+        /// Error type.
+        #[doc = "May contain a closing ] in its documentation."]
+        type Error;
+        fn make() -> Result<Self, Self::Error>;
+    };
+}
+trait Fallible: Sized { members!(); }
+struct W;
+impl Fallible for W {
+    type Error = u8;
+    fn make() -> Result<Self, Self::Error> { Err(42) }
+}
+fn main() { assert_eq!(W::make().err(), Some(42)); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

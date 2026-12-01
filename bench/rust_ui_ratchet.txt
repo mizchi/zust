@@ -4,3 +4,5 @@ run-pass	2017
 check-pass	1617
 build-pass	108
 compile-fail	5609
+build-pass	107
+compile-fail	5605
