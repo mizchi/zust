@@ -928,9 +928,14 @@ impl Cx<'_> {
                     }
                 }
             }
+            Ty::Struct(sid) => {
+                if let Some(vi) = self.prog.structs[self.prog.base_of(sid) as usize].default_variant {
+                    self.store_tag(dst, sid, vi);
+                }
+            }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
-                if matches!(e, Ty::Struct(_) | Ty::Box(_)) {
+                if matches!(e, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)) {
                     for i in 0..n {
                         let d = self.addr_plus(dst, (i * es) as i32);
                         self.default_into(d, *e)?;

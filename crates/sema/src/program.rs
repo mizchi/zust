@@ -125,6 +125,7 @@ pub struct StructDef {
     /// For an enum, its variants (empty for a struct)
     pub variants: Vec<VariantDef>,
     pub is_enum: bool,
+    pub default_variant: Option<usize>,
     /// The type of the enum's tag (U8 or I32), placed at offset 0
     pub tag: Ty,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
@@ -155,6 +156,7 @@ impl StructDef {
             deep: 0,
             variants: vec![],
             is_enum,
+            default_variant: None,
             tag: Ty::U8,
             generics: vec![],
             base: None,
@@ -2323,6 +2325,9 @@ impl Program {
         // 2. Resolve field types and lay the types out in dependency order
         for (_, n, sh, g) in &sdefs {
             let mut d = StructDef::blank(n.clone(), matches!(sh, AdtShape::Enum(_)));
+            if let AdtShape::Enum(vs) = sh {
+                d.default_variant = vs.iter().position(|v| v.is_default);
+            }
             d.generics = g.clone();
             p.structs.push(d);
         }
