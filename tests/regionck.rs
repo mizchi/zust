@@ -7717,3 +7717,12 @@ fn part90_method_calls_of_impls_with_where_clauses_under_binders() {
     // (part 86). Checked with rustc 1.97, which reports E0599 there)
     errors_at("trait Need {}\nimpl<U> Need for (&'static (), U) {}\ntrait Outer { fn go(self) -> u8; }\nimpl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need { fn go(self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { x.go() }\nfn main() {}\n", &[(5, "implementation of `Need` is not general enough")], "a method call on a reference");
 }
+
+#[test]
+fn part90_trait_objects_with_binders_of_their_own() {
+    // (`dyn for<'a> Tr<..>`: the trait past the object's binder, for E0038 (a GAT) and E0191 (an associated type left
+    // without a value, shown with the binder and reported from its `for`, as rustc 1.97))
+    errors_at("trait StreamingIterator {\n    type Item<'a> where Self: 'a;\n    fn size_hint(&self) -> (usize, Option<usize>);\n}\n\nfn min_size(x: &mut dyn for<'a> StreamingIterator<Item<'a> = &'a i32>) -> usize {\n    x.size_hint().0\n}\n\nfn main() {}\n", &[(6, "the trait `StreamingIterator` is not dyn compatible (E0038)")], "a GAT under the object's binder");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\n\nfn f(x: &dyn for<'a> Tr<'a>) -> u8 {\n    x.get()\n}\n\nfn main() {}\n", &[(6, "the value of the associated type `Out` in `for<'a> Tr<'a>` must be specified (E0191)")], "an associated type left out");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\nstruct S;\nimpl<'a> Tr<'a> for S {\n    type Out = u8;\n    fn get(&self) -> u8 { 1 }\n}\ntrait Plain<'a> {\n    fn get(&self) -> u8;\n}\nimpl<'a> Plain<'a> for S {\n    fn get(&self) -> u8 { 2 }\n}\nfn f(x: &dyn for<'a> Tr<'a, Out = u8>) -> u8 {\n    x.get()\n}\nfn g(x: &dyn for<'a> Plain<'a>) -> u8 {\n    x.get()\n}\nfn h(x: &dyn for<'a> Fn(&'a u8) -> &'a u8) -> u8 {\n    *x(&3)\n}\nfn k(x: Box<dyn for<'a> Plain<'a> + Send>) -> u8 {\n    x.get()\n}\nfn main() {\n    let s = S;\n    println!(\"{} {} {} {}\", f(&s), g(&s), h(&|x| x), k(Box::new(S)));\n}\n", &[], "binders of objects whose types are given");
+}

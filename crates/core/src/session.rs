@@ -4828,7 +4828,8 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         let it = &items[i];
         // (`dyn Handler` of a trait with no associated types and no supertraits, `dyn Any` of a trait this does not
         // know: settled by the name after `dyn`, when it is the whole path, without reading tokens)
-        if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n)) {
+        // (`dyn for<'a> Tr<'a>`: the trait is past the binder, read from the tokens)
+        if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n) && *n != "for") {
             let simple = match traits.get(n) {
                 Some(Some((a, sups, (req, _), _))) => a.is_empty() && sups.is_empty() && *req == 0,
                 Some(None) => true,
@@ -4986,6 +4987,10 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
             if !known || missing.is_empty() {
                 continue;
             }
+            // (a binder of the object's own, `dyn for<'a> Tr<'a>`: rustc shows the trait with it and reports from its
+            // `for`)
+            let binder = (1..q).rev().find(|&p| w(p) == "for" && sym(p + 1, b'<')).filter(|&p| angle_parts(&t, b, p + 1).is_some_and(|(_, c)| c + 1 == q));
+            let of_principal: Vec<bool> = missing.iter().map(|m| order.first().is_some_and(|o| o.1 == m.1)).collect();
             // (as rustc prints a trait: without the trailing arguments that are its defaults, `Base<u8>` of `trait
             // Base<T = u8>` is `Base`)
             for (_, ts) in missing.iter_mut() {
@@ -5002,6 +5007,12 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                     *ts = if keep == 0 { base.to_string() } else { format!("{base}<{}>", all[..keep].join(", ")) };
                 }
             }
+            if let Some(p) = binder {
+                let lts = text[t[p + 1].1..t[q - 1].2].split_whitespace().collect::<String>().replace(',', ", ");
+                for (m, _) in missing.iter_mut().zip(&of_principal).filter(|(_, o)| **o) {
+                    m.1 = format!("for{lts} {}", m.1);
+                }
+            }
             // (one trait: its types in the order it declares them; several: each `X` in `Tr`, sorted)
             let what = if missing.iter().all(|m| m.1 == missing[0].1) {
                 let names: Vec<String> = missing.iter().map(|m| format!("`{}`", m.0)).collect();
@@ -5015,7 +5026,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                 each.sort();
                 format!("types {}", each.join(", "))
             };
-            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[q].1);
+            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[binder.unwrap_or(q)].1);
             return Some(format!("{line}:{col}: the value of the associated {what} must be specified (E0191)"));
         }
     }
