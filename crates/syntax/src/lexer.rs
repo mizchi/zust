@@ -1226,6 +1226,20 @@ mod tests {
         assert!(out.contains("let _ = cc__make();"), "{out}");
     }
 
+    #[test]
+    fn lifted_foreign_statics_keep_their_link_symbols() {
+        let src = r#"struct A; struct B;
+const _: () = { const N: u8 = 1; unsafe extern "C" { static X: u8; } impl A { fn get() -> u8 { unsafe { X + N } } } };
+const _: () = { const N: u8 = 2; unsafe extern "C" { #[link_name = "elsewhere"] pub(crate) static mut X: u8; } impl B { fn get() -> u8 { unsafe { X + N } } } };"#;
+        let out = hoist_nested_items(src).unwrap();
+        assert_eq!(out.matches("#[link_name = \"X\"]").count(), 1, "{out}");
+        assert_eq!(out.matches("#[link_name = \"elsewhere\"]").count(), 1, "{out}");
+        let names: Vec<_> = out.match_indices("static ").map(|(i, _)| out[i + 7..].trim_start_matches("mut ").split(':').next().unwrap()).collect();
+        assert_eq!(names.len(), 2, "{out}");
+        assert_ne!(names[0], names[1], "{out}");
+        for name in names { assert!(out.contains(&format!("unsafe {{ {name} + ")), "{out}"); }
+    }
+
     /// A field's shorthand named like a renamed item (convert_case's `Custom { len, .. } => len` beside its module's
     /// `fn len`, which a crate's prefix renames): the field keeps its name and the binding is renamed as its uses are.
     /// A block of that one name, after a condition or a fn's return type, stays a block
@@ -3066,6 +3080,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     let mut lifted_anons = Vec::new();
     // A block import's definition token, and whether it needs an explicit `as` when renamed.
     let mut import_defs = LMap::default();
+    let mut foreign_items = LMap::default();
     let mut scoped_use_ranges = Vec::new();
     // (a top-level `const` / `static` whose initializer is a block, `const F: fn() = { fn broken() {..} broken };`: the
     // block's items are hoisted as a fn body's are. Set at the item's keyword, until its `;`)
@@ -3376,12 +3391,16 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                     }
                     nested_names.push((tok(nk).to_vec(), block, ns));
                 }
-                // (an extern block's functions: names of the block's function, renamed like its other items when
-                // another function's block declares the name too; the declaration then keeps its symbol, link_name)
+                // Foreign items retain their link symbol if their Rust name changes.
                 if extern_block {
                     for q in ik + 1..e {
-                        if toks[q].0 == 0 && tok(q) == b"fn" && q + 1 < e && toks[q + 1].0 == 0 {
-                            nested_names.push((tok(q + 1).to_vec(), block_of(k), HOIST_NS_VALUE));
+                        if toks[q].0 != 0 || !matches!(tok(q), b"fn" | b"static") {
+                            continue;
+                        }
+                        let name = q + 1 + usize::from(q + 1 < e && tok(q) == b"static" && tok(q + 1) == b"mut");
+                        if name + 1 < e && toks[name].0 == 0 && matches!(tok(name + 1), b"(" | b":") {
+                            nested_names.push((tok(name).to_vec(), block_of(k), HOIST_NS_VALUE));
+                            foreign_items.insert(name, q);
                         }
                     }
                 }
@@ -3502,7 +3521,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         };
         if let Some((open, close)) = bodies.iter().find(|x| x.0 == *b).copied().or_else(|| close_of(*b).map(|c| (*b, c))) {
             let mut nn = n.clone();
-            nn.extend_from_slice(format!("__h{i}").as_bytes());
+            // Items with the same original name in one scope can occupy separate namespaces.
+            // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
+            let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
+            nn.extend_from_slice(format!("__h{first}").as_bytes());
             if let Some(&def) = import_defs.get(&i) {
                 renamed_imports.insert(renames.len(), def);
             }
@@ -3811,27 +3833,8 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         at.retain(|&(k, ri)| fits(k, ri) || !has_fit[k]);
         at.sort_by(|x, y| x.0.cmp(&y.0).then(renames[y.1].0.cmp(&renames[x.1].0)));
         at.dedup_by_key(|x| x.0);
-        // (a foreign function's declaration, `fn abs(x: i32) -> i32;` with no body, renamed: it keeps its symbol, a
-        // `#[link_name = "abs"]` before it unless it has one)
         let foreign_decl = |k: usize| -> Option<usize> {
-            if k < 1 || !(toks[k - 1].0 == 0 && tok(k - 1) == b"fn") {
-                return None;
-            }
-            let mut d = 0i32;
-            let mut j = k + 1;
-            while j < toks.len() {
-                if toks[j].0 == 1 {
-                    match tok(j) {
-                        b"(" | b"[" => d += 1,
-                        b")" | b"]" => d -= 1,
-                        b";" if d == 0 => break,
-                        b"{" if d == 0 => return None,
-                        _ => {}
-                    }
-                }
-                j += 1;
-            }
-            let mut st = k - 1;
+            let mut st = *foreign_items.get(&k)?;
             loop {
                 if st >= 1 && toks[st - 1].0 == 0 && matches!(tok(st - 1), b"unsafe" | b"safe" | b"pub") {
                     st -= 1;
