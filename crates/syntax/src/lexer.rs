@@ -838,6 +838,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prefix_scan_reports_hashes_in_code() {
+        for (src, expected) in [
+            (r##"let r#value = r#"#[test]"#; /* #[cfg(x)] */"##, false),
+            ("// #[test]\n# /* attribute */ [test] fn f() {}", true),
+            ("#[cfg_attr(all(), test)] fn f() {}", true),
+        ] {
+            let mut attrs = false;
+            assert_eq!(unknown_prefix_noting_attrs(src, &mut attrs), None);
+            assert_eq!(attrs, expected, "{src}");
+        }
+    }
+
     fn hashes(src: &str) -> Vec<Key> {
         split(src).unwrap().iter().map(|i| i.hash).collect()
     }
@@ -1576,6 +1589,11 @@ mod dep {
 /// `line:col: prefix `foo` is unknown`. A look at the bytes first: tokenized only when an identifier character is
 /// right before one of the three
 pub fn unknown_prefix(src: &str) -> Option<String> {
+    unknown_prefix_noting_attrs(src, &mut false)
+}
+
+/// Records a hash outside a literal or comment while checking reserved prefixes.
+pub(crate) fn unknown_prefix_noting_attrs(src: &str, attrs: &mut bool) -> Option<String> {
     // (it runs on every file a build reads: no tokens, a jump from one of `/` `"` `'` `#` to the next, as only they
     // start a comment or literal or can follow a prefix. A string's or char's closing quote is stepped over with it,
     // so a quote looked at is an opening one, and the identifier right before it its prefix)
@@ -1676,7 +1694,10 @@ pub fn unknown_prefix(src: &str) -> Option<String> {
                 }
                 i = e;
             }
-            (b'#', None) => i += 1,
+            (b'#', None) => {
+                *attrs = true;
+                i += 1;
+            }
             (b'#', Some((_, "r" | "br" | "cr"))) => {
                 let mut j = i;
                 while j < n && b[j] == b'#' {

@@ -544,13 +544,13 @@ pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut
 
 /// Also reports inserted bytes when a cfg_select! error message exceeds the space of the call.
 pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
-    if !src.contains("cfg") && !src.contains("extern crate") {
-        if c.test_harness || !may_have_test_attr(src) {
+    let has_cfg = src.contains("cfg");
+    if !may_strip_items(src, c, has_cfg) {
+        if !has_cfg { return None; }
+        if !src.contains("env") {
+            *env = Some(false);
             return None;
         }
-    } else if !may_configure(src) && !src.contains("env") && (c.test_harness || !may_have_test_attr(src)) {
-        *env = Some(false);
-        return None;
     }
     strip_relevant(src, c, env, externs, inserted)
 }
@@ -577,14 +577,9 @@ fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut V
     r
 }
 
-/// [`strip_noting`] for a caller that does not ask whether the source may call `env!`: nothing to read where
-/// may_configure says so (a program whose `cfg` is a variable's name, and the tokens of its whole text read on
-/// every edit)
+/// Configures items without collecting environment macro uses.
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
-    let configured = (src.contains("cfg") || src.contains("extern crate")) && may_configure(src);
-    if !configured && (c.test_harness || !may_have_test_attr(src)) {
-        return None;
-    }
+    if !may_strip_items(src, c, src.contains("cfg")) { return None; }
     strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
 }
 
@@ -626,13 +621,31 @@ fn attribute_sets_test(attr: &str, c: &CfgSet) -> bool {
     entries.split_first().is_some_and(|(pred, attrs)| cfg_holds(pred, c) && attrs.iter().any(|attr| attribute_sets_test(attr, c)))
 }
 
-/// Whether src may have what strip_toks rewrites: a `cfg` that a `(` or `!` follows (`#[cfg(..)]`, `cfg!(..)`, or
-/// a comment between them), a word that starts with `cfg_` (`cfg_attr`, `cfg_select`), or an `extern` (`extern
-/// crate`). Read in the text, so a comment or a string may say yes; never no where the tokens find one
-fn may_configure(src: &str) -> bool {
-    if src.contains("extern") {
+/// Candidate syntax for attributes, cfg macros, or external crate declarations. Plain
+/// extern blocks and variables named cfg can be left for the parser.
+fn may_strip_items(src: &str, c: &CfgSet, has_cfg: bool) -> bool {
+    if has_cfg && may_configure(src) || !c.test_harness && may_have_test_attr(src) {
         return true;
     }
+    has_extern_crate(src)
+}
+
+pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+    if !has_extern_crate(src) { return None; }
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
+}
+
+fn has_extern_crate(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    src.contains("crate") && src.match_indices("extern").any(|(at, _)| {
+        let end = at + "extern".len();
+        let next = skip_trivia(bytes, end);
+        next > end && bytes[next..].starts_with(b"crate")
+            && !bytes.get(next + 5).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    })
+}
+
+fn may_configure(src: &str) -> bool {
     let b = src.as_bytes();
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     src.match_indices("cfg").any(|(i, _)| {
@@ -1056,6 +1069,7 @@ mod tests {
         assert_eq!(run("macro_rules! n( ($c:meta) => { #[cfg($c)] struct S; } ); n!(all());", &[]), "macro_rules! n( ($c:meta) => { #[cfg($c)] struct S; } ); n!(all());");
         assert_eq!(run("macro_rules! n[ () => { #[cfg(test)] fn f() {} } ]; fn g() {}", &[]), "macro_rules! n[ () => { #[cfg(test)] fn f() {} } ]; fn g() {}");
         assert_eq!(run("#[cfg(feature = \"alloc\")] extern crate alloc; extern crate std as s; fn f() {}", &["alloc"]), "fn f() {}");
+        assert_eq!(run("extern /* dependency */ crate util as alias; fn f() {}", &[]), "use util as alias; fn f() {}");
         assert_eq!(run("extern crate util as u; extern crate geom as _; fn f() {}", &[]), "use util as u; fn f() {}");
         assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use util as u; fn f() {}");
         // (a line break in the item stays on its line)

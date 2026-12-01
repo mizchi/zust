@@ -239,8 +239,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         None => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
     };
     // (edition 2021's reserved prefixes, before any macro takes the tokens as its input: `m!(foo#bar)`)
+    let mut attrs = cfg.edition < 2021;
     if cfg.edition >= 2021 {
-        if let Some(e) = crate::lexer::unknown_prefix(&src) {
+        if let Some(e) = crate::lexer::unknown_prefix_noting_attrs(&src, &mut attrs) {
             return Err(format!("{display}:{e}"));
         }
     }
@@ -250,12 +251,18 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     }
     // (cfg is evaluated first: the file of a false `#[cfg(..)] mod x;` is not read)
     // (and whether it may call `env!` / `option_env!`, seen by the same tokens)
-    let mut env = None;
+    let directives = attrs || src.contains("!");
+    let mut env = (!directives).then_some(false);
     let mut externs = vec![];
-    let stripped = crate::cfg::strip_noting(&src, cfg, &mut env, &mut externs);
+    let stripped = if directives {
+        crate::cfg::strip_noting(&src, cfg, &mut env, &mut externs)
+    } else {
+        crate::cfg::strip_extern_crates(&src, cfg, &mut externs)
+    };
     if map.inputs.is_empty() && map.keep_externs {
-        // (a fn's qualifiers out of order, a parse error, before a malformed `cfg`)
-        map.cfg_err = crate::cfg::fn_qualifier_order(&src).or_else(|| crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg));
+        map.cfg_err = crate::cfg::fn_qualifier_order(&src).or_else(|| {
+            if directives { crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg) } else { None }
+        });
     }
     let src = match stripped {
         Some(t) => {
@@ -290,7 +297,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         }
         std::fs::read(p)
     };
-    let inc = crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read);
+    let inc = if directives {
+        crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read)
+    } else { Ok(None) };
     match inc {
         Ok(Some(s)) => {
             map.volatile = true;
