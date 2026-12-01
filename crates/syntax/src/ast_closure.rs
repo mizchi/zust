@@ -959,45 +959,45 @@ pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
 /// Whether closure c's body uses its capture n only as a value it reads (`i + end`, `&s[i..end]`, `f(end)`): never
 /// borrowed (`&n`, a method's receiver, a field's or an index's base, a match's scrutinee, a `let`'s value), nor in a
 /// macro or a closure in it. A capture of a type that holds no reference, so used, is not what the closure's result
-/// borrows (Bk::confined)
-pub fn value_uses_only(c: &Expr, n: &str) -> bool {
+/// borrows (Bk::confined). The capture is the place n.fs (edition 2021's disjoint fields, `self.s`); fs empty: n
+pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
         return false;
     }
     // (nor the value of a `let` that binds by reference (`let ref x = n;`), which borrows it)
-    if let_ref_of(body, n, 0) {
+    if let_ref_of(body, n, fs, 0) {
         return false;
     }
     let (mut ok, mut seen) = (true, false);
-    value_walk(body, n, &mut ok, &mut seen, 0);
+    value_walk(body, n, fs, &mut ok, &mut seen, 0);
     ok && seen
 }
 
 /// Whether a block in e has a `let` that binds by `ref` / `ref mut` whose value is n or a part of it
-fn let_ref_of(e: &Expr, n: &str, d: u32) -> bool {
+fn let_ref_of(e: &Expr, n: &str, fs: &[String], d: u32) -> bool {
     if d > 64 {
         return true;
     }
-    fn block(b: &crate::parse::Block, n: &str, d: u32) -> bool {
+    fn block(b: &crate::parse::Block, n: &str, fs: &[String], d: u32) -> bool {
         b.stmts.iter().any(|s| match s {
             Stmt::Let(p, _, init, els, ..) => {
-                (init.as_ref().is_some_and(|x| rooted_at(x, n)) && pat_binds_by_ref(p))
-                    || init.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1))
-                    || els.as_ref().is_some_and(|b| block(b, n, d + 1))
+                (init.as_ref().is_some_and(|x| rooted_at(x, n, fs)) && pat_binds_by_ref(p))
+                    || init.as_ref().is_some_and(|x| let_ref_of(x, n, fs, d + 1))
+                    || els.as_ref().is_some_and(|b| block(b, n, fs, d + 1))
             }
-            Stmt::Expr(x, _) => let_ref_of(x, n, d + 1),
+            Stmt::Expr(x, _) => let_ref_of(x, n, fs, d + 1),
             _ => false,
         })
     }
     match e {
-        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, d),
-        Expr::If(c, t, el) => let_ref_of(c, n, d + 1) || block(t, n, d) || el.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1)),
-        Expr::While(_, c, b) => let_ref_of(c, n, d + 1) || block(b, n, d),
-        Expr::For(_, _, it, b) => let_ref_of(it, n, d + 1) || block(b, n, d),
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, fs, d),
+        Expr::If(c, t, el) => let_ref_of(c, n, fs, d + 1) || block(t, n, fs, d) || el.as_ref().is_some_and(|x| let_ref_of(x, n, fs, d + 1)),
+        Expr::While(_, c, b) => let_ref_of(c, n, fs, d + 1) || block(b, n, fs, d),
+        Expr::For(_, _, it, b) => let_ref_of(it, n, fs, d + 1) || block(b, n, fs, d),
         _ => {
             let mut found = false;
-            each_child(e, &mut |c| found = found || let_ref_of(c, n, d + 1));
+            each_child(e, &mut |c| found = found || let_ref_of(c, n, fs, d + 1));
             found
         }
     }
@@ -1014,15 +1014,28 @@ fn pat_binds_by_ref(p: &Pat) -> bool {
     }
 }
 
-/// e is the name n, or a field or an index of it (`n.f`, `n[i]`)
-fn rooted_at(e: &Expr, n: &str) -> bool {
+/// e is the place n.fs, or a field or an index of it (`n.f`, `n[i]`)
+fn rooted_at(e: &Expr, n: &str, fs: &[String]) -> bool {
+    if is_path(e, n, fs) {
+        return true;
+    }
     match e {
-        Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => rooted_at(x, n),
-        x => is_name(x, n),
+        Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => rooted_at(x, n, fs),
+        _ => false,
     }
 }
 
-fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+/// e is the place n.fs (n where fs is empty)
+fn is_path(e: &Expr, n: &str, fs: &[String]) -> bool {
+    match (e, fs.split_last()) {
+        (Expr::Paren(x), _) => is_path(x, n, fs),
+        (Expr::Field(b, f, _), Some((last, rest))) => f == last && is_path(b, n, rest),
+        (x, None) => is_name(x, n),
+        _ => false,
+    }
+}
+
+fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -1031,11 +1044,11 @@ fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
         return;
     }
     match e {
-        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n) => *ok = false,
-        Expr::MethodCall(r, ..) if rooted_at(r, n) => *ok = false,
-        Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n) => *ok = false,
-        Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n) => *ok = false,
-        Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n) => *ok = false,
+        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n, fs) => *ok = false,
+        Expr::MethodCall(r, ..) if rooted_at(r, n, fs) => *ok = false,
+        Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
+        Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
+        Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n, fs) => *ok = false,
         Expr::Macro(_, g, _) => {
             if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 *ok = false;
@@ -1048,8 +1061,8 @@ fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
                 *ok = false;
             }
         }
-        x if is_name(x, n) => *seen = true,
-        _ => each_child(e, &mut |c| value_walk(c, n, ok, seen, d + 1)),
+        x if is_path(x, n, fs) => *seen = true,
+        _ => each_child(e, &mut |c| value_walk(c, n, fs, ok, seen, d + 1)),
     }
 }
 

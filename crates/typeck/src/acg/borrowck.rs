@@ -256,6 +256,9 @@ pub struct Bk {
     pub stmt_block: usize,
     /// Loan made for an expression (`&x`: the address of x; `x.m()` with a borrowed receiver: of the call)
     pub loan_of: HashMap<usize, u32>,
+    /// `*w` of an overloaded `Deref` that is borrowed (`&*w`): the deref's own borrow of w, which the reference holds
+    /// beside the loan of the place it reaches (shared, as through a `&`)
+    pub deref_loan: HashMap<usize, u32>,
     /// The next `&e` is an argument the call's result does not borrow from (its loan does not flow on)
     pub no_loan_src: bool,
     /// Hidden locals holding the loans of the arguments of the calls being lowered (live until the call)
@@ -924,7 +927,8 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
         return false;
     }
     match t {
-        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) => holds_no_closure(prog, *i, depth + 1),
+        // (a raw pointer as a reference: cordyceps' `tail: UnsafeCell<*mut T>`)
+        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) | Ty::Ptr(_, i) => holds_no_closure(prog, *i, depth + 1),
         Ty::Struct(sid) => {
             let st = &prog.structs[sid as usize];
             let base = prog.base_of(sid);
@@ -936,15 +940,23 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             if container {
                 return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));
             }
-            // (the program's own, with no parameter that a closure or a borrow could be put in; or with lifetime
-            // parameters only, whose fields cannot hold a closure (`struct Name<'a> { source: &'a str }`): a borrow
-            // of a closure needs a field that could be one)
-            !prelude
-                && bs.generics.is_empty()
-                && prog.closure_of_struct.get(&base).is_none()
-                && (prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty())
-                    || bs.fields.iter().chain(bs.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1)))
+            // (a type parameter's placeholder: a type the caller gives, never the type of a closure this body makes)
+            if prog.is_placeholder(sid) {
+                return true;
+            }
+            if prog.closure_of_struct.get(&base).is_some() {
+                return false;
+            }
+            // (the program's own or the prelude's, with no parameter that a closure or a borrow could be put in; or with
+            // parameters, whose fields, as this instance has them, cannot hold a closure (`struct Name<'a> { source: &'a
+            // str }`, `Consumer<'a, T> { q: &'a Q<T> }` of a type parameter T, cordyceps' `Consumer { q: self }` with
+            // `MpscQueue<T>`'s `AtomicPtr<T>`, `UnsafeCell<*mut T>` and `NonNull<T>` fields): a borrow of a closure needs
+            // a field that could be one)
+            (bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()))
+                || st.fields.iter().chain(st.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1))
         }
+        // (a type parameter: the caller's, never the type of a closure this body makes)
+        Ty::Param(_) => true,
         Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
         t => t.is_int(),
     }
@@ -3356,6 +3368,15 @@ impl Cx<'_> {
         let quiet = std::mem::take(&mut self.bk.no_loan_src);
         let Some((p, t)) = self.bk_place(e) else { return };
         let ln = self.bk.loans.len() as u32;
+        // (`&*w` with `w: Rc<u8>` or a type of the program: its deref borrows w itself (`Deref::deref(&w)`), which
+        // returning it from the function that owns w cannot outlive (E0515))
+        // (written in parentheses too, `&(*w)`: the deref's borrow is the inner expression's)
+        let inner = strip_paren(e);
+        if p.proj.last() == Some(&Proj::Shr) && matches!(inner, Expr::Unary(op, ..) if op == "*") {
+            if let Some(&dl) = self.bk.loan_of.get(&(inner as *const Expr as usize)) {
+                self.bk.deref_loan.insert(e as *const Expr as usize, dl);
+            }
+        }
         self.bk.loan_of.insert(e as *const Expr as usize, ln);
         self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: false, capture: false });
         let l = p.local;
@@ -3492,7 +3513,7 @@ impl Cx<'_> {
 
     /// The type of the place of local type t through proj (None where it is not followed: an index of a slice's type
     /// is its element's)
-    fn place_ty(&self, t: Ty, proj: &[Proj]) -> Option<Ty> {
+    pub(crate) fn place_ty(&self, t: Ty, proj: &[Proj]) -> Option<Ty> {
         let mut t = t;
         for x in proj {
             t = match (x, t) {
@@ -5292,6 +5313,18 @@ impl Cx<'_> {
             Expr::Ref(_, x) => {
                 if let Some(&ln) = self.bk.loan_of.get(&(&**x as *const Expr as usize)) {
                     out.push(Src::Loan(ln));
+                }
+                if let Some(&ln) = self.bk.deref_loan.get(&(&**x as *const Expr as usize)) {
+                    out.push(Src::Loan(ln));
+                }
+            }
+            // (a copy out of an overloaded deref of a local (`*sc` with `Target = Cursor<'c>`): what the local holds, as
+            // Cx::expr's frames have it)
+            Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Struct(_))) && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0)) => {
+                if let Some((bp, _)) = self.bk_place(x).filter(|(bp, _)| bp.proj.iter().all(|p| matches!(p, Proj::Field(_)))) {
+                    if self.bk.locals[bp.local as usize].refs {
+                        out.push(Src::Local(bp.local));
+                    }
                 }
             }
             Expr::MethodCall(recv, name, _, args, _) => {

@@ -8078,3 +8078,61 @@ fn part98_nonnull_and_phantomdata_are_copy_whatever_their_argument() {
     // (an `Option<String>`, or a type of the program that is not Copy, still moves out (E0507))
     errors_at("pub fn a(o: &Option<String>) -> usize {\n    o.unwrap().len()\n}\npub struct W<T>(T);\nimpl<T> W<T> {\n    fn take(self) -> T {\n        self.0\n    }\n}\npub fn b(w: &W<String>) -> String {\n    w.take()\n}\nfn main() {}\n", &[(2, "cannot move out of a shared reference"), (11, "cannot move out of a shared reference")], "moves");
 }
+
+#[test]
+fn part99_borrows_through_raw_pointers_of_temporaries() {
+    // (`&*p.as_ptr()`: a reference to what a temporary raw pointer points to, which the temporary does not own
+    // (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()` in `LinkedHashMap::back`, rustc 1.97 accepts
+    // each))
+    errors_at("use std::ptr::NonNull;\npub fn a<'a>(p: NonNull<u8>) -> &'a u8 {\n    unsafe {\n        let r = &*p.as_ptr();\n        r\n    }\n}\npub fn d<'a, K>(p: NonNull<(K, u16)>) -> (&'a K, &'a u16) {\n    unsafe {\n        let r = &*p.as_ptr();\n        let (x, y) = r;\n        (x, y)\n    }\n}\nfn main() {}\n", &[], "raw");
+    // (what a temporary Box owns still goes away with it (E0515))
+    // (and `&*` of a method's `&mut T` result, a reference whose referent is not the temporary's (thread_local's
+    // `&*unsafe { &mut *value_ptr }.write(data)`, rustc 1.97 accepts it))
+    errors_at("use std::cell::UnsafeCell;\nuse std::mem::MaybeUninit;\npub struct Entry<T> {\n    value: UnsafeCell<MaybeUninit<T>>,\n}\nimpl<T> Entry<T> {\n    pub fn insert(&self, data: T) -> &T {\n        let value_ptr = self.value.get();\n        let data_ref = &*unsafe { &mut *value_ptr }.write(data);\n        data_ref\n    }\n}\nfn main() {}\n", &[], "write");
+    errors_at("pub fn e<'a>() -> &'a u8 {\n    let r = &*Box::new(1u8);\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value")], "box");
+}
+
+#[test]
+fn part99_generic_structs_that_cannot_hold_this_bodys_closures() {
+    // (a value of a generic struct of the program whose fields, as the instance has them, cannot hold a closure: a type
+    // parameter is the caller's, never the type of a closure this body makes (cordyceps' `self.try_lock_consumer().map(|_|
+    // Consumer { q: self })` in `impl<T> MpscQueue<T>`, rustc 1.97 accepts each))
+    errors_at("pub struct Q<T> {\n    v: T,\n    locked: bool,\n}\npub struct Consumer<'a, T> {\n    q: &'a Q<T>,\n}\nimpl<T> Q<T> {\n    fn try_lock_consumer(&self) -> Option<()> {\n        if self.locked { None } else { Some(()) }\n    }\n    pub fn try_consume(&self) -> Option<Consumer<'_, T>> {\n        self.try_lock_consumer().map(|_| Consumer { q: self })\n    }\n}\npub struct E<'a, T> {\n    r: &'a T,\n    n: u8,\n}\npub fn d<'a, T>(t: &'a T) -> Option<E<'a, T>> {\n    let n = 3u8;\n    Some(()).map(|_| E { r: t, n })\n}\nfn main() {}\n", &[], "generic");
+    // (one whose field holds the closure itself, or a boxed one, still borrows what it captures: zustc reports it at
+    // both closures of each line, rustc once, on the line)
+    errors_at("pub struct W<F> {\n    f: F,\n}\npub fn b() -> Option<W<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| W { f: || x })\n}\npub struct D<'a> {\n    f: Box<dyn Fn() -> u8 + 'a>,\n}\npub fn c<'a>(_v: &'a u8) -> D<'a> {\n    let x = 1u8;\n    Some(()).map(|_| D { f: Box::new(|| x) }).unwrap()\n}\nfn main() {}\n", &[(6, "closure may outlive"), (6, "closure may outlive"), (13, "closure may outlive"), (13, "closure may outlive")], "closure");
+    // (fields of the prelude's types and raw pointers, read by their instances' fields too: cordyceps' `MpscQueue<T>`
+    // with `AtomicPtr<T>`, `UnsafeCell<*mut T>` and `NonNull<T>` fields, rustc 1.97 accepts it)
+    errors_at("use std::cell::UnsafeCell;\nuse std::ptr::NonNull;\nuse std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};\npub struct Links<T> {\n    next: AtomicPtr<T>,\n}\npub unsafe trait Linked<L> {\n    type Handle;\n}\n#[repr(align(64))]\npub struct CachePadded<T>(T);\npub struct MpscQueue<T: Linked<Links<T>>> {\n    head: CachePadded<AtomicPtr<T>>,\n    tail: CachePadded<UnsafeCell<*mut T>>,\n    has_consumer: CachePadded<AtomicBool>,\n    stub_is_static: bool,\n    stub: NonNull<T>,\n}\npub struct Consumer<'q, T: Linked<Links<T>>> {\n    q: &'q MpscQueue<T>,\n}\nimpl<T: Linked<Links<T>>> MpscQueue<T> {\n    fn try_lock_consumer(&self) -> Option<()> {\n        if self.has_consumer.0.swap(true, Ordering::AcqRel) { None } else { Some(()) }\n    }\n    pub fn try_consume(&self) -> Option<Consumer<'_, T>> {\n        self.try_lock_consumer().map(|_| Consumer { q: self })\n    }\n}\nfn main() {}\n", &[], "prelude fields");
+    // (a prelude type whose type argument is the closure still holds it (rustc 1.97's E0597 at lines 4 and 8))
+    errors_at("use std::cell::{Cell, UnsafeCell};\npub fn a() -> Option<Cell<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| Cell::new(|| x))\n}\npub fn b() -> Option<UnsafeCell<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| UnsafeCell::new(|| x))\n}\nfn main() {}\n", &[(4, "closure may outlive"), (8, "closure may outlive")], "prelude closure");
+}
+
+#[test]
+fn part99_copy_captures_of_fields() {
+    // (a closure's capture of a field of a local (edition 2021's disjoint fields), of a Copy type that holds references
+    // and that its body reads as a value only: what the result holds of it is what the local holds (syn's
+    // `self.s.get(self.i).map(|&b| (b, Cursor { s: self.s, i: self.i + 1 }))`, rustc 1.97 accepts each))
+    errors_at("#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n    i: usize,\n}\nimpl<'a> Cursor<'a> {\n    pub fn punct(self) -> Option<(u8, Cursor<'a>)> {\n        self.s.get(self.i).map(|&b| (b, Cursor { s: self.s, i: self.i + 1 }))\n    }\n    pub fn rest(self) -> Option<&'a [u8]> {\n        Some(self.i).map(|i| &self.s[i..])\n    }\n}\nfn main() {}\n", &[], "fields");
+    // (a field the body borrows, or one of a type that holds no reference borrowed, is still the closure's (E0373))
+    errors_at("#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n    i: usize,\n}\nimpl<'a> Cursor<'a> {\n    pub fn index(self) -> Option<&'a usize> {\n        Some(0).map(|_| &self.i)\n    }\n    pub fn whole(self) -> Option<&'a &'a [u8]> {\n        Some(0).map(|_| &self.s)\n    }\n}\nfn main() {}\n", &[(8, "closure may outlive the current function, but it borrows `self.i`"), (11, "closure may outlive the current function, but it borrows `self.s`")], "borrowed fields");
+}
+
+#[test]
+fn part99_copies_out_of_overloaded_derefs() {
+    // (`*sc` of a `Deref` type whose target is Copy: a copy of what sc holds, not a borrow of sc (syn's
+    // `input.step(|cursor| { let mut cursor = *cursor; .. })`, rustc 1.97 accepts each))
+    errors_at("use std::ops::Deref;\n#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n    i: usize,\n}\nimpl<'a> Cursor<'a> {\n    pub fn punct(self) -> Option<(u8, Cursor<'a>)> {\n        if self.i < self.s.len() { Some((self.s[self.i], Cursor { s: self.s, i: self.i + 1 })) } else { None }\n    }\n}\npub struct StepCursor<'c> {\n    cursor: Cursor<'c>,\n}\nimpl<'c> Deref for StepCursor<'c> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Cursor<'c> {\n        &self.cursor\n    }\n}\npub fn a<'c>(sc: StepCursor<'c>) -> Cursor<'c> {\n    let c = *sc;\n    c\n}\npub fn b<'c>(cursor: StepCursor<'c>) -> Option<Cursor<'c>> {\n    let mut cursor = *cursor;\n    for i in 0..3 {\n        match cursor.punct() {\n            Some((p, rest)) => {\n                if p == 0 {\n                    break;\n                } else if i == 2 {\n                    return Some(rest);\n                }\n                cursor = rest;\n            }\n            None => break,\n        }\n    }\n    None\n}\npub fn c<'c>(sc: StepCursor<'c>) -> Cursor<'c> {\n    let c = *sc;\n    drop(sc);\n    c\n}\nfn main() {}\n", &[], "copies");
+    // (a borrow through the deref still borrows the local, and the copy holds what the local holds (E0515))
+    errors_at("use std::ops::Deref;\n#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n}\npub struct StepCursor<'c> {\n    cursor: Cursor<'c>,\n}\nimpl<'c> Deref for StepCursor<'c> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Cursor<'c> {\n        &self.cursor\n    }\n}\npub fn a<'c>(sc: StepCursor<'c>) -> &'c Cursor<'c> {\n    &*sc\n}\npub fn b<'c>(_x: &'c u8) -> Cursor<'c> {\n    let v = vec![1u8];\n    let sc = StepCursor { cursor: Cursor { s: &v } };\n    *sc\n}\nfn main() {}\n", &[(16, "`sc` is dropped"), (21, "`v` is dropped")], "borrows");
+}
+
+#[test]
+fn part99_returned_borrows_through_overloaded_derefs() {
+    // (`&*w` of a `Deref` type, the program's or `Rc`, returned: the deref borrows w, which the function owns (E0515,
+    // rustc 1.97 at lines 10, 13, 16 and 19); through a reference parameter it does not)
+    errors_at("use std::ops::Deref;\npub struct W(u8);\nimpl Deref for W {\n    type Target = u8;\n    fn deref(&self) -> &u8 {\n        &self.0\n    }\n}\npub fn a(w: W) -> &'static u8 {\n    &*w\n}\npub fn b(w: W) -> &'static u8 {\n    return &*w;\n}\npub fn c(w: W) -> Option<&'static u8> {\n    Some(&*w)\n}\npub fn d(w: std::rc::Rc<u8>) -> &'static u8 {\n    &*w\n}\npub fn e<'a>(w: &'a W) -> &'a u8 {\n    &**w\n}\npub fn f(w: W) -> &'static u8 {\n    &(*w)\n}\nfn main() {}\n", &[(10, "`w` is dropped"), (13, "`w` is dropped"), (16, "`w` is dropped"), (19, "`w` is dropped"), (25, "`w` is dropped")], "derefs");
+    // (a temporary Box's content reached through its `as_ref`, and a local Vec's element through `first`, are still
+    // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
+    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
+}
