@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796124435787,
+  "lastUpdate": 1796124439694,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -170002,6 +170002,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.985,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5c0c243f2b6ced7b567bb4ffddc5e5126096385f",
+          "message": "syn: method probe past failing blanket impls, T::parse by the bound, split-name re-exports (#477)\n\n* syn: split-namespace imports, blanket-bound coherence, impls chosen by bounds\n\nsyn 3.0.10 (full, extra-traits) now gets past zago check's item-level\nstage; these are the blockers it hit on the way:\n\n- Module renamer (lexer.rs): a `use` of a name that is a fn in one\n  namespace and an imported struct in the other (syn's `mod ident {\n  pub use proc_macro2::Ident; pub fn Ident(..) }`) now records both:\n  the other namespace's import is resolved once the module's own `use`\n  is read. A where clause's bounded name (`where Ident: PartialEq<I>`)\n  is a type's place, and an unclassified place that is no value's (a\n  tuple's element, `Option<(Ident, Token![:])>`) takes the type.\n- Coherence (program.rs): a blanket impl's bounds are followed through\n  other blanket impls (`impl<T: CustomToken> Token for T` is no Token\n  for Label), and `impl Tr for Box<Pat>` overlaps `impl<T: Parse> Tr\n  for T` only if Box<Pat> can be Parse.\n- Generic Box impls (`impl<T: Parse> Parse for Box<T>`) are recorded\n  as self-type patterns, so `Box<Label>: Parse` holds.\n- Static trait calls with Self = Box<..> find `impl Tr for Box<S>`'s\n  method; among impls for one self type the one whose parameters'\n  bounds hold is chosen (`impl Parse for Option<Label>` over `impl<T:\n  Parse + Token> Parse for Option<T>`), for `Tr::m`, `T::m` and\n  `<Q as Tr>::m`.\n- `-> impl Trait` that is no `impl Fn` (syn's `-> impl Parser<Output =\n  ()>`) returns its tail closure opaquely instead of failing summary.\n- `a == b` of placeholders compares through a PartialEq bound of the\n  parameter or of the fn's where clause.\n\nTests: acg split_ns_import, blanket_bound_impls, impl_by_bounds (rustc\noutput), regionck placeholder_comparisons_and_opaque_trait_returns.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* WIP syn batch 2\n\n* syn: token peeks by fn item, hash state reborrow, Vec slice trait methods\n\nThe next batch of syn 3.0.10 blockers under zago check (262 errors\nafter the first batch, 68 now):\n\n- A generic fn passed by name where a bound's trait has a blanket impl\n  for `F: FnOnce(X) -> T` (syn's `input.peek(Token![#])`, which hands\n  `Peek` the fn `Pound<S: IntoSpans<..>>`): X gives the fn's type\n  arguments. The argument may be a block of the path alone, `({ Pound\n  })`, as `Token![#]` expands. The blanket impl's Fn bound is kept on\n  its associated types (AssocDef::fn_bound), so `T::Token` of a fn type\n  is the fn's result.\n- The built-in hash of an Option / a tuple reborrows `state` instead of\n  moving it: `self.a.hash(state); self.b.hash(state);` (gen/hash.rs).\n- A Vec receiver of an `impl Tr for &[T]` method (`self.attrs.outer()`)\n  goes through the slice.\n- `Box::new` / `Box::as_ref` / `Box::as_mut` as values (`.map(Box::new)`)\n  through prelude fns that call them.\n- `t: Into<X>` holds for X = t compared without lifetimes\n  (`Range<Cursor>: Into<Range<Cursor<'a>>>`, Error::new_range).\n- `option::IntoIter<T>` / `option::Iter<'a, T>` are the prelude's\n  OptIter.\n\nTests: acg hash_state_reborrow, vec_slice_trait_method,\nfn_item_blanket_peek, box_fn_values, into_reflexive_lifetime (rustc\noutput).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn batch 2: ask the bound before looking the fn item up\n\nThe blanket-impl check of a fn item argument looks at the parameter's\nbounds first: most arguments have no such bound, and fn_item resolves\nthe path.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: slice starts/ends_with, str get(range), String::split_off, ptr::eq of raw pointers\n\nThe third batch of syn 3.0.10 blockers under zago check (68 errors\nafter the second batch, 49 now):\n\n- A slice's (an array's, a Vec's) `starts_with` / `ends_with`, by the\n  elements' PartialEq (bigint.rs's `self.digits.ends_with(&[0, 0])`).\n- `s.get(a..b)` / `s.get(a..)` / `s.get(..=b)` of a str (lit.rs): the\n  prelude's `__exr_str_get_sub`, None past the end or off a char\n  boundary; kept only for a `.get(` of a range.\n- `String::split_off`, and `String::from(b)` of a `Box<str>` (its bytes\n  back as a String).\n- `ptr::eq` takes raw pointers (buffer.rs's `ptr::eq(ptr, scope)`);\n  references still coerce to them.\n- A trait's default `next` makes a type an iterator only with `&mut\n  self`: quote's `RepToTokensExt::next(&self)`, which its blanket impl\n  gives every ToTokens, made `vec.extend(other_vec)` pass the Vec as\n  the iterator. And an `extend` argument of a type inference did not\n  know goes through `into_iter()` once lowered.\n- A trait's default constant through a struct's own name,\n  `Ident::peek_any` (syn's IdentExt for proc_macro2's Ident).\n\nTests: acg std_small_gaps_syn, extend_beside_default_next,\ntrait_default_const_by_type (rustc output).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: unsizing through ManuallyDrop, supertrait bindings through dyn, Index bounds of slices\n\nThe fourth batch of syn 3.0.10 blockers under zago check:\n\n- A struct whose last field is a `ManuallyDrop<T>` unsizes through it,\n  `Box<NoDrop<Iter>>` to `Box<NoDrop<dyn IterTrait>>` (syn's drops.rs /\n  punctuated.rs): the prelude's ManuallyDrop takes `T: ?Sized` (its deref\n  in an impl of its own), a constructor wanted as an instance with an\n  unsized argument takes its arguments from the fields, a Sized\n  parameter takes no unsized type from the expected result\n  (`ManuallyDrop::new(5u8)` where a `ManuallyDrop<dyn Tr>` is wanted),\n  and `&ManuallyDrop<dyn Tr>` derefs to `&dyn Tr`.\n- A supertrait's method through the trait's object reads what the\n  supertrait binds: `next` of `dyn IterTrait<'a, T>` with `trait\n  IterTrait<'a, T>: Iterator<Item = &'a T>` (Summary's `#supers_binds`,\n  Program::trait_super_binds), and `Self::Item` is substituted inside\n  other types (`Option<Self::Item>`).\n- std's Index / IndexMut of slices, arrays, Vec, str and String by a\n  `usize` or a range of them hold as bounds (`S: Index<RangeFrom<usize>,\n  Output = S>` with S = [u8] / str, lit.rs's backslash_x).\n- `&Box<T>` == / != compares the values (gen/eq.rs).\n- An associated type's placeholder takes the owning fn's where clause on\n  it, `where N::Err: Display` (lit.rs's base10_parse).\n- `s.get(a..b)` of a str is an `Option<&str>` to inference too.\n\nTests: acg unsize_manually_drop_tail, dyn_supertrait_item_binding,\nindex_bound_slice_str, box_ref_eq, where_assoc_display_and_str_get\n(rustc output).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: unsized bindings from the expected result by declared ?Sized parameters\n\nThe batch's Sized check on what an expected result binds read `?Sized`\nfrom the signature's bounds, which an impl's parameters do not carry, and\nits constructor skip took any unsized argument. Three rust UI tests\nregressed (consts/promotion-drop-type-static-lifetime-86672.rs,\nunsized/maybe-bounds-where-cpass.rs, unsized/nonnull-unsized-slice.rs):\n\n- Program::fn_maybe_unsized records each fn's parameters declared\n  `?Sized`, the impl's included and the prelude's fns too (and goes into\n  the fn's hash); an expected result binds only those to an unsized type.\n- A constructor wanted as an instance with an unsized argument takes its\n  arguments from the fields only when the last field holds it inline, not\n  behind a pointer (`Foo<[Bar]>` of `struct Foo<'a, B: ?Sized>(&'a B)`).\n- The prelude's `From<&T>` / `From<&mut T>` for NonNull take `T: ?Sized`,\n  as std's do (`NonNull::from(&mut a)` where a `NonNull<[u8]>` is wanted).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: method probe past blanket impls whose bounds fail, generic supertrait methods out of vtables\n\nThe fifth batch of syn 3.0.10 blockers under zago check:\n\n- A blanket impl's method of a struct whose bounds the struct does not\n  meet is not the struct's when it derefs: the probe goes on to what it\n  derefs to (`self.inner.clone_box()` of a `Box<NoDrop<dyn IterTrait>>`\n  beside `impl<I: Clone + ..> IterTrait for I`, punctuated.rs), and a\n  blanket `&self` method of a number a deref reaches is the number's.\n- A trait whose blanket impls are all for references (quote's\n  `impl<T: ?Sized + ToTokens> ToTokens for &T`) holds of no other type by\n  them (Program::blanket_certainty answered Yes for every type): quote's\n  `RepToTokensExt::next` is no NoDrop's, nor a Literal's `fmt` another's.\n- A vtable leaves out a supertrait's methods with generics of their own\n  past their trait's (Iterator's `position<P>` / `any<F>` through a\n  `dyn IterTrait<'a, T>`, by trait_ngen, not the object's arguments).\n- A supertrait's method through the object reads what any supertrait\n  binds: DoubleEndedIterator's `next_back` the `Item` of\n  `Iterator<Item = &'a T>`.\n- The prelude's option iterator has `next_back`, `len` and `clone`, kept\n  only for a program that names the option iterator types or wants them\n  (gated_impl's `__optiter_ext`), and `char::encode_utf8`.\n\nTests: acg dyn_blanket_probe_past_deref, blanket_method_through_deref_prim,\nchar_encode_utf8_opt_iter (rustc output).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* syn: T::parse by the bound, two-hop split-namespace re-exports, struct update bases, as_deref of a Box\n\nMore of syn 3.0.10's blockers under zago check (49 errors at the batch's\nstart, 8 now):\n\n- `T::parse` of a type parameter goes by T's bound: as a value\n  (`let parser = T::parse;`, `Parser::parse_str(T::parse, s)`), read as\n  `<T as Parse>::parse` when another trait's blanket impl has a `parse`\n  of its own (syn's `impl<F: FnOnce(ParseStream) -> Result<T>> Parser for\n  F`); in a call with T an instance's type that has an inherent fn of\n  the name beside its impl of the bound's trait (ReturnType's\n  `parse(input, allow_plus)`), the impl's. The instance's type of a type\n  parameter counts as the path's self type for the overload kept, and\n  of one self type's overloads an inherent fn and a trait impl's are of\n  two kinds.\n- A fn item or fn pointer value (not a place) takes the methods of its\n  type: `Parser::parse_str(Num::parse, s)`.\n- A name a module imports from a re-export of a split name (syn's root\n  `pub use crate::ident::Ident;`, proc_macro2's struct in the type\n  namespace and syn's `fn Ident` in the value one) waits one round for\n  the other namespace's import found in the same round.\n- The base of a struct update, `S { attrs, ..input.parse()? }`, is the\n  struct's type to inference.\n- `Option<Box<T>>::as_deref` / `as_deref_mut` (an impl for the instance;\n  the String one moves to `impl Option<String>`).\n- A closure writing `spans[i]` of a captured `spans: &mut [T]` borrows\n  `*spans` uniquely, which needs no `mut spans` (token.rs).\n- A by-value method through a reference takes an impl of its trait for\n  references, the reference itself as Self: `self.into_token_stream()`\n  with `self: &T` of quote's `impl<T: ?Sized + ToTokens> ToTokens for &T`\n  (spanned.rs), not E0507.\n\nTests: acg use_reexport_split_ns_two_hops, option_box_as_deref,\nstruct_update_base_inferred, type_param_fn_item_by_bound,\ntype_param_call_beside_inherent, closure_writes_through_mut_slice,\nby_value_method_through_ref_impl (rustc output).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gGLQPao3UW4tGGgZE\n\n* #477 review, round 1: CodeRabbit's four\n\n- An Option's iterator asked only its length (`Some(3u8).into_iter().len()`): `len` brings OptIter's own methods.\n- A unique borrow through an indexed `&mut` is `*spans` once: not again where the place is through a reference\n  already (a variable an outer closure holds by reference), so the inner closure stays FnMut (E0596 when not mut).\n- A dyn call of a method with generics of its own past its trait's, which has no vtable entry, is the error that\n  says so, not a call of the empty slot.\n- A blanket impl's `&self` method of a number a Deref reached records the receiver's shared loan (E0506).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #477 review, round 2: CodeRabbit's four\n\n- `dyn B` with `trait B: A` implements A whatever A's blanket impls are for (references only, in quote's shape):\n  the trait-object check comes before the one for a trait whose blanket impls are for references.\n- `T::make()` with `T: Pick<u16>` beside `impl Pick<u8> for S` and an inherent `S::make`: the bound as written,\n  with its arguments, picks the impl.\n- The `<T as Tr>::m` rewrite of a value path leaves alone a trait with arguments of its own, whose impl it would\n  not tell apart.\n- A blanket impl's `&self` method that a Deref reached holds the receiver's loan while the arguments are\n  evaluated (`w.read({ drop(w); })` is E0505).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #477 review, round 3: a temporary receiver of a blanket impl's method through Deref\n\nCodex: `let r = W(Box::new(1)).loan(); use(r)` with `loan(&self) -> &Self` of `impl<T: Copy> Ext for T` reached\nthrough W's Deref borrows the temporary, as the ordinary call does (E0716).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #477 review, round 4: the reference a by-value method of an impl for references takes, held over the arguments\n\nCodex: the fallback that calls an impl's by-value method for `&T` (quote's ToTokens for &T) now holds what the\nreceiver holds while the arguments are evaluated, as other receivers' loans are.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-01T11:15:18Z",
+          "tree_id": "6122e84a30007b04775d3ac29c981437ade0ab2f",
+          "url": "https://github.com/mizchi/zust/commit/5c0c243f2b6ced7b567bb4ffddc5e5126096385f"
+        },
+        "date": 1796124438885,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.753,
             "unit": "%"
           }
         ]
