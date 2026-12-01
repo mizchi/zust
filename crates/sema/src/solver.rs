@@ -800,14 +800,15 @@ impl Solver<'_> {
             for b in bounds {
                 // (`B: Into<Vec<u8>>` given a Vec whose element is not known yet, `vec![]` (regex-syntax's
                 // `Literal::exact(vec![])`): std's `From<T> for T`, so that Vec)
-                let bn: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-                if let Some(x) = bn.strip_prefix("Into<").and_then(|r| r.strip_suffix('>')) {
-                    if let Some(Ok(want @ Ty::Struct(ws))) = crate::ast_summary::ty_of_text(x, None).map(|ts| self.prog.resolve_g(&ts, &names)) {
-                        let r = self.find(v);
-                        if matches!(self.shape[r as usize], Some(Shape::Adt(bs, _, _)) if bs == self.prog.base_of(ws) && self.is_vec(bs)) {
-                            let w = self.known_g(want, pv);
-                            self.unify(v, w);
-                        }
+                if let Some(x) = b.trim_start().strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')) {
+                    let r = self.find(v);
+                    if let Some(Shape::Adt(bs, _, _)) = self.shape[r as usize]
+                        && self.is_vec(bs)
+                        && let Some(Ok(want @ Ty::Struct(ws))) = crate::ast_summary::ty_of_text(x.trim(), None).map(|ts| self.prog.resolve_g(&ts, &names))
+                        && bs == self.prog.base_of(ws)
+                    {
+                        let w = self.known_g(want, pv);
+                        self.unify(v, w);
                     }
                     continue;
                 }

@@ -11,7 +11,7 @@ impl Class {
 #[derive(Debug)]
 struct Lit { bytes: Vec<u8> }
 impl Lit {
-    fn exact<B: Into<Vec<u8>>>(bytes: B) -> Lit { Lit { bytes: bytes.into() } }
+    fn exact<B: Into < Vec < u8 > > >(bytes: B) -> Lit { Lit { bytes: bytes.into() } }
 }
 fn main() {
     println!("{:?} {:?}", Class::empty(), Class::new(vec![R(1, 2)]));

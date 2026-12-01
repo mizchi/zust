@@ -4449,12 +4449,13 @@ impl Program {
             // (t itself, compared without lifetimes: `Range<Cursor>: Into<Range<Cursor<'a>>>` (syn's Error::new_range),
             // by std's `impl<T> From<T> for T`)
             let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
-            if !self.has_param(t) && plain(x) == plain(&self.tn(t)) {
+            let target = plain(x);
+            if !self.has_param(t) && target == plain(&self.tn(t)) {
                 return true;
             }
             // (std's `From<&str> / From<String> for Vec<u8>` and `From<&[T]> for Vec<T>` (regex-syntax's
             // `B: Into<Vec<u8>>` given a `&str`))
-            if plain(x).starts_with("Vec<") {
+            if target.starts_with("Vec<") {
                 let from = match t {
                     Ty::Ref(false, Ty::Str) => Some("Vec<u8>".to_string()),
                     // (`From<&[T]>` / `From<&[T; N]>` ask `T: Clone`)
@@ -4462,15 +4463,15 @@ impl Program {
                     Ty::Struct(sid) if self.structs[self.base_of(sid) as usize].name == "String" => Some("Vec<u8>".to_string()),
                     _ => None,
                 };
-                if from.is_some_and(|f| plain(&f) == plain(x)) {
+                if from.is_some_and(|f| plain(&f) == target) {
                     return true;
                 }
             }
             // (std's `From<Vec<T>> for Box<[T]>` and `From<String> for Box<str>` (regex-syntax's `B: Into<Box<[u8]>>`))
-            if let Ty::Struct(sid) = t {
+            if target.starts_with("Box<") && let Ty::Struct(sid) = t {
                 match self.structs[self.base_of(sid) as usize].name.as_str() {
-                    "Vec" if self.structs[sid as usize].args.first().is_some_and(|&e| plain(x) == plain(&format!("Box<[{}]>", self.tn(e)))) => return true,
-                    "String" if plain(x) == "Box<str>" => return true,
+                    "Vec" if self.structs[sid as usize].args.first().is_some_and(|&e| target == plain(&format!("Box<[{}]>", self.tn(e)))) => return true,
+                    "String" if target == "Box<str>" => return true,
                     _ => {}
                 }
             }
