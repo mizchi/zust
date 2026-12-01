@@ -3507,6 +3507,24 @@ impl Inf<'_> {
             self.unify(avs[1], k);
             return self.known(Ty::Unit);
         }
+        // (a Vec's `drain(range)`: the lowering's `__drain`, an `IntoIter<T>` (regex-syntax's `lits.as_mut().map(|lits|
+        // lits.drain(..))`, a closure whose result nothing else tells))
+        if n == "drain" && args.len() == 1 && matches!(&args[0], Expr::Range(..)) && self.prog.struct_index.contains_key("IntoIter") {
+            let r = self.expr(recv);
+            let d = self.deref_expr(r);
+            let vec = matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+            if let (true, Some(el)) = (vec, self.elem_of(d)) {
+                if let Expr::Range(lo, hi, _) = &args[0] {
+                    for x in lo.iter().chain(hi.iter()) {
+                        let v = self.expr(x);
+                        let k = self.known(Ty::Usize);
+                        self.unify(v, k);
+                    }
+                }
+                let ib = self.prog.struct_index["IntoIter"];
+                return self.adt(ib, vec![el]);
+            }
+        }
         if self.expr_peek_elem(recv).is_some() {
             return self.seq_method(recv, n, args);
         }
