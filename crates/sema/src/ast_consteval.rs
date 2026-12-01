@@ -376,9 +376,24 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             v.bytes[off as usize..off as usize + 4].copy_from_slice(&x.to_le_bytes());
             Ok(())
         }
-        // raw pointers: null (`ptr::null()` / `0 as *const T`), or the address of a static (`&X as *const T`,
-        // `&raw const X`, `addr_of!(X)`)
-        Ty::Ptr(..) => {
+        // Raw pointers can name a function (`f as *mut ()`), a static, anonymous data, or null.
+        Ty::Ptr(_, inner) => {
+            if !inner.is_fat() && matches!(e, Expr::Cast(..)) {
+                if let Some(f) = fn_of(prog, e) {
+                    let mut source = e;
+                    while let Expr::Cast(x, _) | Expr::Paren(x) = source {
+                        if let Expr::Cast(_, dest) = source {
+                            let dest = crate::ast_types::tysyn(dest, None).and_then(|t| prog.resolve(&t));
+                            if !matches!(dest, Ok(Ty::Fn(_) | Ty::Ptr(..))) {
+                                return Err(format!("constants of type `{}` are not supported", prog.tn(ty)));
+                            }
+                        }
+                        source = x;
+                    }
+                    v.relocs.push((off, DRef::Func(f)));
+                    return Ok(());
+                }
+            }
             let mut x = e;
             while let Expr::Cast(y, _) | Expr::Paren(y) = x {
                 x = y;

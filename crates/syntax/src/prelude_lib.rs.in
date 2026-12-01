@@ -855,6 +855,22 @@ impl<T> Vec<T> {
         self.ptr = unsafe { __exr_realloc_ok(self.ptr as *mut u8, bytes) } as *mut T;
         self.cap = c;
     }
+    pub fn reserve_exact(&mut self, extra: usize) {
+        if extra <= self.cap - self.len {
+            return;
+        }
+        let sz = core::mem::size_of::<T>();
+        if sz == 0 {
+            self.reserve(extra);
+            return;
+        }
+        if extra > isize::MAX as usize / sz - self.len {
+            panic!("capacity overflow");
+        }
+        let cap = self.len + extra;
+        self.ptr = unsafe { __exr_realloc_ok(self.ptr as *mut u8, cap * sz) } as *mut T;
+        self.cap = cap;
+    }
     pub fn try_reserve(&mut self, extra: usize) -> Result<(), TryReserveError> {
         self.reserve(extra);
         Ok(())
@@ -2682,7 +2698,7 @@ impl String {
         self.vec.reserve(extra);
     }
     pub fn reserve_exact(&mut self, extra: usize) {
-        self.vec.reserve(extra);
+        self.vec.reserve_exact(extra);
     }
     pub fn shrink_to_fit(&mut self) {}
     pub fn clear(&mut self) {
