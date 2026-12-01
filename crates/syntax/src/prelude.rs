@@ -1934,6 +1934,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
     }
+    // The expression `..` can be passed or bound without spelling its unit struct's name.
+    if !need.contains("RangeFull") && sc.any_pre("range_full", &[".."], &full_range) {
+        need.insert("RangeFull");
+    }
     // (a std program always uses the panic handler, so it gets the prelude even when it uses nothing)
     if need.is_empty() && sc.has("no_std") {
         return String::new();
@@ -2581,10 +2585,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.any_pre("open_range", &["..)"], &open_range) {
         need.insert("RangeFrom");
-    }
-    // The expression `..` can be passed or bound without spelling its unit struct's name.
-    if !need.contains("RangeFull") && sc.any_pre("range_full", &[".."], &full_range) {
-        need.insert("RangeFull");
     }
     // `{:e}` / `{:.3E}`: exponent notation
     if sc.any_pre("fmt_uses_exp", &["e}", "E}"], &fmt_uses_exp) {
@@ -3246,7 +3246,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
 #[cfg(test)]
 #[test]
 fn full_ranges_select_the_unit_struct_without_a_type_name() {
-    for src in ["fn f() { let r = ..; }", "fn f() { take(/* lower */ .. /* upper */); }", "fn f() { let r = &mut ..; }"] {
+    for src in ["fn f() { let r = ..; }", "fn f() { take(/* lower */ .. /* upper */); }", "fn f() { let r = &mut ..; }", "fn f() { let r = &mut (..); }", "#![no_std]\npub fn bare() { let _ = ..; }"] {
         let items = crate::lexer::split(src).unwrap();
         assert!(select(src, &items).contains("struct RangeFull"), "{src}");
     }
