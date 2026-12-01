@@ -1506,6 +1506,7 @@ run-pass	closures/explicit-return-in-closure-and-outer-fn.rs
 run-pass	closures/fn-sugar-in-boxed-trait-object.rs
 compile-fail	closures/fnmut-shared-reference-requires-fn.rs
 compile-fail	closures/fnmut-shared-reference-suggestion-issue-118843.rs
+compile-fail	closures/fnonce-call-twice-error.rs
 compile-fail	closures/hrtb-closure-in-recursive-enum-type-error.rs
 compile-fail	closures/hrtb-closure-suggest-type-annotation.rs
 check-pass	closures/issue-101696.rs
@@ -7037,6 +7038,7 @@ run-pass	regions/regions-infer-static-from-proc.rs
 run-pass	regions/regions-issue-21422.rs
 run-pass	regions/regions-issue-22246.rs
 compile-fail	regions/regions-lifetime-bounds-on-fns.rs
+run-pass	regions/regions-lifetime-nonfree-late-bound.rs
 compile-fail	regions/regions-lifetime-of-struct-or-enum-variant.rs
 run-pass	regions/regions-lifetime-static-items-enclosing-scopes.rs
 run-pass	regions/regions-link-fn-args.rs
@@ -7763,6 +7765,7 @@ compile-fail	statics/static-generic-param-soundness.rs
 run-pass	statics/static-impl.rs
 compile-fail	statics/static-in-fn-cannot-use-param.rs
 compile-fail	statics/static-in-method-cannot-use-self.rs
+run-pass	statics/static-lazy-init-with-arena-set.rs
 run-pass	statics/static-method-in-trait-with-tps-intracrate.rs
 run-pass	statics/static-methods-in-traits.rs
 run-pass	statics/static-methods-in-traits2.rs
