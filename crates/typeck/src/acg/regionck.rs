@@ -61,6 +61,9 @@ impl Var {
 #[derive(Default)]
 pub struct Rg {
     pub on: bool,
+    /// Whether a bound's trait asks 'static of its `Self`, through its supertraits (`trait Animal<X>: 'static`), by
+    /// the trait's name (bound_self_static)
+    pub self_static: HashMap<String, bool>,
     /// The function may be checked (its own body, not a closure's), though the gate may have left it out
     pub eligible: bool,
     /// The `let` being lowered: where an error is reported for what has no position of its own (a block)
@@ -807,6 +810,72 @@ fn bind_params(prog: &Program, g: Ty, c: Ty, sol: &mut [Option<Ty>], depth: u32)
 }
 
 /// The lifetimes a bound written as a string passes its trait (`GetRef<'a, isize>`: `'a`), in order
+/// Whether bound b's trait asks 'static of its `Self`, itself or through a supertrait (`trait Animal<X>: 'static`;
+/// Program::trait_self_outlives), remembered by the trait's name
+fn bound_self_static(prog: &Program, memo: &mut HashMap<String, bool>, b: &str) -> bool {
+    let tr = b.split('<').next().unwrap_or(b).trim();
+    if let Some(&k) = memo.get(tr) {
+        return k;
+    }
+    let mut todo: Vec<String> = vec![tr.to_string()];
+    let mut seen: Vec<String> = vec![];
+    let mut hit = false;
+    while let Some(t) = todo.pop() {
+        if seen.len() > 16 || seen.contains(&t) {
+            continue;
+        }
+        let short = t.rsplit("::").next().unwrap_or(&t).to_string();
+        let find = |m: &HashMap<String, Vec<String>>| m.get(&t).or_else(|| m.get(&short)).cloned();
+        if find(&prog.trait_self_outlives).unwrap_or_default().iter().any(|c| c == "static") {
+            hit = true;
+            break;
+        }
+        for sup in find(&prog.trait_supers).unwrap_or_default() {
+            todo.push(sup.split('<').next().unwrap_or(&sup).trim().to_string());
+        }
+        seen.push(t);
+    }
+    memo.insert(tr.to_string(), hit);
+    hit
+}
+
+/// The lifetimes the trait objects in t name in their traits' arguments (`dyn Animal<&'a i32>`: 'a), which a trait
+/// object's region tree (its own lifetime only) does not hold
+fn dyn_arg_lts(t: &PTy, out: &mut Vec<String>, depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    let args = |p: &crate::parse::Path, out: &mut Vec<String>, inside: bool| {
+        for s in &p.segs {
+            for a in &s.args {
+                match a {
+                    GArg::Ty(x) | GArg::Bind(_, x) => {
+                        if inside {
+                            crate::regions::lifetimes_in(x, out);
+                        }
+                        dyn_arg_lts(x, out, depth + 1);
+                    }
+                    GArg::Lifetime(l) if inside => out.push(l.clone()),
+                    _ => {}
+                }
+            }
+        }
+    };
+    match t {
+        PTy::Dyn(bs) => {
+            for b in bs {
+                if let crate::parse::Bound::Trait(_, p) = b {
+                    args(p, out, true);
+                }
+            }
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => dyn_arg_lts(i, out, depth + 1),
+        PTy::Tuple(ts) => ts.iter().for_each(|x| dyn_arg_lts(x, out, depth + 1)),
+        PTy::Path(_, p) => args(p, out, false),
+        _ => {}
+    }
+}
+
 fn bound_lts(b: &str) -> Vec<String> {
     let (Some(i), Some(j)) = (b.find('<'), b.rfind('>')) else { return vec![] };
     let Some(inner) = b.get(i + 1..j) else { return vec![] };
@@ -4815,6 +4884,44 @@ impl Cx<'_> {
                 if let Some(Some(at)) = targs.get(g) {
                     for &x in at {
                         rg.edge(x, y, sp);
+                    }
+                }
+            }
+        }
+        // (a type parameter the callee bounds by 'static, or by a trait that asks 'static of its `Self` (`Y:
+        // Animal<X>` with `trait Animal<X>: 'static`): the type argument outlives 'static. Its tree's regions, and
+        // the lifetimes a trait object written as the argument names in its trait's arguments, which the tree does
+        // not hold (`foo::<dyn Animal<&'a i32>, &'a i32>()`, traits/object/issue-44454-1.rs))
+        if !through_trait && !prelude {
+            let static_ty = |p: &str| rs.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(tp, c)| tp == p && *c == R_STATIC));
+            let mut stat: Vec<bool> = Vec::with_capacity(sig0.generics.len());
+            for (name, bs) in &sig0.generics {
+                let mut st = static_ty(name);
+                if !st && !prog.trait_self_outlives.is_empty() {
+                    st = bs.iter().any(|b| bound_self_static(prog, &mut rg.self_static, b));
+                    if st {
+                        if let Some(Some(at)) = targs.get(stat.len()) {
+                            for &x in at {
+                                rg.edge(x, STATIC, sp);
+                            }
+                        }
+                    }
+                }
+                stat.push(st);
+            }
+            if let Some(tf) = turbofish.filter(|_| stat.iter().any(|&x| x)) {
+                let first = sig0.trait_of.is_some() as usize;
+                for (i, a) in tf.iter().enumerate() {
+                    let GArg::Ty(pt) = a else { continue };
+                    if !stat.get(first + i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let mut ls = vec![];
+                    dyn_arg_lts(pt, &mut ls, 0);
+                    for l in ls.iter().filter(|l| *l != "'static") {
+                        if let Some(g) = rg.lt_names.iter().position(|n| n == l).and_then(|p| rg.lts.get(p).copied()) {
+                            rg.edge(g, STATIC, sp);
+                        }
                     }
                 }
             }

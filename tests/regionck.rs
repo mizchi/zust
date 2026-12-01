@@ -7479,3 +7479,29 @@ fn part79_integer_literals_through_reference_where_clauses_and_deep_reference_re
     errors_at("fn label(v: Option<u32>, threshold: u32) -> Option<&'static str> {\n    v.map(|x| if x > threshold { \"big\" } else { \"small\" })\n}\nfn labels(v: &[u32], threshold: u32) -> Vec<&'static str> {\n    v.iter().map(|&x| if x > threshold { \"big\" } else { \"small\" }).collect()\n}\nfn main() {}\n", &[], "literal results of closures that capture a parameter");
     errors_at("fn keep<'a>(v: Option<u32>, s: String) -> Option<&'a String> {\n    v.map(|_| &s)\n}\nfn keep2<'a>(v: Option<u32>, s: &'a String, t: String) -> Option<&'a str> {\n    v.map(|x| if x > 0 { s.as_str() } else { \"none\" }).filter(|r| r.len() < t.len())\n}\nfn main() {}\n", &[(2, "closure may outlive the current function")], "a result that is the capture itself (E0373), beside a filter's capture");
 }
+
+#[test]
+fn part80_static_from_supertraits_and_trait_object_arguments() {
+    // (a type argument the callee needs 'static of: by its `T: 'static`, or by a bound whose trait asks 'static of its
+    // `Self` (`trait Animal<X>: 'static`), and the lifetimes a trait object written as the argument names in its
+    // trait's arguments. Each checked with rustc 1.97)
+    errors_at("trait Animal<X>: 'static {}\nfn baz<T: 'static + ?Sized>() {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn b1<'a>(_arg: &'a i32) {\n    baz::<&'a i32>();\n}\nfn b2<'a>(_arg: &'a i32) {\n    baz::<dyn Animal<&'a i32>>();\n}\nfn b3<'a>(_arg: &'a i32) {\n    foo::<dyn Animal<&'a i32>, &'a i32>();\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough"), (8, "lifetime may not live long enough"), (11, "lifetime may not live long enough")], "traits/object/issue-44454-1.rs and its parts");
+    errors_at("trait Animal<X>: 'static {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn g<'a>(x: &'a u8) { foo::<dyn Animal<&'a u8>, &'a u8>(); let _ = x; }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "a `'static` supertrait at a call of a function's lifetime");
+    errors_at("use std::any::Any;\ntrait Animal<X>: 'static {}\ntrait Pet<X>: Animal<X> {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn pet<Y: Pet<X> + ?Sized, X>() {}\nfn g1<T: Animal<u8> + ?Sized>() { foo::<T, u8>() }\nfn g2<T>() where T: Animal<u8> + ?Sized { foo::<T, u8>() }\nfn g3<'a, T: Animal<&'a u8> + ?Sized>() { foo::<T, &'a u8>() }\nfn g4<T: Pet<u8> + ?Sized>() { pet::<T, u8>(); foo::<T, u8>() }\nstruct S;\nimpl Animal<u8> for S {}\nfn g5() { foo::<S, u8>(); foo::<dyn Animal<u8>, u8>(); foo::<dyn Animal<&'static u8>, &'static u8>() }\nfn h<T: Any>(_t: T) {}\nfn g6<'a>(x: &'a u8) { h(5u8); let _ = x; }\nfn main() {}\n", &[], "type parameters with such a bound, 'static arguments, a std bound");
+}
+
+#[test]
+fn part80_projections_in_fields_of_blanket_impls_that_ask_outlives() {
+    // (a field whose type is a projection of a type parameter, through a trait whose one impl is a blanket impl that
+    // asks `T: 'a` (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs): E0309 / E0310 unless the definition bounds T
+    // by 'a or by the trait, or names 'a elsewhere. Each checked with rustc 1.97)
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct S2<'a, T>(<T as Dummy<'a>>::Out);\nfn main() {}\n", &[(4, "E0309")], "w1");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nenum E2<'a, T> { A, V(isize, RequireOutlives<'a, T>) }\nfn main() {}\n", &[(4, "E0309")], "w2");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nenum D<'a, 'b, T> { V(&'a RequireOutlives<'b, T>) }\nfn main() {}\n", &[(4, "E0309")], "w3");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K1<'a, T: 'a>(<T as Dummy<'a>>::Out);\nfn main() {}\n", &[], "w4");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K2<'a, T>(<T as Dummy<'a>>::Out) where T: Dummy<'a>;\nfn main() {}\n", &[], "w5");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K3<'a, T>(&'a T, <T as Dummy<'a>>::Out);\nfn main() {}\n", &[], "w6");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K4<'a, T>(RequireOutlives<'a, T>) where T: 'a;\nfn main() {}\n", &[], "w7");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K5<T>(<T as Dummy<'static>>::Out);\nfn main() {}\n", &[(4, "E0310")], "w8");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K6<T: 'static>(<T as Dummy<'static>>::Out);\nfn main() {}\n", &[], "w9");
+}
