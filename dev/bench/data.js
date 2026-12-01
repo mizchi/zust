@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796150245538,
+  "lastUpdate": 1796150250797,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -131716,6 +131716,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 117.957,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cda2b9914e8a65a02da60577f0169cffd05daa06",
+          "message": "Merge pull request #565 from mizchi/fix/zustscript-recursive-boundary\n\nDiagnose recursive scalar layouts at the zustscript Wasm boundary",
+          "timestamp": "2026-12-02T03:19:42+09:00",
+          "tree_id": "1772b3e92b0baf41a41366d5aebf7a30f67be081",
+          "url": "https://github.com/mizchi/zust/commit/cda2b9914e8a65a02da60577f0169cffd05daa06"
+        },
+        "date": 1796150249686,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.61,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.208,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.448,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 24.35,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 17.024,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.336,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 13.189,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 280.631,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 117.602,
             "unit": "MiB"
           }
         ]
