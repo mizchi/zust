@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796113609202,
+  "lastUpdate": 1796113612626,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -124648,6 +124648,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 178.68,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "417c4278623fcd85616f39bd72b158dbb9e2bd17",
+          "message": "Region check part 90: method calls of impls with where clauses under binders, trait objects and GAT shorthands under binders, well-formedness of impl associated types, closure parameters and lets (higher-ranked bounds, 48) (#503)\n\nRegion check part 90: method calls of impls with where clauses under binders, trait objects and GAT shorthands under binders, well-formedness of impl associated types, closure parameters and lets (higher-ranked bounds, 48)",
+          "timestamp": "2026-12-01T17:14:48+09:00",
+          "tree_id": "b7b4bdf39839031f60ed3ef7864d90ba6803e2e9",
+          "url": "https://github.com/mizchi/zust/commit/417c4278623fcd85616f39bd72b158dbb9e2bd17"
+        },
+        "date": 1796113612248,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.451,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.25,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 24.653,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.348,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.954,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 12.836,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 258.652,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 118.602,
             "unit": "MiB"
           }
         ]
