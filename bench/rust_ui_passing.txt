@@ -5437,6 +5437,7 @@ compile-fail	nll/issue-27282-mutate-before-diverging-arm-2.rs
 compile-fail	nll/issue-27282-mutate-before-diverging-arm-3.rs
 compile-fail	nll/issue-27282-mutation-in-guard.rs
 compile-fail	nll/issue-27282-reborrow-ref-mut-in-guard.rs
+check-pass	nll/issue-27583.rs
 compile-fail	nll/issue-27868.rs
 check-pass	nll/issue-30104.rs
 compile-fail	nll/issue-30438-a.rs
