@@ -1842,7 +1842,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let bytes = user_src.as_bytes();
     let mut chain = false;
     let shadow_paths = cache.shadow_paths;
+    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     let old = std::mem::take(&mut cache.map);
+    // With an empty cache every item will be read. Rule out ranges once for the
+    // whole source. On an edit only cache misses need to inspect their text.
+    let may_have_range = !old.is_empty() || sc.has_text("..");
     for it in user_items {
         if let Some(r) = old.get(&it.hash) {
             need.extend(r.0.iter().copied());
@@ -1942,7 +1946,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // An iterator chain appears only inside an item
         let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
         // A bare range needs its unit struct even if no identifier spells its name.
-        if full_range(&user_src[it.start..it.end]) {
+        if may_have_range && full_range(&user_src[it.start..it.end]) {
             names.push("RangeFull");
         }
         need.extend(names.iter().copied());
@@ -1956,7 +1960,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // own name)
     let user_io_new = need.contains("ErrorKind") || need.contains("other") || user_kind;
     let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
-    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
     // gives it. Asked of the program's names alone, before any rule adds the formatting names, Formatter among them)
     if need.contains("Formatter") {
