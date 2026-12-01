@@ -959,6 +959,18 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// Advance one element, skipping the surrogate interval in either direction for a char range.
+    fn range_step(&mut self, value: Value, ty: Ty, rev: bool) -> Value {
+        let next = self.b.ins().iadd_imm_s(value, if rev { -1 } else { 1 });
+        if ty != Ty::Char {
+            return next;
+        }
+        let (from, to) = if rev { (0xe000, 0xd7ff) } else { (0xd7ff, 0xe000) };
+        let crosses_gap = self.b.ins().icmp_imm_u(IntCC::Equal, value, from);
+        let to = self.b.ins().iconst(types::I32, to);
+        self.b.ins().select(crosses_gap, to, next)
+    }
+
     /// `for i in lo..hi` / `lo..=hi` / `(lo..hi).rev()`
     pub(crate) fn for_range(&mut self, f: &Expr, rg: &Expr, rev: bool, enumerate: bool) -> R<V> {
         let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
@@ -978,30 +990,8 @@ impl Cx<'_> {
             return err(SP, "cannot reverse an unbounded range");
         }
         let hint = self.peek(lo_e).or_else(|| end.as_ref().and_then(|h| self.peek(h)));
-        // (a range of chars, `for ch in r.start()..=r.end()` (regex-syntax): over their code points, the surrogates
-        // skipped as std's Step for char skips them, `for __exr_cu<k> in (lo as u32)..=(hi as u32)` with each one's char)
-        if hint == Some(Ty::Char) && !enumerate {
-            let Expr::For(label, _, _, _) = f else { unreachable!() };
-            let cu = |e: &Expr| Expr::Cast(Box::new(Expr::Paren(Box::new(e.clone()))), Box::new(crate::parse::Ty::Path(None, path_of("u32"))));
-            let hi = match end {
-                Some(h) => cu(h),
-                None => Expr::Lit("1114111u32".into(), Default::default()),
-            };
-            let rg2 = Expr::Range(Some(Box::new(cu(lo_e))), Some(Box::new(hi)), *closed || end.is_none());
-            let it = if rev { mcall(Expr::Paren(Box::new(rg2)), "rev", vec![]) } else { rg2 };
-            // (the code point's binding is named after this loop's body, so that it shadows no name of the program's,
-            // and a loop nested in it has its own)
-            let cv = format!("__exr_cu{:x}", fbody as *const _ as usize);
-            let conv = crate::parse::parse_expr(&format!("match char::from_u32({cv}) {{ Some(c) => c, None => continue }}"))?;
-            let mut stmts = vec![Stmt::Let((**fpat).clone(), None, Some(conv), None, Default::default())];
-            stmts.extend(fbody.stmts.iter().cloned());
-            let lp = Expr::For(label.clone(), Box::new(Pat::Ident(false, false, cv, None)), Box::new(it), crate::parse::Block { stmts, spos: Default::default() });
-            let lp: &Expr = self.keep_expr(lp);
-            self.pending_label = None;
-            return self.for_inner(lp);
-        }
         let (lo, lt) = self.expr(lo_e, hint)?;
-        if !lt.is_int() {
+        if !lt.is_int() && lt != Ty::Char {
             return err(SP, "range bounds must be integers");
         }
         let lo = lo.unwrap();
@@ -1062,13 +1052,8 @@ impl Cx<'_> {
         // Whether it is empty
         let nonempty = self.b.ins().icmp(if inclusive { le_cc } else { lt_cc }, lo, hi);
         // Current value: from lo going forward, from the last element going backward
-        let first = if !rev {
-            lo
-        } else if inclusive {
-            hi
-        } else {
-            self.b.ins().iadd_imm_s(hi, -1)
-        };
+        let upper = if inclusive { hi } else { self.range_step(hi, lt, true) };
+        let first = if rev { upper } else { lo };
         self.b.def_var(i, first);
         self.b.ins().brif(nonempty, head, &[], exit, &[]);
         self.b.switch_to_block(head);
@@ -1100,13 +1085,9 @@ impl Cx<'_> {
             self.b.def_var(n, nn);
         }
         // Leave after the last element is processed (no overflow even for lo..=MAX)
-        let last = if !rev {
-            if inclusive { hi } else { self.b.ins().iadd_imm_s(hi, -1) }
-        } else {
-            lo
-        };
+        let last = if rev { lo } else { upper };
         let done = self.b.ins().icmp(IntCC::Equal, iv, last);
-        let nx = if rev { self.b.ins().iadd_imm_s(iv, -1) } else { self.b.ins().iadd_imm_s(iv, 1) };
+        let nx = self.range_step(iv, lt, rev);
         let cont = self.b.create_block();
         self.b.ins().brif(done, exit, &[], cont, &[]);
         self.b.switch_to_block(cont);
