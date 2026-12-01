@@ -1029,12 +1029,15 @@ impl Cx<'_> {
                         self.for_pat_check(fp, lt)?;
                     }
                     let bound = self.pending_bound;
+                    // (each unrolled turn is the loop its label names: `continue 'inner` in every copy of the body)
+                    let label = self.pending_label.clone();
                     let exit = self.b.create_block();
                     let vals: Vec<i64> = if rev { (l..h).rev().collect() } else { (l..h).collect() };
                     for v in vals {
                         let step = self.b.create_block();
                         let iv = self.b.ins().iconst(ct, v);
                         self.pending_bound = bound;
+                        self.pending_label = label.clone();
                         self.for_body(f, Some(iv), lt, step, exit)?;
                         self.b.switch_to_block(step);
                     }
