@@ -8088,3 +8088,14 @@ fn part99_borrows_through_raw_pointers_of_temporaries() {
     // (what a temporary Box owns still goes away with it (E0515))
     errors_at("pub fn e<'a>() -> &'a u8 {\n    let r = &*Box::new(1u8);\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value")], "box");
 }
+
+#[test]
+fn part99_generic_structs_that_cannot_hold_this_bodys_closures() {
+    // (a value of a generic struct of the program whose fields, as the instance has them, cannot hold a closure: a type
+    // parameter is the caller's, never the type of a closure this body makes (cordyceps' `self.try_lock_consumer().map(|_|
+    // Consumer { q: self })` in `impl<T> MpscQueue<T>`, rustc 1.97 accepts each))
+    errors_at("pub struct Q<T> {\n    v: T,\n    locked: bool,\n}\npub struct Consumer<'a, T> {\n    q: &'a Q<T>,\n}\nimpl<T> Q<T> {\n    fn try_lock_consumer(&self) -> Option<()> {\n        if self.locked { None } else { Some(()) }\n    }\n    pub fn try_consume(&self) -> Option<Consumer<'_, T>> {\n        self.try_lock_consumer().map(|_| Consumer { q: self })\n    }\n}\npub struct E<'a, T> {\n    r: &'a T,\n    n: u8,\n}\npub fn d<'a, T>(t: &'a T) -> Option<E<'a, T>> {\n    let n = 3u8;\n    Some(()).map(|_| E { r: t, n })\n}\nfn main() {}\n", &[], "generic");
+    // (one whose field holds the closure itself, or a boxed one, still borrows what it captures: zustc reports it at
+    // both closures of each line, rustc once, on the line)
+    errors_at("pub struct W<F> {\n    f: F,\n}\npub fn b() -> Option<W<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| W { f: || x })\n}\npub struct D<'a> {\n    f: Box<dyn Fn() -> u8 + 'a>,\n}\npub fn c<'a>(_v: &'a u8) -> D<'a> {\n    let x = 1u8;\n    Some(()).map(|_| D { f: Box::new(|| x) }).unwrap()\n}\nfn main() {}\n", &[(6, "closure may outlive"), (6, "closure may outlive"), (13, "closure may outlive"), (13, "closure may outlive")], "closure");
+}

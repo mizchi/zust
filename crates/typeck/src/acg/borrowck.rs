@@ -936,15 +936,22 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             if container {
                 return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));
             }
-            // (the program's own, with no parameter that a closure or a borrow could be put in; or with lifetime
-            // parameters only, whose fields cannot hold a closure (`struct Name<'a> { source: &'a str }`): a borrow
-            // of a closure needs a field that could be one)
-            !prelude
-                && bs.generics.is_empty()
-                && prog.closure_of_struct.get(&base).is_none()
-                && (prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty())
-                    || bs.fields.iter().chain(bs.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1)))
+            // (a type parameter's placeholder: a type the caller gives, never the type of a closure this body makes)
+            if prog.is_placeholder(sid) {
+                return true;
+            }
+            if prelude || prog.closure_of_struct.get(&base).is_some() {
+                return false;
+            }
+            // (the program's own, with no parameter that a closure or a borrow could be put in; or with parameters,
+            // whose fields, as this instance has them, cannot hold a closure (`struct Name<'a> { source: &'a str }`,
+            // `Consumer<'a, T> { q: &'a Q<T> }` of a type parameter T, cordyceps' `Consumer { q: self }`): a borrow of a
+            // closure needs a field that could be one)
+            (bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()))
+                || st.fields.iter().chain(st.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1))
         }
+        // (a type parameter: the caller's, never the type of a closure this body makes)
+        Ty::Param(_) => true,
         Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
         t => t.is_int(),
     }
