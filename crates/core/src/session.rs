@@ -3579,10 +3579,76 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         }
     }
     if let Some(k) = done.iter().position(|d| !*d) {
+        if let Some(e) = opaque_tail_not_general(prog, src, items, ids[k]) {
+            return Err(e);
+        }
         let at = prog.item_of[ids[k] as usize].map(|ii| fn_name_at(src, &items[ii as usize])).unwrap_or_default();
         return Err(format!("{at}cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
     }
     Ok(())
+}
+
+/// `fn foo() -> impl for<'a> MyTrait<&'a str> { bar() }` with `fn bar<Input>() -> impl MyTrait<Input>`: the tail's
+/// opaque type implements the trait for the one type its parameter is (no argument tells it), which cannot be the
+/// result's for each lifetime of its binder (nll/relate_tys/opaque-hrtb.rs): "implementation of `MyTrait` is not
+/// general enough" at the call, as rustc reports where the bound would infer the parameter as a type of that lifetime
+fn opaque_tail_not_general(prog: &Program, src: &str, items: &[SrcItem], id: u32) -> Option<String> {
+    use crate::parse::{Bound, Expr, GArg, GParam, Stmt, Ty as P};
+    let it = items.get(prog.item_of.get(id as usize).copied().flatten()? as usize)?;
+    let f = parse_fn(src, it).ok()??;
+    let Some(P::Impl(bs)) = &f.sig.ret else { return None };
+    let Some(Stmt::Expr(Expr::Call(callee, _), false)) = f.block.stmts.last() else { return None };
+    let Expr::Path(None, p) = &**callee else { return None };
+    if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+        return None;
+    }
+    let g = *prog.index.get(&p.segs[0].name)?;
+    if prog.sigs.get(g as usize).is_none_or(|s| s.generics.is_empty()) {
+        return None;
+    }
+    let gf = parse_fn(src, items.get(prog.item_of.get(g as usize).copied().flatten()? as usize)?).ok()??;
+    let Some(P::Impl(gbs)) = &gf.sig.ret else { return None };
+    // (a type parameter of the callee's that its parameters do not write: nothing at the call gives it)
+    let params: Vec<String> = gf.sig.params.iter().map(|(_, t)| crate::parse::ty_text(t)).collect();
+    let free = |n: &str| gf.sig.generics.params.iter().any(|q| matches!(q, GParam::Ty(x, ..) if x == n)) && !params.iter().any(|t| names_word(t, n));
+    // (a lifetime the fn does not declare: the bound's binder's)
+    let declared = |l: &str| l == "'static" || l == "'_" || f.sig.generics.params.iter().any(|q| matches!(q, GParam::Lifetime(x) if x == l));
+    let binder_lt = |t: &P| {
+        let text = crate::parse::ty_text(t);
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                let j = (i + 1..b.len()).find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_')).unwrap_or(b.len());
+                if j > i + 1 && !declared(&text[i..j]) {
+                    return true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    };
+    for b in bs {
+        let Bound::Trait(false, bp) = b else { continue };
+        let Some(seg) = bp.segs.last() else { continue };
+        for gb in gbs {
+            let Bound::Trait(false, gp) = gb else { continue };
+            let Some(gseg) = gp.segs.last() else { continue };
+            if gseg.name != seg.name || gseg.args.len() != seg.args.len() {
+                continue;
+            }
+            let hit = seg.args.iter().zip(&gseg.args).any(|(a, ga)| match (a, ga) {
+                (GArg::Ty(t), GArg::Ty(P::Path(None, tp))) => tp.segs.len() == 1 && tp.segs[0].args.is_empty() && free(&tp.segs[0].name) && binder_lt(t),
+                _ => false,
+            });
+            if hit {
+                return Some(format!("{}:{}: implementation of `{}` is not general enough", it.line + (p.pos.line as usize).max(1) - 1, p.pos.col + 1, seg.name));
+            }
+        }
+    }
+    None
 }
 
 /// The first `-> impl Tr` of the program's non-generic fns whose type from the body is surely not Tr: the trait solver's

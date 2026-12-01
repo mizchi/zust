@@ -8569,3 +8569,12 @@ fn part107_bounds_proved_by_where_clauses() {
     errors_at(&format!("{pre}struct C;\nimpl<'x> Get<&'x i32> for C {{ fn get(&self) -> &'x i32 {{ &5 }} }}\nfn get1<'a, G>(get: &G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn main() {{ get1(&C); }}\n"), &[(5, "lifetime may not live long enough")], "with an instance");
     errors_at(&format!("{pre}fn hr<G>(get: &G) -> i32 where G: for<'x> Get<&'x i32> {{ pick(get, &22) }}\nfn same<'a, G>(get: &'a G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn st<G>(get: &'static G) -> i32 where G: Get<&'static i32> {{ pick(get, &22) }}\nfn main() {{}}\n"), &[], "where clauses that prove it");
 }
+
+#[test]
+fn part107_opaque_tail_not_general() {
+    // (a result `impl for<'a> MyTrait<&'a str>` whose body's tail calls a generic fn returning `impl MyTrait<Input>`,
+    // Input written by none of its parameters: the trait is implemented for one type, no type of the binder's lifetime
+    // (nll/relate_tys/opaque-hrtb): not general enough at the call, as rustc 1.97 reports)
+    let pre = "trait MyTrait<T> {}\nstruct Foo;\nimpl<T> MyTrait<T> for Foo {}\nfn bar<Input>() -> impl MyTrait<Input> { Foo }\n";
+    errors_at(&format!("{pre}fn foo() -> impl for<'a> MyTrait<&'a str> {{\n    bar()\n}}\nfn main() {{}}\n"), &[(6, "not general enough")], "binder lifetime");
+}
