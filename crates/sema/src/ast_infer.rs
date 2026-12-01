@@ -743,18 +743,23 @@ impl Inf<'_> {
         self.elem_of(v)
     }
 
+    fn receiver_args(&mut self, id: u32, recv: u32, vars: &mut Vec<Option<u32>>) {
+        let sig = &self.prog.sigs[id as usize];
+        if sig.trait_of.is_some() {
+            vars[0] = Some(recv);
+        } else if let Some(st) = sig.self_ty {
+            let k = self.known_g(st, vars);
+            self.unify(k, recv);
+        }
+    }
+
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
-        let (params, ret, self_ty, is_trait) =
-            (sig.params[1.min(sig.params.len())..].to_vec(), sig.ret, sig.self_ty, sig.trait_of.is_some());
+        let params = sig.params.get(1..).unwrap_or_default().to_vec();
+        let ret = sig.ret;
         let mut pv: Vec<Option<u32>> = vec![None; sig.generics.len()];
-        if is_trait {
-            pv[0] = Some(recv);
-        } else if let Some(st) = self_ty {
-            let k = self.known_g(st, &mut pv);
-            self.unify(k, recv);
-        }
+        self.receiver_args(id, recv, &mut pv);
         for (a, p) in args.into_iter().zip(params) {
             let k = self.known_g(p, &mut pv);
             self.unify(a, k);
@@ -1375,7 +1380,14 @@ impl Inf<'_> {
     fn expr_expected(&mut self, e: &Expr, expected: Option<Ty>) -> u32 {
         if !self.ordered_arguments { return self.expr(e); }
         let mut x = e;
-        while let Expr::Paren(a) = x { x = a; }
+        let mut expected = expected;
+        loop {
+            match (x, expected) {
+                (Expr::Paren(a), _) => x = a,
+                (Expr::Ref(_, a), Some(Ty::Ref(_, t))) => { x = a; expected = Some(*t); }
+                _ => break,
+            }
+        }
         let previous = self.aggregate_expected;
         if matches!(x, Expr::Tuple(_) | Expr::Array(_) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..)) {
             self.aggregate_expected = expected.map(|t| (x as *const Expr as usize, t));
@@ -1409,7 +1421,7 @@ impl Inf<'_> {
 
     /// Apply each known parameter before looking at the next argument. The normal inference
     /// path can unify them together; this ordering matters for the point of numeric lookup.
-    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, skip: usize, generics: &[GArg], callable: Option<u32>) -> Vec<u32> {
+    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>) -> Vec<u32> {
         if !self.ordered_arguments || args.is_empty() {
             return args.iter().map(|a| self.expr(a)).collect();
         }
@@ -1417,10 +1429,13 @@ impl Inf<'_> {
         let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].as_str())) {
             let sig = &prog.sigs[f as usize];
             let mut vars = vec![None; sig.generics.len()];
+            if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
             if let Some(written) = self.written_call_args(f, generics) {
-                for (i, v) in written { vars[i] = Some(v); }
+                for (i, v) in written {
+                    if let Some(old) = vars[i] { self.unify(old, v); } else { vars[i] = Some(v); }
+                }
             }
-            sig.params.iter().skip(skip).map(|&t| self.known_g(t, &mut vars)).collect()
+            sig.params.iter().skip(usize::from(recv.is_some())).map(|&t| self.known_g(t, &mut vars)).collect()
         } else if let Some((ps, _)) = callable.and_then(|v| self.callable(v, args.len())) { ps } else { Vec::new() };
         args.iter().enumerate().map(|(i, a)| {
             let param = params.get(i).copied();
@@ -2881,7 +2896,7 @@ impl Inf<'_> {
             Expr::Path(None, p) => (p.segs.last().map_or(&[][..], |s| s.args.as_slice()), if self.ordered_arguments && callee.is_none() { ident(p).and_then(|n| self.lookup(n)) } else { None }),
             _ => (&[][..], None),
         };
-        let avs = self.argument_vars(args, callee, 0, generics, callable);
+        let avs = self.argument_vars(args, callee, None, generics, callable);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
@@ -3755,7 +3770,7 @@ impl Inf<'_> {
             }
             return rv;
         }
-        let mut avs = self.argument_vars(args, callee, 1, tf, None);
+        let mut avs = self.argument_vars(args, callee, Some(rv), tf, None);
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
         if matches!(n, "zip" | "chain") && avs.len() == 1 {
             let mut base = self.resolve(avs[0]);
