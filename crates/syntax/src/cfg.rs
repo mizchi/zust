@@ -555,14 +555,15 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_toks(src, c, &mut select, &mut seen, externs);
+    let r = strip_toks(src, c, may_test, &mut select, &mut seen, externs);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
             // (the chosen arm's `extern crate` items too: in place, while the expansion keeps the length)
             let mut more = vec![];
             let same = e.len() == src.len();
-            let r2 = strip_toks(&e, c, &mut false, &mut false, &mut more).unwrap_or(e);
+            let may_test = !c.test_harness && may_have_test_attr(&e);
+            let r2 = strip_toks(&e, c, may_test, &mut false, &mut false, &mut more).unwrap_or(e);
             if same {
                 externs.extend(more);
                 externs.sort_unstable();
@@ -584,9 +585,20 @@ pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
-    src.contains("test") && src.match_indices('#').any(|(i, _)| {
-        trim_trivia(&src[i + 1..]).strip_prefix('[')
-            .is_some_and(|rest| trim_trivia(rest).strip_prefix("test").is_some_and(|after| trim_trivia(after).starts_with(']')))
+    let bytes = src.as_bytes();
+    let mut cfg_attr = None;
+    src.match_indices("test").any(|(at, _)| {
+        let after = skip_trivia(bytes, at + 4);
+        match bytes.get(after) {
+            // A direct `#[test]`. The token pass checks the surrounding attribute.
+            Some(b']') => true,
+            Some(b',' | b')') => {
+                // A cfg_attr entry can follow a comma or comment, whereas cfg(test) alone is not an attribute.
+                let before = src[..at].trim_end_matches([' ', '\t', '\r']);
+                !before.ends_with('(') && *cfg_attr.get_or_insert_with(|| src.contains("cfg_attr"))
+            }
+            _ => false,
+        }
     })
 }
 
@@ -689,7 +701,7 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_toks(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+fn strip_toks(src: &str, c: &CfgSet, track_test_items: bool, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let mut out = s.to_vec();
@@ -702,7 +714,6 @@ fn strip_toks(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs:
     };
     // Only module items can be listed by the harness. Preserve attributes on associated items for diagnostics.
     let mut module_scopes = Vec::new();
-    let track_test_items = !c.test_harness && src.contains("test");
     let mut i = 0;
     while i < toks.len() {
         if track_test_items && toks[i].0 == 1 {
