@@ -709,10 +709,14 @@ impl Cx<'_> {
         // A receiver's autoref selects Index or IndexMut before the indexed place
         // is evaluated. Unsized outputs also need their reference representation.
         let mut root = strip_paren(recv);
-        while let Expr::Field(base, ..) = root { root = strip_paren(base); }
-        if let Expr::Index(b, k, _) = root
-            && !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k)
-            && let Some(rt) = self.peek(recv)
+        let indexed = loop {
+            match root {
+                Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
+                Expr::Field(base, ..) | Expr::Index(base, ..) => root = strip_paren(base),
+                _ => break false,
+            }
+        };
+        if indexed && let Some(rt) = self.peek(recv)
         {
             let mutable = self.takes_mut_self(rt, method) || crate::program::Program::mut_self_inherent(rt, method) || self.deref_mut_recv(rt, method).is_some();
             if mutable || matches!(rt, Ty::Slice(_) | Ty::Str) {
