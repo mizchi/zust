@@ -959,6 +959,18 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// Advance one element, skipping the surrogate interval in either direction for a char range.
+    fn range_step(&mut self, value: Value, ty: Ty, rev: bool) -> Value {
+        let next = self.b.ins().iadd_imm_s(value, if rev { -1 } else { 1 });
+        if ty != Ty::Char {
+            return next;
+        }
+        let (from, to) = if rev { (0xe000, 0xd7ff) } else { (0xd7ff, 0xe000) };
+        let crosses_gap = self.b.ins().icmp_imm_u(IntCC::Equal, value, from);
+        let to = self.b.ins().iconst(types::I32, to);
+        self.b.ins().select(crosses_gap, to, next)
+    }
+
     /// `for i in lo..hi` / `lo..=hi` / `(lo..hi).rev()`
     pub(crate) fn for_range(&mut self, f: &Expr, rg: &Expr, rev: bool, enumerate: bool) -> R<V> {
         let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
@@ -979,7 +991,7 @@ impl Cx<'_> {
         }
         let hint = self.peek(lo_e).or_else(|| end.as_ref().and_then(|h| self.peek(h)));
         let (lo, lt) = self.expr(lo_e, hint)?;
-        if !lt.is_int() {
+        if !lt.is_int() && lt != Ty::Char {
             return err(SP, "range bounds must be integers");
         }
         let lo = lo.unwrap();
@@ -1010,12 +1022,15 @@ impl Cx<'_> {
                         self.for_pat_check(fp, lt)?;
                     }
                     let bound = self.pending_bound;
+                    // (each unrolled turn is the loop its label names: `continue 'inner` in every copy of the body)
+                    let label = self.pending_label.clone();
                     let exit = self.b.create_block();
                     let vals: Vec<i64> = if rev { (l..h).rev().collect() } else { (l..h).collect() };
                     for v in vals {
                         let step = self.b.create_block();
                         let iv = self.b.ins().iconst(ct, v);
                         self.pending_bound = bound;
+                        self.pending_label = label.clone();
                         self.for_body(f, Some(iv), lt, step, exit)?;
                         self.b.switch_to_block(step);
                     }
@@ -1037,13 +1052,8 @@ impl Cx<'_> {
         // Whether it is empty
         let nonempty = self.b.ins().icmp(if inclusive { le_cc } else { lt_cc }, lo, hi);
         // Current value: from lo going forward, from the last element going backward
-        let first = if !rev {
-            lo
-        } else if inclusive {
-            hi
-        } else {
-            self.b.ins().iadd_imm_s(hi, -1)
-        };
+        let upper = if inclusive { hi } else { self.range_step(hi, lt, true) };
+        let first = if rev { upper } else { lo };
         self.b.def_var(i, first);
         self.b.ins().brif(nonempty, head, &[], exit, &[]);
         self.b.switch_to_block(head);
@@ -1075,13 +1085,9 @@ impl Cx<'_> {
             self.b.def_var(n, nn);
         }
         // Leave after the last element is processed (no overflow even for lo..=MAX)
-        let last = if !rev {
-            if inclusive { hi } else { self.b.ins().iadd_imm_s(hi, -1) }
-        } else {
-            lo
-        };
+        let last = if rev { lo } else { upper };
         let done = self.b.ins().icmp(IntCC::Equal, iv, last);
-        let nx = if rev { self.b.ins().iadd_imm_s(iv, -1) } else { self.b.ins().iadd_imm_s(iv, 1) };
+        let nx = self.range_step(iv, lt, rev);
         let cont = self.b.create_block();
         self.b.ins().brif(done, exit, &[], cont, &[]);
         self.b.switch_to_block(cont);
