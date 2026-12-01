@@ -649,6 +649,7 @@ fn linkage_attribute_argument_feature_gates() {
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
     for (attr, item, feat, line, col, message) in [
+        ("#[link(name = \"m\", /*注*/ cfg(false))]", "extern \"C\" {}", "link_cfg", 1, 26, "link cfg is unstable"),
         ("#[used(linker)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(linker)]` is currently unstable"),
         ("#[used(r#compiler,)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(compiler)]` is currently unstable"),
         ("#[link(name = \"cfg(foo)\",\n  /* note */ cfg(any(unix, windows)))]", "extern \"C\" {}", "link_cfg", 2, 14, "link cfg is unstable"),
@@ -658,6 +659,16 @@ fn linkage_attribute_argument_feature_gates() {
         assert_eq!(first(&format!("#![feature({feat})]\n{src}")), None);
     }
     assert_eq!(first("#[used]\nstatic X: u8 = 0;\n#[link(name = \"cfg(foo)\")]\nextern \"C\" {}\nfn main() {}"), None);
+}
+
+#[test]
+fn gated_attr_stops_before_macro_input_in_a_function_body() {
+    let src = r##"#[doc = r#"]"#]
+#[doc = stringify!(#[used(linker)])]
+fn main() { let _ = stringify!(#[used(linker)]); }"##;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 /// unused_imports reads a `use` past its outer attributes: `#[deprecated] #[cfg(not(FALSE))] use std::fs;` is unused;
