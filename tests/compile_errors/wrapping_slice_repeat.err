@@ -1,0 +1,1 @@
+4:18: can't call method `wrapping_add` on ambiguous numeric type `{integer}` (E0689)

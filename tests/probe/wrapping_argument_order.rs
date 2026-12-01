@@ -15,7 +15,14 @@ fn sum(a: u8, b: u8) -> u8 { a + b }
 trait Take { fn wrapping_add(self, a: u8, b: u8) -> u8; }
 impl Take for bool { fn wrapping_add(self, a: u8, b: u8) -> u8 { a + b } }
 
+fn first<T>(p: (u8, T)) -> u8 { p.0 }
+fn from_slice(p: &[(u8, u8)]) -> u8 { p[0].1 }
+fn from_array(p: &[(u8, u8); 2]) -> u8 { p[0].1 }
 fn main() {
+    let a = 3;
+    let b = 7;
+    let c = 9;
+    println!("{} {} {}", first((a, a.wrapping_add(1))), from_slice(&[(b, b.wrapping_add(1))]), from_array(&[(c, c.wrapping_add(1)); 2]));
     let callbacks = Callback { f: sum };
     let n = 2;
     let first = (callbacks.f)(n, n.wrapping_add(1));

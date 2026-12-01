@@ -287,7 +287,7 @@ struct Inf<'p> {
     ambiguous_numeric: Option<(crate::parse::Pos, String)>,
     /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
     ordered_arguments: bool,
-    aggregate_expected: Option<(ExpectedSite, Ty)>,
+    aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -491,7 +491,8 @@ fn infer_block(
             s.into_of.push((v, *t));
         }
     }
-    let tail = s.block_expected(body, if ordered_arguments { ret } else { None });
+    let expected = ret.filter(|_| ordered_arguments).map(|_| s.ret);
+    let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
     s.finish_box_try_into();
@@ -1268,7 +1269,7 @@ impl Inf<'_> {
         self.block_expected(b, None)
     }
 
-    fn block_expected(&mut self, b: &Block, expected: Option<Ty>) -> u32 {
+    fn block_expected(&mut self, b: &Block, expected: Option<u32>) -> u32 {
         self.scopes.push(vec![]);
         let mut res = None;
         let n = b.stmts.len();
@@ -1359,7 +1360,7 @@ impl Inf<'_> {
                             continue;
                         }
                     }
-                    let v = if i + 1 == n && !*semi { self.expr_expected(e, expected) } else { self.expr(e) };
+                    let v = if i + 1 == n && !*semi && self.ordered_arguments { self.expr_for_param(e, expected) } else { self.expr(e) };
                     if i + 1 == n && !*semi {
                         res = Some(v);
                     }
@@ -1395,12 +1396,22 @@ impl Inf<'_> {
 
     fn expr_expected(&mut self, e: &Expr, expected: Option<Ty>) -> u32 {
         if !self.ordered_arguments { return self.expr(e); }
+        let expected = expected.map(|t| self.known(t));
+        self.expr_expected_var(e, expected)
+    }
+
+    fn expr_expected_var(&mut self, e: &Expr, mut expected: Option<u32>) -> u32 {
         let mut x = e;
-        let mut expected = expected;
         loop {
-            match (x, expected) {
-                (Expr::Paren(a), _) => x = a,
-                (Expr::Ref(_, a), Some(Ty::Ref(_, t))) => { x = a; expected = Some(*t); }
+            match x {
+                Expr::Paren(a) => x = a,
+                Expr::Ref(_, a) => {
+                    let Some(v) = expected else { break };
+                    let root = self.find(v);
+                    let Some(Shape::Ref(_, inner)) = self.shape[root as usize] else { break };
+                    x = a;
+                    expected = Some(inner);
+                }
                 _ => break,
             }
         }
@@ -1410,14 +1421,18 @@ impl Inf<'_> {
             Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::Loop(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::Closure(..) => Some(ExpectedSite::Expr(x)),
             _ => None,
         };
-        self.aggregate_expected = site.zip(expected);
+        self.aggregate_expected = site.zip(expected).map(|(site, v)| (site, v, self.resolve(v)));
         let v = self.expr(e);
         self.aggregate_expected = previous;
         v
     }
 
     fn aggregate_type(&self, e: &Expr) -> Option<Ty> {
-        self.aggregate_expected.filter(|(p, _)| *p == ExpectedSite::Expr(e)).map(|(_, t)| t)
+        self.aggregate_expected.filter(|(p, _, _)| *p == ExpectedSite::Expr(e)).and_then(|(_, _, t)| t)
+    }
+
+    fn aggregate_var(&self, e: &Expr) -> Option<u32> {
+        self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::Expr(e)).map(|(_, v, _)| v)
     }
 
     /// The written type arguments occupy the callee's named slots. Const arguments
@@ -1480,8 +1495,7 @@ impl Inf<'_> {
     }
 
     fn expr_for_param(&mut self, e: &Expr, param: Option<u32>) -> u32 {
-        let expected = param.and_then(|v| self.resolve(v));
-        let v = self.expr_expected(e, expected);
+        let v = if self.ordered_arguments { self.expr_expected_var(e, param) } else { self.expr(e) };
         if let Some(k) = param { self.unify(v, k); }
         v
     }
@@ -1922,28 +1936,28 @@ impl Inf<'_> {
             Expr::Tuple(xs) => {
                 let base = self.prog.tuple_base(xs.len());
                 let mut args = vec![];
-                let expected = self.aggregate_type(e);
+                let fields = self.aggregate_var(e).map(|v| self.adt_view(v, base)).unwrap_or_default();
                 for (i, x) in xs.iter().enumerate() {
-                    let field = match expected { Some(Ty::Struct(s)) => self.prog.structs[s as usize].fields.get(i).map(|f| f.1), _ => None };
-                    let v = self.expr_expected(x, field);
-                    if let Some(t) = field { let k = self.known(t); self.unify(v, k); }
+                    let v = self.expr_for_param(x, fields.get(i).copied());
                     args.push((i.to_string(), v));
                 }
                 self.adt_ctor(base, None, args)
             }
             Expr::Array(xs) => {
-                let element = match self.aggregate_type(e) { Some(Ty::Array(t, _)) => Some(*t), _ => None };
-                let el = match element { Some(t) => self.known(t), None => self.var() };
+                let expected = self.aggregate_var(e).and_then(|v| self.elem_of(v));
+                let el = expected.unwrap_or_else(|| self.var());
                 for x in xs {
-                    let hint = if self.ordered_arguments && element.is_none() { self.resolve(el) } else { element };
-                    let v = self.expr_expected(x, hint);
+                    let v = if self.ordered_arguments { self.expr_expected_var(x, Some(el)) } else { self.expr(x) };
                     self.unify(el, v);
                 }
                 self.with(Shape::Arr(el, xs.len() as u32))
             }
             Expr::Repeat(x, n) => {
-                let element = match self.aggregate_type(e) { Some(Ty::Array(t, _)) => Some(*t), _ => None };
-                let el = self.expr_expected(x, element);
+                let element = self.aggregate_var(e).and_then(|v| {
+                    let root = self.find(v);
+                    match self.shape[root as usize] { Some(Shape::Arr(el, _)) => Some(el), _ => None }
+                });
+                let el = self.expr_for_param(x, element);
                 let n = match &**n {
                     Expr::Lit(t, _) if num_suffix(t).1.is_empty() && !num_suffix(t).0 => t.replace('_', "").parse::<u32>().ok(),
                     Expr::Lit(t, _) => {
@@ -1961,7 +1975,7 @@ impl Inf<'_> {
             }
             Expr::Index(base, ix, _) => self.index(base, ix),
             Expr::For(_, p, it, body) => self.for_loop(p, it, body),
-            Expr::Block(_, _, b) => self.block_expected(b, self.aggregate_type(e)),
+            Expr::Block(_, _, b) => self.block_expected(b, self.aggregate_var(e)),
             // (`T::BYTES` with T a type parameter: the type the impls' `BYTES` all have, `cur.add(2 * V::BYTES)`)
             Expr::Path(None, p)
                 if p.segs.len() == 2 && (self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) || p.segs[0].name == "Self") && self.prog.const_by_last.contains_key(&p.segs[1].name)
@@ -2171,7 +2185,7 @@ impl Inf<'_> {
                 let expected = self.aggregate_type(e);
                 self.scopes.push(vec![]);
                 self.expr(c);
-                let t = self.block_expected(t, expected);
+                let t = self.block_expected(t, self.aggregate_var(e));
                 self.scopes.pop();
                 match els {
                     Some(x) => {
@@ -3276,7 +3290,7 @@ impl Inf<'_> {
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
-        let expected = self.aggregate_expected.filter(|(site, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, t)| t);
+        let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).and_then(|(_, _, t)| t);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
