@@ -2915,11 +2915,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
-            if let (ItemKind::ImplMember(h), Some(n)) = (it.kind, name.as_deref()) {
-                let user_only = match owner(h as usize) {
-                    Some("String") => matches!(n, "reserve" | "reserve_exact" | "shrink_to_fit"),
-                    Some("Vec") => matches!(n, "shrink_to_fit" | "shrink_to" | "set_len"),
-                    _ => false,
+            if let (ItemKind::ImplMember(h), Some(n @ ("reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
+                let user_only = match n {
+                    "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
+                    "shrink_to_fit" => matches!(owner(h as usize), Some("String" | "Vec")),
+                    _ => owner(h as usize) == Some("Vec"),
                 };
                 if user_only && !sc.has(n) {
                     continue;
