@@ -1576,7 +1576,10 @@ impl Parser {
             } else if self.punct_at(0, "::") && self.punct_at(2, "<") {
                 self.i += 3;
                 seg.args = self.generic_args()?;
-            } else if in_ty && self.is_open("(") && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") {
+            } else if in_ty && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+                && (self.is_open("(") || self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "("))
+            {
+                if self.punct_at(0, "::") { self.i += 2; }
                 self.i += 1;
                 let mut ps = Vec::new();
                 while !self.is_close() {
@@ -1589,7 +1592,13 @@ impl Parser {
                 let ret = if self.eat_punct("->") { Some(Box::new(self.ty_no_bounds()?)) } else { None };
                 seg.fn_args = Some((ps, ret));
             }
-            seg.text = self.tokens_text(st, self.i);
+            // Bound lookup uses the segment text as its key. Both spellings denote
+            // the same callable trait, including when used to construct a trait object.
+            seg.text = if seg.fn_args.is_some() && self.toks[st + 1].text == ":" {
+                format!("{}{}", seg.name, self.tokens_text(st + 3, self.i))
+            } else {
+                self.tokens_text(st, self.i)
+            };
             segs.push(seg);
             if self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.kind == TokKind::Ident) {
                 if !segs[segs.len() - 1].args.is_empty() {
