@@ -2104,6 +2104,10 @@ impl Cx<'_> {
                                         self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
                                         held = true;
                                     }
+                                } else if self.bk_on() && !matches!(p0_ty, Ty::Ref(..)) && self.bk_ret_from(bid, 0) {
+                                    // (a temporary receiver (`W(Box::new(1)).loan()`): freed at the end of the statement,
+                                    // E0716 where the result is used after, as the ordinary call's)
+                                    self.bk_temp_borrow(recv, false, p0_ty);
                                 }
                                 let args: Vec<&Expr> = margs.iter().collect();
                                 let v = self.addr_plus(a, o);
