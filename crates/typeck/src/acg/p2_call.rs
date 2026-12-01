@@ -3510,6 +3510,17 @@ impl Cx<'_> {
                 return self.expr(&c, expected).map(Some);
             }
         }
+        // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
+        if matches!(t, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8)))) && gargs.is_empty() {
+            let mut args = vec![recv.clone()];
+            args.extend(margs.iter().cloned());
+            for tr in ["Read", "BufRead"] {
+                if self.explicit_trait.as_ref().is_some_and(|(m, named)| m == method && named != tr) { continue; }
+                if let Some(call) = self.slice_io_ufcs(tr, method, &args) {
+                    return self.expr(&call, expected).map(Some);
+                }
+            }
+        }
         // `impl Tr for &[T]` のメソッド (`__slice::__ref_m`、self は &[T]): 受け手の型が &[T] のとき
         // (not one of a name the slice has a `&self` method of its own: `s.iter()` is the slice's, as rustc picks it
         // first. One with `&mut self`, `s.reverse()`, is reached only by the `&mut` autoref, after the trait's method,
