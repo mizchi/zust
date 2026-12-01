@@ -3558,6 +3558,7 @@ check-pass	higher-ranked/trait-bounds/issue-90177.rs
 compile-fail	higher-ranked/trait-bounds/normalize-under-binder/assoc-type-projection-in-dyn-and-fn.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-44005.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-56556.rs
+check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-2.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-4.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-5.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-70120.rs
@@ -7498,6 +7499,7 @@ compile-fail	self/arbitrary-self-types-dyn-incompatible.rs
 compile-fail	self/arbitrary_self_type_mut_difference.rs
 compile-fail	self/arbitrary_self_types_needing_mut_pin.rs
 check-pass	self/arbitrary_self_types_pin_lifetime-async.rs
+check-pass	self/arbitrary_self_types_pin_lifetime.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait-async.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch-async.rs
@@ -8076,6 +8078,7 @@ compile-fail	suggestions/js-style-comparison-op.rs
 compile-fail	suggestions/late-bound-in-borrow-closure-sugg.rs
 compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
+compile-fail	suggestions/lifetimes/explicit-lifetime-suggestion-in-proper-span-issue-121267.rs
 compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs

@@ -1,0 +1,2 @@
+// expect: integer literal out of range
+export fn high() -> i64 { 9223372036854775808 }

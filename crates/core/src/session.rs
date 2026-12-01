@@ -62,6 +62,8 @@ pub struct Analysis {
     pub iface_fp: u64,
     pub src: String,
     pub items: Vec<SrcItem>,
+    /// First-line character offsets of the user items in the original source.
+    item_cols: Vec<u32>,
     pub prog: Program,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
@@ -1242,6 +1244,23 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
+        // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
+        // whole expanded module tree when this crate can export macros.
+        let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
+        if has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export") {
+            crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
+            let expanded = crate::macros::expand_cfg(src0, Some(&cfg))?;
+            let dep_name = |_: &[u8], name: &[u8]| {
+                self.ctx.externs.iter().find_map(|entry| {
+                    let (owner, names) = entry.split_once(':')?;
+                    let (alias, actual) = names.split_once('=')?;
+                    (owner == self.ctx.lib.as_deref().unwrap_or("") && alias.as_bytes() == name).then_some(actual.as_bytes())
+                }).or_else(|| self.ctx.deps.iter().find(|d| d.as_bytes() == name).map(|d| d.as_bytes()))
+            };
+            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition, &[], &dep_name) {
+                return Err(e);
+            }
+        }
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
                 return Err(e);
@@ -1265,14 +1284,6 @@ impl Session {
             // (a doc comment the source ends in, read from its end as written)
             if let Some(e) = crate::lexer::doc_at_end(src0) {
                 return Err(e);
-            }
-            // (E0255: a `#[macro_export]` macro of a name a `pub use` of std's at the crate root brings into the
-            // macro namespace too (`pub use std::panic;`), at the macro)
-            let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
-            if !exported.is_empty() {
-                if let Some(e) = export_beside_std_reexport(src0, &exported) {
-                    return Err(e);
-                }
             }
             // (E0428: two `#[macro_export]` macros of one name, at the second)
             if let Some(n) = crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take()) {
@@ -3327,7 +3338,8 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { late_err, iface_fp, src, items, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let mut a = Analysis { late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -3828,6 +3840,32 @@ fn ambiguous_assoc_at(e: &str, it: &SrcItem, src: &str) -> Option<String> {
     let line = src[..off].matches('\n').count() + 1;
     let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
     Some(format!("{line}:{col}: {e}"))
+}
+
+/// First-line offsets for diagnostics and the editor's type table. Items are in source order,
+/// so each prefix on a line with multiple items is counted only once.
+fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
+    let Some(last) = items.last() else { return Vec::new() };
+    let marks = crate::prep::hoist_marks(&src[..last.end]);
+    let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
+    let mut previous = (0, 0, 0);
+    items.iter().map(|it| {
+        if let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+            let text = &src[it.start..it.end];
+            let first = text.split('\n').next().unwrap_or("");
+            let end = first.floor_char_boundary(first.len().min(40));
+            let head = &first[..end];
+            let written = original_lines.get(line.wrapping_sub(1)).copied().unwrap_or("");
+            return written.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |at| written[..at].chars().count() as u32);
+        }
+        let col = if previous.0 == it.line && previous.1 <= it.start {
+            previous.2 + src[previous.1..it.start].chars().count() as u32
+        } else {
+            src[..it.start].rsplit('\n').next().unwrap_or("").chars().count() as u32
+        };
+        previous = (it.line, it.start, col);
+        col
+    }).collect()
 }
 
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
@@ -8810,7 +8848,7 @@ struct DupDef<'a> {
 }
 
 /// The names a `use` tree from token k binds: (name, path, the first token of its part of the tree, whether it is a
-/// `self` of a list, which names a module only). A glob and `as _` bind none. Returns the token past the tree
+/// `self` of a list, which names a module only). An empty first segment records a leading `::`. A glob is named `*`. Returns the token past the tree
 fn use_tree_names<'a>(
     b: &'a [u8],
     toks: &[(u8, usize, usize)],
@@ -8826,6 +8864,7 @@ fn use_tree_names<'a>(
     let mut k = k;
     // (a leading `::`)
     if t(k) == b":" && t(k + 1) == b":" {
+        prefix.push(b"");
         k += 2;
     }
     let end = loop {
@@ -8842,8 +8881,11 @@ fn use_tree_names<'a>(
             break e + 1;
         }
         if !is_id(k) {
-            // (a glob, or what this does not read)
-            break k + usize::from(t(k) == b"*");
+            if t(k) == b"*" {
+                out.push((b"*", prefix.clone(), at, false));
+                break k + 1;
+            }
+            break k;
         }
         // (`r#foo` is the name `foo`: the tokens split it into `r`, `#`, `foo`)
         let s = if t(k) == b"r" && t(k + 1) == b"#" && is_id(k + 2) { k + 2 } else { k };
@@ -8996,6 +9038,26 @@ fn reserved_word(w: &[u8]) -> bool {
     )
 }
 
+fn delimiter_ends(b: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
+    // (each open bracket's match)
+    let mut close = vec![usize::MAX; toks.len()];
+    let mut stack: Vec<usize> = vec![];
+    for k in 0..toks.len() {
+        if toks[k].0 == 1 {
+            match b[toks[k].1] {
+                b'(' | b'[' | b'{' => stack.push(k),
+                b')' | b']' | b'}' => {
+                    if let Some(o) = stack.pop() {
+                        close[o] = k;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    close
+}
+
 fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], injected: bool) -> Option<String> {
     // (a few scans: a program without these has its other duplicates found when its items are collected)
     // (2015's injected `std` meets an item or import of that name: `struct std;`, `use x as std;`, `enum std {`)
@@ -9033,22 +9095,7 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     };
     let n = toks.len();
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
-    // (each open bracket's match)
-    let mut close = vec![usize::MAX; n];
-    let mut stack: Vec<usize> = vec![];
-    for k in 0..n {
-        if toks[k].0 == 1 {
-            match b[toks[k].1] {
-                b'(' | b'[' | b'{' => stack.push(k),
-                b')' | b']' | b'}' => {
-                    if let Some(o) = stack.pop() {
-                        close[o] = k;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let close = delimiter_ends(b, toks);
     let line_of = |k: usize| b[..toks[k].1].iter().filter(|&&c| c == b'\n').count() + 1;
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     // (`r#foo` is the name `foo`: the tokens split it into `r`, `#`, `foo`)
@@ -9169,7 +9216,11 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 b"use" => {
                     uses.clear();
                     use_tree_names(b, &toks, &close, k + 1, &mut prefix, &mut uses);
-                    for (name, path, at, own) in uses.drain(..) {
+                    for (name, mut path, at, own) in uses.drain(..) {
+                        if name == b"*" { continue }
+                        if path.first() == Some(&&b""[..]) {
+                            path.remove(0);
+                        }
                         names.push(DupDef { ns: 0, name, def: Def::Use, at, path, module_only: own });
                     }
                 }
@@ -10603,7 +10654,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
                     inl.bodies.insert(id as u32, f);
                     let it = &a.items[ii as usize];
                     if ii < p.prelude_from {
-                        inl.user_lines.insert(id as u32, it.line as u32 - 1);
+                        inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                     }
                 }
             }
@@ -10629,7 +10680,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
             if ok {
                 inl.bodies.insert(id as u32, f);
                 if ii < p.prelude_from {
-                    inl.user_lines.insert(id as u32, it.line as u32 - 1);
+                    inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                 }
             }
         }
@@ -10819,10 +10870,10 @@ impl Session {
             }
             h.add(&a.sig_key(r));
             // (展開しうるユーザの関数は、本体と行も効く)
-            if let Some(&lb) = a.inl.user_lines.get(&r) {
+            if let Some(origin) = a.inl.user_origins.get(&r) {
                 if let Some(ri) = a.prog.item_of[r as usize] {
                     h.add(&a.items[ri as usize].hash);
-                    h.add(&lb);
+                    h.add(&origin.line_base);
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
                     if !a.prog.trait_scopes.is_empty() {
@@ -10830,7 +10881,7 @@ impl Session {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_lines.contains_key(&r2) {
+                            if a.inl.user_origins.contains_key(&r2) {
                                 if let Some(vis) = a.prog.item_of[r2 as usize].and_then(|ri2| a.prog.traits_at_item(ri2)) {
                                     h.add(&vis.join(","));
                                 }
@@ -11263,7 +11314,8 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
         a.line_shift(&*g, id)
     };
     let l0 = insts.lock().unwrap().fx_log.len();
-    let (c, req) = acg::compile(&a.prog, insts, id, f, lb, &a.inl)
+    let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
+    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, &a.inl)
         .map_err(|e| {
             if acg::has_loc(&e) {
                 return untag_lines(&e, shift);
@@ -11273,13 +11325,13 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
             let at = a.prog.closures.get(&body).and_then(|cd| {
                 let encl = a.encl.lock().unwrap();
                 match encl.get(&(ii as u32)).and_then(|cs| cs.get(cd.k as usize)).map(|c| &c.0) {
-                    Some(Expr::Closure(.., p)) if p.line != 0 => Some((lb + p.line, p.col + 1)),
+                    Some(Expr::Closure(.., p)) if p.line != 0 => Some(origin.diagnostic_pos(*p)),
                     _ => None,
                 }
             });
             match at {
-                Some((l, c)) => format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]),
-                None => format!("{}:1: in `{}`: {e}", it.line, a.prog.names[body as usize]),
+                Some((l, c)) => untag_lines(&format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]), shift),
+                None => format!("{}:{}: in `{}`: {e}", it.line, origin.first_col + 1, a.prog.names[body as usize]),
             }
         })?;
     // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
@@ -13236,42 +13288,270 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport(src0: &str, exported: &[String]) -> Option<String> {
-    const STD_MACROS: &[&str] = &[
-        "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "vec", "format", "print", "println", "eprint",
-        "eprintln", "write", "writeln", "todo", "unimplemented", "unreachable", "matches", "dbg", "concat", "stringify", "line", "file", "column", "env",
-        "include", "include_str", "include_bytes", "compile_error", "format_args", "thread_local",
-    ];
-    // (the crate root's `pub use std::..::name;` / `pub use core::..::name as other;`: at a line's start)
-    let mut names: Vec<&str> = vec![];
-    for line in src0.lines() {
-        let Some(r) = line.strip_prefix("pub use ") else { continue };
-        let r = r.trim_end().trim_end_matches(';').trim();
-        let r = r.strip_prefix("::").unwrap_or(r);
-        if !(r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::")) || r.contains(['{', '*']) {
-            continue;
-        }
-        let (path, alias) = match r.split_once(" as ") {
-            Some((p, a)) => (p.trim(), Some(a.trim())),
-            None => (r, None),
-        };
-        let last = path.rsplit("::").next().unwrap_or("");
-        if STD_MACROS.contains(&last) {
-            names.push(alias.unwrap_or(last));
-        }
-    }
-    if names.is_empty() {
+fn export_beside_std_reexport<'a>(
+    original: &str, src: &'a str, edition: u16, interfaces: &[(&'a [u8], &'a str)],
+    dep_name: &dyn Fn(&[u8], &[u8]) -> Option<&'a [u8]>,
+) -> Option<String> {
+    let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if exported.is_empty() || !src.contains("use") {
         return None;
     }
-    // (the exported macros the expansion read, at their `macro_rules!` in the source as written)
-    let name = exported.iter().find(|n| names.contains(&n.as_str()))?;
-    let at = src0.match_indices("macro_rules!").map(|(k, _)| k).find(|&k| {
-        let r = src0[k + 12..].trim_start();
-        r.starts_with(name.as_str()) && r[name.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    let mut imports = vec![];
+    let mut leaves = vec![];
+    // Workspace paths start with an empty segment and the crate ID. The consumer has an empty ID.
+    // A standard-library path starts with its public crate name.
+    // A visibility is the length of the ancestor path from which the binding is accessible.
+    #[derive(Clone, PartialEq, Eq)]
+    struct Binding<'a> {
+        path: Vec<&'a [u8]>,
+        visible: usize,
+        glob: bool,
+    }
+    type Bindings<'a> = FxMap<Vec<&'a [u8]>, Binding<'a>>;
+    let mut declared = Bindings::default();
+    let mut externs = vec![];
+    let consumer = &b""[..];
+    let collides = |dst: &[&[u8]]| matches!(dst, [b"", b"", name] if exported.iter().any(|n| n.as_bytes() == *name));
+    for (unit, text) in std::iter::once((consumer, src)).chain(interfaces.iter().copied()) {
+        let b = text.as_bytes();
+        let toks = lexer::tokenize(b);
+        let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
+        let close = delimiter_ends(b, &toks);
+        let mut module = vec![&b""[..], unit];
+        declared.insert(module.clone(), Binding { path: module.clone(), visible: 0, glob: false });
+        let mut module_ends = vec![];
+        let mut depth = 0usize;
+        let mut k = 0;
+        let mut visibility = None;
+        while k < toks.len() {
+            let visible = visibility.take().unwrap_or(module.len());
+            match t(k) {
+                b"#" if t(k + 1) == b"[" => {
+                    k = close[k + 1].saturating_add(1);
+                    continue;
+                }
+                b"macro_rules" if t(k + 1) == b"!" && matches!(t(k + 3), b"{" | b"(" | b"[") => {
+                    k = close[k + 3].saturating_add(1);
+                    continue;
+                }
+                b"pub" if depth == module.len() - 2 => {
+                    k += 1;
+                    let mut ancestor = 0usize;
+                    if t(k) == b"(" {
+                        ancestor = 2;
+                        let end = close[k].min(toks.len());
+                        for i in (k + 1..end).filter(|&i| toks[i].0 == 0) {
+                            match t(i) {
+                                b"in" | b"crate" => {}
+                                b"self" => ancestor = module.len(),
+                                b"super" => {
+                                    if i == k + 1 || t(i - 1) == b"in" {
+                                        ancestor = module.len();
+                                    }
+                                    ancestor = ancestor.saturating_sub(1).max(2);
+                                }
+                                b"r" if t(i + 1) == b"#" => {}
+                                _ => ancestor += 1,
+                            }
+                        }
+                        k = end.saturating_add(1);
+                    }
+                    visibility = Some(ancestor.min(module.len()));
+                    continue;
+                }
+                b"unsafe" | b"auto" => visibility = Some(visible),
+                b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 2 => {
+                    let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
+                    module.push(t(n));
+                    declared.insert(module.clone(), Binding { path: module.clone(), visible, glob: false });
+                    if t(k) == b"mod" && t(n + 1) == b"{" {
+                        module_ends.push(close[n + 1]);
+                    } else {
+                        module.pop();
+                    }
+                }
+                b"extern" if depth == module.len() - 2 && t(k + 1) == b"crate" => {
+                    let name = if t(k + 3) == b"as" { t(k + 4) } else { t(k + 2) };
+                    let origin = if t(k + 2) == b"self" { &b"crate"[..] } else { t(k + 2) };
+                    let mut dst = module.clone();
+                    dst.push(name);
+                    let path = if origin == b"crate" { module[..2].to_vec() }
+                        else if let Some(dep) = dep_name(unit, origin) { vec![b"", dep] } else { vec![origin] };
+                    declared.insert(dst, Binding { path, visible, glob: false });
+                    if depth == 0 {
+                        externs.push((unit, name, origin));
+                    }
+                }
+                b"use" if depth == module.len() - 2 => {
+                    k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
+                    for (name, path, at, module_only) in leaves.drain(..) {
+                        let mut dst = module.clone();
+                        dst.push(name);
+                        imports.push((dst, path, toks[at].1, module_only, visible));
+                    }
+                    continue;
+                }
+                b"!" if matches!(t(k + 1), b"{" | b"(" | b"[") => {
+                    k = close[k + 1].saturating_add(1);
+                    continue;
+                }
+                b"{" => depth += 1,
+                b"}" => {
+                    depth = depth.saturating_sub(1);
+                    if module_ends.last() == Some(&k) {
+                        module.pop();
+                        module_ends.pop();
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        // Most exporting crates do not explicitly import a conflicting name. Their dependencies
+        // need no indexing at all.
+        if unit == consumer && !imports.iter().any(|(dst, _, _, module_only, _)| !module_only && collides(dst)) {
+            return None;
+        }
+    }
+    // Resolve the module prefix one segment at a time. A module may itself be an import,
+    // including one reexported under a new name. Only type-namespace bindings qualify.
+    let resolve = |path: &[&'a [u8]], dst: &[&'a [u8]], types: &Bindings<'a>| {
+        let external = path.strip_prefix(&[&b""[..]]);
+        let path = external.unwrap_or(path);
+        let mut scope = if edition < 2018 { dst[..2].to_vec() } else { dst[..dst.len() - 1].to_vec() };
+        let mut segs = path.iter().copied();
+        let Some(root) = segs.next() else { return scope };
+        let mut p = match root {
+            b"crate" => dst[..2].to_vec(),
+            b"self" => scope,
+            b"super" => { if scope.len() > 2 { scope.pop(); } scope }
+            _ => {
+                scope.push(root);
+                // An unqualified external crate name conflicts with a glob of the same name.
+                // rustc resolves the external path for its macro collision diagnostic.
+                let local = types.get(&scope).is_some_and(|b| !b.glob || !matches!(root, b"std" | b"core" | b"alloc"));
+                if (external.is_none() || edition < 2018) && scope != dst && local {
+                    scope
+                } else {
+                    let name = externs.iter().find(|(unit, n, _)| *unit == dst[1] && *n == root).map_or(root, |(_, _, n)| *n);
+                    if let Some(dep) = dep_name(dst[1], name) { vec![b"", dep] } else { vec![name] }
+                }
+            }
+        };
+        for seg in segs {
+            if seg == b"super" {
+                p.pop();
+                continue;
+            }
+            if let Some(bound) = types.get(&p) {
+                p = bound.path.clone();
+            }
+            p.push(seg);
+        }
+        p
+    };
+    let is_std_type = |p: &[&[u8]]| matches!(p.first().copied(), Some(b"std" | b"core" | b"alloc"))
+        && (std_path_ns(p) & 1 != 0 || matches!(p, [_, b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024"]));
+    let accessible = |binding: &Binding<'_>, p: &[&[u8]], dst: &[&[u8]]| dst[..dst.len() - 1].starts_with(&p[..binding.visible]);
+    let mut types = declared.clone();
+    let mut macros = Bindings::default();
+    // A glob can contribute only if an explicit import eventually refers to the name.
+    let names: FxSet<_> = imports.iter().flat_map(|(_, path, _, _, _)| path.iter().copied())
+        .filter(|n| !matches!(*n, b"" | b"crate" | b"self" | b"super")).collect();
+    for _ in 0..=imports.len() {
+        let mut next = declared.clone();
+        let mut next_macros = Bindings::default();
+        for (dst, path, _, module_only, visible) in &imports {
+            let p = resolve(path, dst, &types);
+            if dst.last() == Some(&&b"*"[..]) {
+                let target = types.get(&p).map_or(&p, |binding| &binding.path);
+                let scope = &dst[..dst.len() - 1];
+                let mut from = target.clone();
+                let mut at = scope.to_vec();
+                for &name in &names {
+                    from.push(name);
+                    at.push(name);
+                    for (current, output, external) in [
+                        (&types, &mut next, is_std_type(&from)),
+                        (&macros, &mut next_macros, std_macro_reexport(&from)),
+                    ] {
+                        if let Some(binding) = current.get(&from) {
+                            if scope.starts_with(&from[..binding.visible]) {
+                                output.entry(at.clone()).or_insert_with(|| Binding {
+                                    path: binding.path.clone(), visible: (*visible).max(binding.visible), glob: true,
+                                });
+                            }
+                        } else if external {
+                            output.entry(at.clone()).or_insert_with(|| Binding { path: from.clone(), visible: *visible, glob: true });
+                        }
+                    }
+                    from.pop();
+                    at.pop();
+                }
+                continue;
+            }
+            if let Some(bound) = types.get(&p).filter(|b| accessible(b, &p, dst)) {
+                next.insert(dst.clone(), Binding { path: bound.path.clone(), visible: *visible, glob: false });
+            } else if is_std_type(&p) || matches!(p.as_slice(), [b"", _]) {
+                next.insert(dst.clone(), Binding { path: p.clone(), visible: *visible, glob: false });
+            }
+            if !module_only {
+                if let Some(bound) = macros.get(&p).filter(|b| accessible(b, &p, dst)) {
+                    next_macros.insert(dst.clone(), Binding { path: bound.path.clone(), visible: *visible, glob: false });
+                } else if std_macro_reexport(&p) {
+                    next_macros.insert(dst.clone(), Binding { path: p, visible: *visible, glob: false });
+                }
+            }
+        }
+        if next == types && next_macros == macros {
+            break;
+        }
+        types = next;
+        macros = next_macros;
+    }
+    let (dst, _, at, _, _) = imports.iter().find(|(dst, path, _, module_only, _)| {
+        if *module_only || !collides(dst) { return false; }
+        let p = resolve(path, dst, &types);
+        macros.get(&p).is_some_and(|b| accessible(b, &p, dst)) || std_macro_reexport(&p)
     })?;
-    let line = 1 + src0[..at].matches('\n').count();
-    let col = at - src0[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
-    Some(format!("{line}:{col}: the name `{name}` is defined multiple times (E0255)"))
+    // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
+    // including a definition passed through an item macro. A synthesized name can point at its import.
+    let (name, import_at) = (dst[2], *at);
+    let raw = original.as_bytes();
+    let raw_tokens = lexer::tokenize(raw);
+    let word = |i: usize| raw_tokens.get(i).map_or(&b""[..], |&(_, a, e)| &raw[a..e]);
+    let mut spelled = None;
+    let mut annotated = None;
+    for i in 0..raw_tokens.len() {
+        if word(i) == b"macro_rules" && word(i + 1) == b"!" && word(i + 2) == name {
+            spelled.get_or_insert(raw_tokens[i].1);
+            if i >= 4 && word(i - 4) == b"#" && word(i - 3) == b"[" && word(i - 2) == b"macro_export" && word(i - 1) == b"]" {
+                annotated = Some(raw_tokens[i].1);
+                break;
+            }
+        }
+    }
+    let (src, at) = annotated.or(spelled).map_or((src, import_at), |at| (original, at));
+    let line = src[..at].bytes().filter(|&c| c == b'\n').count() + 1;
+    let col = src[..at].rsplit('\n').next()?.chars().count() + 1;
+    Some(format!("{line}:{col}: the name `{}` is defined multiple times (E0255)", std::str::from_utf8(name).ok()?))
+}
+
+fn std_macro_reexport(path: &[&[u8]]) -> bool {
+    let (root, name) = match path {
+        [root, name] => (*root, *name),
+        [root @ (b"std" | b"core"), b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024", name] => (*root, *name),
+        _ => return false,
+    };
+    match (root, name) {
+        (b"std" | b"alloc", b"vec" | b"format") => true,
+        (b"std", b"print" | b"println" | b"eprint" | b"eprintln" | b"dbg" | b"thread_local") => true,
+        (b"std" | b"core", name) => matches!(name,
+            b"panic" | b"assert" | b"assert_eq" | b"assert_ne" | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne"
+            | b"write" | b"writeln" | b"todo" | b"unimplemented" | b"unreachable" | b"matches" | b"concat" | b"stringify"
+            | b"line" | b"file" | b"column" | b"env" | b"include" | b"include_str" | b"include_bytes" | b"compile_error" | b"format_args"),
+        _ => false,
+    }
 }
 
 /// A type an impl's header names that nothing declares (`impl A<B> {}`): "cannot find type `B` in this scope" (rustc
@@ -14069,7 +14349,7 @@ impl Session {
                 }
                 keep
             });
-            self.type_table = rec.table(&a, src);
+            self.type_table = rec.table(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
@@ -14631,7 +14911,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
 /// from 0, type) is at line `line + off`; start and end are its first and last entries' lines so placed. Parts can
 /// overlap (two fns on a line, a fn written in another's body): `reach` is the last line of this part and the ones
 /// before it in the table (seg_sort). The entries of the item's first line (line 1) have their columns from the item's
-/// start, as its errors' are: `col0` is that start's column (a fn after another on its line)
+/// start: `col0` is that start's column (a fn after another on its line)
 #[derive(Clone, Debug)]
 pub struct TypeSeg {
     /// The top-level fn's name
@@ -14702,7 +14982,7 @@ impl RecState {
     /// The table of the analyzed source: each top-level fn's part, at its place now (lines from its item's line base,
     /// put back where the source wrote them as its errors are, unhoist_err). A part is made again only for a fn whose
     /// records changed; the others' are placed again, not copied
-    fn table(&mut self, a: &Analysis, orig: &str) -> Vec<TypeSeg> {
+    fn table(&mut self, a: &Analysis) -> Vec<TypeSeg> {
         let mut by_root: FxMap<&str, Vec<&Vec<(u32, u32, std::sync::Arc<str>)>>> = FxMap::default();
         for (root, _, v) in self.types.values() {
             if !root.is_empty() && !v.is_empty() {
@@ -14732,20 +15012,7 @@ impl RecState {
             let lb = a.items[ii as usize].line as i64 - 1;
             let at = |line: usize| if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
             let off = at((lb + 1) as usize) as i64 - 1;
-            // (the item's start's column where it was written, in characters: a hoisted item's (past its mark, moved
-            // to its own line) found in the line it was written on, as item_pos finds it)
-            let it = &a.items[ii as usize];
-            let col0 = match crate::prep::hoisted_at(&marks, it.line) {
-                Some(at) => {
-                    let text = a.src.get(it.start..it.end).unwrap_or("");
-                    let first = &text[..text.find('\n').unwrap_or(text.len())];
-                    let end = (0..=first.len().min(40)).rev().find(|&n| first.is_char_boundary(n)).unwrap_or(0);
-                    let head = &first[..end];
-                    let l = orig.split('\n').nth(at.wrapping_sub(1)).unwrap_or("");
-                    l.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |f| l[..f].chars().count())
-                }
-                None => a.src.get(..it.start).map_or(0, |b| b[b.rfind('\n').map_or(0, |p| p + 1)..].chars().count()),
-            } as u32;
+            let col0 = a.item_cols.get(ii as usize).copied().unwrap_or(0);
             let (start, end) = ((first.0 as i64 + off) as u32, (last.0 as i64 + off) as u32);
             out.push(TypeSeg { root: name, start, end, reach: end, off, col0, ents });
         }

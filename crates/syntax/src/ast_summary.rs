@@ -5,7 +5,7 @@
 use crate::ast_closure;
 use crate::ast_types::tysyn;
 use crate::lexer::{ItemKind as LexKind, SrcItem};
-use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, parse_file};
+use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, derive_names, parse_file};
 use crate::types::{
     AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
 };
@@ -27,29 +27,6 @@ fn has_attr(attrs: &[String], name: &str) -> bool {
         let c = compact(a);
         c == format!("#[{name}]") || c.starts_with(&format!("#[{name}(")) || c.starts_with(&format!("#[{name}=")) || c == format!("#[unsafe({name})]")
     })
-}
-
-/// The names in `#[derive(A, B)]` (only single-identifier ones)
-/// (also as std's prelude writes it, `#[::core::prelude::v1::derive(::core::clone::Clone, ::core::marker::Copy)]`, as
-/// libc 0.2's `s!` does: a std trait by its path is its name)
-fn derive_names(attrs: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for a in attrs {
-        let c = compact(a);
-        let Some(rest) = c.strip_prefix("#[") else { continue };
-        let rest = rest.strip_prefix("::").unwrap_or(rest);
-        let rest = ["core::prelude::v1::", "std::prelude::v1::"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
-        let Some(inner) = rest.strip_prefix("derive(").and_then(|x| x.strip_suffix(")]")) else { continue };
-        for part in inner.split(',') {
-            let p = part.strip_prefix("::").unwrap_or(part);
-            let std_path = ["core::", "std::", "alloc::"].iter().any(|r| p.starts_with(r));
-            let name = if std_path { p.rsplit("::").next().unwrap_or(p) } else { p };
-            if !name.is_empty() && name.chars().all(|ch| ch == '_' || ch.is_alphanumeric()) {
-                out.push(name.to_string());
-            }
-        }
-    }
-    out
 }
 
 /// The std crate a derive's path names `name` right under, `#[derive(core::name)]` / `#[derive(::std::name)]`
@@ -1889,28 +1866,54 @@ fn path_names(t: &PTy, depth: u32) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnOnceCapture {
+    None,
+    Inferred,
+    ByValue,
+}
+
 /// Whether closure c calls its capture n (`n(..)`, in a closure in it too), a parameter of the fn sig whose type is a
 /// type parameter (or an `impl Trait`) bounded by `FnOnce` and by neither `Fn` nor `FnMut`: the call takes it by value,
 /// so the closure holds it by value, as rustc infers (`self.get_or_try_init(|| Ok(f()))` of once_cell)
-fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
-    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
+    let Expr::Closure(_, ps, _, body, _) = c else { return FnOnceCapture::None };
     if ps.iter().any(|(p, _)| pat_name(p) == Some(n)) {
-        return false;
+        return FnOnceCapture::None;
     }
-    let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return false };
+    let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return FnOnceCapture::None };
     // (not a `Copy` one: calling it copies it, which a borrow does (`F: FnOnce() + Copy`))
-    let once_only = |bs: &[Bound]| {
+    let classify = |bs: &[Bound], declared_here: bool| {
         let names: Vec<&str> = bs.iter().filter_map(|b| if let Bound::Trait(false, p) = b { p.segs.last().map(|s| s.name.as_str()) } else { None }).collect();
-        names.contains(&"FnOnce") && !names.iter().any(|x| matches!(*x, "Fn" | "FnMut" | "Copy"))
+        if !names.contains(&"FnOnce") || names.iter().any(|x| matches!(*x, "Fn" | "FnMut" | "Copy")) {
+            return FnOnceCapture::None;
+        }
+        // An additional trait can imply Copy or Fn through a supertrait. Use the written capture mode for a
+        // directly declared callable bound whose other bounds are lifetimes, even if an instance's F is Copy.
+        let direct = |b: &Bound| match b {
+            Bound::Lifetime(_) => true,
+            Bound::Trait(false, p) => {
+                let Some((last, prefix)) = p.segs.split_last() else { return false };
+                last.name == "FnOnce" && last.fn_args.is_some() && match prefix {
+                    [] => !p.global,
+                    [root, ops] => matches!(root.name.as_str(), "std" | "core") && ops.name == "ops",
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if declared_here && bs.iter().all(direct) { FnOnceCapture::ByValue } else { FnOnceCapture::Inferred }
     };
     let bounded = match ty {
-        PTy::Impl(bs) => once_only(bs),
+        PTy::Impl(bs) => classify(bs, true),
         PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
             let tp = p.segs[0].name.as_str();
             let mut bs: Vec<Bound> = vec![];
+            let mut declared_here = false;
             for g in &sig.generics.params {
                 if let GParam::Ty(x, b, _) = g {
                     if x == tp {
+                        declared_here = true;
                         bs.extend(b.iter().cloned());
                     }
                 }
@@ -1920,13 +1923,10 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
                     bs.extend(b.iter().cloned());
                 }
             }
-            once_only(&bs)
+            classify(&bs, declared_here)
         }
-        _ => false,
+        _ => FnOnceCapture::None,
     };
-    if !bounded {
-        return false;
-    }
     fn calls(e: &Expr, n: &str, depth: u32) -> bool {
         if depth > 64 {
             return false;
@@ -1940,7 +1940,7 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
         ast_closure::each_child_pub(e, &mut |x| found = found || calls(x, n, depth + 1));
         found
     }
-    calls(body, n, 0)
+    if bounded != FnOnceCapture::None && calls(body, n, 0) { bounded } else { FnOnceCapture::None }
 }
 
 /// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
@@ -2750,88 +2750,6 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
 
 // ---------------------------------------------------------------- Closure lifting
 
-/// All the patterns within patterns (collects the bound names)
-fn pats_in_block(b: &Block, out: &mut Vec<String>) {
-    for s in &b.stmts {
-        match s {
-            Stmt::Let(p, _, init, els, ..) => {
-                ast_closure::pat_idents(p, out);
-                if let Some(e) = init {
-                    pats_in_expr(e, out);
-                }
-                if let Some(b) = els {
-                    pats_in_block(b, out);
-                }
-            }
-            Stmt::Expr(e, _) => pats_in_expr(e, out),
-            Stmt::Item(_) => {}
-        }
-    }
-}
-
-fn pats_in_expr(e: &Expr, out: &mut Vec<String>) {
-    match e {
-        Expr::Let(p, x) => {
-            ast_closure::pat_idents(p, out);
-            pats_in_expr(x, out);
-        }
-        Expr::Match(x, arms) => {
-            pats_in_expr(x, out);
-            for a in arms {
-                ast_closure::pat_idents(&a.pat, out);
-                if let Some(g) = &a.guard {
-                    pats_in_expr(g, out);
-                }
-                pats_in_expr(&a.body, out);
-            }
-        }
-        Expr::For(_, p, x, b) => {
-            ast_closure::pat_idents(p, out);
-            pats_in_expr(x, out);
-            pats_in_block(b, out);
-        }
-        Expr::Closure(_, ps, _, body, _) => {
-            for (p, _) in ps {
-                ast_closure::pat_idents(p, out);
-            }
-            pats_in_expr(body, out);
-        }
-        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => pats_in_block(b, out),
-        Expr::If(c, t, els) => {
-            pats_in_expr(c, out);
-            pats_in_block(t, out);
-            if let Some(x) = els {
-                pats_in_expr(x, out);
-            }
-        }
-        Expr::While(_, c, b) => {
-            pats_in_expr(c, out);
-            pats_in_block(b, out);
-        }
-        Expr::Macro(..) => {}
-        _ => {
-            let mut kids: Vec<Expr> = Vec::new();
-            ast_closure::each_child_pub(e, &mut |c| kids.push(c.clone()));
-            for k in &kids {
-                pats_in_expr(k, out);
-            }
-        }
-    }
-}
-
-/// Names bound anywhere in a fn (including nested closures)
-fn bound_in_fn(sig: &PSig, body: &Block) -> Vec<String> {
-    let mut v = Vec::new();
-    if sig.recv_ty.is_some() {
-        v.push("self".to_string());
-    }
-    for (p, _) in &sig.params {
-        ast_closure::pat_idents(p, &mut v);
-    }
-    pats_in_block(body, &mut v);
-    v
-}
-
 /// From `let n = ..` in the body, the type of a variable captured by the returned closure (an annotation or the literal of the initializer)
 fn local_ty_syn(b: &Block, n: &str, int_hint: Option<Ty>) -> Option<TySyn> {
     let mut found = None;
@@ -3075,14 +2993,23 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         }
         return Ok(());
     }
-    let bound = bound_in_fn(sig_ast, body);
+    let mut params = Vec::new();
+    if sig_ast.recv_ty.is_some() {
+        params.push("self".into());
+    }
+    for (p, _) in &sig_ast.params {
+        ast_closure::pat_idents(p, &mut params);
+    }
+    let mut local_captures = ast_closure::local_closure_captures(body, params);
     let mut out: Vec<ClosureSyn> = Vec::new();
     for (k, c) in cs.iter().enumerate() {
-        let Expr::Closure(mv, cps, cret, _, _) = c else { continue };
+        let Expr::Closure(mv, cps, cret, _, pos) = c else { continue };
         let name = format!("{fname}::{{closure#{k}}}");
         let mut generics: Vec<String> = sig.generics.iter().map(|g| g.0.clone()).collect();
         let n_parent = generics.len() as u64;
-        let caps: Vec<String> = ast_closure::free_vars(c).into_iter().filter(|n| bound.contains(n)).collect();
+        let ast_closure::ClosureCaptures { vars: caps, fake_reads } = local_captures
+            .remove(pos)
+            .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
         let mut fields = Vec::new();
         for (i, n) in caps.iter().enumerate() {
             let g = format!("__C{i}");
@@ -3123,10 +3050,15 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         };
         let assigns = ast_closure::assigns_capture(c, &caps);
         let mut moved: Vec<bool> = Vec::new();
+        let mut consumed_params = Vec::new();
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
-        for n in &caps {
-            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || calls_fn_once_param(c, n, sig_ast));
+        for (i, n) in caps.iter().enumerate() {
+            let capture = if *mv { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
+            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || capture != FnOnceCapture::None);
+            if capture == FnOnceCapture::ByValue {
+                consumed_params.push(i as u64);
+            }
             // (a parameter that is a shared reference (`h: &T`, `&self`), used only through a deref of it: edition 2021
             // captures `*h` by reference, the same as a copy of h, which the closure may then hold past the fn. Not
             // where the fn's body binds the name again)
@@ -3159,6 +3091,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 }
             })
             .collect();
+        consumed_params.retain(|&i| param_caps[i as usize] != 0);
         out.push(ClosureSyn {
             name: name,
             generics: generics,
@@ -3166,9 +3099,10 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             sig: csig,
             by_move: by_move,
             moved: moved,
+            consumed_params,
             ret_ann: ret_ann,
             n_parent: n_parent,
-            fake_reads: ast_closure::fake_reads(c).into_iter().filter(|n| bound.contains(n)).collect(),
+            fake_reads,
             deref,
             mutated,
             param_caps,
@@ -3237,6 +3171,60 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
     }
     sm.closures = out;
     Ok(())
+}
+
+#[cfg(test)]
+mod closure_capture_tests {
+    fn captures(src: &str) -> Vec<Vec<String>> {
+        let file = super::parse_file(src).unwrap();
+        let function = file.items.iter().find(|i| matches!(i.kind, super::ItemKind::Fn(..))).unwrap();
+        super::summarize(function, None).unwrap().closures.into_iter()
+            .map(|c| c.fields.into_iter().map(|(name, _)| name).collect())
+            .collect()
+    }
+
+    #[test]
+    fn sibling_arms_and_ended_blocks_do_not_provide_captures() {
+        let src = r#"
+            const state: usize = 1;
+            fn run(value: Option<usize>) -> usize {
+                { let other = 3; call(|| other); }
+                match value {
+                    None => call(|| state + other()),
+                    Some(state) => 4,
+                    Some(local) => call(|| local),
+                }
+            }
+            fn other() -> usize { 2 }
+        "#;
+        assert_eq!(captures(src), [vec!["other"], vec![], vec!["local"]]);
+    }
+
+    #[test]
+    fn captures_follow_macro_and_nested_closure_scopes() {
+        let src = r#"
+            fn run(before: usize, opt: Option<usize>) {
+                assert!(matches!(opt, Some(from_match) if call(|| from_match > 1)));
+                let _ = vec![call(|| before); 2];
+                let _ = |incoming: usize| { let local = incoming; call(|| local + before); };
+                if let Some(one) = opt && let Some(two) = call(|| Some(one)) { call(|| two); }
+            }
+        "#;
+        assert_eq!(captures(src), [vec!["from_match"], vec!["before"], vec!["before"], vec!["local", "before"], vec!["one"], vec!["two"]]);
+    }
+
+    #[test]
+    fn captures_use_the_guard_scope_of_qualified_matches() {
+        let src = r#"
+            fn run(opt: Option<u8>) {
+                { let binding = 7; assert_eq!(binding, 7); }
+                let _ = std::matches!(Some(4u8), Some(binding) if call(|| binding > 1));
+                let _ = || core::matches!(opt, Some(core_binding) if call(|| core_binding > 1));
+                let _ = matches_ne!(opt, Some(unrelated) if call(|| unrelated > 1));
+            }
+        "#;
+        assert_eq!(captures(src), [vec!["binding"], vec!["opt"], vec!["core_binding"], vec![]]);
+    }
 }
 
 // ---------------------------------------------------------------- Summary
@@ -3608,7 +3596,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     sm.adt_err = anon_bound_err(item).or_else(|| const_local_borrow_err(item));
     match &item.kind {
         ItemKind::Type(n, g, _, Some(t)) if owner.is_some() => summarize_assoc_type(owner, &mut sm, n, g, t)?,
-        ItemKind::Fn(fs, Some(body)) if owner.is_some() => summarize_assoc_fn(owner, &mut sm, fs, body)?,
+        ItemKind::Fn(fs, Some(body)) if owner.is_some() => summarize_assoc_fn(item, owner, &mut sm, fs, body)?,
         // Type alias (`type Key = u128;`)
         ItemKind::Type(n, g, _, Some(t)) => summarize_type_alias(&mut sm, n, g, t)?,
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
@@ -3687,7 +3675,7 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
 }
 
 /// [`summarize`] of a fn with a body in a trait or an impl: its signature with the owner's generics, and the closures in it
-fn summarize_assoc_fn(owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
+fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let ow = owner.unwrap();
     // (a method of `impl<T> Tr for &T` / `&mut T`: noted for Program (ref_dispatch), which has a call on `&X` that
     // rustc's probe takes the impl for run it (#144). Not one that only forwards to T's, where T is bounded by the
@@ -3745,6 +3733,13 @@ fn summarize_assoc_fn(owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: 
         }
         _ => format!("{}::{}", ow.base, fs.name),
     };
+    if !ow.is_trait && ow.impl_trait.is_none() && ow.generics.is_empty()
+        && sig.has_self && matches!(&ow.self_ty, TySyn::Named(_))
+        && matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
+        && sig.ret == TySyn::Prim(Ty::Bool)
+    {
+        note_const_fn(item, sm, fs, &name, true);
+    }
     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), sm)?;
     sm.fns.push((name, sig));
     Ok(())
@@ -4216,33 +4211,41 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     Ok(())
 }
 
+/// Store a const fn's body and parameter types for the evaluator.
+fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver: bool) {
+    if item.init_text.is_empty() || !fs.generics.params.is_empty() {
+        return;
+    }
+    let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
+        Pat::Ident(false, _, n, None) => Some(n.clone()),
+        _ => None,
+    }).collect();
+    let Some(mut ps) = ps else { return };
+    // (`u8`, an alias, or a primitive by its path: `core::primitive::u8`)
+    let tn = |t: &crate::parse::Ty| match t {
+        crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => p.segs[0].name.clone(),
+        crate::parse::Ty::Path(None, p)
+            if p.segs.len() == 3
+                && matches!(p.segs[0].name.as_str(), "core" | "std")
+                && p.segs[1].name == "primitive"
+                && p.segs.iter().all(|s| s.args.is_empty()) =>
+        {
+            p.segs[2].name.clone()
+        }
+        _ => String::new(),
+    };
+    if receiver {
+        ps.insert(0, "self".to_string());
+    }
+    let pts = fs.params.iter().map(|(_, t)| tn(t)).collect();
+    sm.const_fn_tys.push((name.to_string(), pts, fs.ret.as_ref().map_or(String::new(), tn)));
+    sm.const_fns.push((name.to_string(), ps, item.init_text.clone()));
+}
+
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
-    if !item.init_text.is_empty() && fs.generics.params.is_empty() {
-        let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
-            Pat::Ident(false, _, n, None) => Some(n.clone()),
-            _ => None,
-        }).collect();
-        if let Some(ps) = ps {
-            // (`u8`, an alias, or a primitive by its path: `core::primitive::u8`)
-            let tn = |t: &crate::parse::Ty| match t {
-                crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => p.segs[0].name.clone(),
-                crate::parse::Ty::Path(None, p)
-                    if p.segs.len() == 3
-                        && matches!(p.segs[0].name.as_str(), "core" | "std")
-                        && p.segs[1].name == "primitive"
-                        && p.segs.iter().all(|s| s.args.is_empty()) =>
-                {
-                    p.segs[2].name.clone()
-                }
-                _ => String::new(),
-            };
-            let pts = fs.params.iter().map(|(_, t)| tn(t)).collect();
-            sm.const_fn_tys.push((name.clone(), pts, fs.ret.as_ref().map_or(String::new(), tn)));
-            sm.const_fns.push((name.clone(), ps, item.init_text.clone()));
-        }
-    }
+    note_const_fn(item, sm, fs, &name, false);
     let export = has_attr(&item.attrs, "no_mangle");
     // (`zustc --test`'s entry point, crate::test_harness: a `main` too. The program keeps it as the one, and
     //  the crate's own `main` as an ordinary function: sema::program)
@@ -4465,7 +4468,8 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 }
             },
         };
-        vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src });
+        let is_default = item.enum_default == Some(vs.len());
+        vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
     let d = derive_names(&item.attrs);
     if !d.is_empty() {

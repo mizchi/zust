@@ -59,7 +59,7 @@ fn toggle(t: Todo) -> Todo { Todo { done: !t.done, ..t } }   // 更新は新し�
 export fn sum<T: Num>(xs: Array<T>) -> T { xs.fold(T::zero(), (acc, x) => acc + x) }
 
 // JSX: コンポーネントは `fn Name(props: Record) -> Jsx`。props は型検査される
-export fn Row(props: RowProps) -> Jsx { <li onClick={() => props.onPick(props.sample.label)}>{props.sample.label}</li> }
+export fn Row(props: RowProps) -> Jsx { <li><button type="button" onClick={() => props.onPick(props.sample.label)}>{props.sample.label}</button></li> }
 
 // JS の関数を手書きで宣言して取り込む (関数の型の自動取り込みはまだない)
 extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";

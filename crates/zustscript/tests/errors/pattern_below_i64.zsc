@@ -1,0 +1,2 @@
+// expect: integer literal out of range
+export fn low(x: i64) -> bool { match x { -9223372036854775809 => true, _ => false } }

@@ -6603,9 +6603,54 @@ impl __FWr for Formatter {
     }
 }
 
+// std::io's vectored buffers. A slice is the pointer/length pair used by iovec on Unix.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct IoSlice<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> IoSlice<'a> {
+    pub fn new(buf: &'a [u8]) -> Self { Self { buf } }
+}
+
+impl<'a> Deref for IoSlice<'a> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { self.buf }
+}
+
+#[repr(transparent)]
+pub struct IoSliceMut<'a> {
+    buf: &'a mut [u8],
+}
+
+impl<'a> IoSliceMut<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self { Self { buf } }
+}
+
+impl<'a> Deref for IoSliceMut<'a> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &*self.buf }
+}
+
+impl<'a> DerefMut for IoSliceMut<'a> {
+    fn deref_mut(&mut self) -> &mut [u8] { &mut *self.buf }
+}
+
 // std::io::Read / BufRead (バイト列 `&[u8]` の実装。Stdin などは固有のメソッドを持つ)
 pub trait Read {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        while i < bufs.len() {
+            let buf = &mut bufs[i];
+            if !buf.buf.is_empty() {
+                return self.read(&mut *buf.buf);
+            }
+            i += 1;
+        }
+        self.read(&mut [])
+    }
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), IoError> {
         let mut at = 0;
         while at < buf.len() {
@@ -6625,6 +6670,17 @@ pub trait Read {
 // std::io::Write (bytes; Stdout and the others have methods of their own)
 pub trait Write {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        while i < bufs.len() {
+            let buf = bufs[i].buf;
+            if !buf.is_empty() {
+                return self.write(buf);
+            }
+            i += 1;
+        }
+        self.write(&[])
+    }
     fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
@@ -6645,6 +6701,17 @@ impl Write for Vec<u8> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         self.extend_from_slice(buf);
         Ok(buf.len())
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        let mut written = 0;
+        while i < bufs.len() {
+            let buf = bufs[i].buf;
+            self.extend_from_slice(buf);
+            written += buf.len();
+            i += 1;
+        }
+        Ok(written)
     }
 }
 
@@ -6800,6 +6867,16 @@ impl Read for &[u8] {
         }
         *self = &self[n..];
         Ok(n)
+    }
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        let mut read = 0;
+        while i < bufs.len() && !self.is_empty() {
+            let buf = &mut bufs[i];
+            read += (*self).read(&mut *buf.buf)?;
+            i += 1;
+        }
+        Ok(read)
     }
 }
 
@@ -11964,13 +12041,14 @@ impl<T> RangeBounds<T> for RangeFull {
     }
 }
 
-// `std::time::SystemTime`: the time since UNIX_EPOCH (arithmetic and comparison; no clock is read here, so no `now`)
+// Unix seconds range from i64::MIN to i64::MAX. Storing the elapsed duration from the minimum
+// gives Duration arithmetic and ordering over the full range on either side of UNIX_EPOCH.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SystemTime {
-    __st_d: Duration,
+    __since_min: Duration,
 }
 
-pub const UNIX_EPOCH: SystemTime = SystemTime { __st_d: Duration { secs: 0, nanos: 0 } };
+pub const UNIX_EPOCH: SystemTime = SystemTime { __since_min: Duration { secs: 1u64 << 63, nanos: 0 } };
 
 /// `duration_since` of an earlier time: how much later it is
 #[derive(Clone, Debug)]
@@ -11989,22 +12067,22 @@ impl Display for SystemTimeError {
 }
 
 impl SystemTime {
-    pub const UNIX_EPOCH: SystemTime = SystemTime { __st_d: Duration { secs: 0, nanos: 0 } };
+    pub const UNIX_EPOCH: SystemTime = SystemTime { __since_min: Duration { secs: 1u64 << 63, nanos: 0 } };
     pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
-        match self.__st_d.checked_sub(earlier.__st_d) {
+        match self.__since_min.checked_sub(earlier.__since_min) {
             Some(d) => Ok(d),
-            None => Err(SystemTimeError(earlier.__st_d.checked_sub(self.__st_d).unwrap_or(Duration::ZERO))),
+            None => Err(SystemTimeError(earlier.__since_min.checked_sub(self.__since_min).unwrap_or(Duration::ZERO))),
         }
     }
     pub fn checked_add(&self, d: Duration) -> Option<SystemTime> {
-        match self.__st_d.checked_add(d) {
-            Some(t) => Some(SystemTime { __st_d: t }),
+        match self.__since_min.checked_add(d) {
+            Some(t) => Some(SystemTime { __since_min: t }),
             None => None,
         }
     }
     pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> {
-        match self.__st_d.checked_sub(d) {
-            Some(t) => Some(SystemTime { __st_d: t }),
+        match self.__since_min.checked_sub(d) {
+            Some(t) => Some(SystemTime { __since_min: t }),
             None => None,
         }
     }
@@ -12012,7 +12090,8 @@ impl SystemTime {
 
 impl Debug for SystemTime {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        let s = format!("SystemTime {{ tv_sec: {}, tv_nsec: {} }}", self.__st_d.as_secs(), self.__st_d.subsec_nanos());
+        let secs = (self.__since_min.as_secs() ^ (1u64 << 63)) as i64;
+        let s = format!("SystemTime {{ tv_sec: {}, tv_nsec: {} }}", secs, self.__since_min.subsec_nanos());
         f.pad(&s)
     }
 }
@@ -12673,6 +12752,12 @@ impl<T: ?Sized> ManuallyDrop<T> {
     }
 }
 
+impl<T: Clone> Clone for ManuallyDrop<T> {
+    fn clone(&self) -> Self {
+        ManuallyDrop::new(<T as Clone>::clone(&self.__md_value))
+    }
+}
+
 /// `std::pin::Pin` (no executor: nothing moves values behind the program's back, so a Pin is the pointer)
 #[derive(Clone, Copy)]
 pub struct Pin<P> {
@@ -13081,6 +13166,14 @@ pub struct Cell<T> {
 // `std::ptr::eq(a, b)`: whether they are one address (raw pointers, or references coerced to them)
 pub fn __exr_ptr_eq<T>(a: *const T, b: *const T) -> bool {
     a == b
+}
+
+pub const fn __exr_ptr_cast_mut<T: ?Sized>(ptr: *const T) -> *mut T {
+    ptr as *mut T
+}
+
+pub const fn __exr_ptr_cast_const<T: ?Sized>(ptr: *mut T) -> *const T {
+    ptr as *const T
 }
 
 // `std::sync::Mutex`: std's futex mutex. The state is 0 unlocked, 1 locked, 2 locked with waiters: `lock` takes it

@@ -1,0 +1,1 @@
+2:10: `#[derive(Default)]` on enum with no `#[default]` (E0665)

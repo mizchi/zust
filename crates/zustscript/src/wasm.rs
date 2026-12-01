@@ -245,8 +245,7 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
     // (the out area: 3 words for a String / Vec, 8 bytes a slot for a record / enum)
     let mut out_slots = 3;
     for (name, args, ret, _, rs_name) in &fns {
-        // (`$` is not in Rust names: the wrapper of `sum$f64` is `__zsc_w_sum__f64`)
-        let wname = name.replace('$', "__");
+        let wname = crate::lower::rust_symbol(name);
         let mut ps = vec![]; // the wrapper's parameters
         let mut pre = vec![]; // Rust statements before the call
         let mut call = vec![]; // the call's arguments
@@ -265,17 +264,22 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
             ps.push("__vout: *mut u8".to_string());
             jargs.push("$out".to_string());
         }
-        for (a, w) in args.iter() {
+        // ABI slots and JS wrapper locals are positional. Source names can be JS keywords,
+        // global constructors or names like xs_n that would collide with a slice's length slot.
+        let mut jps = Vec::new();
+        for (i, (_, w)) in args.iter().enumerate() {
+            let a = format!("__zsc_arg{i}");
+            jps.push(a.clone());
             match w {
                 WTy::Value(v) => {
                     // a record / enum: one parameter per scalar slot, rebuilt on the Rust side
                     let mut slots = vec![];
-                    flat_params(v, a, a, &mut slots);
+                    flat_params(v, &a, &a, &mut slots);
                     for (rn, rt, js) in slots {
                         ps.push(format!("{rn}: {rt}"));
                         jargs.push(js);
                     }
-                    call.push(build(v, a));
+                    call.push(build(v, &a));
                 }
                 WTy::I32 | WTy::U32 | WTy::F32 | WTy::F64 | WTy::I64 => {
                     ps.push(format!("{a}: {}", rs_scalar(w)));
@@ -361,11 +365,11 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
             let _ = writeln!(rs, "    {p}");
         }
         if let WTy::Value(v) = ret {
-            let _ = writeln!(rs, "    let r = {rs_name}({});", call.join(", "));
+            let _ = writeln!(rs, "    let r = crate::{rs_name}({});", call.join(", "));
             let mut off = 0;
             store(v, "r", &mut off, 0, &mut rs);
         } else if out {
-            let _ = writeln!(rs, "    let r = {rs_name}({});", call.join(", "));
+            let _ = writeln!(rs, "    let r = crate::{rs_name}({});", call.join(", "));
             if let WTy::Wire(..) = ret {
                 rs.push_str("    let r = zustscript_helper::to_bytes(&r);\n");
             }
@@ -373,13 +377,13 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
             let _ = write!(rs, "    let (p, l, c) = ({ptr} as usize, r.len(), r.capacity());");
             rs.push_str("\n    std::mem::forget(r);\n    unsafe {\n        *__out = p;\n        *__out.add(1) = l;\n        *__out.add(2) = c;\n    }\n");
         } else {
-            let _ = writeln!(rs, "    {rs_name}({})", call.join(", "));
+            let _ = writeln!(rs, "    crate::{rs_name}({})", call.join(", "));
         }
         rs.push_str("}\n\n");
 
         // the glue
-        let jps: Vec<String> = args.iter().map(|(a, _)| a.clone()).collect();
-        let _ = writeln!(glue, "{}function {name}({}) {{", if public.contains(name) { "export " } else { "" }, jps.join(", "));
+        let js_name = crate::js::ident(name);
+        let _ = writeln!(glue, "{}function {js_name}({}) {{", if public.contains(name) { "export " } else { "" }, jps.join(", "));
         // (every argument is encoded, which can throw, before anything is allocated in wasm or registered: a
         // rejected value leaves nothing behind)
         for l in &jenc {

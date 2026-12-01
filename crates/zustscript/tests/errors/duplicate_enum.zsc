@@ -1,0 +1,4 @@
+// expect: the type `Choice` is defined twice
+enum Choice { First }
+enum Choice { Second }
+export fn pick() -> Choice { First }

@@ -2183,7 +2183,7 @@ fn collect_defs(text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut 
 /// Two `macro_rules!` of one name (serde_core's `seq_impl` in de/impls.rs and in ser/impls.rs): textual scope, a call
 /// is the definition last above it. Each definition gets a name of its own (`seq_impl__zm1`) and each call the name of
 /// the definition before it. Not for a `#[macro_export]` one, which a path names anywhere
-fn rename_shadowed_macros(text: &str) -> Option<String> {
+fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<String> {
     let b = text.as_bytes();
     // (first a look at the bytes: most sources define no name twice, or twice the same (a generated module's copy),
     // and need no tokens for it. A definition's text: to the bracket that closes its body, brackets counted)
@@ -2400,7 +2400,9 @@ fn rename_shadowed_macros(text: &str) -> Option<String> {
         };
         let Some(n) = n else { continue };
         out.push_str(&text[last..toks[k].1]);
+        let start = out.len();
         out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
+        origins.record(start, tk(k).len(), out.len() - start);
         last = toks[k].2;
     }
     out.push_str(&text[last..]);
@@ -2437,7 +2439,7 @@ fn std_path(b: &[u8], toks: &[(u8, usize, usize)], i: usize) -> bool {
 
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
-fn pm_items(text: &mut String, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>) -> Result<bool, String> {
+fn pm_items(text: &mut String, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
     let preps = crate::pm::expand_items(text, pms, env)?;
     if preps.is_empty() {
         return Ok(false);
@@ -2449,6 +2451,7 @@ fn pm_items(text: &mut String, pms: &[crate::pm::Lib], env: &[(String, String)],
             r.push('\n');
         }
         let (old_len, new_len) = (e - a, r.len());
+        origins.record(a, old_len, new_len);
         for v in first.values_mut() {
             if *v != usize::MAX && *v >= e {
                 *v = *v + new_len - old_len;
@@ -2458,7 +2461,7 @@ fn pm_items(text: &mut String, pms: &[crate::pm::Lib], env: &[(String, String)],
     }
     // (their cfgs now: a macro call in an item they give under a cfg that is off does not run. The strip keeps the
     // text's length and lines)
-    if let Some(t) = cfg.and_then(|c| crate::cfg::strip(text, c)) {
+    if let Some(t) = cfg.and_then(|c| origins.strip_cfg(text, c)) {
         *text = t;
     }
     Ok(true)
@@ -2514,7 +2517,8 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
     if !src.contains("macro_rules!") && pms.is_empty() {
         return Ok(None);
     }
-    let mut text = rename_shadowed_macros(src).unwrap_or_else(|| src.to_string());
+    let mut origins = ExpansionOrigins::default();
+    let mut text = rename_shadowed_macros(src, &mut origins).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
     let mut first: HashMap<String, usize> = HashMap::default();
     let env: &[(String, String)] = cfg.map_or(&[], |c| &c.env[..]);
@@ -2523,7 +2527,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
     // (each pass runs the outermost of an item's attributes: again while one runs, `#[a] #[pm::rules] fn ..`)
     if !pms.is_empty() {
         for _ in 0..64 {
-            if !pm_items(&mut text, pms, env, cfg, &mut first)? {
+            if !pm_items(&mut text, pms, env, cfg, &mut first, &mut origins)? {
                 break;
             }
         }
@@ -2569,7 +2573,6 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
     // 2. 呼び出しを展開する (いちばん外側の呼び出しだけ。展開したものの中の呼び出しは次の周)
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
-    // (the first call the last round still expands, and its line: the error's, too_deep)
     let mut deep: Option<(String, usize)> = None;
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
@@ -2579,7 +2582,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
-        let mut pm_done = !pms.is_empty() && pm_items(&mut text, pms, env, cfg, &mut first)?;
+        let mut pm_done = !pms.is_empty() && pm_items(&mut text, pms, env, cfg, &mut first, &mut origins)?;
         if pm_done && text.contains("macro_rules") {
             collect_defs(&mut text, &mut macros, None)?;
         }
@@ -2824,7 +2827,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
                 e = toks[ge + 1].2;
             }
             if round == depth_limit && deep.is_none() {
-                deep = Some((String::from_utf8_lossy(tk(i)).into_owned(), pos().0));
+                deep = Some((String::from_utf8_lossy(tk(i)).into_owned(), origins.source_offset(a)));
             }
             reps.push((a, e, rep));
             i = ge + 1;
@@ -2851,6 +2854,9 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             for _ in 0..nl {
                 r.push('\n');
             }
+            if again && round < depth_limit {
+                origins.record(a, e - a, r.len());
+            }
             text.replace_range(a..e, &r);
         }
         // (a macro whose expansion grows each round (`m!($({ x } $t)*)` calling itself) would fill the memory long
@@ -2859,18 +2865,18 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             return Err("1:1: macro expansion is too large (a recursive macro that grows)".into());
         }
         if has_cfg {
-            if let Some(t) = crate::cfg::strip(&text, cfg.unwrap()) {
+            if let Some(t) = origins.strip_cfg(&text, cfg.unwrap()) {
                 text = t;
             }
         } else if has_select {
             // (`cfg_select!` an expansion produced, without a configuration given: the default one's)
-            if let Some(t) = crate::cfg::expand_select(&text, &crate::cfg::CfgSet { debug_assertions: true, ..Default::default() }) {
+            if let Some(t) = crate::cfg::expand_select_noting(&text, &crate::cfg::CfgSet { debug_assertions: true, ..Default::default() }, &mut |at, len| origins.record(at, 0, len)) {
                 text = t;
             }
         }
         if has_env {
             let none = crate::cfg::CfgSet::default();
-            if let Some(t) = expand_env(&text, cfg.unwrap_or(&none)) {
+            if let Some(t) = expand_env_with_origins(&text, cfg.unwrap_or(&none), Some(&mut origins)) {
                 text = t;
             }
             // (`env!` values can grow it too)
@@ -2882,16 +2888,55 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             return Ok(Some(text));
         }
     }
-    Err(too_deep(src, &macros, deep, depth_limit))
+    Err(too_deep(src, deep, depth_limit))
 }
 
-/// rustc's "recursion limit reached while expanding `m!`", for the call the last round still expanded (`deep`: its
-/// name and line). Each round puts an expansion on the line of the call it replaces, so that line is the line of
-/// the chain's first call in src: the error is at the first call of a known macro there, and names that macro too
-/// when it is another
+/// Replacements in the order applied. Only a recursion-limit error walks this history. An
+/// offset in generated text maps to the beginning of the call that supplied that text.
+#[derive(Default)]
+struct ExpansionOrigins {
+    edits: Vec<(usize, usize, usize)>,
+}
+
+impl ExpansionOrigins {
+    fn record(&mut self, start: usize, old_len: usize, new_len: usize) {
+        self.edits.push((start, old_len, new_len));
+    }
+
+    fn strip_cfg(&mut self, text: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+        crate::cfg::strip_noting_insertions(text, cfg, &mut None, &mut vec![], &mut |at, len| self.record(at, 0, len))
+    }
+
+    fn source_offset(&self, mut at: usize) -> usize {
+        for &(start, old_len, new_len) in self.edits.iter().rev() {
+            if at >= start + new_len {
+                at = at - new_len + old_len;
+            } else if at >= start {
+                at = start;
+            }
+        }
+        at
+    }
+}
+
+/// The final identifier of a macro path, including paths with trivia around `::` or `!`.
+fn call_name(call: &str) -> Option<&str> {
+    let b = call.as_bytes();
+    let mut name = None;
+    for (kind, a, e) in crate::lexer::tokenize(b) {
+        match (kind, &b[a..e]) {
+            (0, _) => name = Some(&call[a..e]),
+            (1, b":") => name = None,
+            (1, b"!") => return name,
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[cold]
-fn too_deep(src: &str, macros: &HashMap<String, Vec<Rule>>, deep: Option<(String, usize)>, limit: usize) -> String {
-    let Some((name, line)) = deep else {
+fn too_deep(src: &str, deep: Option<(String, usize)>, limit: usize) -> String {
+    let Some((name, at)) = deep else {
         return format!("1:1: macro expansion is too deep (recursion limit {limit})");
     };
     // (`m__zm1`, rename_shadowed_macros's name for one of two `macro_rules! m`, is `m`)
@@ -2901,30 +2946,11 @@ fn too_deep(src: &str, macros: &HashMap<String, Vec<Rule>>, deep: Option<(String
             _ => n.to_string(),
         }
     };
-    let known = |n: &str| n != "macro_rules" && (macros.contains_key(n) || macros.keys().any(|k| shown(k) == n));
     let deep_name = shown(&name);
-    let start = src.split('\n').take(line - 1).map(|l| l.len() + 1).sum::<usize>().min(src.len());
-    let text = src[start..].split('\n').next().unwrap_or("");
-    let b = text.as_bytes();
-    let toks = crate::lexer::tokenize(b);
-    let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
-    let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
-    let call = (0..toks.len()).find(|&k| {
-        toks[k].0 == 0 && sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) && known(std::str::from_utf8(tk(k)).unwrap_or(""))
-    });
-    let Some(k) = call else {
-        return format!("{line}:1: recursion limit reached while expanding `{deep_name}!` (recursion limit {limit})");
-    };
-    // (at the start of the call's path: `::core::assert!(..)`)
-    let mut p = k;
-    while p >= 2 && sym(p - 1, b':') && sym(p - 2, b':') {
-        p -= 2;
-        if p >= 1 && toks[p - 1].0 == 0 && path_seg(tk(p - 1)) {
-            p -= 1;
-        }
-    }
-    let col = text[..toks[p].1].chars().count() + 1;
-    let first = String::from_utf8_lossy(tk(k)).into_owned();
+    let before = src.get(..at).unwrap_or("");
+    let line = before.bytes().filter(|&c| c == b'\n').count() + 1;
+    let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    let first = src.get(at..).and_then(call_name).unwrap_or(&deep_name);
     if first == deep_name {
         format!("{line}:{col}: recursion limit reached while expanding `{deep_name}!` (recursion limit {limit})")
     } else {
@@ -2939,7 +2965,8 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     // (macro names two textual scopes define, as expand_cfg renames them)
-    let mut text = rename_shadowed_macros(src).unwrap_or_else(|| src.to_string());
+    let mut origins = ExpansionOrigins::default();
+    let mut text = rename_shadowed_macros(src, &mut origins).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
     // 1. 定義を集めて消す (関数の本体や `mod m { .. }` の中の定義も)
     {
@@ -3033,11 +3060,10 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         }
         // 後ろから置き換える (1 行に収めるので、置き換えた範囲の改行は残す)
         reps.sort_by_key(|r| std::cmp::Reverse(r.0));
-        // (as expand_joined: the first call of the last round, its name the word before the `!`)
-        if let (true, Some(&(a, _, _))) = (round == depth_limit, reps.last()) {
-            let call = &text[a..];
-            let name = call[..call.find('!').unwrap_or(0)].rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
-            deep = Some((name.to_string(), text[..a].matches('\n').count() + 1));
+        if let (true, Some(&(a, e, _))) = (round == depth_limit, reps.last()) {
+            if let Some(name) = call_name(&text[a..e]) {
+                deep = Some((name.to_string(), origins.source_offset(a)));
+            }
         }
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
         let again = reps.iter().any(|r| r.2.contains("macro_rules") || macros.keys().any(|m| r.2.contains(m.as_str())));
@@ -3046,6 +3072,9 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             let mut r = rep;
             for _ in 0..nl {
                 r.push('\n');
+            }
+            if again && round < depth_limit {
+                origins.record(a, e - a, r.len());
             }
             text.replace_range(a..e, &r);
         }
@@ -3058,7 +3087,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             return Ok(Some(text));
         }
     }
-    Err(too_deep(src, &macros, deep, depth_limit))
+    Err(too_deep(src, deep, depth_limit))
 }
 
 /// std_path for find_calls's token trees: whether the path of the call named at toks[i] starts from `core` / `std` /
@@ -3312,6 +3341,10 @@ pub fn may_use_env(src: &str) -> bool {
 /// escaped), followed by the newlines the invocation spanned, so the lines after it keep their numbers. None: nothing
 /// to expand (the caller looks for `env!` first)
 pub fn expand_env(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    expand_env_with_origins(src, cfg, None)
+}
+
+fn expand_env_with_origins(src: &str, cfg: &crate::cfg::CfgSet, mut origins: Option<&mut ExpansionOrigins>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let t = |k: usize| -> &[u8] {
@@ -3399,6 +3432,7 @@ pub fn expand_env(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
         };
         let (a, b) = (toks[st].1, toks[close].2);
         out.push_str(&src[at..a]);
+        let start = out.len();
         let lit = str_literal(&v);
         if opt {
             out.push_str("Some(");
@@ -3409,6 +3443,9 @@ pub fn expand_env(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
         }
         for _ in 0..src[a..b].matches('\n').count() {
             out.push('\n');
+        }
+        if let Some(origins) = origins.as_deref_mut() {
+            origins.record(start, b - a, out.len() - start);
         }
         at = b;
         changed = true;
@@ -3754,6 +3791,35 @@ mod env_tests {
         assert_eq!(super::recursion_limit("const S: &str = \"#![recursion_limit = \\\"3\\\"]\";"), 128);
         assert_eq!(super::recursion_limit("#![recursion_limit = \"300\"]\nfn main() {}"), 300);
         assert_eq!(super::recursion_limit("#![ recursion_limit = \"64\" ]"), 64);
+    }
+
+    #[test]
+    fn recursion_error_uses_the_call_that_started_the_chain() {
+        let prefix = "#![recursion_limit = \"3\"]\nmacro_rules! ok { () => { 123456789 } }\nmacro_rules! spin { () => { spin!() } }\nmacro_rules! outer { () => { spin!() } }\n";
+        for (call, origin) in [("outer!()", "outer"), ("crate::outer ! ()", "outer"), ("spin!()", "spin")] {
+            let before = "fn f() { let _ = \"λ\"; ok!(); let _ = ";
+            let src = format!("{prefix}{before}{call}; }}");
+            let col = before.chars().count() + 1;
+            let mut expected = format!("5:{col}: recursion limit reached while expanding `spin!` (recursion limit 3)");
+            if origin != "spin" {
+                expected.push_str(", in the expansion of this call of `outer!`");
+            }
+            for result in [expand(&src), expand_reference(&src)] {
+                assert_eq!(result.unwrap_err(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn recursion_error_after_a_cfg_or_env_replacement() {
+        let cfg = crate::cfg::CfgSet { env: vec![("LONG".into(), "x".repeat(100))], ..Default::default() };
+        for expansion in ["env!(\"LONG\")", "cfg_select! { any() => {} }"] {
+            let prefix = format!("#![recursion_limit = \"2\"]\nmacro_rules! setup {{ () => {{ {expansion} }} }}\nmacro_rules! spin {{ () => {{ spin!() }} }}\n");
+            let before = "fn f() { setup!(); ";
+            let src = format!("{prefix}{before}spin!(); }}");
+            let err = expand_cfg(&src, Some(&cfg)).unwrap_err();
+            assert_eq!(err, format!("4:{}: recursion limit reached while expanding `spin!` (recursion limit 2)", before.len() + 1));
+        }
     }
 
     /// A limit counts expansion depth: with `#![recursion_limit = "1"]` a call whose expansion needs no more

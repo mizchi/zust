@@ -1879,6 +1879,8 @@ impl Cx<'_> {
                 if *by_ref && *mutable && matches!(mode, BindMode::Ref(false)) {
                     return Err(self.ref_mut_through_shared());
                 }
+                // (a binding by value of the default binding mode by reference, which `mut` resets (edition 2021))
+                let reset = !*by_ref && matches!(mode, BindMode::Ref(_)) && *mutable && self.prog.edition < 2024;
                 let mode = match mode {
                     _ if *by_ref => BindMode::Ref(*mutable),
                     BindMode::Ref(m) if *mutable && self.prog.edition < 2024 => {
@@ -1918,7 +1920,19 @@ impl Cx<'_> {
                         self.bk_pat_move(t, &name);
                         self.bk.mut_next = Some(*mutable);
                         let ob = self.owned_binds;
+                        // (so reset, a Copy value holding references is copied out of the place the reference
+                        // reaches: it holds what that place holds, not the loan of it (anyhow's `Linked { mut next }`))
+                        let mut restore = None;
+                        if reset && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
+                            if let Some(bs) = self.bk.bind_srcs.clone().filter(|s| !s.is_empty()) {
+                                let c = self.bk_copy_out_srcs(bs, t);
+                                restore = Some(self.bk.bind_srcs.replace(vec![borrowck::Src::Local(c)]));
+                            }
+                        }
                         self.bind(name.clone(), t, v);
+                        if let Some(old) = restore {
+                            self.bk.bind_srcs = old;
+                        }
                         // (a value that needs dropping, which bind owned: a part the pattern moved out of the place)
                         if self.owned_binds > ob {
                             self.pat_moved.push(match p {

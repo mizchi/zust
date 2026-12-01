@@ -68,9 +68,20 @@ pub(crate) fn local(n: &str) -> String {
     }
 }
 
+/// Keep the usual `sum$f64` → `sum__f64` spelling when it decodes to the same JS name.
+/// Other names, including any starting with the escape prefix, use a disjoint encoding.
+pub(crate) fn rust_symbol(name: &str) -> String {
+    let plain = name.replace('$', "__");
+    if !plain.starts_with("___") && plain.replace("__", "$") == name {
+        plain
+    } else {
+        format!("___{}", name.replace('_', "_u").replace('$', "_s"))
+    }
+}
+
 /// The Rust name of an instance: `zs_sum__f64`
 fn rs_name(name: &str, targs: &[Ty]) -> String {
-    format!("zs_{}", inst_name(name, targs).replace('$', "__"))
+    format!("zs_{}", rust_symbol(&inst_name(name, targs)))
 }
 
 fn subst_ty(t: &Ty, m: &HashMap<String, Ty>) -> Ty {
@@ -1210,8 +1221,8 @@ impl<'a> Lower<'a> {
                     local(n)
                 }
             }
-            Pat::Lit(Lit::Int(n)) => n.to_string(),
-            Pat::Lit(Lit::Bool(b)) => b.to_string(),
+            Pat::Lit(Lit::Int(n), _) => n.to_string(),
+            Pat::Lit(Lit::Bool(b), _) => b.to_string(),
             Pat::Variant(_, v, subs, _) => {
                 let en = self.info.variant_of[v].clone();
                 self.used.insert(en.clone());
@@ -1904,13 +1915,12 @@ impl<'a> Lower<'a> {
                     Ok(if l.copy(t) { s } else { l.owned(s, &f, t) })
                 };
                 match (en.as_str(), m) {
-                    // (the receiver, then the default, both evaluated, as in JS; the result bound with its type: zustc
-                    // does not know the type of a generic enum's field bound by a `match` when it is sliced with `[..]`)
+                    // Evaluate the receiver and the default in order, including when the default is unused.
                     (en, "unwrap_or") => {
                         let d = arg(self, &targs[0])?;
                         let t = self.rty(&targs[0], pos, None)?;
                         let (some, none) = if en == "Option" { (format!("{opt}::Some(__zs_x)"), format!("{opt}::None")) } else { (format!("{res}::Ok(__zs_x)"), format!("{res}::Err(_)")) };
-                        val(format!("{{ let __zs_r = {o}; let __zs_d: {t} = {d}; let __zs_u: {t} = match __zs_r {{ {some} => __zs_x, {none} => __zs_d }}; __zs_u }}"))
+                        val(format!("{{ let __zs_r = {o}; let __zs_d: {t} = {d}; match __zs_r {{ {some} => __zs_x, {none} => __zs_d }} }}"))
                     }
                     (_, "ok") => {
                         let (_, oty) = self.option_type(&targs[0], pos)?;

@@ -454,6 +454,13 @@ impl Cx<'_> {
             return Ok(None);
         }
         if let Some(pt) = self.peek(receiver) {
+            if self.explicit_trait.is_none() && self.prog.struct_index.contains_key("ManuallyDrop") {
+                let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
+                if let Some(want) = self.prog.manually_drop_ref_clone(pt, declared) {
+                    let (value, ty) = self.operand(receiver, Some(pt), false)?;
+                    return Ok(Some(self.deref_refs(value, ty, want)));
+                }
+            }
             // (`r.clone()` with `r: &S` and S not Clone: the reference's own clone, a copy of r (`&S`). Not Clone: a type
             // of the program with no clone and no derive, or an instance with such an argument (`Option<NoClone>`), but
             // for the shared pointers)
@@ -928,9 +935,14 @@ impl Cx<'_> {
                     }
                 }
             }
+            Ty::Struct(sid) => {
+                if let Some(vi) = self.prog.structs[self.prog.base_of(sid) as usize].default_variant {
+                    self.store_tag(dst, sid, vi);
+                }
+            }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
-                if matches!(e, Ty::Struct(_) | Ty::Box(_)) {
+                if matches!(e, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)) {
                     for i in 0..n {
                         let d = self.addr_plus(dst, (i * es) as i32);
                         self.default_into(d, *e)?;

@@ -110,6 +110,36 @@ fn effects() {
 }
 
 #[test]
+fn wasm_wrapper_bindings() {
+    let d = out_dir("wasm-wrapper-bindings");
+    let src = d.join("bindings.zsc");
+    std::fs::write(&src, r#"
+        export wasm fn delete(xs: &[i32], xs_n: i32) -> Vec<i32> { vec![xs[0], xs_n] }
+        @wasm export fn result(r: i32, delete: i32) -> Array<i32> { [r, delete] }
+    "#).unwrap();
+    let o = zsc(&src, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = node(&d, "const m = await import('./bindings.js'); console.log(JSON.stringify([m.delete$([2], 3), m.result(5, 7)]));");
+    assert_eq!(got.trim(), "[[2,3],[5,7]]");
+}
+
+#[test]
+fn wasm_specialization_symbols() {
+    let d = out_dir("wasm-specialization-symbols");
+    let src = d.join("symbols.zsc");
+    std::fs::write(&src, r#"
+        @wasm export fn f<T: Num>(x: T) -> T { x }
+        @wasm export fn f__i32(x: i32) -> i32 { x + 100 }
+        @wasm export fn ___f_u_ui32(x: i32) -> i32 { x + 200 }
+        @wasm export fn g(x: i32) -> i32 { f(x) + f__i32(x) }
+    "#).unwrap();
+    let o = zsc(&src, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = node(&d, "const m = await import('./symbols.js'); console.log(m.g(1), m.f$i32(3), m.f__i32(5), m.___f_u_ui32(7));");
+    assert_eq!(got.trim(), "102 3 105 207");
+}
+
+#[test]
 fn app_with_wasm() {
     let d = build("app");
     let out = node(
@@ -119,10 +149,17 @@ const m = await import('./app.js');
 const { render, jsx } = await import('react/jsx-runtime');
 console.log(m.demo());
 console.log(JSON.stringify(m.stats({ label: "a", values: [1, 2, 3, 4] })));
+console.log("empty", JSON.stringify(m.stats({ label: "empty", values: [] })));
+console.log("negative max", m.stats({ label: "negative", values: [-4, -2, -3] }).max);
+const assert = await import("node:assert/strict");
+for (const buckets of [-1, 0]) assert.throws(() => m.histogram([], buckets));
+assert.deepEqual(m.histogram([], 2), [0, 0]);
 console.log("callbacks left:", m.$cbs.size);
 console.log(render(jsx(m.App, { samples: [{ label: "b", values: [0.5, 0.25] }] })));
 let picked = null;
-m.Row({ sample: { label: "c", values: [1] }, onPick: (l) => { picked = l; } }).props.onClick();
+const button = m.Row({ sample: { label: "c", values: [1] }, onPick: (l) => { picked = l; } }).props.children;
+assert.equal(button.type, "button");
+button.props.onClick();
 console.log("picked", picked);
 "#,
     );
@@ -130,8 +167,10 @@ console.log("picked", picked);
         out,
         "map_sum 30, call_twice 63, HéLLO WöRLD!\n\
          {\"mean\":2.5,\"stddev\":1.118033988749895,\"max\":4}\n\
+         empty {\"mean\":0,\"stddev\":0,\"max\":0}\n\
+         negative max -2\n\
          callbacks left: 0\n\
-         <h1>SAMPLES!</h1><ul><li data-on=\"onClick\"><b>b</b> mean 0.375, stddev 0.125<div><span class=\"bar\" style=\"width:10px\">1</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:10px\">1</span></div></li></ul><p>picked: none</p>\n\
+         <h1>SAMPLES!</h1><ul><li><button type=\"button\" data-on=\"onClick\"><b>b</b> mean 0.375, stddev 0.125<span><span class=\"bar\" style=\"width:10px\">1</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:10px\">1</span></span></button></li></ul><p>picked: none</p>\n\
          picked c\n"
     );
 }
@@ -854,10 +893,10 @@ fn options_same_in_js_and_wasm() {
         let o = compare_build(&src, &d, flags);
         assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(d.join("options_wasm.wasm").exists(), flags.is_empty());
-        outs.push(node(&d, "const m = await import('./options_wasm.js'); console.log(JSON.stringify([m.ratio(12, 3, 2), m.ratio(1, 0, 1), m.quarter(8), m.quarter(6), m.quarter(3), m.code(4, 0), m.code(8, 2), m.chosen(1), m.chosen(0)]));"));
+        outs.push(node(&d, "const m = await import('./options_wasm.js'); console.log(JSON.stringify([m.ratio(12, 3, 2), m.ratio(1, 0, 1), m.quarter(8), m.quarter(6), m.quarter(3), m.code(4, 0), m.code(8, 2), m.chosen(1), m.chosen(0), m.fallback_width(true), m.fallback_width(false)]));"));
     }
     assert_eq!(outs[0], outs[1], "wasm and JS differ");
-    assert_eq!(outs[0], "[{\"TAG\":\"Ok\",\"_0\":2},{\"TAG\":\"Err\",\"_0\":\"ByZero\"},{\"TAG\":\"Some\",\"_0\":2},{\"TAG\":\"None\"},{\"TAG\":\"None\"},-1,4,2,-1]\n");
+    assert_eq!(outs[0], "[{\"TAG\":\"Ok\",\"_0\":2},{\"TAG\":\"Err\",\"_0\":\"ByZero\"},{\"TAG\":\"Some\",\"_0\":2},{\"TAG\":\"None\"},{\"TAG\":\"None\"},-1,4,2,-1,5,1]\n");
 }
 
 /// tests/control.zsc: `return` (from a loop, a `match` arm in a `let`, an argument, a block's value) and `loop`
@@ -1032,6 +1071,17 @@ fn patterns_in_js() {
     let o = zsc(&root().join("tests/patterns_js.zsc"), &d, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(node(&d, "const m = await import('./patterns_js.js'); console.log(m.run());"), "ann:30 a@x - 1 8 -1 exit help colon ? over 2 none\n");
+    let result = node(&d, r#"
+        const m = await import('./patterns_js.js');
+        const min = -(1n << 63n);
+        console.log(m.minimum() === min, m.neg_minimum() === min, m.is_minimum(min), m.is_minimum(min + 1n));
+        const big = 9007199254740993n;
+        console.log(m.wide(big), m.wide(-big), m.wide(big - 1n),
+          m.rounded(Math.fround(0.1)), m.rounded(Math.fround(-0.1)), m.rounded(0.2),
+          m.rounded(Infinity), m.rounded(-Infinity), m.rounded(1 + 2 ** -23), m.rounded(1),
+          String(m.pair(big, 42n)), String(m.pair(17n, big)));
+    "#);
+    assert_eq!(result, "true true true false\n1 -1 0 1 1 0 2 -2 3 0 42 17\n");
     let js = std::fs::read_to_string(d.join("patterns_js.js")).unwrap();
     assert!(js.contains("  const { name, age } = u;\n"), "{js}");
     assert!(js.contains("    const x = (e.TAG === \"Click\") ? e._0 : e._1;\n"), "{js}");

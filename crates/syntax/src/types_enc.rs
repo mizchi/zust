@@ -106,7 +106,8 @@ crate::enc_struct!(VariantSyn {
     kind,
     fields,
     discr,
-    discr_src
+    discr_src,
+    is_default,
 });
 crate::enc_struct!(SigSyn {
     params,
@@ -198,6 +199,7 @@ crate::enc_struct!(ClosureSyn {
     deref,
     mutated,
     param_caps,
+    consumed_params,
 });
 
 

@@ -739,6 +739,29 @@ pub enum Fields {
     Named(Vec<(String, Ty)>),
 }
 
+/// The names in `#[derive(A, B)]` (only single-identifier ones)
+/// (also as std's prelude writes it, `#[::core::prelude::v1::derive(::core::clone::Clone, ::core::marker::Copy)]`, as
+/// libc 0.2's `s!` does: a std trait by its path is its name)
+pub(crate) fn derive_names(attrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in attrs {
+        let c: String = a.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(rest) = c.strip_prefix("#[") else { continue };
+        let rest = rest.strip_prefix("::").unwrap_or(rest);
+        let rest = ["core::prelude::v1::", "std::prelude::v1::"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
+        let Some(inner) = rest.strip_prefix("derive(").and_then(|x| x.strip_suffix(")]")) else { continue };
+        for part in inner.split(',') {
+            let p = part.strip_prefix("::").unwrap_or(part);
+            let std_path = ["core::", "std::", "alloc::"].iter().any(|r| p.starts_with(r));
+            let name = if std_path { p.rsplit("::").next().unwrap_or(p) } else { p };
+            if !name.is_empty() && name.chars().all(|ch| ch == '_' || ch.is_alphanumeric()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub attrs: Vec<String>,
@@ -747,6 +770,8 @@ pub struct Item {
     pub line: u32,
     /// The token text of a const / static's initializer expression (spaced the same as proc_macro2's display)
     pub init_text: String,
+    /// Index of the unit variant selected by derive(Default).
+    pub enum_default: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -2659,6 +2684,20 @@ impl Parser {
                     if matches!(q, Ty::Infer) && had_as.is_some() && path.segs.len() >= 2 {
                         return Ok(Expr::Path(None, path));
                     }
+                    // Raw pointer mutability casts are fn items too (`result.map_err(<*mut T>::cast_const)`).
+                    // The prelude functions take the written pointee type and the method's exact receiver type.
+                    if let (Ty::Ptr(mutable, element), [seg], None) = (&q, path.segs.as_mut_slice(), had_as) {
+                        let helper = match (*mutable, seg.name.as_str()) {
+                            (false, "cast_mut") => Some("__exr_ptr_cast_mut"),
+                            (true, "cast_const") => Some("__exr_ptr_cast_const"),
+                            _ => None,
+                        };
+                        if let Some(helper) = helper.filter(|_| seg.args.is_empty()) {
+                            seg.name = helper.into();
+                            seg.args.push(GArg::Ty((**element).clone()));
+                            return Ok(Expr::Path(None, path));
+                        }
+                    }
                     // (`<u16>::from_be_bytes` / `<S>::f`, no trait: the path `u16::from_be_bytes`)
                     if let (Ty::Path(None, qp), true) = (&q, had_as.is_none()) {
                         if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty() {
@@ -3475,16 +3514,42 @@ impl Parser {
     }
 
     pub fn item(&mut self) -> R<Item> {
+        let attr_start = self.i;
         let attrs = self.attrs()?;
         let line = self.tok(0).map(|t| t.line).unwrap_or(0);
         let vis = self.vis()?;
         self.init_text = String::new();
-        let kind = self.item_kind()?;
+        let derive_default = if self.is_ident("enum") {
+            // Find Default in the derive that requests it. Other attributes can also name it.
+            let mut i = attr_start;
+            attrs.iter().find_map(|attr| {
+                let start = i;
+                i += 2; // # [
+                let mut depth = 1;
+                while depth > 0 {
+                    match self.toks[i].kind {
+                        TokKind::Open => depth += 1,
+                        TokKind::Close => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if derive_names(std::slice::from_ref(attr)).iter().any(|n| n == "Default") {
+                    self.toks[start..i].iter().find(|t| t.text == "Default").map(|t| (t.line, t.col + 1))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let mut enum_default = None;
+        let kind = self.item_kind(derive_default, &mut enum_default)?;
         let init_text = std::mem::take(&mut self.init_text);
-        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, init_text: init_text })
+        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, init_text: init_text, enum_default })
     }
 
-    fn item_kind(&mut self) -> R<ItemKind> {
+    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
         let mut quals = Vec::new();
         loop {
             if self.is_ident("const") && (self.peek_ident(1, "fn") || self.peek_ident(1, "unsafe") || self.peek_ident(1, "extern")) {
@@ -3573,7 +3638,22 @@ impl Parser {
                 self.expect_open("{")?;
                 let mut vs = Vec::new();
                 while !self.is_close() {
-                    self.attrs()?;
+                    let mut defaults = 0;
+                    let mut non_exhaustive = false;
+                    while self.is_punct("#") && !self.peek_is(1, "!") {
+                        let at = self.i;
+                        let attr = self.attr()?;
+                        if derive_default.is_some() {
+                            if self.toks[at + 2].text == "default" {
+                                if attr != "#[ default ]" {
+                                    let t = &self.toks[at];
+                                    return Err(format!("{}:{}: `#[default]` attribute does not accept a value", t.line, t.col + 1));
+                                }
+                                defaults += 1;
+                            }
+                            non_exhaustive |= attr == "#[ non_exhaustive ]";
+                        }
+                    }
                     let vat = self.i;
                     let vn = self.decl_ident()?;
                     // (E0428: two variants of one name)
@@ -3582,6 +3662,26 @@ impl Parser {
                         return Err(format!("{}:{}: the name `{vn}` is defined multiple times (E0428)", t.line, t.col + 1));
                     }
                     let f = self.fields()?;
+                    if let Some((line, col)) = derive_default {
+                        if defaults > 0 {
+                            let at = &self.toks[vat];
+                            let error = if defaults > 1 {
+                                Some("multiple `#[default]` attributes")
+                            } else if !matches!(f, Fields::Unit) {
+                                Some("the `#[default]` attribute may only be used on unit enum variants")
+                            } else if non_exhaustive {
+                                Some("default variant must be exhaustive")
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = error {
+                                return Err(format!("{}:{}: {msg}", at.line, at.col + 1));
+                            }
+                            if enum_default.replace(vs.len()).is_some() {
+                                return Err(format!("{line}:{col}: multiple declared defaults"));
+                            }
+                        }
+                    }
                     let d = if self.eat_punct("=") { Some(self.const_expr()?) } else { None };
                     vs.push((vn, f, d));
                     if !self.eat_punct(",") {
@@ -3589,6 +3689,11 @@ impl Parser {
                     }
                 }
                 self.expect_close("}")?;
+                if let Some((line, col)) = derive_default {
+                    if enum_default.is_none() {
+                        return Err(format!("{line}:{col}: `#[derive(Default)]` on enum with no `#[default]` (E0665)"));
+                    }
+                }
                 Ok(ItemKind::Enum(n, g, vs))
             }
             "impl" => {

@@ -116,7 +116,6 @@ pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
     if let Some(es) = macro_args_at(g, base) {
         return es;
     }
-    let Some(inner) = strip_delims(g) else { return Vec::new() };
     // (`matches!(e, PAT if guard)`: the closures in the expression and the guard)
     if let Some((e, _, guard)) = matches_parts(g, base) {
         let mut out = vec![e];
@@ -124,10 +123,7 @@ pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
         return out;
     }
     // (`vec![x; n]`: parsed as an array expression, at the original position)
-    match parse_expr_at(&format!("[{inner}]"), base) {
-        Ok(e) => vec![e],
-        Err(_) => Vec::new(),
-    }
+    vec_body_at(g, base).into_iter().collect()
 }
 
 /// (e, PAT, guard) of `matches!(e, PAT if guard)`: one reading for type inference and codegen (same positions)
@@ -144,10 +140,15 @@ pub fn matches_parts(g: &str, base: Pos) -> Option<(Expr, Pat, Option<Expr>)> {
     Some((e, p, guard))
 }
 
-/// The x and n of `vec![x; n]` (read as macro_exprs_at reads them: the positions match too)
-pub fn vec_repeat_parts(g: &str, base: Pos) -> Option<(Expr, Expr)> {
+/// A vec! argument list or repetition as an array expression, at the original positions.
+pub fn vec_body_at(g: &str, base: Pos) -> Option<Expr> {
     let inner = strip_delims(g)?;
-    match parse_expr_at(&format!("[{inner}]"), base).ok()? {
+    parse_expr_at(&format!("[{inner}]"), base).ok()
+}
+
+/// The element and count of a `vec![x; n]` repetition.
+pub fn vec_repeat_parts(g: &str, base: Pos) -> Option<(Expr, Expr)> {
+    match vec_body_at(g, base)? {
         Expr::Repeat(x, n) => Some((*x, *n)),
         _ => None,
     }
@@ -381,16 +382,38 @@ fn str_lit_body(t: &str) -> Option<&str> {
     t.strip_prefix('"')?.strip_suffix('"')
 }
 
-struct Free {
+pub(crate) struct ClosureCaptures {
+    pub(crate) vars: Vec<String>,
+    pub(crate) fake_reads: Vec<String>,
+}
+
+type CapturesByPosition = crate::fxhash::FxMap<Pos, ClosureCaptures>;
+
+/// The local bindings used by each closure, limited to its enclosing lexical scopes.
+pub(crate) fn local_closure_captures(body: &Block, params: Vec<String>) -> CapturesByPosition {
+    let mut captures = CapturesByPosition::default();
+    let mut walk = Free::new(params, false);
+    walk.captures = Some(&mut captures);
+    walk.block(body);
+    captures
+}
+
+struct Free<'a> {
     scopes: Vec<Vec<String>>,
     out: Vec<String>,
     /// Where each name of `out` is first used
     at: Vec<Pos>,
     /// Count `let _ = s;` as a use of s (fake_reads)
     keep_wild: bool,
+    /// When set, record captures at closure expressions instead of collecting free variables of this body.
+    captures: Option<&'a mut CapturesByPosition>,
 }
 
-impl Free {
+impl Free<'_> {
+    fn new(params: Vec<String>, keep_wild: bool) -> Self {
+        Self { scopes: vec![params], out: Vec::new(), at: Vec::new(), keep_wild, captures: None }
+    }
+
     fn bound(&self, n: &str) -> bool {
         self.scopes.iter().any(|s| s.iter().any(|x| x == n))
     }
@@ -401,7 +424,7 @@ impl Free {
     }
     fn name(&mut self, n: &str, at: Pos) {
         // (`_` as an expression is an inference hole (syn's Expr::Infer), not a variable)
-        if n != "_" && !self.bound(n) && !self.out.iter().any(|x| x == n) {
+        if self.captures.is_none() && n != "_" && !self.bound(n) && !self.out.iter().any(|x| x == n) {
             self.out.push(n.to_string());
             self.at.push(at);
         }
@@ -437,7 +460,12 @@ impl Free {
                 }
             }
             Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => self.block(b),
-            Expr::Closure(_, ps, _, body, _) => {
+            Expr::Closure(_, ps, _, body, pos) => {
+                if self.captures.is_some() {
+                    let local = |names: Vec<String>| names.into_iter().filter(|n| self.bound(n)).collect();
+                    let capture = ClosureCaptures { vars: local(free_vars(e)), fake_reads: local(fake_reads(e)) };
+                    self.captures.as_deref_mut().unwrap().insert(*pos, capture);
+                }
                 self.scopes.push(vec![]);
                 for (p, _) in ps {
                     self.bind(p);
@@ -483,7 +511,23 @@ impl Free {
                 self.block(b);
                 self.scopes.pop();
             }
-            Expr::Macro(mp, g, sp) if mp.segs.len() == 1 && mp.segs[0].name == "matches" => {
+            Expr::Macro(mp, g, sp) if self.captures.is_some() => {
+                // Use the same macro argument expressions as closures_of. A matches! guard has its own bindings.
+                if mp.segs.last().is_some_and(|s| s.name == "matches") {
+                    if let Some((arg, pat, Some(guard))) = matches_parts(g, sp.at) {
+                        self.expr(&arg);
+                        self.scopes.push(vec![]);
+                        self.bind(&pat);
+                        self.expr(&guard);
+                        self.scopes.pop();
+                        return;
+                    }
+                }
+                for arg in macro_exprs_at(g, sp.at) {
+                    self.expr(&arg);
+                }
+            }
+            Expr::Macro(mp, g, sp) if mp.segs.last().is_some_and(|s| s.name == "matches") => {
                 // `matches!(e, pat if guard)`: walk e and guard (the pattern binds only within the guard), with positions
                 // from the macro arguments' position (matches_parts: read as type inference reads it)
                 let Some((e, pat, guard)) = matches_parts(g, sp.at) else { return };
@@ -545,14 +589,14 @@ fn wild_read_only(e: &Expr) -> bool {
 
 /// A closure's free variables (in order of use)
 pub fn free_vars(c: &Expr) -> Vec<String> {
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: false };
+    let mut v = Free::new(Vec::new(), false);
     v.expr(c);
     v.out
 }
 
 /// free_vars with `let _ = place;` a use of the place's variable (the unused-variable lint: rustc counts it as one)
 pub fn used_vars(c: &Expr) -> Vec<String> {
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: true };
+    let mut v = Free::new(Vec::new(), true);
     v.expr(c);
     v.out
 }
@@ -560,7 +604,7 @@ pub fn used_vars(c: &Expr) -> Vec<String> {
 /// used_vars, each with where it is first used free (the path that names it; for a name only a format string's
 /// `{x}` names, the string)
 pub fn used_vars_at(c: &Expr) -> Vec<(String, Pos)> {
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: true };
+    let mut v = Free::new(Vec::new(), true);
     v.expr(c);
     v.out.into_iter().zip(v.at).collect()
 }
@@ -572,7 +616,7 @@ pub fn fake_reads(c: &Expr) -> Vec<String> {
     if !wild_fake_reads() || !has_wild_read(c) {
         return vec![];
     }
-    let mut v = Free { scopes: vec![vec![]], out: Vec::new(), at: Vec::new(), keep_wild: true };
+    let mut v = Free::new(Vec::new(), true);
     v.expr(c);
     let caps = free_vars(c);
     v.out.into_iter().filter(|n| !caps.contains(n)).collect()
@@ -916,45 +960,45 @@ pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
 /// Whether closure c's body uses its capture n only as a value it reads (`i + end`, `&s[i..end]`, `f(end)`): never
 /// borrowed (`&n`, a method's receiver, a field's or an index's base, a match's scrutinee, a `let`'s value), nor in a
 /// macro or a closure in it. A capture of a type that holds no reference, so used, is not what the closure's result
-/// borrows (Bk::confined)
-pub fn value_uses_only(c: &Expr, n: &str) -> bool {
+/// borrows (Bk::confined). The capture is the place n.fs (edition 2021's disjoint fields, `self.s`); fs empty: n
+pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
         return false;
     }
     // (nor the value of a `let` that binds by reference (`let ref x = n;`), which borrows it)
-    if let_ref_of(body, n, 0) {
+    if let_ref_of(body, n, fs, 0) {
         return false;
     }
     let (mut ok, mut seen) = (true, false);
-    value_walk(body, n, &mut ok, &mut seen, 0);
+    value_walk(body, n, fs, &mut ok, &mut seen, 0);
     ok && seen
 }
 
 /// Whether a block in e has a `let` that binds by `ref` / `ref mut` whose value is n or a part of it
-fn let_ref_of(e: &Expr, n: &str, d: u32) -> bool {
+fn let_ref_of(e: &Expr, n: &str, fs: &[String], d: u32) -> bool {
     if d > 64 {
         return true;
     }
-    fn block(b: &crate::parse::Block, n: &str, d: u32) -> bool {
+    fn block(b: &crate::parse::Block, n: &str, fs: &[String], d: u32) -> bool {
         b.stmts.iter().any(|s| match s {
             Stmt::Let(p, _, init, els, ..) => {
-                (init.as_ref().is_some_and(|x| rooted_at(x, n)) && pat_binds_by_ref(p))
-                    || init.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1))
-                    || els.as_ref().is_some_and(|b| block(b, n, d + 1))
+                (init.as_ref().is_some_and(|x| rooted_at(x, n, fs)) && pat_binds_by_ref(p))
+                    || init.as_ref().is_some_and(|x| let_ref_of(x, n, fs, d + 1))
+                    || els.as_ref().is_some_and(|b| block(b, n, fs, d + 1))
             }
-            Stmt::Expr(x, _) => let_ref_of(x, n, d + 1),
+            Stmt::Expr(x, _) => let_ref_of(x, n, fs, d + 1),
             _ => false,
         })
     }
     match e {
-        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, d),
-        Expr::If(c, t, el) => let_ref_of(c, n, d + 1) || block(t, n, d) || el.as_ref().is_some_and(|x| let_ref_of(x, n, d + 1)),
-        Expr::While(_, c, b) => let_ref_of(c, n, d + 1) || block(b, n, d),
-        Expr::For(_, _, it, b) => let_ref_of(it, n, d + 1) || block(b, n, d),
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, fs, d),
+        Expr::If(c, t, el) => let_ref_of(c, n, fs, d + 1) || block(t, n, fs, d) || el.as_ref().is_some_and(|x| let_ref_of(x, n, fs, d + 1)),
+        Expr::While(_, c, b) => let_ref_of(c, n, fs, d + 1) || block(b, n, fs, d),
+        Expr::For(_, _, it, b) => let_ref_of(it, n, fs, d + 1) || block(b, n, fs, d),
         _ => {
             let mut found = false;
-            each_child(e, &mut |c| found = found || let_ref_of(c, n, d + 1));
+            each_child(e, &mut |c| found = found || let_ref_of(c, n, fs, d + 1));
             found
         }
     }
@@ -971,15 +1015,28 @@ fn pat_binds_by_ref(p: &Pat) -> bool {
     }
 }
 
-/// e is the name n, or a field or an index of it (`n.f`, `n[i]`)
-fn rooted_at(e: &Expr, n: &str) -> bool {
+/// e is the place n.fs, or a field or an index of it (`n.f`, `n[i]`)
+fn rooted_at(e: &Expr, n: &str, fs: &[String]) -> bool {
+    if is_path(e, n, fs) {
+        return true;
+    }
     match e {
-        Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => rooted_at(x, n),
-        x => is_name(x, n),
+        Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => rooted_at(x, n, fs),
+        _ => false,
     }
 }
 
-fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+/// e is the place n.fs (n where fs is empty)
+fn is_path(e: &Expr, n: &str, fs: &[String]) -> bool {
+    match (e, fs.split_last()) {
+        (Expr::Paren(x), _) => is_path(x, n, fs),
+        (Expr::Field(b, f, _), Some((last, rest))) => f == last && is_path(b, n, rest),
+        (x, None) => is_name(x, n),
+        _ => false,
+    }
+}
+
+fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -988,11 +1045,11 @@ fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
         return;
     }
     match e {
-        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n) => *ok = false,
-        Expr::MethodCall(r, ..) if rooted_at(r, n) => *ok = false,
-        Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n) => *ok = false,
-        Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n) => *ok = false,
-        Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n) => *ok = false,
+        Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n, fs) => *ok = false,
+        Expr::MethodCall(r, ..) if rooted_at(r, n, fs) => *ok = false,
+        Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
+        Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
+        Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n, fs) => *ok = false,
         Expr::Macro(_, g, _) => {
             if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 *ok = false;
@@ -1005,8 +1062,8 @@ fn value_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
                 *ok = false;
             }
         }
-        x if is_name(x, n) => *seen = true,
-        _ => each_child(e, &mut |c| value_walk(c, n, ok, seen, d + 1)),
+        x if is_path(x, n, fs) => *seen = true,
+        _ => each_child(e, &mut |c| value_walk(c, n, fs, ok, seen, d + 1)),
     }
 }
 
