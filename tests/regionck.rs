@@ -7894,3 +7894,11 @@ fn part96_self_assoc_types_of_trait_impl_methods() {
     errors_at("use std::cell::RefCell;\npub struct MutBorrowedBit<'a> {\n    vec: RefCell<&'a mut Vec<u8>>,\n}\npub struct IterMut<'a> {\n    vec: &'a mut Vec<u8>,\n}\nimpl<'a> IterMut<'a> {\n    fn get(&mut self) -> Option<MutBorrowedBit<'a>> {\n        None\n    }\n}\nimpl<'a> Iterator for IterMut<'a> {\n    type Item = MutBorrowedBit<'a>;\n    fn next(&mut self) -> Option<Self::Item> {\n        self.get()\n    }\n}\nfn main() {}\n", &[], "an invariant item");
     errors_at("pub struct It<'a> {\n    v: &'a [u8],\n}\nimpl<'a> Iterator for It<'a> {\n    type Item = &'a u8;\n    fn next(&mut self) -> Option<Self::Item> {\n        let x = 5u8;\n        Some(&x)\n    }\n}\nfn main() {}\n", &[(8, "E0515")], "a local");
 }
+
+#[test]
+fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
+    // (`|| Ok(f())` of `f: F` with `F: FnOnce() -> T` takes f by value, so the closure holds it and borrows nothing of
+    // the fn's (once_cell's get_or_init, rustc 1.97 accepts it); of `F: Fn() -> T` the closure borrows f, which a
+    // returned closure may not)
+    errors_at("pub struct C<T> {\n    v: Option<T>,\n}\nimpl<T> C<T> {\n    pub fn a<F: FnOnce() -> T>(&self, f: F) -> &T {\n        match self.b(|| Ok::<T, u8>(f())) {\n            Ok(v) => v,\n            Err(_) => loop {},\n        }\n    }\n    pub fn b<F: FnOnce() -> Result<T, E>, E>(&self, f: F) -> Result<&T, E> {\n        let _ = f;\n        Ok(self.v.as_ref().unwrap())\n    }\n}\npub fn make<T, F: FnOnce() -> T>(f: F) -> impl FnOnce() -> T {\n    || f()\n}\npub fn boxed<T: 'static, F: 'static>(f: F) -> Box<dyn FnOnce() -> T> where F: FnOnce() -> T {\n    Box::new(|| f())\n}\nfn main() {}\n", &[], "FnOnce");
+}

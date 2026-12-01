@@ -1889,6 +1889,59 @@ fn path_names(t: &PTy, depth: u32) -> Vec<String> {
     out
 }
 
+/// Whether closure c calls its capture n (`n(..)`, in a closure in it too), a parameter of the fn sig whose type is a
+/// type parameter (or an `impl Trait`) bounded by `FnOnce` and by neither `Fn` nor `FnMut`: the call takes it by value,
+/// so the closure holds it by value, as rustc infers (`self.get_or_try_init(|| Ok(f()))` of once_cell)
+fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_name(p) == Some(n)) {
+        return false;
+    }
+    let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return false };
+    let once_only = |bs: &[Bound]| {
+        let names: Vec<&str> = bs.iter().filter_map(|b| if let Bound::Trait(false, p) = b { p.segs.last().map(|s| s.name.as_str()) } else { None }).collect();
+        names.contains(&"FnOnce") && !names.iter().any(|x| *x == "Fn" || *x == "FnMut")
+    };
+    let bounded = match ty {
+        PTy::Impl(bs) => once_only(bs),
+        PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+            let tp = p.segs[0].name.as_str();
+            let mut bs: Vec<Bound> = vec![];
+            for g in &sig.generics.params {
+                if let GParam::Ty(x, b, _) = g {
+                    if x == tp {
+                        bs.extend(b.iter().cloned());
+                    }
+                }
+            }
+            for (subj, b) in &sig.generics.preds {
+                if matches!(subj, PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == tp && q.segs[0].args.is_empty()) {
+                    bs.extend(b.iter().cloned());
+                }
+            }
+            once_only(&bs)
+        }
+        _ => false,
+    };
+    if !bounded {
+        return false;
+    }
+    fn calls(e: &Expr, n: &str, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if let Expr::Call(f, _) = e {
+            if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n) {
+                return true;
+            }
+        }
+        let mut found = false;
+        ast_closure::each_child_pub(e, &mut |x| found = found || calls(x, n, depth + 1));
+        found
+    }
+    calls(body, n, 0)
+}
+
 /// A signature whose parameters' and result's `Self::X` paths are made `_` (whose regions are not read), or None when it
 /// writes none
 fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
@@ -3069,7 +3122,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for n in &caps {
-            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns));
+            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || calls_fn_once_param(c, n, sig_ast));
             // (a parameter that is a shared reference (`h: &T`, `&self`), used only through a deref of it: edition 2021
             // captures `*h` by reference, the same as a copy of h, which the closure may then hold past the fn. Not
             // where the fn's body binds the name again)
