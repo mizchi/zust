@@ -5094,6 +5094,11 @@ impl Cx<'_> {
         if !self.bk_on() {
             return;
         }
+        // (the fn's tail `match`: each arm's value was returned at its arm, while its bindings were in scope, and is
+        // reported there, as rustc does (`Some(source) => { let r = source.get(); Some(r) }`), not at the match)
+        if matches!(e, Expr::Match(..)) && self.bk.tail == e as *const Expr as usize {
+            return;
+        }
         let mut srcs = vec![];
         self.bk_direct(e, &mut srcs);
         // (a local `c: &&U` returned as a `&U`, or passed to a constructor whose field is a `&U` (`Some(c)` returned as
@@ -5166,11 +5171,23 @@ impl Cx<'_> {
         if !srcs.is_empty() {
             // (a chain of method calls is reported where it starts (rustc's span of the returned value), not at its
             // last method's name: `raw\n.iter()\n.collect()`)
-            let mut x = e;
+            // (a block's value, a match arm's `{ let r = ..; Some(r) }`: at its tail, as rustc reports it)
+            let mut tail = e;
+            loop {
+                match tail {
+                    Expr::Paren(i) => tail = i,
+                    Expr::Block(None, _, b) => match b.stmts.last() {
+                        Some(crate::parse::Stmt::Expr(t, false)) => tail = t,
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            let mut x = tail;
             while let Expr::Paren(i) | Expr::Ref(_, i) = x {
                 x = i;
             }
-            let sp = if matches!(x, Expr::MethodCall(..)) { super::expr_start(x) } else { pos(e) };
+            let sp = if matches!(x, Expr::MethodCall(..)) { super::expr_start(x) } else { pos(tail) };
             self.bk_ev(Ev::Ret(srcs, if sp.line == 0 { pos(e) } else { sp }));
         }
     }
@@ -5280,6 +5297,19 @@ impl Cx<'_> {
     }
 
     fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
+        // (a derived `Clone`'s `clone()` of a place (`h.clone()`, `H::clone(&h)`): what the place's local holds, the
+        // copy's (as Cx::expr's frames have it); not through a reference local, whose loan the copy does not hold)
+        let clone_call = match e {
+            Expr::MethodCall(_, m, _, args, _) => m == "clone" && args.is_empty(),
+            Expr::Call(f, args) => args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[1].name == "clone"),
+            _ => false,
+        };
+        if let Some(l) = self.peek(e).filter(|_| clone_call).and_then(|t| self.derived_clone_of_place(e, t)) {
+            if !matches!(self.bk.locals[l as usize].ty, Ty::Ref(..)) && self.bk.locals[l as usize].refs {
+                out.push(Src::Local(l));
+            }
+            return;
+        }
         match e {
             // (a cast keeps what the value borrows: `Box::new(B(&*v)) as Box<dyn X>`)
             Expr::Paren(x) | Expr::Cast(x, _) => self.bk_direct(x, out),
@@ -5394,9 +5424,13 @@ impl Cx<'_> {
                 // (a closure passed to an iterator adapter, which its result holds: `lines.filter_map(|l| .. self.x ..)`
                 // returned. Not `find(|a| ..)`, whose result does not)
                 let holds = matches!(name.as_str(), "map" | "filter" | "filter_map" | "flat_map" | "take_while" | "skip_while" | "map_while" | "inspect" | "scan");
+                // (and what it holds by value holds: `it.map(|_| r)` with `r = st.as_str()`, E0515)
                 for a in args.iter().filter(|_| holds) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                    }
+                    if let Some(ls) = self.bk.cap_held.get(&(super::strip_paren(a) as *const Expr as usize)) {
+                        out.extend(ls.iter().map(|&l| Src::Local(l)));
                     }
                 }
                 // (a result that cannot hold a closure (`collect()`'s `Vec<&str>`): not what the closures of the chain
