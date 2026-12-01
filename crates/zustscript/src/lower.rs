@@ -1210,8 +1210,8 @@ impl<'a> Lower<'a> {
                     local(n)
                 }
             }
-            Pat::Lit(Lit::Int(n)) => n.to_string(),
-            Pat::Lit(Lit::Bool(b)) => b.to_string(),
+            Pat::Lit(Lit::Int(n), _) => n.to_string(),
+            Pat::Lit(Lit::Bool(b), _) => b.to_string(),
             Pat::Variant(_, v, subs, _) => {
                 let en = self.info.variant_of[v].clone();
                 self.used.insert(en.clone());

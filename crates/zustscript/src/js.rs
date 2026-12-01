@@ -915,7 +915,7 @@ impl<'a> Js<'a> {
     fn pat_cond(&self, p: &Pat, s: &str) -> Vec<String> {
         match p {
             Pat::Wild | Pat::Bind(_) => vec![],
-            Pat::Lit(l) => vec![format!("{s} {} {}", if matches!(l, Lit::Int(_)) { "==" } else { "===" }, lit(l, false))],
+            Pat::Lit(l, id) => vec![format!("{s} === {}", lit(l, self.num(*id)))],
             Pat::Tuple(ps) => ps.iter().enumerate().flat_map(|(k, p)| self.pat_cond(p, &format!("{s}[{k}]"))).collect(),
             Pat::Variant(_, v, subs, _) => {
                 let en = &self.info.variant_of[v];
@@ -1259,8 +1259,7 @@ impl<'a> Js<'a> {
             return self.iife(e);
         }
         match &e.kind {
-            EK::Lit(Lit::Float(f)) if self.num(e.id) == Ty::F32 => f32_lit(f),
-            EK::Lit(l) => lit(l, self.num(e.id) == Ty::I64),
+            EK::Lit(l) => lit(l, self.num(e.id)),
             EK::Var(n) | EK::Path(_, n) => match self.info.callee.get(&e.id).cloned() {
                 Some(Callee::Variant(en)) => {
                     let nf = self.info.enums[&en].variants.iter().find(|v| v.0 == *n).map_or(0, |v| v.1.len());
@@ -1514,7 +1513,7 @@ impl<'a> Js<'a> {
             EK::Un("!", x) => format!("!{}", self.operand(x)),
             EK::Un(_, x) => {
                 if let EK::Lit(Lit::Int(n)) = &x.kind {
-                    return lit(&Lit::Int(-n), self.num(x.id) == Ty::I64);
+                    return lit(&Lit::Int(-n), self.num(x.id));
                 }
                 if let EK::Lit(Lit::Float(f)) = &x.kind {
                     return if self.num(x.id) == Ty::F32 { format!("-{}", f32_lit(f)) } else { format!("-{f}") };
@@ -2116,9 +2115,14 @@ pub fn typed_js(el: &Ty) -> &'static str {
 
 /// An f32 literal: the f32 nearest to it, written as its shortest f64 text (exact in JS)
 fn f32_lit(f: &str) -> String {
-    let v = f.parse::<f64>().unwrap_or(0.0) as f32 as f64;
+    // Round the decimal directly to binary32, then spell that exact value as a JS Number.
+    let v = f.parse::<f32>().unwrap_or(0.0) as f64;
+    if v.is_infinite() {
+        // An overflowing JS numeric literal also works in scopes that bind the name Infinity.
+        return if v.is_sign_negative() { "-1e400" } else { "1e400" }.into();
+    }
     let s = format!("{v}");
-    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") { s } else { format!("{s}.0") }
+    if s.contains('.') || s.contains('e') || s.contains("NaN") { s } else { format!("{s}.0") }
 }
 
 /// The expression is one call `f(..)` / `a.b(..)` (its last `)` closes its first `(`)
@@ -2292,10 +2296,11 @@ fn balanced(s: &str) -> bool {
     d == 0
 }
 
-fn lit(l: &Lit, i64_: bool) -> String {
+fn lit(l: &Lit, ty: Ty) -> String {
     match l {
-        Lit::Int(n) if i64_ => format!("{n}n"),
+        Lit::Int(n) if ty == Ty::I64 => format!("{n}n"),
         Lit::Int(n) => n.to_string(),
+        Lit::Float(f) if ty == Ty::F32 => f32_lit(f),
         Lit::Float(f) => f.clone(),
         Lit::Str(s) => js_str(s),
         Lit::Bool(b) => b.to_string(),

@@ -40,7 +40,7 @@ pub enum Lit {
 pub enum Pat {
     Wild,
     Bind(String),
-    Lit(Lit),
+    Lit(Lit, Id),
     Tuple(Vec<Pat>),
     /// (enum named by a path `Shape::Circle`, variant, sub-patterns)
     Variant(Option<String>, String, Vec<Pat>, Pos),
@@ -486,6 +486,6 @@ pub fn has_or(p: &Pat) -> bool {
         Pat::Or(_) => true,
         Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) => ps.iter().any(has_or),
         Pat::Record(_, fs, _, _) => fs.iter().any(|f| has_or(&f.1)),
-        Pat::Wild | Pat::Bind(_) | Pat::Lit(_) => false,
+        Pat::Wild | Pat::Bind(_) | Pat::Lit(..) => false,
     }
 }

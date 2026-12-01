@@ -14,3 +14,21 @@ export fn run() -> String {
   let v = User { name: "bo", age: 4, email: None };
   `${greet(u)} ${mail(u)} ${mail(v)} ${x_of(Click(1, 2))} ${x_of(Move(7, 8, 9))} ${x_of(Key("k"))} ${cmd("quit")} ${cmd("?")} ${cmd(":w")} ${cmd("x")} ${checked(Some(5), Some(3)).unwrap_or("none")} ${checked(Some(2), Some(3)).unwrap_or("none")} ${checked(Some(2), None).unwrap_or("none")}`
 }
+
+export fn wide(n: i64) -> i32 {
+  match n { 9007199254740993 => 1, -9007199254740993 => -1, _ => 0 }
+}
+
+export fn rounded(n: f32) -> i32 {
+  match Some(n) {
+    Some(0.1 | -0.1) => 1,
+    Some(1e40) => 2,
+    Some(-1e40) => -2,
+    Some(1.000000059604644775390626) => 3,
+    _ => 0
+  }
+}
+
+export fn pair(x: i64, y: i64) -> i64 {
+  match (x, y) { (9007199254740993, n) | (n, 9007199254740993) => n, _ => 0 }
+}

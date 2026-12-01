@@ -266,9 +266,13 @@ impl Parser {
         }
     }
 
-    fn mk(&mut self, pos: Pos, kind: EK) -> Expr {
+    fn fresh_id(&mut self) -> Id {
         self.next_id += 1;
-        Expr { id: self.next_id, pos, kind }
+        self.next_id
+    }
+
+    fn mk(&mut self, pos: Pos, kind: EK) -> Expr {
+        Expr { id: self.fresh_id(), pos, kind }
     }
 
     // ------------------------------------------------------------ items
@@ -870,18 +874,18 @@ impl Parser {
                     ps.push(self.pat()?);
                     self.eat(",")?;
                 }
-                if ps.is_empty() { Pat::Lit(Lit::Unit) } else { Pat::Tuple(ps) }
+                if ps.is_empty() { Pat::Lit(Lit::Unit, self.fresh_id()) } else { Pat::Tuple(ps) }
             }
             T::P("-") => match self.next()?.t {
-                T::Int(n) => Pat::Lit(Lit::Int(-n)),
-                T::Float(f) => Pat::Lit(Lit::Float(format!("-{f}"))),
+                T::Int(n) => Pat::Lit(Lit::Int(-n), self.fresh_id()),
+                T::Float(f) => Pat::Lit(Lit::Float(format!("-{f}")), self.fresh_id()),
                 _ => return Err((t.pos, "expected a number after `-`".into())),
             },
-            T::Int(n) => Pat::Lit(Lit::Int(n)),
-            T::Float(f) => Pat::Lit(Lit::Float(f)),
-            T::Str(s) => Pat::Lit(Lit::Str(s)),
+            T::Int(n) => Pat::Lit(Lit::Int(n), self.fresh_id()),
+            T::Float(f) => Pat::Lit(Lit::Float(f), self.fresh_id()),
+            T::Str(s) => Pat::Lit(Lit::Str(s), self.fresh_id()),
             T::Ident(n) if n == "_" => Pat::Wild,
-            T::Ident(n) if n == "true" || n == "false" => Pat::Lit(Lit::Bool(n == "true")),
+            T::Ident(n) if n == "true" || n == "false" => Pat::Lit(Lit::Bool(n == "true"), self.fresh_id()),
             T::Ident(n) => {
                 let n = self.self_name(n);
                 let (en, vn) = if self.eat("::")? { (Some(n), self.ident()?.0) } else { (None, n) };
