@@ -4403,21 +4403,20 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a
     //  struct / union both (a tuple struct's constructor); one defined twice under a name, both)
     let mut def_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
-    for d in &defs {
-        let kw = if d.2 >= 2 && is_id(d.2 - 1, b"mut") { d.2 - 2 } else { d.2.saturating_sub(1) };
-        let ns = if is_id(kw, b"fn") || is_id(kw, b"const") || is_id(kw, b"static") {
+    let item_ns = |kw: usize, name: usize| {
+        if is_id(kw, b"fn") || is_id(kw, b"const") || is_id(kw, b"static") {
             NS_VALUE
         } else if is_id(kw, b"enum") || is_id(kw, b"trait") || is_id(kw, b"type") || is_id(kw, b"union") {
             NS_TYPE
         } else if is_id(kw, b"struct") {
             // (a braced struct is a type only; a tuple or unit struct's name is its constructor too)
-            let mut q = d.2 + 1;
+            let mut q = name + 1;
             if q < toks.len() && is_sym(q, b'<') {
                 let mut depth = 0i32;
                 while q < toks.len() {
                     if is_sym(q, b'<') {
                         depth += 1;
-                    } else if is_sym(q, b'>') {
+                    } else if is_sym(q, b'>') && !is_sym(q - 1, b'-') {
                         depth -= 1;
                         if depth == 0 {
                             q += 1;
@@ -4427,13 +4426,18 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     q += 1;
                 }
             }
-            while q < toks.len() && !is_sym(q, b'{') && !is_sym(q, b'(') && !is_sym(q, b';') {
+            let in_where = is_id(q, b"where");
+            while q < toks.len() && !is_sym(q, b'{') && (in_where || !is_sym(q, b'(')) && !is_sym(q, b';') {
                 q += 1;
             }
             if q < toks.len() && is_sym(q, b'{') { NS_TYPE } else { NS_ANY }
         } else {
             NS_ANY
-        };
+        }
+    };
+    for d in &defs {
+        let kw = if d.2 >= 2 && is_id(d.2 - 1, b"mut") { d.2 - 2 } else { d.2.saturating_sub(1) };
+        let ns = item_ns(kw, d.2);
         *def_ns.entry((d.1, d.0.clone())).or_insert(0) |= ns;
     }
     // (what is written `pub`: modules, items, and the aliases, globs and imports below)
@@ -4548,6 +4552,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut enum_variants: LMap<(usize, Vec<u8>), LMap<Vec<u8>, bool>> = LMap::default();
     let mut block_enum_names: LSet<&[u8]> = LSet::default();
     let mut variant_toks: Vec<usize> = vec![];
+    let mut value_variant_aliases: LSet<Vec<u8>> = LSet::default();
     let mut record_variant_paths: LSet<Vec<u8>> = LSet::default();
     let mut k = 0;
     while k + 1 < toks.len() {
@@ -4704,7 +4709,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     }
                     qualified.extend_from_slice(b"::");
                     qualified.extend_from_slice(&name[0]);
-                    if record { record_variant_paths.insert(qualified.clone()); }
+                    if record { record_variant_paths.insert(qualified.clone()); } else { value_variant_aliases.insert(local.clone()); }
                     add(local, qualified, if record { NS_TYPE } else { NS_VALUE });
                     continue;
                 }
@@ -4905,7 +4910,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     q = close[q];
                 // (not a lifetime's name: `fn union<'union>()` binds no type `union`, which the item's `&'union union`
                 // still names)
-                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && is_renamed(tok(q))
+                } else if d == 1 && toks[q].0 == 0 && (is_sym(q - 1, b'<') || is_sym(q - 1, b',') || is_id(q - 1, b"const")) && (is_renamed(tok(q)) || is_id(q - 1, b"const") && value_variant_aliases.contains(tok(q)))
                     && !(toks[q].1 >= 1 && s[toks[q].1 - 1] == b'\'')
                 {
                     names.push(tok(q));
@@ -4919,7 +4924,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let local_at = |q: usize| toks[q].0 == 0 && !(q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':'));
         // (an item's generic parameters, in the whole item: `impl<C> X<C> { .. }`, `struct S<C>(C);`)
         // (from each `<`: an item's when `impl` or `struct S` / `enum E` / .. is before it)
-        for &g in lts.iter().filter(|_| !renamed_names.is_empty()) {
+        for &g in lts.iter().filter(|_| !renamed_names.is_empty() || !value_variant_aliases.is_empty()) {
             let k = g;
             if k == 0 || k + 1 >= toks.len() {
                 continue;
@@ -4958,7 +4963,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     || is_id(q - 1, b"return"))
         };
         // (no name to bind: nothing for a function to make local)
-        let mut fi = if renamed_names.is_empty() { fns.len() } else { 0 };
+        let mut fi = if renamed_names.is_empty() && value_variant_aliases.is_empty() { fns.len() } else { 0 };
         let mut k = 0;
         while fi < fns.len() {
             // (the next `fn` at or after k: one inside a body that was read goes too, as before)
@@ -4968,6 +4973,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
             k = fns[fi];
             fi += 1;
+            if renamed_names.is_empty() && !is_sym(k + 2, b'<') { continue; }
             if k + 2 >= toks.len() || toks[k + 1].0 != 0 {
                 continue;
             }
@@ -5334,6 +5340,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.
+    // Value items are visible throughout their block, including before their declaration.
+    let mut block_values: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
@@ -5379,17 +5387,23 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 stack.pop();
             } else {
                 out[k] = stack.last().copied().unwrap_or(false);
-                if !out[k] && toks[k].0 == 0 && (matches!(tok(k), b"enum" | b"trait" | b"type" | b"union")
-                    || tok(k) == b"struct" && !record_variant_paths.is_empty())
-                    && k + 1 < toks.len() && toks[k + 1].0 == 0 && !def_tok[k + 1]
-                {
+                if out[k] || toks[k].0 != 0 { continue; }
+                let kw = tok(k);
+                let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
+                if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
+                let ty = matches!(kw, b"enum" | b"trait" | b"type" | b"union")
+                    || kw == b"struct" && (!record_variant_paths.is_empty() || value_variant_aliases.contains(tok(name)));
+                let value = !value_variant_aliases.is_empty() && matches!(kw, b"fn" | b"const" | b"static" | b"struct")
+                    && value_variant_aliases.contains(tok(name))
+                    // A const generic is scoped to its own item.
+                    && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
+                    && item_ns(k, name) & NS_VALUE != 0;
+                if ty || value {
                     let sc = scope_of(k);
                     let block = block_of[k];
-                    let own = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
-                    if block != own {
-                        if let Some(&end) = close_at.get(&block) {
-                            block_types.entry(tok(k + 1)).or_default().push((block, end, sc));
-                        }
+                    if block != module_brace(sc) && let Some(&end) = close_at.get(&block) {
+                        if ty { block_types.entry(tok(name)).or_default().push((block, end, sc)); }
+                        if value { block_values.entry(tok(name)).or_default().push((block, end, sc)); }
                     }
                 }
             }
@@ -5624,7 +5638,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             let w = if j > k || (want == NS_ANY && next_colon && !is_def && in_where()) { NS_TYPE } else { want };
             let w = if w == NS_ANY && !is_def && names.split_ns(sc, n) && !(k >= 1 && (value_place() || call_arg())) { NS_TYPE } else { w };
             let w = if block_type && w != NS_VALUE {
-                if w == NS_ANY && k >= 1 && (value_place() || call_arg()) {
+                if w == NS_ANY && k >= 1 && (value_place() || call_arg() || value_variant_aliases.contains(n) && !next_colon && !is_def) {
                     NS_VALUE
                 } else {
                     k += 1;
@@ -5633,6 +5647,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             } else {
                 w
             };
+            if !leading && j == k && w != NS_TYPE && !block_values.is_empty()
+                && let Some(defs) = block_values.get(n)
+                && let Some(at) = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max()
+                && !block_imports.iter().any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
+            {
+                k += 1;
+                continue;
+            }
             // (in the place's namespaces: a block's `use crate::a::E::{self};` is the type, not the call `E()` nor the
             //  value of `let f = E;` (a value's place, as for a primitive's name above). A type's place that finds none
             //  takes any, as `lookup` does, but not for a primitive's name)

@@ -52,7 +52,15 @@ use Light::{Red /* selected variant */, Yellow as Yellow};
 fn grouped(input: Light) -> u8 {
     match input { Red => 1, Yellow => 3, _ => 2 }
 }
+fn item_shadow() -> u8 {
+    use Light::Red as choice;
+    {
+        const choice: Light = Light::Blue;
+        match choice { Light::Blue => 9, _ => 0 }
+    }
+}
 fn main() {
+    println!("{}", item_shadow());
     println!("{} {}", grouped(Light::Blue), grouped(Light::Yellow));
     println!("{} {}", records::parameter(3), records::local());
     println!("{}", inherited(Color::red));
