@@ -5577,6 +5577,7 @@ check-pass	nll/ty-outlives/issue-55756.rs
 check-pass	nll/ty-outlives/projection-body.rs
 compile-fail	nll/ty-outlives/projection-implied-bounds.rs
 compile-fail	nll/ty-outlives/projection-where-clause-env-wrong-bound.rs
+compile-fail	nll/ty-outlives/projection-where-clause-env-wrong-lifetime.rs
 check-pass	nll/ty-outlives/projection-where-clause-env.rs
 compile-fail	nll/ty-outlives/projection-where-clause-none.rs
 check-pass	nll/ty-outlives/projection-where-clause-trait.rs
@@ -8702,6 +8703,7 @@ check-pass	traits/trait-upcasting/deref-upcast-shadowing-lint.rs
 compile-fail	traits/trait-upcasting/invalid-upcast.rs
 check-pass	traits/trait-upcasting/migrate-lint-deny-regions.rs
 check-pass	traits/trait-upcasting/migrate-lint-different-substs.rs
+run-pass	traits/trait-upcasting/multiple-supertraits-modulo-binder.rs
 compile-fail	traits/trait-upcasting/type-checking-test-2.rs
 compile-fail	traits/trait-upcasting/type-checking-test-3.rs
 compile-fail	traits/trait-upcasting/type-checking-test-4.rs
