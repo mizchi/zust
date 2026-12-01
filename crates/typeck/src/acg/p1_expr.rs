@@ -3951,12 +3951,28 @@ impl Cx<'_> {
             // (a trait of the program's: by the trait solver (an impl for a reference or an array, a blanket impl with
             // where clauses); std's: implements, unless the solver knows better (`()`'s impls))
             let own = self.prog.tdb.user.contains(tr);
+            // (a type with a type parameter's placeholder, in a fn whose parameters have only the bounds written on
+            // them: proved by those bounds alone (`Box::new(Wrapper(p))` as a `Box<dyn Wrap>` with `impl<P: Process>
+            // Wrap for Wrapper<P>` and `P` unbounded, E0277))
+            let mut rigid_no = false;
             let no = if own || t == Ty::Unit {
-                !self.prog.has_param(t) && self.prog.tdb.holds(self.prog, t, tr) == crate::traits::Ans::No
+                !self.prog.has_param(t)
+                    && match self.prog.tdb.holds(self.prog, t, tr) {
+                        crate::traits::Ans::No => true,
+                        crate::traits::Ans::Overflow if own && self.env_rigid && self.prog.names_placeholder(t, 0) => {
+                            rigid_no = self.prog.tdb.holds_rigid(self.prog, t, tr) == crate::traits::Ans::No;
+                            rigid_no
+                        }
+                        _ => false,
+                    }
             } else {
                 !self.prog.implements(t, tr)
             };
             if !auto && no {
+                // (proved of the placeholders' bounds: reported of the generic fn, as the trait solver's proofs are)
+                if rigid_no {
+                    return err(span, format!("the trait bound `{}: {tr}` is not satisfied {}", self.prog.tn(t), crate::traits::SOLVED_NO));
+                }
                 return err(span, format!("the trait `{tr}` is not implemented for `{}`", self.prog.tn(t)));
             }
             // (a trait of the program's with its arguments, by the trait solver: `Struct` to `dyn Trait<isize>` needs

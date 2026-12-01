@@ -595,6 +595,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         self_sid: env.self_sid,
         sret: None,
         fresh: Default::default(),
+        env_rigid: prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty())))),
         ret_call: None,
         dst_hint: None,
         adt_targs: None,
@@ -1387,6 +1388,11 @@ pub struct Cx<'p> {
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
+    /// The type parameters' placeholders have only the bounds written on them: the fn has no where clause but on its
+    /// type parameters (which their placeholders' bounds hold), it is no method (whose impl's where clauses may bound
+    /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
+    /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
+    pub env_rigid: bool,
     /// 戻り値になる呼び出しの式 (関数の末尾・return の式): その呼び出しには sret の場所に直接書かせる
     pub ret_call: Option<usize>,
     /// call_fn の入口で取る: この呼び出しの戻り値を書く先
