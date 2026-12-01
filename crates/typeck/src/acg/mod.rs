@@ -1905,28 +1905,26 @@ impl Cx<'_> {
         if !x.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
             return false;
         }
-        let mut named = vec![];
-        let mut it = x.char_indices().peekable();
-        while let Some((i, c)) = it.next() {
-            if c == '\'' {
-                let mut j = i + 1;
-                while let Some(&(k, d)) = it.peek() {
-                    if d.is_alphanumeric() || d == '_' {
-                        j = k + d.len_utf8();
-                        it.next();
-                    } else {
-                        break;
-                    }
-                }
-                named.push(x[i..j].to_string());
-            }
-        }
+        let named = named_lifetimes(&x);
         // (and want writes a lifetime where t names one: an elided one there is the object's own binder's
         // (`dyn Fn(&u8, &u8)` is no instance of `dyn for<'b> Fn(&'b u8, &'b u8)`))
         let wanted = self.prog.tn(want).matches('\'').count();
         !named.is_empty() && named.iter().all(|l| l == "'static" || l != "'_" && !self.rg.lt_names.iter().any(|n| n == l))
             && named.iter().any(|l| l != "'static")
             && wanted >= named.len()
+    }
+
+    /// Whether want is a trait object type that names lifetimes of callee `id`'s own only (`fn g<'a>(x: &dyn
+    /// Bar<'a>)`), and t the same but in those lifetimes (`&dyn Bar<'b>`): the call's instance of them, as it is of
+    /// a reference's lifetime, which a type does not keep
+    pub fn callee_dyn_instance(&self, id: u32, t: Ty, want: Ty) -> bool {
+        let y = self.prog.tn(want);
+        if !y.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
+            return false;
+        }
+        let Some(lts) = self.prog.sigs.get(id as usize).and_then(|s| s.regions.as_deref()).map(|r| &r.lts) else { return false };
+        let named = named_lifetimes(&y);
+        !named.is_empty() && named.iter().all(|l| lts.iter().any(|n| n == l || n.strip_prefix('\'').is_none() && l.strip_prefix('\'') == Some(n.as_str())))
     }
 
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
@@ -4570,4 +4568,25 @@ fn written_muts(inf: Ty, a: Ty) -> Ty {
         (Ty::Ptr(_, i), Ty::Ptr(m, j)) => Ty::Ptr(m, intern(written_muts(*i, *j))),
         _ => inf,
     }
+}
+
+/// The lifetimes a type's text names, in order (`'a`, `'static`, `'_`)
+fn named_lifetimes(x: &str) -> Vec<String> {
+    let mut named = vec![];
+    let mut it = x.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == '\'' {
+            let mut j = i + 1;
+            while let Some(&(k, d)) = it.peek() {
+                if d.is_alphanumeric() || d == '_' {
+                    j = k + d.len_utf8();
+                    it.next();
+                } else {
+                    break;
+                }
+            }
+            named.push(x[i..j].to_string());
+        }
+    }
+    named
 }

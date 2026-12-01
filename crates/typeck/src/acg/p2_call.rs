@@ -4487,7 +4487,9 @@ impl Cx<'_> {
                         }))
                 }
                 // (only an impl of the trait the call named: `A::m(&0.0f32)` is not B's `f32::m`)
-                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) => self.prog.index.get(&format!("{}::{m}", self.prog.tn(t))).copied().filter(|&i| {
+                // (`()` too, whose impls' methods are `#tuple0`'s: `impl Bar<()> for ()`'s `cb` for a `dyn Bar<()>` made
+                // of a `()`)
+                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) => self.prog.index.get(&format!("{}::{m}", if t == Ty::Unit { "#tuple0".to_string() } else { self.prog.tn(t) })).copied().filter(|&i| {
                     let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
                     it.is_none() || it == sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim())
                 }),
@@ -6227,6 +6229,9 @@ impl Cx<'_> {
                 (Ty::Ptr(true, a), Ty::Ptr(false, b)) if a == b => (v, pt),
                 _ => (v, t),
             };
+            // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
+            // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
+            let t = if t != pt && self.callee_dyn_instance(id, t, pt) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }

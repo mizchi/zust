@@ -8367,3 +8367,14 @@ fn part104_fn_where_clauses_with_type_arguments_of_blanket_impls() {
     errors_at(&format!("{li}pub fn m1() {{ (&mut E).consume(()); }}\nfn main() {{}}\n"), &[(11, "is not satisfied")], "method where clause gat bound arguments");
     errors_at(&format!("{li}impl<'a, 'b> Foo<&'a mut ()> for &'b mut () {{}}\npub fn m1() {{ E.consume(()); }}\nfn main() {{}}\n"), &[], "method where clause gat bound arguments met");
 }
+
+#[test]
+fn part104_trait_objects_with_the_callees_lifetimes_and_impls_for_unit() {
+    // (`fn g<'a>(x: &dyn Bar<'a>)` given a `&dyn Bar<'b>` or a `&dyn Bar<'static>`: the call's instance of g's 'a;
+    // a `&dyn Bar<'c>` for a `&dyn Bar<'static>` is still an error (rustc's E0521); `impl Tr<()> for ()`'s method of a
+    // `dyn Tr<()>` made of a `()` (traits/trait-object-lifetime-bounds-57156); each checked against rustc 1.97)
+    let decls = "trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\nfn k(x: &dyn Bar<'static>) -> u8 { x.cb() }\n";
+    errors_at(&format!("{decls}pub fn h<'b>(y: &dyn Bar<'b>) -> u8 {{ g(y) }}\npub fn m2() -> u8 {{ let b: Box<dyn Bar<'static>> = Box::new(S); g(&*b) + k(&*b) }}\nfn main() {{}}\n"), &[], "dyn callee lifetimes");
+    errors_at(&format!("{decls}pub fn m3<'c>(y: &dyn Bar<'c>) -> u8 {{ k(y) }}\nfn main() {{}}\n"), &[(6, "")], "dyn callee static");
+    errors_at("trait Tr<T> { fn hi(&self) -> u8; }\nimpl Tr<()> for () { fn hi(&self) -> u8 { 2 } }\npub fn m5() -> u8 { let b: Box<dyn Tr<()>> = Box::new(()); b.hi() }\nfn main() {}\n", &[], "dyn of unit impl");
+}
