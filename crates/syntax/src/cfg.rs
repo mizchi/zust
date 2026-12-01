@@ -186,6 +186,7 @@ fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
 fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
     let j = item_head(s, toks, i);
+    let function = t(j) == b"fn";
     // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
     let semi_item = matches!(t(j), b"const" | b"static" | b"use" | b"let" | b"type");
     // (an item with a keyword ends at its `;` or its block, not at a `,` of `<T, F>` or of its where clause)
@@ -211,7 +212,7 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
         }
         // (generic arguments hold `,`s: a field's or a parameter's type, a turbofish `f::<A, B>()`, and a `<` right after
         //  a name, `Map<K, V>` of a tuple field. Only a `<..>` that closes: `a < b, c` is a comparison)
-        if b == b"<" && k > i && (typed || joint(s, toks, k - 1, b'<') && t(k - 1) == b":" || toks[k - 1].0 == 0 && toks[k - 1].2 == toks[k].1) {
+        if b == b"<" && k > i && (function || typed || joint(s, toks, k - 1, b'<') && t(k - 1) == b":" || toks[k - 1].0 == 0 && toks[k - 1].2 == toks[k].1) {
             if let Some(e) = angle_close(s, toks, k) {
                 k = e + 1;
                 continue;
@@ -585,6 +586,9 @@ pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
+    if !src.contains("test") {
+        return false;
+    }
     let bytes = src.as_bytes();
     let mut cfg_attr = None;
     src.match_indices("test").any(|(at, _)| {
@@ -607,9 +611,16 @@ fn attribute_sets_test(attr: &str, c: &CfgSet) -> bool {
     if attr.strip_prefix("test").is_some_and(|tail| trim_trivia(tail).is_empty()) {
         return true;
     }
-    let Some(args) = attr.strip_prefix("cfg_attr").map(trim_trivia)
-        .and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.strip_suffix(')')) else { return false };
-    let entries = attr_entries(args);
+    let Some(rest) = attr.strip_prefix("cfg_attr").map(trim_trivia).filter(|rest| rest.starts_with('(')) else {
+        return false;
+    };
+    let tokens = crate::lexer::tokenize(rest.as_bytes());
+    let close = matching(rest.as_bytes(), &tokens, 0);
+    let Some(&(_, start, end)) = tokens.get(close) else { return false };
+    if close + 1 != tokens.len() || &rest[start..end] != ")" {
+        return false;
+    }
+    let entries = attr_entries(&rest[1..start]);
     entries.split_first().is_some_and(|(pred, attrs)| cfg_holds(pred, c) && attrs.iter().any(|attr| attribute_sets_test(attr, c)))
 }
 
@@ -898,6 +909,8 @@ mod tests {
             "/// Test only\n",
             "#[allow(dead_code)] # /* spacing */ [test] pub(crate) const unsafe fn direct() {}\n",
             "#[cfg_attr(all(), allow(dead_code), cfg_attr(all(), test))] fn configured() {}\n",
+            "#[cfg_attr(all(), cfg_attr(all(), test) /* trailing */)] fn commented() {}\n",
+            "#[test] fn spaced() -> Result <(), std::array::IntoIter <u8, { 1 }>> { Ok(()) }\n",
             "#[cfg_attr(any(), test)] fn ordinary() {}\n",
             "#[cfg(test)] fn cfg_only() {}\n",
             "mod nested { #[test] fn nested_test() {} }\n",
@@ -908,7 +921,7 @@ mod tests {
         let configured = strip(src, &cfg).unwrap();
         assert_eq!(configured.len(), src.len());
         assert_eq!(configured.lines().count(), src.lines().count());
-        for removed in ["Test only", "fn direct", "fn configured", "fn cfg_only", "fn nested_test"] {
+        for removed in ["Test only", "fn direct", "fn configured", "fn commented", "fn spaced", "fn cfg_only", "fn nested_test", "> { Ok(()) }"] {
             assert!(!configured.contains(removed), "{configured}");
         }
         assert!(configured.contains("fn ordinary") && configured.contains("#[test] fn generated"), "{configured}");

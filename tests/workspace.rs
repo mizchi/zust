@@ -105,6 +105,49 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn workspace_harness_mode_changes_fingerprint() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_test_mode_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace.txt"), "bin app main.rs\n").unwrap();
+    std::fs::write(dir.join("main.rs"), r#"
+        macro_rules! make_test {
+            () => { #[test] fn generated() {} }
+        }
+        make_test!();
+        fn main() {}
+    "#).unwrap();
+    let crates = zustc::session::read_workspace(&dir.join("workspace.txt")).unwrap();
+    let target = dir.join("target");
+    let fingerprint = target.join("app.fp");
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    session.build_workspace(&crates, &target).unwrap();
+    let ordinary = std::fs::read_to_string(&fingerprint).unwrap();
+
+    session.opts.test = true;
+    session.build_workspace(&crates, &target).unwrap();
+    let harness = std::fs::read_to_string(&fingerprint).unwrap();
+    assert_ne!(harness, ordinary);
+
+    session.opts.test = false;
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(std::fs::read_to_string(&fingerprint).unwrap(), ordinary);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_test_errors_map_hoisted_items() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_test_error_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace.txt"), "bin app main.rs test=true\n").unwrap();
+    std::fs::write(dir.join("main.rs"), "#[test]\nfn works() {\n    struct Nested { field: MissingType }\n}\n").unwrap();
+    let crates = zustc::session::read_workspace(&dir.join("workspace.txt")).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    let error = session.build_workspace(&crates, &dir.join("target")).unwrap_err();
+    assert!(error.contains("main.rs:3:") && error.contains("cannot find type `MissingType`"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An executable whose name moves between bin crates (`exe=`, as zago writes it) is linked again when the crate it
 /// comes from changes, though that crate's object is fresh and the file exists
 #[test]

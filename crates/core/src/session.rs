@@ -1135,12 +1135,19 @@ impl Session {
 
     /// Where the items moved out of fn bodies came from, for src as analyze prepares it (Prep::moved)
     fn moved_lines(&self, src0: &str) -> Option<Vec<(usize, usize)>> {
-        let stripped = if self.ctx.map.inputs.is_empty() { crate::cfg::strip(src0, &self.opts.cfg_with(&self.opts.features)) } else { None };
+        let stripped = if self.ctx.map.inputs.is_empty() {
+            let mut cfg = self.opts.cfg_with(&self.opts.features);
+            cfg.test_harness |= self.ctx.test_harness;
+            crate::cfg::strip(src0, &cfg)
+        } else {
+            None
+        };
         let src0 = stripped.as_deref().unwrap_or(src0);
         let mut crates = self.ctx.deps.clone();
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
-        let cfg = self.opts.cfg_with(self.ctx.features.as_ref().unwrap_or(&self.opts.features));
+        let mut cfg = self.opts.cfg_with(self.ctx.features.as_ref().unwrap_or(&self.opts.features));
+        cfg.test_harness |= self.ctx.test_harness;
         let renamed = crate::prep::std_renames(src0);
         crate::prep::moved_lines(renamed.as_deref().unwrap_or(src0), &crates, Some(&cfg))
     }
@@ -11591,7 +11598,8 @@ impl Session {
             return e;
         }
         // (the analysis's configuration: the crate's features, cfgs and env when it has them)
-        let cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.test_harness |= self.ctx.test_harness;
         let stripped = crate::cfg::strip(src0, &cfg);
         let s = stripped.as_deref().unwrap_or(src0);
         let renamed = crate::prep::std_renames(s);
