@@ -706,6 +706,15 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        // (`haystack[span].iter()` of the program's `impl Index<Span> for [u8]` whose Output is a slice or a str
+        // (regex-automata): the method of what `&haystack[span]` points to, `&mut` for a `&mut self` one)
+        if let Expr::Index(b, k, _) = strip_paren(recv) {
+            if let Some(rt @ (Ty::Slice(_) | Ty::Str)) = self.peek(recv).filter(|_| !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k)) {
+                let m = self.prog.prim_self_method(rt, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))));
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(m, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
+                return self.expr(ne, expected);
+            }
+        }
         // (E0624: a private fn of the receiver's inherent impl, where the program has such)
         if self.prog.field_priv.as_deref().is_some_and(|fp| !fp.methods.is_empty()) {
             if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {

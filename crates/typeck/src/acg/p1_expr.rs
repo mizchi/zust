@@ -715,12 +715,40 @@ impl Cx<'_> {
             Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
                 // (index_mut only where the program has one for this index type: a read needs only Index)
                 // (and a read by value is Index's, whose impl may differ from IndexMut's (index_read))
+                // (one whose Self is of the base's kind: `impl IndexMut<Pid> for [T]` beside only `impl Index<Pid> for Vec<T>`
+                // leaves a Vec's `v[pid]` Index's)
+                let base_t = self.peek(b).map(|t| self.strip_refs(t));
+                let of_base = |st: Ty| match (st, base_t) {
+                    (Ty::Struct(x), Some(Ty::Struct(y))) => self.prog.base_of(x) == self.prog.base_of(y),
+                    (Ty::Slice(_), Some(Ty::Slice(_) | Ty::Box(Ty::Slice(_)))) | (Ty::Array(..), Some(Ty::Array(..))) | (Ty::Str, Some(Ty::Str)) => true,
+                    _ => false,
+                };
                 let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)))
                     || std::mem::take(&mut self.index_read) == e as *const Expr as usize
                     || !self.peek(k).is_some_and(|kt| {
-                        self.prog.fns_named("index_mut").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&kt)))
+                        self.prog.fns_named("index_mut").is_some_and(|fs| {
+                            fs.iter().any(|&f| {
+                                let sg = &self.prog.sigs[f as usize];
+                                sg.params.get(1) == Some(&kt) && matches!(sg.params.first(), Some(&Ty::Ref(_, st)) if of_base(*st))
+                            })
+                        })
                     });
-                let e = self.keep_expr(mcall(Expr::Paren(b.clone()), if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                // (a boxed slice's through its Box: `(&mut *b).index_mut(k)` where the place is written or borrowed
+                // mutably, `(&*b).index(k)` elsewhere, as a Deref's)
+                let shared = shared || matches!(base_t, Some(Ty::Box(_))) && !self.bk.place_mut;
+                let recv = match base_t {
+                    Some(Ty::Box(_)) if !shared => Expr::Paren(Box::new(Expr::Ref(true, Box::new(Expr::Unary("*".to_string(), b.clone(), Default::default()))))),
+                    _ => Expr::Paren(b.clone()),
+                };
+                let e = self.keep_expr(mcall(recv, if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                // (the `&mut *b` written here has no record in the type inference: its type, a reference to the slice)
+                if let (Some(Ty::Box(inner)), false, Expr::MethodCall(r, ..)) = (base_t, shared, e) {
+                    let rt = Ty::Ref(true, inner);
+                    self.lets.insert(&**r as *const Expr as usize, rt);
+                    if let Expr::Paren(x) = &**r {
+                        self.lets.insert(&**x as *const Expr as usize, rt);
+                    }
+                }
                 self.bk.shared_recv = e as *const Expr as usize;
                 let raw = std::mem::take(&mut self.raw_ref);
                 let r = self.expr(e, None);
@@ -816,6 +844,8 @@ impl Cx<'_> {
         let seq = match base {
             // (a str's too, `impl Index<Span> for str` (aho-corasick))
             Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str) => true,
+            // (and a boxed slice's, `self.which[pid]` with `which: Box<[bool]>` (regex-automata))
+            Some(Ty::Box(Ty::Slice(_))) => true,
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
             _ => false,
         };
