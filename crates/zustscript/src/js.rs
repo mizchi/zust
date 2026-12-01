@@ -2115,9 +2115,14 @@ pub fn typed_js(el: &Ty) -> &'static str {
 
 /// An f32 literal: the f32 nearest to it, written as its shortest f64 text (exact in JS)
 fn f32_lit(f: &str) -> String {
-    let v = f.parse::<f64>().unwrap_or(0.0) as f32 as f64;
+    // Round the decimal directly to binary32, then spell that exact value as a JS Number.
+    let v = f.parse::<f32>().unwrap_or(0.0) as f64;
+    if v.is_infinite() {
+        // An overflowing JS numeric literal also works in scopes that bind the name Infinity.
+        return if v.is_sign_negative() { "-1e400" } else { "1e400" }.into();
+    }
     let s = format!("{v}");
-    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") { s } else { format!("{s}.0") }
+    if s.contains('.') || s.contains('e') || s.contains("NaN") { s } else { format!("{s}.0") }
 }
 
 /// The expression is one call `f(..)` / `a.b(..)` (its last `)` closes its first `(`)

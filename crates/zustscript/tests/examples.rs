@@ -1037,9 +1037,10 @@ fn patterns_in_js() {
         const big = 9007199254740993n;
         console.log(m.wide(big), m.wide(-big), m.wide(big - 1n),
           m.rounded(Math.fround(0.1)), m.rounded(Math.fround(-0.1)), m.rounded(0.2),
+          m.rounded(Infinity), m.rounded(-Infinity), m.rounded(1 + 2 ** -23), m.rounded(1),
           String(m.pair(big, 42n)), String(m.pair(17n, big)));
     "#);
-    assert_eq!(result, "1 -1 0 1 1 0 42 17\n");
+    assert_eq!(result, "1 -1 0 1 1 0 2 -2 3 0 42 17\n");
     let js = std::fs::read_to_string(d.join("patterns_js.js")).unwrap();
     assert!(js.contains("  const { name, age } = u;\n"), "{js}");
     assert!(js.contains("    const x = (e.TAG === \"Click\") ? e._0 : e._1;\n"), "{js}");
