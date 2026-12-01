@@ -15218,6 +15218,9 @@ impl<K, V> HashMap<K, V> {
         self.used = 0;
         v.into_iter()
     }
+    pub fn __extend_pair_refs<I: Iterator<Item = (&K, &V)>>(&mut self, mut iter: I) where K: Copy, V: Copy {
+        while let Some((k, v)) = iter.next() { self.insert(*k, *v); }
+    }
     pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) {
         let mut it = it;
         while let Some((k, v)) = it.next() {
@@ -15507,6 +15510,9 @@ impl<T> HashSet<T> {
     pub fn new() -> HashSet<T> {
         HashSet { m: HashMap::new() }
     }
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.insert(*x); }
+    }
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
         while let Some(x) = it.next() {
@@ -15653,6 +15659,9 @@ pub struct BTreeMap<K, V> {
 }
 
 impl<K, V> BTreeMap<K, V> {
+    pub fn __extend_pair_refs<I: Iterator<Item = (&K, &V)>>(&mut self, mut iter: I) where K: Copy, V: Copy {
+        while let Some((k, v)) = iter.next() { self.insert(*k, *v); }
+    }
     pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) {
         let mut it = it;
         while let Some((k, v)) = it.next() {
@@ -15961,6 +15970,9 @@ impl<T> BTreeSet<T> {
     pub fn new() -> BTreeSet<T> {
         BTreeSet { v: Vec::new() }
     }
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.insert(*x); }
+    }
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
         while let Some(x) = it.next() {
@@ -16094,6 +16106,12 @@ pub struct VecDeque<T> {
 }
 
 impl<T> VecDeque<T> {
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.push_back(*x); }
+    }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Some(x) = iter.next() { self.push_back(x); }
+    }
     pub fn new() -> VecDeque<T> {
         VecDeque { ptr: core::ptr::null_mut(), cap: 0, head: 0, len: 0 }
     }
