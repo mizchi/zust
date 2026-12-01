@@ -193,6 +193,10 @@ fn append_byte_table(src: &mut String, name: &str, table: &[u8]) {
         match value {
             b'"' => src.push_str("\\\""),
             b'\\' => src.push_str("\\\\"),
+            0 => src.push_str("\\0"),
+            b'\t' => src.push_str("\\t"),
+            b'\n' => src.push_str("\\n"),
+            b'\r' => src.push_str("\\r"),
             32..=126 => src.push(char::from(value)),
             _ => write!(src, "\\x{value:02x}").unwrap(),
         }

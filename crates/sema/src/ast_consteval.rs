@@ -127,8 +127,9 @@ pub fn str_lit(t: &str) -> Option<(bool, Vec<u8>)> {
             '\'' => out.push(b'\''),
             '"' => out.push(b'"'),
             'x' => {
-                let h: String = [cs.next()?, cs.next()?].iter().collect();
-                out.push(u8::from_str_radix(&h, 16).ok()?);
+                let hi = cs.next()?.to_digit(16)?;
+                let lo = cs.next()?.to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
             }
             'u' => {
                 let mut h = String::new();
