@@ -47,6 +47,35 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
 }
 
 impl Cx<'_> {
+    /// A struct or enum of the program's in t (through its arguments, references, pointers, arrays and slices) whose
+    /// parameter's bound, a trait of the program's alone (`struct NeedsBound<T: Bound>`), does not hold of what t gives
+    /// the parameter: (that type, the trait). Only for types without type parameters or placeholders, by the trait
+    /// solver
+    pub(crate) fn unmet_adt_bound(&self, t: Ty, depth: u32) -> Option<(Ty, String)> {
+        let prog = self.prog;
+        if depth > 8 || prog.adt_trait_bounds.is_empty() {
+            return None;
+        }
+        match t {
+            Ty::Struct(sid) => {
+                let sd = &prog.structs[sid as usize];
+                let base = sd.base?;
+                for (k, tr) in prog.adt_trait_bounds.get(&base).into_iter().flatten() {
+                    let Some(&a) = sd.args.get(*k) else { continue };
+                    if prog.has_param(a) || prog.names_placeholder(a, 0) || !prog.tdb.user.contains(tr.as_str()) {
+                        continue;
+                    }
+                    if prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No {
+                        return Some((a, tr.clone()));
+                    }
+                }
+                sd.args.iter().find_map(|&a| self.unmet_adt_bound(a, depth + 1))
+            }
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.unmet_adt_bound(*i, depth + 1),
+            _ => None,
+        }
+    }
+
     /// `S::<'static>(..)` with `struct S<'a, 'b>`: E0107 for another number of lifetime arguments than the type has
     /// (none given is fine: they are inferred)
     pub(crate) fn lifetime_arity(&self, sid: u32, p: &crate::parse::Path, what: &str) -> R<()> {
@@ -3471,6 +3500,22 @@ impl Cx<'_> {
                         Some(_) => {}
                         None => seen.push((h, at)),
                     }
+                }
+            }
+        }
+        // (a parameter's type, as written or as the callee's bound gives it, that names a struct of the program's whose
+        // parameter's bound does not hold (`|&(), _|` for `F: for<'a> FnOnce(&'a (), NeedsBound<T>)` with `T = u32`):
+        // E0277, as rustc's well-formedness check of the closure's signature. A bound under a binder is not checked
+        // where the callee declares it, so it is here (wf/closure-wf.rs))
+        if self.user_code && !prog.adt_trait_bounds.is_empty() {
+            for (i, p) in inputs.iter().enumerate() {
+                let t = match (p.1.as_ref(), sig0.params.get(i + 1), hint.as_ref().and_then(|h| h.0.get(i))) {
+                    (Some(_), Some(&at), _) => at,
+                    (None, _, Some(&h)) => h,
+                    _ => continue,
+                };
+                if let Some((a, tr)) = self.unmet_adt_bound(t, 0) {
+                    return Err(self.at(borrowck::pos(c), format!("the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(a))));
                 }
             }
         }

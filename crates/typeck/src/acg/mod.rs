@@ -3100,6 +3100,13 @@ impl Cx<'_> {
                         // (`let v: Vec<Box<_>> = Vec::new();`: the holes are what inference found, when it did)
                         Some(t) => {
                             let a = self.parse_ty(t)?;
+                            // (a written type that names a struct of the program's whose parameter's bound does not
+                            // hold: `let baz: Foo<usize>` with `struct Foo<T: Trait>` (E0277))
+                            if self.user_code {
+                                if let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
+                                    return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                                }
+                            }
                             match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
                                 // (`&[_]` that inference unified with the array it is initialized from: the slice of its elements)
                                 Some(Ty::Ref(_, Ty::Array(e, _))) if matches!(a, Ty::Ref(_, Ty::Slice(_))) => {
