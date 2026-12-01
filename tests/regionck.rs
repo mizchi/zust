@@ -7757,3 +7757,13 @@ fn part90_gat_shorthands_of_higher_ranked_bounds() {
     errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
     errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
 }
+
+#[test]
+fn part91_references_to_fn_items_are_no_references_to_fn_pointers() {
+    // (`&my_fn as _` where a `&for<'a, 'b> fn(&'a Event<'b>)` is expected: no coercion makes a reference to a fn item
+    // one to a fn pointer (E0605, cast/func-pointer-issue-140491.rs), in a constant used or not, and in a body (rustc
+    // 1.97))
+    errors_at("fn my_fn(event: &Event<'_>) {}\n\nstruct Event<'a>(&'a ());\n\nfn main() {\n    const ptr: &fn(&Event<'_>) = &my_fn as _;\n}\n", &[(6, "non-primitive cast")], "a constant's value");
+    errors_at("fn f(_: u8) {}\nfn main() {\n    let p = &f as &fn(u8);\n    let q: &fn(u8) = &f as _;\n}\n", &[(3, "non-primitive cast")], "a cast in a body");
+    errors_at("fn f(_: u8) {}\nconst P: fn(u8) = f as fn(u8);\nconst Q: &fn(u8) = &(f as fn(u8));\nfn main() {\n    let g: fn(u8) = f;\n    let r = &g as &fn(u8);\n    let p = f as fn(u8);\n    let q = &f as *const _ as usize;\n    r(1);\n    p(2);\n    P(3);\n    Q(4);\n    let _ = q;\n}\n", &[], "fn items cast to fn pointers first, and fn pointers' references");
+}

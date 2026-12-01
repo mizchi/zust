@@ -1990,6 +1990,18 @@ impl Cx<'_> {
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;
+                // (`&my_fn as &fn(&Event<'_>)`, or `as _` where one is expected: a reference to a fn item is no reference
+                // to a fn pointer, and no coercion makes it one (E0605, cast/func-pointer-issue-140491.rs))
+                if let Expr::Ref(_, inner) = strip_paren(x) {
+                    let target = match (to, expected) {
+                        (Ty::Param(h), Some(e)) if h == crate::program::HOLE => e,
+                        _ => to,
+                    };
+                    if let (Ty::Ref(_, Ty::Fn(_)), Some(f)) = (target, self.fn_item(strip_paren(inner))) {
+                        let name = self.prog.names[f as usize].rsplit("::").next().unwrap_or("").to_string();
+                        return Err(self.at(borrowck::pos(x), format!("non-primitive cast: `&fn {{{name}}}` as `{}` (E0605): a reference to a fn item is not one to a fn pointer", self.prog.tn(target))));
+                    }
+                }
                 // `&x as &dyn Trait` is the same as evaluating with an expected type (a coercion)
                 // (`&mut a as &mut [u8]` (a: an array) is a coercion too)
                 if let Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)) = to {

@@ -2357,6 +2357,10 @@ impl Session {
             // (the program's own `dyn` scan, when it found one: at the `dyn`, naming the trait rustc names)
             return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
         }
+        // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
+        if let Some(e) = fn_ref_cast_const(&prog, src0) {
+            return Err(e);
+        }
         // (E0080: a const's or a static's value that reads an extern static, `static X: u32 = symbol;`, which constant
         // evaluation cannot; rustc's E0133 is on the same line)
         if let Some((ci, n)) = extern_static_in_value(&prog) {
@@ -14073,6 +14077,38 @@ fn const_init_eq(src: &str, name: &str) -> Option<usize> {
         eq += 1;
     }
     Some(eq)
+}
+
+/// E0605 of a constant of the program's whose value casts a reference to a fn item of the program's to a reference to
+/// a fn pointer (`const ptr: &fn(&Event<'_>) = &my_fn as _;`, cast/func-pointer-issue-140491.rs): no coercion makes
+/// the one the other, and rustc checks a constant's value used or not. At the `&`. Only a cast written `as _` of a
+/// constant typed `&fn(..)`, or `as &fn(..)`. src is the program's text as written (a constant in a fn is hoisted in
+/// the prepared one)
+fn fn_ref_cast_const(prog: &Program, src: &str) -> Option<String> {
+    use crate::parse::{Expr, Ty as PTy};
+    for c in prog.consts.iter().filter(|c| c.item < prog.prelude_from && c.stat.is_none() && c.expr.trim_start().starts_with('&') && c.expr.contains(" as ")) {
+        let Ok(Expr::Cast(x, t)) = crate::parse::parse_expr(&c.expr) else { continue };
+        let Expr::Ref(_, inner) = &*x else { continue };
+        let Expr::Path(None, p) = &**inner else { continue };
+        let [seg] = p.segs.as_slice() else { continue };
+        if !seg.args.is_empty() || !prog.index.contains_key(seg.name.as_str()) || prog.consts.iter().any(|o| o.name == seg.name) {
+            continue;
+        }
+        let to_fn = match &*t {
+            PTy::Infer => matches!(c.ty, Ty::Ref(_, Ty::Fn(_))),
+            PTy::Ref(_, _, i) => matches!(**i, PTy::Fn(..)),
+            _ => false,
+        };
+        if !to_fn {
+            continue;
+        }
+        let eq = const_init_eq(src, &c.name)?;
+        let amp = eq + src.get(eq..)?.find('&')?;
+        let line = src[..amp].matches('\n').count() + 1;
+        let col = amp - src[..amp].rfind('\n').map_or(0, |p| p + 1) + 1;
+        return Some(format!("{line}:{col}: non-primitive cast: `&fn {{{}}}` as `{}` (E0605): a reference to a fn item is not one to a fn pointer", seg.name, prog.tn(c.ty)));
+    }
+    None
 }
 
 /// The constants constant `n`'s initializer names (`A`, `T::W`)
