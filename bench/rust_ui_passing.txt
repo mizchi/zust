@@ -3358,6 +3358,7 @@ check-pass	generic-associated-types/issue-88459.rs
 check-pass	generic-associated-types/issue-89352.rs
 check-pass	generic-associated-types/issue-90729.rs
 compile-fail	generic-associated-types/issue-91139.rs
+compile-fail	generic-associated-types/issue-92033.rs
 check-pass	generic-associated-types/issue-92280.rs
 check-pass	generic-associated-types/issue-92954.rs
 check-pass	generic-associated-types/issue-93141.rs
@@ -3384,6 +3385,7 @@ run-pass	generic-associated-types/streaming_iterator.rs
 compile-fail	generic-associated-types/trait-objects.rs
 compile-fail	generic-associated-types/type-param-defaults.rs
 compile-fail	generic-associated-types/unsatisfied-item-lifetime-bound.rs
+compile-fail	generic-associated-types/unsatisfied-outlives-bound.rs
 check-pass	generic-associated-types/variance_constraints.rs
 compile-fail	generic-const-items/feature-gate-generic_const_items.rs
 compile-fail	generic-const-items/wfcheck_err_leak_issue_118179.rs
@@ -3714,6 +3716,7 @@ check-pass	impl-trait/issues/issue-99642.rs
 compile-fail	impl-trait/issues/issue-99914.rs
 check-pass	impl-trait/lazy_subtyping_of_opaques.rs
 check-pass	impl-trait/mapping-duplicated-lifetimes-issue-114597.rs
+check-pass	impl-trait/member-constraints/incomplete-constraint.rs
 check-pass	impl-trait/member-constraints/min-choice.rs
 check-pass	impl-trait/member-constraints/placeholders_lift_to_static.rs
 check-pass	impl-trait/multiple-lifetimes/inverse-bounds.rs

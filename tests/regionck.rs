@@ -7825,3 +7825,56 @@ fn part94_where_clauses_on_projections_whose_impl_asks_an_outlives() {
     errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn bar<'a>() where <() as Project<'a, 'static>>::Item: Eq {}\nfn main() {}\n", &[(10, "cannot infer an appropriate lifetime for lifetime parameter `'a`")], "a lifetime outliving 'static");
     errors_at("trait Project<'a, 'b> {\n    type Item;\n}\nimpl<'a, 'b> Project<'a, 'b> for ()\nwhere\n    'a: 'b,\n{\n    type Item = ();\n}\nfn f1<'a: 'b, 'b>() where <() as Project<'a, 'b>>::Item: Eq {}\nfn f2<'a, 'b>() where 'a: 'b, <() as Project<'a, 'b>>::Item: Eq {}\nfn f3<'a>() where <() as Project<'static, 'a>>::Item: Eq {}\nfn f4<'a>() where <() as Project<'a, 'a>>::Item: Eq {}\nfn main() {}\n", &[], "declared, 'static, or one lifetime");
 }
+
+#[test]
+fn part95_gat_values_against_their_declarations_lifetime_bounds() {
+    // (`type Item<'a>: 'a;` asks the impl's value to outlive the GAT's own lifetime, and `type Item<'a>: 'static;` asks it
+    // of the GAT's own lifetimes too: E0477 at the value (rustc 1.97,
+    // generic-associated-types/unsatisfied-outlives-bound.rs); a where clause of the impl's is not read)
+    errors_at("trait ATy {\n    type Item<'a>: 'a;\n}\nimpl<'b> ATy for &'b () {\n    type Item<'a> = &'b ();\n}\nfn main() {}\n", &[(5, "the type `&'b ()` does not fulfill the required lifetime")], "a lifetime of the impl's");
+    errors_at("trait StaticTy {\n    type Item<'a>: 'static;\n}\nimpl StaticTy for () {\n    type Item<'a> = &'a ();\n}\nfn main() {}\n", &[(5, "the type `&'a ()` does not fulfill the required lifetime")], "the GAT's own lifetime against 'static");
+    errors_at("pub trait A {\n    type Item<'a, 'c>: 'c;\n}\nimpl A for () {\n    type Item<'a, 'c> = &'a ();\n}\nfn main() {}\n", &[(5, "the type `&'a ()` does not fulfill the required lifetime")], "another of the GAT's own lifetimes");
+    errors_at("pub trait Tr<'t> {\n    type I<'a>: 't;\n}\nimpl<'b> Tr<'b> for () {\n    type I<'a> = &'a ();\n}\nfn main() {}\n", &[(5, "the type `&'a ()` does not fulfill the required lifetime")], "the GAT's own lifetime against the trait's");
+    errors_at("pub struct R<'x, 'y>(&'x (), &'y ());\npub trait A {\n    type Item<'a>: 'a;\n}\nimpl<'b> A for &'b () {\n    type Item<'a> = R<'a, 'static>;\n}\nimpl A for u8 {\n    type Item<'a> = &'a u8 where Self: 'a;\n}\nimpl A for &'static u8 {\n    type Item<'a> = &'static ();\n}\nimpl<'b: 'static> A for &'b u16 {\n    type Item<'a> = &'b ();\n}\npub trait S2 {\n    type Item<'a>: 'static;\n}\nimpl S2 for () {\n    type Item<'a> = ();\n}\nimpl S2 for u8 {\n    type Item<'a> = &'static str;\n}\nfn main() {}\n", &[], "values that outlive the bound");
+}
+
+#[test]
+fn part95_gat_where_clauses_that_hold_whatever_the_lifetimes() {
+    // (`where Self: 'a` of an impl without generics for `u8` holds for every 'a, and rustc accepts it though the
+    // declaration does not write it; of an impl for `&'b u8` or `Vec<T>` it is stricter (E0276, rustc 1.97))
+    errors_at("pub trait A {\n    type Item<'a>;\n}\nimpl A for u8 {\n    type Item<'a> = &'a u8 where Self: 'a;\n}\nfn main() {}\n", &[], "a type with no lifetime");
+    errors_at("pub trait A {\n    type Item<'a>;\n}\nimpl<'b> A for &'b u8 {\n    type Item<'a> = &'a u8 where Self: 'a;\n}\nfn main() {}\n", &[(5, "impl has stricter requirements than trait")], "a reference");
+    errors_at("pub trait A {\n    type Item<'a>;\n}\nimpl<T> A for Vec<T> {\n    type Item<'a> = &'a u8 where Self: 'a;\n}\nfn main() {}\n", &[(5, "impl has stricter requirements than trait")], "a type parameter");
+}
+
+#[test]
+fn part95_gat_where_clauses_the_impl_must_repeat() {
+    // (`type I<'a> where Self: 'a;`, and an impl's `type I<'a> = ..;` with no where clause: rustc asks the impl to repeat
+    // the outlives, where it does not hold whatever the lifetimes are: E0477 of a self type with a lifetime, E0309 of
+    // one with a type parameter, E0478 of lifetimes, at the value (rustc 1.97, generic-associated-types/issue-92033.rs);
+    // one of a type with no lifetime, or with the where clause repeated, is fine)
+    errors_at("struct Texture;\ntrait Surface {\n    type TextureIter<'a>: Iterator<Item = &'a Texture>\n    where\n        Self: 'a;\n}\nimpl<'s> Surface for &'s Texture {\n    type TextureIter<'a> = std::option::IntoIter<&'a Texture>;\n}\nfn main() {}\n", &[(8, "the type `&'s Texture` does not fulfill the required lifetime")], "a lifetime of the self type");
+    errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl<'s> S for &'s u8 {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "the type `&'s u8` does not fulfill the required lifetime")], "a value naming no lifetime");
+    errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl<T> S for Vec<T> {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "the parameter type `T` may not live long enough")], "a type parameter");
+    errors_at("pub trait S<'t> {\n    type I<'a> where 't: 'a;\n}\nimpl<'s> S<'s> for u8 {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "the trait's lifetime");
+    errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl S for u8 {\n    type I<'a> = &'a u8;\n}\nimpl<'s> S for &'s u16 {\n    type I<'a> = &'a u16 where Self: 'a;\n}\nimpl<T: 'static> S for Vec<T> {\n    type I<'a> = u8;\n}\nimpl S for &'static str {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[], "outlives that hold");
+}
+
+#[test]
+fn part95_lifetimes_only_an_impl_trait_result_names() {
+    // (a lifetime that only the `impl Trait` result names (`use<'a>`, `+ 'a`) is early-bound, as rustc has it: a path
+    // may write it (rustc 1.97, impl-trait/member-constraints/incomplete-constraint.rs); an unused one is late-bound)
+    errors_at("fn new_defining_use<F: FnOnce(T) -> R, T, R>(_: F) {}\nfn rpit1<'a, 'b: 'b>(x: &'b ()) -> impl Sized + use<'a, 'b> {\n    new_defining_use(rpit1::<'a, 'b>);\n    x\n}\nfn r3<'a>(_x: ()) -> impl Sized + use<'a> {\n    let _ = r3::<'a>;\n}\nfn main() {}\n", &[], "use<..>");
+    errors_at("fn unused<'a, 'b: 'b>(x: &'b ()) -> &'b () {\n    let _ = unused::<'a, 'b>;\n    x\n}\nfn main() {}\n", &[(2, "E0794")], "an unused lifetime");
+}
+
+#[test]
+fn part95_review_gat_checks_in_other_shapes() {
+    // (each checked with rustc 1.97: a generic list spaced `< 'a`; an attribute before the value, which is reported at
+    // the value's line; an impl header split over lines; a self type through an alias that drops its lifetime, and an
+    // outlives that the trait's type arguments imply, are fine)
+    errors_at("pub trait A {\n    type X< 'a>: 'a;\n}\nimpl<'s> A for &'s () {\n    type X<'a> = &'s ();\n}\nfn main() {}\n", &[(5, "does not fulfill the required lifetime")], "spaced generic list");
+    errors_at("pub trait A {\n    type X<'a>: 'a;\n}\nimpl<'s> A for &'s () {\n    #[doc = \"a value\"]\n    type X<'a> =\n        &'s ();\n}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "an attribute");
+    errors_at("pub trait A {\n    type X<'a>;\n}\nimpl A for \n    &u8 {\n    type X<'a> = () where Self: 'a;\n}\nfn main() {}\n", &[(6, "impl has stricter requirements than trait")], "a header over lines");
+    errors_at("pub type Erased<'s> = ();\npub trait A<T> {\n    type X<'a> where Self: 'a;\n}\nimpl<'s> A<&'s ()> for Erased<'s> {\n    type X<'a> = ();\n}\npub trait B<'x, T> {\n    type X<'a> where Self: 'x;\n}\nimpl<'s, 't> B<'s, &'s &'t ()> for &'t () {\n    type X<'a> = ();\n}\nfn main() {}\n", &[], "an alias, the trait's arguments");
+}

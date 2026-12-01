@@ -1904,6 +1904,9 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
     }
     let mut k = crate::wf::Known::default();
     k.add_generics(g);
+    // (a generic associated type's own lifetimes, of which nothing but 'static and themselves is known to outlive
+    // another: `type Item<'a> = &'a ();` against `type Item<'a>: 'static;`)
+    k.add_generics(mg);
     // (what the header's types imply: the self type's and the trait's type arguments' (`Foo<'a, &'a &'b ()>`, 'b: 'a))
     // (a struct or enum there whose declaration bounds its lifetimes (`struct Static<'a: 'static>`) implies those
     // bounds, which Known does not read: not checked)
@@ -1927,8 +1930,16 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
     }
     let mut named = vec![];
     named_lifetimes_deep(value, &mut named, 0);
+    let own: Vec<&String> = mg.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
     for b in bounds {
-        let x = if b == "'static" { b.clone() } else { (*args.get(b[1..].parse::<usize>().ok()?)?).clone() };
+        let x = if b == "'static" {
+            b.clone()
+        } else if let Some(i) = b.strip_prefix("'g") {
+            // (a lifetime of the generic associated type's own, by its place: `'g0` for the first)
+            (*own.get(i.parse::<usize>().ok()?)?).clone()
+        } else {
+            (*args.get(b[1..].parse::<usize>().ok()?)?).clone()
+        };
         if x == "'_" {
             continue;
         }
@@ -1940,6 +1951,130 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
         }
     }
     None
+}
+
+/// An impl's generic associated type with no where clause, for a declaration whose where clause asks outlives of
+/// lifetimes (`type Item<'a> where Self: 'a;`, `where 't: 'a`): rustc asks the impl's value to repeat them, and reports
+/// at the value what does not hold whatever the lifetimes are: `Self: 'a` of `impl<'s> S for &'s u8` (E0477, "the type
+/// `&'s u8` does not fulfill the required lifetime"), of `impl<T> S for Vec<T>` (E0309), `'t: 'a` of the trait's lifetime
+/// (E0478). `theader`, `decl`: the trait's header and the declaration; `iheader`, `member`: the impl's. Only a self type
+/// of paths, references and tuples with lifetimes and parameters the impl names is read, and only `Self` and lifetimes
+/// as the predicates' subjects
+pub fn gat_where_unmet(src: &str, theader: &SrcItem, decl: &SrcItem, iheader: &SrcItem, member: &SrcItem, is_alias: &dyn Fn(&str) -> bool, lt_bounded: &dyn Fn(&str) -> bool) -> Option<String> {
+    let df = parse_file(src.get(decl.start..decl.end)?).ok()?;
+    let ItemKind::Type(_, dg, _, None) = &df.items.first()?.kind else { return None };
+    if dg.preds.is_empty() {
+        return None;
+    }
+    let mf = parse_file(src.get(member.start..member.end)?).ok()?;
+    let ItemKind::Type(_, mg, _, Some(_)) = &mf.items.first()?.kind else { return None };
+    if !mg.preds.is_empty() {
+        return None;
+    }
+    let tf = parse_file(&format!("{}}}", src.get(theader.start..theader.end)?)).ok()?;
+    let ItemKind::Trait(_, tg, _, _) = &tf.items.first()?.kind else { return None };
+    let hf = parse_file(&format!("{}}}", src.get(iheader.start..iheader.end)?)).ok()?;
+    let ItemKind::Impl(ig, Some((false, tp)), self_ty, _) = &hf.items.first()?.kind else { return None };
+    let lts = |g: &Generics| -> Vec<String> { g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect() };
+    let (d_own, m_own, t_lts) = (lts(dg), lts(mg), lts(tg));
+    if d_own.len() != m_own.len() {
+        return None;
+    }
+    let t_args: Vec<String> = tp.segs.last()?.args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
+    // (a lifetime of the declaration's as the impl names it)
+    let map = |l: &str| -> Option<String> {
+        if l == "'static" {
+            return Some(l.to_string());
+        }
+        if let Some(i) = d_own.iter().position(|x| x == l) {
+            return m_own.get(i).cloned();
+        }
+        let i = t_lts.iter().position(|x| x == l)?;
+        t_args.get(i).cloned().filter(|a| a != "'_")
+    };
+    // (the self type: lifetimes and type parameters only where it is read whole)
+    fn plain(t: &PTy, depth: u32) -> bool {
+        depth < 12
+            && match t {
+                PTy::Ref(l, _, i) => l.is_some() && plain(i, depth + 1),
+                PTy::Tuple(ts) => ts.iter().all(|t| plain(t, depth + 1)),
+                PTy::Slice(i) | PTy::Array(i, _) => plain(i, depth + 1),
+                PTy::Path(None, p) => p.segs.iter().all(|s| s.fn_args.is_none() && s.args.iter().all(|a| match a {
+                    crate::parse::GArg::Ty(t) => plain(t, depth + 1),
+                    crate::parse::GArg::Lifetime(l) => l != "'_",
+                    _ => false,
+                })),
+                _ => false,
+            }
+    }
+    // (a type alias may drop a lifetime it names (`type Erased<'s> = ();`), and its body is not read here)
+    if !plain(self_ty, 0) || path_names(self_ty, 0).iter().any(|n| lt_bounded(n) || is_alias(n)) {
+        return None;
+    }
+    let mut k = crate::wf::Known::default();
+    k.add_generics(ig);
+    k.add_generics(mg);
+    k.implied(self_ty, 0);
+    // (and what the trait's type arguments imply: `A<'s, &'s &'t ()>` gives `'t: 's`)
+    for s in &tp.segs {
+        for a in &s.args {
+            if let crate::parse::GArg::Ty(t) = a {
+                if path_names(t, 0).iter().any(|n| lt_bounded(n) || is_alias(n)) {
+                    return None;
+                }
+                k.implied(t, 0);
+            }
+        }
+    }
+    let mut named = vec![];
+    named_lifetimes_deep(self_ty, &mut named, 0);
+    let tparams: Vec<String> = path_names(self_ty, 0).into_iter().filter(|n| k.tparams.contains(n)).collect();
+    for (subj, bs) in &dg.preds {
+        let PTy::Path(None, p) = subj else { continue };
+        if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+            continue;
+        }
+        let s = p.segs[0].name.as_str();
+        for b in bs {
+            let Bound::Lifetime(l) = b else { continue };
+            let Some(y) = map(l) else { return None };
+            if s == "Self" {
+                for x in named.iter().filter(|x| *x != "'static") {
+                    if !k.lts.contains(x) || k.vague.contains(x) {
+                        return None;
+                    }
+                    if !k.outlives(x, &y) {
+                        return Some(format!("the type `{}` does not fulfill the required lifetime (it must outlive `{y}`) (E0477)", crate::parse::ty_text(self_ty)));
+                    }
+                }
+                for n in &tparams {
+                    if k.vague.contains(n) {
+                        return None;
+                    }
+                    if !k.outlives(n, &y) {
+                        return Some(format!("the parameter type `{n}` may not live long enough (it must outlive `{y}`) (E0309)"));
+                    }
+                }
+            } else if s.starts_with('\'') {
+                let Some(x) = map(s) else { return None };
+                if !k.outlives(&x, &y) {
+                    return Some(format!("lifetime bound not satisfied (`{x}` must outlive `{y}`, which the trait's declaration of the type asks) (E0478)"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The lifetime bounds a generic associated type's declaration gives it by its own lifetimes (`type Item<'a>: 'a;`),
+/// as `'g0` for the first of them, which the program's summaries do not keep (assoc_value_unmet reads them)
+pub fn gat_own_lifetime_bounds(member: &str) -> Vec<String> {
+    let Ok(f) = parse_file(member) else { return vec![] };
+    let Some(ItemKind::Type(_, g, bs, None)) = f.items.first().map(|i| &i.kind) else { return vec![] };
+    let own: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
+    bs.iter()
+        .filter_map(|b| if let Bound::Lifetime(l) = b { own.iter().position(|x| *x == l).map(|i| format!("'g{i}")) } else { None })
+        .collect()
 }
 
 fn dyn_obls(g: &Generics, tys: &[&PTy], out: &mut Vec<crate::types::WfObl>) {

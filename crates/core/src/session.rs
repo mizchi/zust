@@ -1739,24 +1739,89 @@ impl Session {
         }
         // (an impl's associated type's value against the lifetime bounds its trait's declaration gives it (E0477))
         {
-            let decl: crate::fxhash::FxMap<(&str, &str), Vec<String>> = sums
-                .iter()
-                .flat_map(|sm| sm.assoc_bounds.iter())
-                .filter_map(|(t, n, bs)| {
+            let mut decl: crate::fxhash::FxMap<(&str, &str), Vec<String>> = Default::default();
+            // (the declarations of generic associated types with a where clause: the trait, the name, the item)
+            let mut gat_where: Vec<(&str, &str, usize)> = vec![];
+            for (i, sm) in sums.iter().enumerate() {
+                if sm.assoc_bounds.is_empty() {
+                    continue;
+                }
+                for (t, n, bs) in &sm.assoc_bounds {
                     let lb: Vec<String> = bs.iter().filter(|b| b.starts_with('\'')).cloned().collect();
-                    (!lb.is_empty()).then_some(((t.as_str(), n.as_str()), lb))
-                })
-                .collect();
-            if !decl.is_empty() {
-                let aliases: crate::fxhash::FxSet<&str> = sums.iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.as_str())).collect();
-                let is_alias = |n: &str| aliases.contains(n) || aliases.iter().any(|a| a.rsplit("::").next() == Some(n));
-                // (the structs and enums whose declarations bound their lifetimes (`struct Static<'a: 'static>`))
-                let bounded: crate::fxhash::FxSet<&str> = sums
-                    .iter()
+                    if !lb.is_empty() {
+                        decl.insert((t.as_str(), n.as_str()), lb);
+                    }
+                }
+                // (and those a generic associated type's declaration gives it by its own lifetimes (`type Item<'a>:
+                // 'a;`), which the summaries do not keep: read from the program's declarations that write one)
+                let (Some(it), Some((tr, n, _))) = (items[..user_src].get(i), sm.assoc_bounds.first()) else { continue };
+                if !matches!(it.kind, ItemKind::TraitMember(_)) {
+                    continue;
+                }
+                let Some(raw) = src.get(it.start..it.end) else { continue };
+                // (a generic list with a lifetime, however it is spaced: `type X< 'a>`)
+                if !raw.contains('<') || !raw.contains('\'') {
+                    continue;
+                }
+                let own = crate::ast_summary::gat_own_lifetime_bounds(raw);
+                if !own.is_empty() {
+                    decl.entry((tr.as_str(), n.as_str())).or_default().extend(own);
+                }
+                if raw.contains("where") {
+                    gat_where.push((tr.as_str(), n.as_str(), i));
+                }
+            }
+            // (an associated type's value, past its `=`, as rustc reports it)
+            // (the `=` after the `type` keyword, past the member's attributes and comments: `#[doc = ".."]`)
+            let at_value = |it: &SrcItem| {
+                let raw = blank_comments(src.get(it.start..it.end).unwrap_or(""));
+                let b = raw.as_bytes();
+                let mut i = 0;
+                loop {
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if !raw[i..].starts_with("#[") {
+                        break;
+                    }
+                    let mut d = 0i32;
+                    while i < b.len() {
+                        match b[i] {
+                            b'[' => d += 1,
+                            b']' => {
+                                d -= 1;
+                                if d == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                match raw[i..].find('=').map(|e| i + e) {
+                    Some(eq) => {
+                        let abs = it.start + eq + 1 + raw[eq + 1..].len() - raw[eq + 1..].trim_start().len();
+                        (src[..abs].matches('\n').count() + 1, abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1)
+                    }
+                    None => (it.line, 1),
+                }
+            };
+            // (the structs and enums whose declarations bound their lifetimes (`struct Static<'a: 'static>`))
+            let bounded: crate::fxhash::FxSet<&str> = if decl.is_empty() && gat_where.is_empty() {
+                Default::default()
+            } else {
+                sums.iter()
                     .filter(|sm| sm.adt_regions.as_ref().is_some_and(|r| !r.outlives.is_empty()))
                     .flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())))
-                    .collect();
-                let lt_bounded = |n: &str| bounded.contains(n) || bounded.iter().any(|a| a.rsplit("::").next() == Some(n));
+                    .collect()
+            };
+            let lt_bounded = |n: &str| bounded.contains(n) || bounded.iter().any(|a| a.rsplit("::").next() == Some(n));
+            let aliases: crate::fxhash::FxSet<&str> =
+                if decl.is_empty() && gat_where.is_empty() { Default::default() } else { sums.iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.as_str())).collect() };
+            let is_alias = |n: &str| aliases.contains(n) || aliases.iter().any(|a| a.rsplit("::").next() == Some(n));
+            if !decl.is_empty() {
                 for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
                     let ItemKind::ImplMember(h) = it.kind else { continue };
                     let Some(tr) = sums.get(h as usize).and_then(|hs| hs.impl_trait.as_deref()) else { continue };
@@ -1765,7 +1830,31 @@ impl Session {
                     for a in &sm.assocs {
                         let Some(bs) = decl.get(&(short, a.name.as_str())) else { continue };
                         if let Some((x, v)) = crate::ast_summary::assoc_value_unmet(&src, &items[h as usize], it, bs, &is_alias, &lt_bounded) {
-                            return Err(format!("{}:1: the type `{v}` does not fulfill the required lifetime (it must outlive `{x}`) (E0477)", it.line));
+                            let (line, col) = at_value(it);
+                            return Err(format!("{line}:{col}: the type `{v}` does not fulfill the required lifetime (it must outlive `{x}`) (E0477)"));
+                        }
+                    }
+                }
+            }
+            // (an impl's generic associated type with no where clause, for a declaration whose where clause asks
+            // outlives (`type Item<'a> where Self: 'a;`): rustc asks the impl to repeat them, where they do not hold
+            // whatever the lifetimes are (E0477 / E0309 / E0478 at the value, generic-associated-types/issue-92033.rs))
+            if !gat_where.is_empty() {
+                for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                    let ItemKind::ImplMember(h) = it.kind else { continue };
+                    let Some(tr) = sums.get(h as usize).and_then(|hs| hs.impl_trait.as_deref()) else { continue };
+                    let short = tr.split('<').next().unwrap_or(tr).trim();
+                    let short = short.rsplit("::").next().unwrap_or(short);
+                    for a in &sm.assocs {
+                        let Some(&(_, _, d)) = gat_where.iter().find(|g| g.1 == a.name && g.0.rsplit("::").next() == Some(short)) else { continue };
+                        let ItemKind::TraitMember(th) = items[d].kind else { continue };
+                        // (only a trait of its name declared once)
+                        if sums[..user_src].iter().filter(|s| s.trait_decl.as_deref().is_some_and(|x| x.rsplit("::").next() == Some(short))).count() != 1 {
+                            continue;
+                        }
+                        if let Some(m) = crate::ast_summary::gat_where_unmet(&src, &items[th as usize], &items[d], &items[h as usize], it, &is_alias, &lt_bounded) {
+                            let (line, col) = at_value(it);
+                            return Err(format!("{line}:{col}: {m}"));
                         }
                     }
                 }
@@ -1978,6 +2067,11 @@ impl Session {
                 }
                 let Some(tr) = sums.get(h as usize).and_then(|s| s.impl_trait.as_deref()) else { continue };
                 if sums[..user_src].iter().filter(|s| s.trait_decl.as_deref() == Some(tr)).count() != 1 {
+                    continue;
+                }
+                // (a where clause that holds whatever the lifetimes are: `where Self: 'a` of an impl without generics
+                // for a type that names no lifetime but 'static (`impl A for u8`), which rustc proves from nothing)
+                if self_outlives_trivially(t, src.get(items[h as usize].start..items[h as usize].end).unwrap_or("")) {
                     continue;
                 }
                 let decl = items[..user_src].iter().find(|d| {
@@ -15136,6 +15230,33 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     None
+}
+
+/// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only `Self: 'x`
+/// bounds that hold whatever the lifetimes are: the impl (header: its text) has no generics, and its self type names no
+/// lifetime but 'static and no reference (an elided one is a lifetime of the impl's)
+fn self_outlives_trivially(member: &str, header: &str) -> bool {
+    let Some((_, v)) = member.split_once('=') else { return false };
+    let Some(w) = v.find("where") else { return false };
+    let preds: String = v[w + 5..].chars().filter(|c| !c.is_whitespace()).collect();
+    let preds = preds.trim_end_matches(';').trim_end_matches(',');
+    let only_self = !preds.is_empty()
+        && preds.split(',').all(|p| p.strip_prefix("Self:").is_some_and(|b| !b.is_empty() && b.split('+').all(|l| l.starts_with('\'') && l.len() > 1)));
+    if !only_self {
+        return false;
+    }
+    let h = header.trim_start();
+    let h = h.strip_prefix("unsafe").map(str::trim_start).unwrap_or(h);
+    let Some(h) = h.strip_prefix("impl") else { return false };
+    if h.trim_start().starts_with('<') {
+        return false;
+    }
+    let Some((_, self_ty)) = h.rsplit_once(" for ") else { return false };
+    let self_ty = self_ty.split('{').next().unwrap_or("").replace("'static", "");
+    if self_ty.trim().is_empty() {
+        return false;
+    }
+    !self_ty.contains('\'') && !self_ty.contains('&') && !self_ty.contains("where") && !self_ty.contains("dyn") && !self_ty.contains("impl")
 }
 
 /// E0803: a fn's where clause on a qualified projection (`<() as Project<'a, 'b>>::Item: Eq`) whose impl requires an

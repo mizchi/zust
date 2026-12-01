@@ -10405,10 +10405,13 @@ pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
     let (early, _) = early_bound(Some(r), &sig.generics, &mut names);
     let mut n_early = 0;
     let mut late = false;
+    // (a result whose regions are not all read (`impl Sized + use<'a>`, `<T as Tr<'a>>::X`): a lifetime it may name
+    // that no parameter does is taken as early-bound, as rustc has one that only the result names)
+    let out_unknown = out.iter().flatten().any(|&x| x == crate::types::R_UNKNOWN);
     for (k, &e) in early.iter().enumerate() {
         let c = (r.outer as usize + k) as u8;
         let in_ins = ins.iter().flatten().any(|&x| x == c);
-        let in_out = out.iter().flatten().any(|&x| x == c);
+        let in_out = out_unknown || out.iter().flatten().any(|&x| x == c);
         if e || (in_out && !in_ins) {
             n_early += 1;
         } else {
