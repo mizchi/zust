@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796150255230,
+  "lastUpdate": 1796150259373,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -213827,6 +213827,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b3efef948ceeec861018f5e4cbabb6cb917e33e4"
         },
         "date": 1796149337608,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2016,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.08,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1615,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5668,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cda2b9914e8a65a02da60577f0169cffd05daa06",
+          "message": "Merge pull request #565 from mizchi/fix/zustscript-recursive-boundary\n\nDiagnose recursive scalar layouts at the zustscript Wasm boundary",
+          "timestamp": "2026-12-02T03:19:42+09:00",
+          "tree_id": "1772b3e92b0baf41a41366d5aebf7a30f67be081",
+          "url": "https://github.com/mizchi/zust/commit/cda2b9914e8a65a02da60577f0169cffd05daa06"
+        },
+        "date": 1796150258704,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
