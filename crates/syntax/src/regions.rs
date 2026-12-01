@@ -803,11 +803,24 @@ impl<'a> Slots<'a> {
                 },
                 _ => None,
             };
+            // (and a qualified one also by its trait's lifetime arguments, `T::Output@'b` of `<T as Tr<'b>>::Output`: a
+            // projection of a bound under a binder is another type for each (regionck's rg_hr_proj_targ))
+            let qual_lts: Option<String> = match lhs {
+                PTy::Path(Some(_), p) if p.segs.len() >= 2 => {
+                    let tseg = &p.segs[p.segs.len() - 2];
+                    let ls: Vec<&str> = tseg.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+                    (!ls.is_empty() && ls.len() == tseg.args.len()).then(|| ls.join(","))
+                }
+                _ => None,
+            };
             if let Some(name) = proj {
                 for b in bs {
                     if let Bound::Lifetime(l) = b {
                         let c = me.code(Some(l));
                         ty_outlives.push((name.clone(), c));
+                        if let Some(q) = &qual_lts {
+                            ty_outlives.push((format!("{name}@{q}"), c));
+                        }
                     }
                 }
                 return;

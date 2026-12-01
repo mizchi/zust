@@ -8499,16 +8499,55 @@ impl Program {
                     }
                     continue;
                 }
-                match self.evaluate(st, tr) {
-                    Certainty::No => return Some(format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.tn(st))),
+                // (the bound's type arguments for these arguments too, normalized as the subject is (`where u8: FI<X>`,
+                // `for<'a> Self::Item<'a>: FuncInput<'a, Self::Item<'a>>`): the solver reads them as written, and a
+                // blanket impl's where clauses on them were unknown (generic-associated-types/issue-101020.rs))
+                let inst = self.pred_bound_args(tr, b, &names, args);
+                let text = inst.as_ref().map(|(n, ts)| format!("{n}<{}>", ts.iter().map(|&t| self.tn(t)).collect::<Vec<_>>().join(", ")));
+                let tri = text.as_deref().unwrap_or(tr);
+                match self.evaluate(st, tri) {
+                    Certainty::No => return Some(format!("the trait bound `{}: {tri}` is not satisfied (E0277)", self.tn(st))),
                     Certainty::Maybe(MaybeCause::Cycle) => {
-                        return Some(format!("overflow evaluating the requirement `{}: {tr}` (E0275)", self.tn(st)));
+                        return Some(format!("overflow evaluating the requirement `{}: {tri}` (E0275)", self.tn(st)));
                     }
                     _ => {}
+                }
+                // (and by the trait solver, where the bound has type arguments: a blanket impl's where clauses on its
+                // other parameters count (`impl<T, F> FI<F> for T where F: Foo<T>`), which evaluate does not read)
+                if inst.is_some() || (tr.contains('<') && !args.iter().any(|&a| self.names_placeholder(a, 0))) {
+                    let h = match inst {
+                        Some((n, ts)) => self.tdb.holds_with(self, st, &n, ts),
+                        None => self.tdb.holds_in(self, st, tr, &names, args),
+                    };
+                    if h == crate::traits::Ans::No {
+                        return Some(format!("the trait bound `{}: {tri}` is not satisfied (E0277)", self.tn(st)));
+                    }
                 }
             }
         }
         None
+    }
+
+    /// A bound `tr` of a fn's where clause: its trait's name, and its type arguments as these arguments `args` of the
+    /// fn's parameters `names` make them (pred_subject). None when it has none, or bindings or `Fn(..)` sugar, or one is
+    /// not known or names a placeholder or a closure
+    fn pred_bound_args(&self, tr: &str, sig: &FnSig, names: &[&str], args: &[Ty]) -> Option<(String, Vec<Ty>)> {
+        if !tr.contains('<') || tr.contains('=') || tr.contains('(') {
+            return None;
+        }
+        let (n, a) = crate::ast_summary::bound_args(tr)?;
+        if a.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(a.len());
+        for x in &a {
+            let t = self.pred_subject(x, "", sig, names, args)?;
+            if self.has_param(t) || self.names_placeholder(t, 0) || matches!(t, Ty::Struct(s) if self.closure_of_struct.contains_key(&self.base_of(s))) {
+                return None;
+            }
+            out.push(t);
+        }
+        Some((n, out))
     }
 
     /// fn_pred_error of a std trait `tr` that the program's struct or enum `t` is of derives: the first of its type
@@ -8604,6 +8643,18 @@ impl Program {
                         return None;
                     }
                     found = Some(v);
+                }
+            }
+            // (an impl whose value is a projection of its own parameter's (`impl<I: L2> L2 for &mut I { type It =
+            // I::It; }`), which normalize leaves: by the trait solver's normalization, of the program's traits)
+            if found.is_none() {
+                for tr in traits.iter().filter(|t| self.tdb.user.contains(t.rsplit("::").next().unwrap_or(t))) {
+                    if let Some(v) = self.tdb.normalize(self, base, &a.name, Some(tr)).filter(|&v| !self.has_param(v) && !self.mentions_assoc(v)) {
+                        if found.is_some_and(|f| f != v) {
+                            return None;
+                        }
+                        found = Some(v);
+                    }
                 }
             }
             found
