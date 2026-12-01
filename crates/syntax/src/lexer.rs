@@ -5377,30 +5377,17 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // (a name a `use` in a block (a fn body) imports, seen in that block only: (its `{`, its `}`, the name used, the new
     // name). The innermost block's wins over the module's items and imports)
     let mut block_imports: Vec<(usize, usize, Vec<u8>, Vec<u8>, usize, u8)> = vec![];
-    // A local value item hides a glob throughout its block, including before the declaration.
-    if src.contains("spin_loop_hint") {
-        for at in 1..toks.len() {
-            if !is_id(at, b"spin_loop_hint") || !matches!(tok(at - 1), b"fn" | b"const" | b"static") { continue; }
-            let block = block_of[at];
-            named_atomic_imports.insert((block, tok(at).to_vec()));
-            let sc = scope_of(at);
-            if let Some(&end) = close_at.get(&block) && (sc == usize::MAX || mods[sc].1 != block) {
-                block_imports.push((block, end, tok(at).to_vec(), tok(at).to_vec(), sc, NS_VALUE));
-            }
-        }
-    }
     // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a
     //  struct / union both (a tuple struct's constructor); one defined twice under a name, both)
-    let mut def_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
-    for d in &defs {
-        let kw = if d.2 >= 2 && is_id(d.2 - 1, b"mut") { d.2 - 2 } else { d.2.saturating_sub(1) };
-        let ns = if is_id(kw, b"fn") || is_id(kw, b"const") || is_id(kw, b"static") {
+    let item_namespace = |at: usize| {
+        let kw = if at >= 2 && is_id(at - 1, b"mut") { at - 2 } else { at.saturating_sub(1) };
+        if is_id(kw, b"fn") || is_id(kw, b"const") || is_id(kw, b"static") {
             NS_VALUE
-        } else if is_id(kw, b"enum") || is_id(kw, b"trait") || is_id(kw, b"type") || is_id(kw, b"union") {
+        } else if is_id(kw, b"enum") || is_id(kw, b"trait") || is_id(kw, b"type") || is_id(kw, b"union") || is_id(kw, b"mod") {
             NS_TYPE
         } else if is_id(kw, b"struct") {
             // (a braced struct is a type only; a tuple or unit struct's name is its constructor too)
-            let mut q = d.2 + 1;
+            let mut q = at + 1;
             if q < toks.len() && is_sym(q, b'<') {
                 let mut depth = 0i32;
                 while q < toks.len() {
@@ -5422,8 +5409,26 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             if q < toks.len() && is_sym(q, b'{') { NS_TYPE } else { NS_ANY }
         } else {
             NS_ANY
-        };
-        *def_ns.entry((d.1, d.0.clone())).or_insert(0) |= ns;
+        }
+    };
+    let mut def_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
+    for d in &defs {
+        *def_ns.entry((d.1, d.0.clone())).or_insert(0) |= item_namespace(d.2);
+    }
+    // A block's own item takes precedence over a standard glob in its namespace.
+    if src.contains("spin_loop_hint") {
+        for at in 1..toks.len() {
+            let imported_ns = match tok(at) { b"atomic" => NS_TYPE, b"spin_loop_hint" => NS_VALUE, _ => continue };
+            let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
+            if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
+            let ns = item_namespace(at);
+            let block = block_of[at];
+            if ns & imported_ns != 0 { named_atomic_imports.insert((block, tok(at).to_vec())); }
+            let sc = scope_of(at);
+            if let Some(&end) = close_at.get(&block) && (sc == usize::MAX || mods[sc].1 != block) {
+                block_imports.push((block, end, tok(at).to_vec(), tok(at).to_vec(), sc, ns));
+            }
+        }
     }
     // (what is written `pub`: modules, items, and the aliases, globs and imports below)
     let mod_pub: Vec<bool> = mods.iter().map(|m| m.1 >= 2 && pub_before(&toks, s, m.1 - 2)).collect();
@@ -5562,9 +5567,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 _ => return None,
             };
             let block = block_of[k];
-            if named_atomic_imports.contains(&(block, child.to_vec()))
-                || defs.iter().any(|(n, _, at)| n == child && block_of[*at] == block)
-                || mods.iter().any(|(m, open, _)| m.last().is_some_and(|n| n == child) && block_of[open - 2] == block) {
+            if named_atomic_imports.contains(&(block, child.to_vec())) {
                 return None;
             }
             let mut full = path.clone();

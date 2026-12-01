@@ -20,6 +20,7 @@ fn main() {
     println!("{}", atomic::spin_loop_hint());
     imported();
     through_glob();
+    local_items();
 }
 
 fn imported() {
@@ -41,5 +42,17 @@ fn through_glob() {
     {
         fn spin_loop_hint() -> u32 { 9 }
         assert_eq!(spin_loop_hint(), 9);
+    }
+}
+
+
+fn local_items() {
+    use std::sync::*;
+    use std::sync::atomic::*;
+    {
+        mod atomic { pub fn spin_loop_hint() -> u32 { 11 } }
+        struct spin_loop_hint;
+        let _: spin_loop_hint = spin_loop_hint;
+        assert_eq!(atomic::spin_loop_hint(), 11);
     }
 }
