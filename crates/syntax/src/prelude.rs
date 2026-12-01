@@ -463,7 +463,7 @@ fn impls_cmp_trait(src: &str) -> bool {
 fn open_range(src: &str) -> bool {
     // `(1..)` / `(start..)`: only an identifier or digits between `(` and `..)`
     let b = src.as_bytes();
-    src.match_indices("..)").any(|(i, _)| {
+    src.contains("..)") && src.match_indices("..)").any(|(i, _)| {
         let mut k = i;
         while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
             k -= 1;
@@ -474,7 +474,7 @@ fn open_range(src: &str) -> bool {
 
 /// Look for `..` with neither bound. Keep ambiguous contexts so selection never drops a needed type.
 fn full_range(src: &str) -> bool {
-    src.match_indices("..").any(|(i, _)| {
+    src.contains("..") && src.match_indices("..").any(|(i, _)| {
         let before = src[..i].trim_end();
         let after = src[i + 2..].trim_start();
         let ident = |c: char| c.is_alphanumeric() || c == '_';
@@ -1848,13 +1848,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
                 // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
                 // or as Formatter's path, `fmt::Formatter::align(f)`)
-                let fmt_member = method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member {
+                let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member() {
                     continue;
                 }
                 // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
                 // the name alone, for that type's)
                 if *n == "align" {
+                    let fmt_member = fmt_member();
                     if fmt_member && !names.contains(&FMT_ALIGN) {
                         names.push(FMT_ALIGN);
                     }
@@ -2582,7 +2583,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("RangeFrom");
     }
     // The expression `..` can be passed or bound without spelling its unit struct's name.
-    if sc.any_pre("range_full", &[".."], &full_range) {
+    if !need.contains("RangeFull") && sc.any_pre("range_full", &[".."], &full_range) {
         need.insert("RangeFull");
     }
     // `{:e}` / `{:.3E}`: exponent notation
@@ -3240,6 +3241,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         cache.items = Some(picked);
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn full_ranges_select_the_unit_struct_without_a_type_name() {
+    for src in ["fn f() { let r = ..; }", "fn f() { take(/* lower */ .. /* upper */); }"] {
+        let items = crate::lexer::split(src).unwrap();
+        assert!(select(src, &items).contains("struct RangeFull"), "{src}");
+    }
+    for bounded in ["0..10", "from..", "..end", "..=10"] {
+        assert!(!full_range(bounded), "{bounded}");
+    }
 }
 
 #[cfg(test)]
