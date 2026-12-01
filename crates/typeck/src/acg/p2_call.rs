@@ -5122,11 +5122,20 @@ impl Cx<'_> {
                 }
                 // (a value of a type with an IntoIterator impl of the program's (proc-macro2's `debug_list().entries(
                 // self.clone())` of a TokenStream): its `into_iter(self)`, as std's `I: IntoIterator` takes it)
-                if let Ty::Struct(sid) = t {
-                    let own = self.prog.self_method(sid, "into_iter").is_some_and(|f| {
+                // (or of a reference to one, `impl<'a> IntoIterator for &'a Seq` (regex-syntax's `zip(self)` of a
+                // `&Utf8Sequence`): the impl whose self is the reference)
+                let (by_ref, st) = match t {
+                    Ty::Ref(_, Ty::Struct(sid)) => (true, Some(*sid)),
+                    Ty::Struct(sid) => (false, Some(sid)),
+                    _ => (false, None),
+                };
+                if let Some(sid) = st {
+                    // (an impl for the reference is indexed as `Seq::__ref_into_iter`)
+                    let m = self.prog.self_method(sid, if by_ref { "__ref_into_iter" } else { "into_iter" });
+                    let own = m.is_some_and(|f| {
                         let s = &self.prog.sigs[f as usize];
                         s.has_self
-                            && !matches!(s.params.first(), Some(Ty::Ref(..)))
+                            && (by_ref || !matches!(s.params.first(), Some(Ty::Ref(..))))
                             && self.prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
                     });
                     if own {

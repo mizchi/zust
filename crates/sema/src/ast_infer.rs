@@ -3690,7 +3690,24 @@ impl Inf<'_> {
                 _ => false,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));
-            if seq || syntactic_array {
+            // (a value, or a reference to one, of a type with the program's IntoIterator impl for it, `zip(self)` of a
+            // `&Utf8Sequence` with `impl IntoIterator for &Utf8Sequence`: its into_iter)
+            let own = match base {
+                Some(Ty::Struct(s)) if Some(self.prog.base_of(s)) != vec_id && Some(self.prog.base_of(s)) != opt_id => {
+                    // (an impl for the reference is indexed as `Seq::__ref_into_iter`)
+                    let m = self.prog.self_method(s, if is_ref { "__ref_into_iter" } else { "into_iter" });
+                    m.is_some_and(|f| {
+                        let sg = &self.prog.sigs[f as usize];
+                        sg.has_self
+                            && (is_ref || !matches!(sg.params.first(), Some(Ty::Ref(..))))
+                            && self.prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
+                    }) && self.prog.self_method(s, "next").is_none()
+                }
+                _ => false,
+            };
+            if own {
+                avs[0] = self.expr_kept(mcall(args[0].clone(), "into_iter", vec![]), false);
+            } else if seq || syntactic_array {
                 let a = &args[0];
                 let it = if is_mut { "iter_mut" } else { "iter" };
                 let x = match (is_ref, a) {
