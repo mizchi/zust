@@ -2574,6 +2574,9 @@ impl Session {
         if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = adt_proj_wf_error(&src, &items, user.min(sums.len())) {
+            return Err(e);
+        }
         if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user) {
             return Err(e);
         }
@@ -14629,6 +14632,268 @@ fn param_maybe_unsized(text: &str, n: &str) -> bool {
 /// (implied-bounds/impl-header-unnormalized-types.rs). The summary's check leaves the lifetimes in a projection
 /// unchecked; this checks again with each such projection normalized. Only for an impl that declares no bounds and no
 /// where clause
+/// E0309 / E0310 at a field of a struct or an enum whose type is a projection (`<T as Dummy<'a>>::Out`, written or
+/// through a type alias) of a trait whose one impl is a blanket impl that asks `T: 'a` of its self type (`impl<'a, T>
+/// Dummy<'a> for T where T: 'a`), with T a type parameter of the definition that does not bound it by 'a. rustc checks
+/// the field's type well formed; the outlives requirements it infers for the definition come from references and
+/// other definitions' bounds, not from projections (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs). Not where
+/// 'a appears in the definition's other types, from which an outlives requirement may be inferred
+fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, Fields, GArg, GParam, ItemKind, Ty as PTy};
+    let n = user.min(items.len());
+    let text = |i: usize| src.get(items[i].start..items[i].end);
+    // (a struct, an enum or a type alias that writes a qualified path: most programs have none, and nothing here is
+    // parsed for them. The traits those paths name: only their impls are read)
+    let qualified = |t: &str| t.contains(" as ") && t.contains("::");
+    // (an item's head without its visibility: `strip_prefix`, which a string pattern's searcher does not set up for each
+    // of the program's items)
+    fn head(t: &str) -> &str {
+        let h = t.trim_start();
+        h.strip_prefix("pub(crate) ").or_else(|| h.strip_prefix("pub ")).unwrap_or(h)
+    }
+    let adt_like = |t: &str| {
+        let h = head(t);
+        h.starts_with("type ") || h.starts_with("struct ") || h.starts_with("enum ")
+    };
+    let mut named: Vec<&str> = vec![];
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t) && qualified(t)) else { continue };
+        for part in t.split(" as ").skip(1) {
+            let name = part.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
+            let name = name.rsplit("::").next().unwrap_or(name);
+            if !name.is_empty() && !named.contains(&name) {
+                named.push(name);
+            }
+        }
+    }
+    if named.is_empty() {
+        return None;
+    }
+    // (the traits whose one impl is a blanket impl `impl<'a, T> Tr<'a> for T` that bounds T by some of its lifetime
+    // arguments: by the trait's name, the positions of those arguments)
+    let mut impls: crate::fxhash::FxMap<String, Option<Vec<usize>>> = crate::fxhash::FxMap::default();
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::ImplHeader {
+            continue;
+        }
+        let Some(head) = text(i).filter(|h| named.iter().any(|t| h.contains(t))) else { continue };
+        let parsed = crate::parse::parse_file(&format!("{head}\n}}")).ok();
+        let Some(name) = parsed.as_ref().and_then(|f| match f.items.first().map(|x| &x.kind) {
+            Some(ItemKind::Impl(_, Some((_, tp)), ..)) => tp.segs.last().map(|s| s.name.clone()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let req = parsed.as_ref().and_then(|f| match f.items.first().map(|x| &x.kind) {
+            Some(ItemKind::Impl(g, Some((_, tp)), PTy::Path(None, sp), _)) if sp.segs.len() == 1 && sp.segs[0].args.is_empty() => {
+                let t = &sp.segs[0].name;
+                let lts: Vec<&String> = tp.segs.last()?.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l) } else { None }).collect();
+                let mut outl: Vec<String> = vec![];
+                for p in &g.params {
+                    if let GParam::Ty(x, bs, _) = p {
+                        if x == t {
+                            outl.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some(l.clone()) } else { None }));
+                        }
+                    }
+                }
+                for (pt, bs) in &g.preds {
+                    if matches!(pt, PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == *t) {
+                        outl.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some(l.clone()) } else { None }));
+                    }
+                }
+                g.params.iter().any(|p| matches!(p, GParam::Ty(x, ..) if x == t)).then(|| lts.iter().enumerate().filter(|(_, l)| outl.contains(*l)).map(|(k, _)| k).collect::<Vec<usize>>())
+            }
+            _ => None,
+        });
+        match impls.get_mut(&name) {
+            // (a second impl of the trait: which one a type parameter's projection takes is not this check's)
+            Some(slot) => *slot = None,
+            None => {
+                impls.insert(name, req.filter(|r| !r.is_empty()));
+            }
+        }
+    }
+    if impls.values().all(|r| r.is_none()) {
+        return None;
+    }
+    // (the program's type aliases: name, lifetime and type parameters, value; read before the definitions, which may
+    // come first and name them)
+    let mut aliases: crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)> = crate::fxhash::FxMap::default();
+    let head_of = |t: &str| head(t).to_string();
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t) && head_of(t).starts_with("type ") && qualified(t)) else { continue };
+        let Ok(f) = crate::parse::parse_file(t) else { continue };
+        if let Some(ItemKind::Type(name, g, _, Some(v))) = f.items.into_iter().next().map(|it| it.kind) {
+            let lts = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+            let tys = g.params.iter().filter_map(|p| if let GParam::Ty(x, ..) = p { Some(x.clone()) } else { None }).collect();
+            aliases.insert(name, (lts, tys, v));
+        }
+    }
+    let mut adts: Vec<(usize, crate::parse::Item)> = vec![];
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t)) else { continue };
+        if head_of(t).starts_with("type ") || (!qualified(t) && !aliases.keys().any(|a| t.contains(a.as_str()))) {
+            continue;
+        }
+        let Ok(f) = crate::parse::parse_file(t) else { continue };
+        let Some(it) = f.items.into_iter().next() else { continue };
+        if matches!(it.kind, ItemKind::Struct(..) | ItemKind::Enum(..)) {
+            adts.push((i, it));
+        }
+    }
+    // (a type with an alias's parameters replaced by its arguments)
+    fn subst(t: &PTy, ls: &[(String, String)], ts: &[(String, PTy)], depth: u32) -> PTy {
+        if depth > 16 {
+            return t.clone();
+        }
+        let go = |x: &PTy| subst(x, ls, ts, depth + 1);
+        let lt = |l: &String| ls.iter().find(|x| x.0 == *l).map(|x| x.1.clone()).unwrap_or_else(|| l.clone());
+        match t {
+            PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() && ts.iter().any(|x| x.0 == p.segs[0].name) => ts.iter().find(|x| x.0 == p.segs[0].name).map(|x| x.1.clone()).unwrap_or_else(|| t.clone()),
+            PTy::Path(q, p) => {
+                let mut p = p.clone();
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        match a {
+                            GArg::Ty(x) | GArg::Bind(_, x) => *x = go(x),
+                            GArg::Lifetime(l) => *l = lt(l),
+                            _ => {}
+                        }
+                    }
+                }
+                PTy::Path(q.as_ref().map(|q| Box::new(go(q))), p)
+            }
+            PTy::Ref(l, m, i) => PTy::Ref(l.as_ref().map(lt), *m, Box::new(go(i))),
+            PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(go(i))),
+            PTy::Slice(i) => PTy::Slice(Box::new(go(i))),
+            PTy::Array(i, n) => PTy::Array(Box::new(go(i)), n.clone()),
+            PTy::Tuple(v) => PTy::Tuple(v.iter().map(go).collect()),
+            t => t.clone(),
+        }
+    }
+    // (the projections of a type parameter in t, aliases expanded: (parameter, lifetime it must outlive, the path's
+    // position); and the lifetimes t names elsewhere)
+    fn walk(t: &PTy, aliases: &crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)>, impls: &crate::fxhash::FxMap<String, Option<Vec<usize>>>, at: Option<crate::parse::Pos>, out: &mut Vec<(String, String, crate::parse::Pos)>, other: &mut Vec<String>, depth: u32, expanded: u32) {
+        // (nesting and alias expansions counted apart: an alias that expands to itself stops at the second limit)
+        if depth > 16 || expanded > 8 {
+            return;
+        }
+        match t {
+            PTy::Path(Some(q), p) => {
+                let k = p.segs.len();
+                let req = (k >= 2).then(|| &p.segs[k - 2]).and_then(|ts| impls.get(&ts.name).cloned().flatten().map(|r| (ts, r)));
+                if let (PTy::Path(None, qp), Some((ts, r))) = (&**q, req) {
+                    if qp.segs.len() == 1 && qp.segs[0].args.is_empty() {
+                        let lts: Vec<&String> = ts.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l) } else { None }).collect();
+                        for &i in &r {
+                            if let Some(l) = lts.get(i) {
+                                out.push((qp.segs[0].name.clone(), (*l).clone(), at.unwrap_or(p.pos)));
+                            }
+                        }
+                        return;
+                    }
+                }
+                crate::regions::lifetimes_in(t, other);
+            }
+            PTy::Path(None, p) => {
+                if let (1, Some((als, ats, v))) = (p.segs.len(), aliases.get(&p.segs[0].name)) {
+                    let args = &p.segs[0].args;
+                    let la: Vec<String> = args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
+                    let ta: Vec<PTy> = args.iter().filter_map(|a| if let GArg::Ty(x) = a { Some(x.clone()) } else { None }).collect();
+                    if la.len() == als.len() && ta.len() == ats.len() {
+                        let ls: Vec<(String, String)> = als.iter().cloned().zip(la).collect();
+                        let ts: Vec<(String, PTy)> = ats.iter().cloned().zip(ta).collect();
+                        walk(&subst(v, &ls, &ts, 0), aliases, impls, Some(at.unwrap_or(p.pos)), out, other, depth, expanded + 1);
+                        return;
+                    }
+                }
+                for sg in &p.segs {
+                    for a in &sg.args {
+                        match a {
+                            GArg::Ty(x) | GArg::Bind(_, x) => walk(x, aliases, impls, at, out, other, depth + 1, expanded),
+                            GArg::Lifetime(l) => other.push(l.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Ref(l, _, i) => {
+                if let Some(l) = l {
+                    other.push(l.clone());
+                }
+                walk(i, aliases, impls, at, out, other, depth + 1, expanded);
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, aliases, impls, at, out, other, depth + 1, expanded),
+            PTy::Tuple(v) => v.iter().for_each(|x| walk(x, aliases, impls, at, out, other, depth + 1, expanded)),
+            t => crate::regions::lifetimes_in(t, other),
+        }
+    }
+    for (i, it) in &adts {
+        let (g, fields): (&crate::parse::Generics, Vec<&PTy>) = match &it.kind {
+            ItemKind::Struct(_, g, f) => (g, match f {
+                Fields::Unit => vec![],
+                Fields::Tuple(v) => v.iter().collect(),
+                Fields::Named(v) => v.iter().map(|x| &x.1).collect(),
+            }),
+            ItemKind::Enum(_, g, vs) => (g, vs.iter().flat_map(|v| match &v.1 {
+                Fields::Unit => vec![],
+                Fields::Tuple(x) => x.iter().collect(),
+                Fields::Named(x) => x.iter().map(|y| &y.1).collect(),
+            }).collect()),
+            _ => continue,
+        };
+        let tps: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Ty(x, ..) = p { Some(x) } else { None }).collect();
+        if tps.is_empty() {
+            continue;
+        }
+        let mut out = vec![];
+        let mut other = vec![];
+        for f in &fields {
+            walk(f, &aliases, &impls, None, &mut out, &mut other, 0, 0);
+        }
+        // (what the definition bounds its parameter by: lifetimes, or a trait, which its where clause may make hold)
+        let bounds = |t: &str| -> Vec<&Bound> {
+            let mut v: Vec<&Bound> = vec![];
+            for p in &g.params {
+                if let GParam::Ty(x, bs, _) = p {
+                    if x == t {
+                        v.extend(bs.iter());
+                    }
+                }
+            }
+            for (pt, bs) in &g.preds {
+                if matches!(pt, PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == t) {
+                    v.extend(bs.iter());
+                }
+            }
+            v
+        };
+        for (t, l, pos) in out {
+            if !tps.contains(&&t) || other.contains(&l) {
+                continue;
+            }
+            let bs = bounds(&t);
+            // (a lifetime bound of another lifetime may give it through the definition's outlives (`T: 'b` with `'b:
+            // 'a`), a trait bound through the trait's (`T: Any`): not followed here, so either keeps it from an error)
+            if bs.iter().any(|b| matches!(b, Bound::Trait(..) | Bound::Lifetime(_))) {
+                continue;
+            }
+            let (code, what) = if l == "'static" { ("E0310", "'static".to_string()) } else { ("E0309", l.clone()) };
+            return Some(format!("{}:{}: the parameter type `{t}` may not live long enough (it must outlive `{what}`) ({code})", items[*i].line as usize + pos.line.max(1) as usize - 1, pos.col + 1));
+        }
+    }
+    None
+}
+
 fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{GArg, ItemKind, Ty as PTy};
     let n = user.min(sums.len()).min(items.len());
