@@ -8524,3 +8524,35 @@ fn part105_casts_to_an_expected_slice_reference() {
     // as &[i32]` is (rustc 1.97 accepts each))
     errors_at("pub fn b() -> usize { let x: &[i32] = &[1] as _; x.len() }\npub fn c() -> usize { let out: &mut &'static [i32] = &mut (&[1] as _); out.len() }\nfn main() {}\n", &[], "as _ to an expected slice reference");
 }
+
+#[test]
+fn part106_ref_mut_bindings_of_parameter_patterns() {
+    // (`(ref mut v, _w): (u8, u8)`, `ref mut x: u8`, `[ref mut a, _]` and `P { ref mut a }` as parameters, and a
+    // closure's `|(ref mut a, _b): (u8, u8)|`: the argument's own place, which rustc lets them borrow mutably
+    // (async-await/argument-patterns); a `let (ref mut a, _) = t;` of a local `t` not `mut` is still E0596; each checked
+    // against rustc 1.97)
+    errors_at("pub fn f5((ref mut v, _w): (u8, u8)) -> u8 { *v = 1; *v }\npub fn f6(ref mut x: u8) -> u8 { *x += 1; *x }\npub fn f7([ref mut a, _]: [u8; 2]) -> u8 { *a = 3; *a }\npub struct P { pub a: u8 }\npub fn f8(P { ref mut a }: P) -> u8 { *a = 4; *a }\npub fn g() -> u8 { let c = |(ref mut a, _b): (u8, u8)| { *a += 1; *a }; c((1, 2)) }\nfn main() {}\n", &[], "ref mut parameter patterns");
+    errors_at("pub fn k(t: (u8, u8)) -> u8 { let (ref mut a, _) = t; *a += 1; *a }\nfn main() {}\n", &[(1, "not declared as mutable")], "ref mut of a local not mut");
+}
+
+#[test]
+fn part106_bounds_apart_in_lifetimes_only() {
+    errors_at("trait Tr<'a> {}\ntype S<'a,'b,T> where T: Tr<'a> + Tr<'b> = T;\nfn main() {}\n", &[], "unenforced alias bounds");
+    errors_at("trait Tr<'a> {}\nfn f<'a,'b>() where unsafe fn(&'a ()): Tr<'a>, fn(&'b ()): Tr<'a> {}\nfn main() {}\n", &[], "different function pointer safety");
+    errors_at("trait Tr<'a> {}\nfn f<'a,'b>() where extern \"C\" fn(&'a ()): Tr<'a>, fn(&'b ()): Tr<'a> {}\nfn main() {}\n", &[], "different function pointer ABIs");
+    errors_at("trait Tr<'a,T> {}\nfn f<'a,'b,T:Tr<'a,[u8;1]> + Tr<'b,[u8;2]>>() {}\nfn main() {}\n", &[], "two distinct array lengths");
+    errors_at("trait Tr<'a,T> {}\nfn f<'a,'b,T:Tr<'a,[u8;2]> + Tr<'b,[u8;2]>>() {}\nfn main() {}\n", &[(2, "cannot satisfy")], "one array length");
+    errors_at("fn f<'a,'b>() where &'a (): Sized, &'b (): Sized {}\nfn main() {}\n", &[], "the built-in Sized bound");
+    errors_at("trait Tr<'a,'b> {}\nfn f<T:for<'x,'y> Tr<'x,'y> + for<'z> Tr<'z,'z>>() {}\nfn main() {}\n", &[], "different higher-ranked requirements");
+    errors_at("trait Tr<'a> {}\nstruct S<'a,'b>(&'a u8, &'b u8);\nimpl<'a,'b> S<'a,'b> { fn f<T:Tr<'a>+Tr<'b>>() {} }\nfn main() {}\n", &[(3, "cannot satisfy")], "method bounds name lifetimes from the impl");
+    // (two bounds of one trait on one type that differ in lifetimes only, as parameters' bounds or where clauses, on a
+    // struct, a fn or a trait's `Self` (lifetimes/issue-34979): E0283 at the first not under a binder of its own; the
+    // same bound twice, or other types, is not; each checked against rustc 1.97)
+    errors_at("pub trait Foo {}\nimpl<'a, T> Foo for &'a T {}\nstruct Ctx<'a>(&'a ())\nwhere\n    &'a (): Foo,\n    &'static (): Foo;\nfn main() {}\n", &[(5, "cannot satisfy")], "where clauses apart in lifetimes");
+    errors_at("pub trait Tr<'x> {}\npub fn f2<'a, T: Tr<'a> + Tr<'static>>(_t: T) {}\nfn main() {}\n", &[(2, "cannot satisfy `T: Tr<'a>`")], "bounds apart in lifetimes");
+    errors_at("pub trait Tr<'x> {}\npub fn f6<'a, T>(_t: T)\nwhere\n    T: for<'x> Tr<'x>,\n    T: Tr<'a>,\n{}\nfn main() {}\n", &[(5, "cannot satisfy `T: Tr<'a>`")], "one under a binder");
+    errors_at("pub trait Tr<'x> {}\npub trait Tr2<X> {}\npub fn f1<'a, T: Tr<'a> + Tr<'a>>(_t: T) {}\npub fn f4<T: Tr2<u8> + Tr2<u16>>(_t: T) {}\npub fn f8<'a, 'b, T: Tr2<&'a u8> + Tr2<&'b u16>>(_t: T) {}\nfn main() {}\n", &[], "bounds told apart");
+    // (one bound under binders of two names, `T: for<'a> Lifetime<'a>` and `for<'x> T: Lifetime<'x>`, is one bound
+    // (dropck/dropck_traits))
+    errors_at("pub trait Lifetime<'a> {}\npub struct Foo2<T: for<'a> Lifetime<'a>>(T) where for<'x> T: Lifetime<'x>;\nfn main() {}\n", &[], "one bound under two binders");
+}

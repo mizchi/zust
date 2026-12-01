@@ -35,7 +35,7 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
         attrs: vec![],
         sig: crate::parse::FnSig {
             name: "call".into(),
-            generics: crate::parse::Generics { params: vec![], preds: vec![] },
+            generics: crate::parse::Generics::default(),
             recv: None,
             recv_ty: None,
             params,
