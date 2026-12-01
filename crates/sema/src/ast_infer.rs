@@ -3504,6 +3504,12 @@ impl Inf<'_> {
             return self.seq_method(recv, n, args);
         }
         let r = self.expr(recv);
+        if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
+            let declared = self.gen_root.zip(self.gen_ty(recv, 0));
+            if let Some(t) = self.resolve(r).and_then(|t| self.prog.manually_drop_ref_clone(t, declared)) {
+                return self.known(t);
+            }
+        }
         // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
         // String, as the code generator's; the others are str's, through the deref below)
         if args.is_empty() && matches!(n, "clone" | "to_owned" | "into_string") {

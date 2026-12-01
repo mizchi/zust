@@ -4303,6 +4303,11 @@ impl Program {
         if let Some(r) = self.implements_std(t, tr) {
             return r;
         }
+        if tr == "Clone" {
+            if let Some(payload) = self.manually_drop_payload(t) {
+                return !self.maybe_unsized(payload) && !self.surely_not_clone_impl(payload, 0, true) && self.implements(payload, tr);
+            }
+        }
         // (every type is Sized but str, slices and dyn Trait)
         if tr == "Sized" {
             return !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_));
@@ -5564,7 +5569,7 @@ impl Program {
     /// Whether the generic types of a body's values are followed (the code generator's gen_ty, inference's gen_vars):
     /// for impls for references (ref_dispatch) and number-named trait methods (num_trait_methods)
     pub fn gen_tracked(&self) -> bool {
-        !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty()
+        !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty() || self.index.contains_key("ManuallyDrop::clone")
     }
 
     /// Whether a trait among `bounds` (a type parameter's, with their supertraits) declares `const n: Self`, as
@@ -7421,13 +7426,61 @@ impl Program {
         self.structs.any_placeholder.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn manually_drop_payload(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Struct(sid) = ty else { return None };
+        let base = self.base_of(sid);
+        if self.struct_index.get("ManuallyDrop") != Some(&base) || self.struct_item.get(base as usize).is_none_or(|&i| i < self.prelude_from) {
+            return None;
+        }
+        self.structs[sid as usize].args.first().copied()
+    }
+
+    /// The shared reference cloned by a method call on references to std's ManuallyDrop, if it is not the wrapper's Clone.
+    pub fn manually_drop_ref_clone(&self, mut receiver: Ty, declared: Option<(u32, Ty)>) -> Option<Ty> {
+        if !matches!(receiver, Ty::Ref(..)) {
+            return None;
+        }
+        let mut value = receiver;
+        while let Ty::Ref(_, inner) = value {
+            value = *inner;
+        }
+        self.manually_drop_payload(value)?;
+
+        // In generic code the receiver's written bounds choose the Clone impl, even when the instantiated type has others.
+        let mut written = receiver;
+        if let Some((root, ty)) = declared.filter(|(_, ty)| self.has_param(*ty)) {
+            let generics = &self.sigs.get(root as usize)?.generics;
+            let args: Vec<Ty> = generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
+            written = self.subst(ty, &args);
+        }
+
+        while let (Ty::Ref(true, written_inner), Ty::Ref(_, inner)) = (written, receiver) {
+            written = *written_inner;
+            receiver = *inner;
+        }
+        let Ty::Ref(false, inner) = receiver else { return None };
+        let Ty::Ref(false, written_inner) = written else {
+            return (matches!(written, Ty::Struct(sid) if self.is_placeholder(sid)) && !self.surely_not_clone_impl(written, 0, true)).then_some(receiver);
+        };
+        match *written_inner {
+            Ty::Ref(false, _) => Some(*inner),
+            Ty::Ref(true, _) => Some(receiver),
+            ty if self.maybe_unsized(ty) || self.surely_not_clone_impl(ty, 0, true) => Some(receiver),
+            _ => matches!(*inner, Ty::Ref(false, _)).then_some(*inner),
+        }
+    }
+
     /// Whether t is surely not Clone (`r.clone()` of `&t` is then the reference's clone): a type of the program with no
     /// clone and no derive, or an instance with such an argument (`Option<NoClone>`), but for the shared pointers
     pub fn surely_not_clone(&self, t: Ty, depth: u32) -> bool {
+        self.surely_not_clone_impl(t, depth, false)
+    }
+
+    fn surely_not_clone_impl(&self, t: Ty, depth: u32, trait_only: bool) -> bool {
         // (`&mut T` is not Clone: `Option<&mut T>` neither; an array or a Box is Clone when its element is)
         let sid = match t {
             Ty::Ref(true, _) => return true,
-            Ty::Array(e, _) | Ty::Box(e) => return depth <= 4 && self.surely_not_clone(*e, depth + 1),
+            Ty::Array(e, _) | Ty::Box(e) => return depth <= 4 && self.surely_not_clone_impl(*e, depth + 1, trait_only),
             Ty::Struct(sid) => sid,
             _ => return false,
         };
@@ -7443,18 +7496,22 @@ impl Program {
         let b = self.base_of(sid);
         let own = self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from);
         // (a clone of the program's own; std's (`Vec<T>`) is Clone when its arguments are)
-        if depth > 4 || (own && self.method(sid, "clone").is_some()) {
+        if depth > 4 || (own && !trait_only && self.method(sid, "clone").is_some()) {
             return false;
         }
         // (a closure is Clone when its captures are, whatever its signature: `|x: NotClone| -> NotClone {..}` is)
         if self.is_closure(b) {
-            return self.structs[sid as usize].fields.iter().any(|f| self.surely_not_clone(f.1, depth + 1));
+            return self.structs[sid as usize].fields.iter().any(|f| self.surely_not_clone_impl(f.1, depth + 1, trait_only));
         }
         let derived = self.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Clone"));
+        if own && trait_only && !derived {
+            // An inherent method named clone does not satisfy a wrapper's Clone bound.
+            return !self.impls.contains(&(b, "Clone".to_string())) && !self.blanket_traits.contains("Clone");
+        }
         if own && !derived && !self.implements(t, "Clone") {
             return true;
         }
-        self.clone_needs_args(b, own) && self.structs[sid as usize].args.iter().any(|&a| self.surely_not_clone(a, depth + 1))
+        self.clone_needs_args(b, own) && self.structs[sid as usize].args.iter().any(|&a| self.surely_not_clone_impl(a, depth + 1, trait_only))
     }
 
     /// A bound b makes its type Clone: `Clone`, `Copy`, a trait with one of them among its supertraits, or a trait zustc
@@ -7546,7 +7603,7 @@ impl Program {
     pub fn clone_needs_args(&self, b: u32, own: bool) -> bool {
         let name = self.structs[b as usize].name.as_str();
         own || name.starts_with("#tuple")
-            || matches!(name, "Option" | "Result" | "Vec" | "VecDeque" | "BinaryHeap" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "RefCell" | "Reverse")
+            || matches!(name, "Option" | "Result" | "Vec" | "VecDeque" | "BinaryHeap" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "RefCell" | "Reverse" | "ManuallyDrop")
     }
 
     /// sid is a placeholder (Program::placeholder); cheap when none was made
