@@ -6013,7 +6013,7 @@ impl Cx<'_> {
                     }
                 }
                 // (`Foo::tag(&s)`: the trait's method, not an inherent `tag` of the receiver's type)
-                if user {
+                if user || p.segs[0].name == "Hash" && p.segs[1].name == "hash" {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
                 let r = self.expr(m, expected);
