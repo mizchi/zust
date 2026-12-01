@@ -2727,88 +2727,6 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
 
 // ---------------------------------------------------------------- Closure lifting
 
-/// All the patterns within patterns (collects the bound names)
-fn pats_in_block(b: &Block, out: &mut Vec<String>) {
-    for s in &b.stmts {
-        match s {
-            Stmt::Let(p, _, init, els, ..) => {
-                ast_closure::pat_idents(p, out);
-                if let Some(e) = init {
-                    pats_in_expr(e, out);
-                }
-                if let Some(b) = els {
-                    pats_in_block(b, out);
-                }
-            }
-            Stmt::Expr(e, _) => pats_in_expr(e, out),
-            Stmt::Item(_) => {}
-        }
-    }
-}
-
-fn pats_in_expr(e: &Expr, out: &mut Vec<String>) {
-    match e {
-        Expr::Let(p, x) => {
-            ast_closure::pat_idents(p, out);
-            pats_in_expr(x, out);
-        }
-        Expr::Match(x, arms) => {
-            pats_in_expr(x, out);
-            for a in arms {
-                ast_closure::pat_idents(&a.pat, out);
-                if let Some(g) = &a.guard {
-                    pats_in_expr(g, out);
-                }
-                pats_in_expr(&a.body, out);
-            }
-        }
-        Expr::For(_, p, x, b) => {
-            ast_closure::pat_idents(p, out);
-            pats_in_expr(x, out);
-            pats_in_block(b, out);
-        }
-        Expr::Closure(_, ps, _, body, _) => {
-            for (p, _) in ps {
-                ast_closure::pat_idents(p, out);
-            }
-            pats_in_expr(body, out);
-        }
-        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => pats_in_block(b, out),
-        Expr::If(c, t, els) => {
-            pats_in_expr(c, out);
-            pats_in_block(t, out);
-            if let Some(x) = els {
-                pats_in_expr(x, out);
-            }
-        }
-        Expr::While(_, c, b) => {
-            pats_in_expr(c, out);
-            pats_in_block(b, out);
-        }
-        Expr::Macro(..) => {}
-        _ => {
-            let mut kids: Vec<Expr> = Vec::new();
-            ast_closure::each_child_pub(e, &mut |c| kids.push(c.clone()));
-            for k in &kids {
-                pats_in_expr(k, out);
-            }
-        }
-    }
-}
-
-/// Names bound anywhere in a fn (including nested closures)
-fn bound_in_fn(sig: &PSig, body: &Block) -> Vec<String> {
-    let mut v = Vec::new();
-    if sig.recv_ty.is_some() {
-        v.push("self".to_string());
-    }
-    for (p, _) in &sig.params {
-        ast_closure::pat_idents(p, &mut v);
-    }
-    pats_in_block(body, &mut v);
-    v
-}
-
 /// From `let n = ..` in the body, the type of a variable captured by the returned closure (an annotation or the literal of the initializer)
 fn local_ty_syn(b: &Block, n: &str, int_hint: Option<Ty>) -> Option<TySyn> {
     let mut found = None;
@@ -3052,14 +2970,23 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         }
         return Ok(());
     }
-    let bound = bound_in_fn(sig_ast, body);
+    let mut params = Vec::new();
+    if sig_ast.recv_ty.is_some() {
+        params.push("self".into());
+    }
+    for (p, _) in &sig_ast.params {
+        ast_closure::pat_idents(p, &mut params);
+    }
+    let mut local_captures = ast_closure::local_closure_captures(body, params);
     let mut out: Vec<ClosureSyn> = Vec::new();
     for (k, c) in cs.iter().enumerate() {
-        let Expr::Closure(mv, cps, cret, _, _) = c else { continue };
+        let Expr::Closure(mv, cps, cret, _, pos) = c else { continue };
         let name = format!("{fname}::{{closure#{k}}}");
         let mut generics: Vec<String> = sig.generics.iter().map(|g| g.0.clone()).collect();
         let n_parent = generics.len() as u64;
-        let caps: Vec<String> = ast_closure::free_vars(c).into_iter().filter(|n| bound.contains(n)).collect();
+        let ast_closure::ClosureCaptures { vars: caps, fake_reads } = local_captures
+            .remove(pos)
+            .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
         let mut fields = Vec::new();
         for (i, n) in caps.iter().enumerate() {
             let g = format!("__C{i}");
@@ -3145,7 +3072,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             moved: moved,
             ret_ann: ret_ann,
             n_parent: n_parent,
-            fake_reads: ast_closure::fake_reads(c).into_iter().filter(|n| bound.contains(n)).collect(),
+            fake_reads,
             deref,
             mutated,
             param_caps,
@@ -3214,6 +3141,60 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
     }
     sm.closures = out;
     Ok(())
+}
+
+#[cfg(test)]
+mod closure_capture_tests {
+    fn captures(src: &str) -> Vec<Vec<String>> {
+        let file = super::parse_file(src).unwrap();
+        let function = file.items.iter().find(|i| matches!(i.kind, super::ItemKind::Fn(..))).unwrap();
+        super::summarize(function, None).unwrap().closures.into_iter()
+            .map(|c| c.fields.into_iter().map(|(name, _)| name).collect())
+            .collect()
+    }
+
+    #[test]
+    fn sibling_arms_and_ended_blocks_do_not_provide_captures() {
+        let src = r#"
+            const state: usize = 1;
+            fn run(value: Option<usize>) -> usize {
+                { let other = 3; call(|| other); }
+                match value {
+                    None => call(|| state + other()),
+                    Some(state) => 4,
+                    Some(local) => call(|| local),
+                }
+            }
+            fn other() -> usize { 2 }
+        "#;
+        assert_eq!(captures(src), [vec!["other"], vec![], vec!["local"]]);
+    }
+
+    #[test]
+    fn captures_follow_macro_and_nested_closure_scopes() {
+        let src = r#"
+            fn run(before: usize, opt: Option<usize>) {
+                assert!(matches!(opt, Some(from_match) if call(|| from_match > 1)));
+                let _ = vec![call(|| before); 2];
+                let _ = |incoming: usize| { let local = incoming; call(|| local + before); };
+                if let Some(one) = opt && let Some(two) = call(|| Some(one)) { call(|| two); }
+            }
+        "#;
+        assert_eq!(captures(src), [vec!["from_match"], vec!["before"], vec!["before"], vec!["local", "before"], vec!["one"], vec!["two"]]);
+    }
+
+    #[test]
+    fn captures_use_the_guard_scope_of_qualified_matches() {
+        let src = r#"
+            fn run(opt: Option<u8>) {
+                { let binding = 7; assert_eq!(binding, 7); }
+                let _ = std::matches!(Some(4u8), Some(binding) if call(|| binding > 1));
+                let _ = || core::matches!(opt, Some(core_binding) if call(|| core_binding > 1));
+                let _ = matches_ne!(opt, Some(unrelated) if call(|| unrelated > 1));
+            }
+        "#;
+        assert_eq!(captures(src), [vec!["binding"], vec!["opt"], vec!["core_binding"], vec![]]);
+    }
 }
 
 // ---------------------------------------------------------------- Summary
