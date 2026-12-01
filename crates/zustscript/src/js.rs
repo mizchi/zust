@@ -1512,8 +1512,8 @@ impl<'a> Js<'a> {
             EK::Bin(op, l, r) => self.binary(e.id, op, l, r),
             EK::Un("!", x) => format!("!{}", self.operand(x)),
             EK::Un(_, x) => {
-                if let EK::Lit(Lit::Int(n)) = &x.kind {
-                    return lit(&Lit::Int(-n), self.num(x.id));
+                if let EK::Lit(Lit::Int(n)) = &x.kind && let Some(negated) = n.checked_neg() {
+                    return lit(&Lit::Int(negated), self.num(x.id));
                 }
                 if let EK::Lit(Lit::Float(f)) = &x.kind {
                     return if self.num(x.id) == Ty::F32 { format!("-{}", f32_lit(f)) } else { format!("-{f}") };

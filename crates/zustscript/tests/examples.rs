@@ -1073,13 +1073,15 @@ fn patterns_in_js() {
     assert_eq!(node(&d, "const m = await import('./patterns_js.js'); console.log(m.run());"), "ann:30 a@x - 1 8 -1 exit help colon ? over 2 none\n");
     let result = node(&d, r#"
         const m = await import('./patterns_js.js');
+        const min = -(1n << 63n);
+        console.log(m.minimum() === min, m.neg_minimum() === min, m.is_minimum(min), m.is_minimum(min + 1n));
         const big = 9007199254740993n;
         console.log(m.wide(big), m.wide(-big), m.wide(big - 1n),
           m.rounded(Math.fround(0.1)), m.rounded(Math.fround(-0.1)), m.rounded(0.2),
           m.rounded(Infinity), m.rounded(-Infinity), m.rounded(1 + 2 ** -23), m.rounded(1),
           String(m.pair(big, 42n)), String(m.pair(17n, big)));
     "#);
-    assert_eq!(result, "1 -1 0 1 1 0 2 -2 3 0 42 17\n");
+    assert_eq!(result, "true true true false\n1 -1 0 1 1 0 2 -2 3 0 42 17\n");
     let js = std::fs::read_to_string(d.join("patterns_js.js")).unwrap();
     assert!(js.contains("  const { name, age } = u;\n"), "{js}");
     assert!(js.contains("    const x = (e.TAG === \"Click\") ? e._0 : e._1;\n"), "{js}");

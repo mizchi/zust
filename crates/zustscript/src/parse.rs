@@ -6,7 +6,7 @@ use crate::ast::*;
 #[derive(Clone, Debug, PartialEq)]
 pub enum T {
     Ident(String),
-    Int(i64),
+    Int(u64),
     Float(String),
     Str(String),
     P(&'static str),
@@ -33,6 +33,13 @@ pub struct Parser {
 }
 
 pub type PResult<X> = Result<X, (Pos, String)>;
+
+// The sign is a separate token. Convert the magnitude after the grammar supplies its sign.
+fn signed_int(magnitude: u64, negative: bool, pos: Pos) -> PResult<i64> {
+    let n = i128::from(magnitude);
+    let signed = if negative { -n } else { n };
+    i64::try_from(signed).map_err(|_| (pos, format!("integer literal out of range: {signed}")))
+}
 
 const PUNCTS: &[&str] = &[
     "|>", "..", "::", "->", "=>", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "=", "<", ">", "!", "(", ")",
@@ -877,11 +884,11 @@ impl Parser {
                 if ps.is_empty() { Pat::Lit(Lit::Unit, self.fresh_id()) } else { Pat::Tuple(ps) }
             }
             T::P("-") => match self.next()?.t {
-                T::Int(n) => Pat::Lit(Lit::Int(-n), self.fresh_id()),
+                T::Int(n) => Pat::Lit(Lit::Int(signed_int(n, true, t.pos)?), self.fresh_id()),
                 T::Float(f) => Pat::Lit(Lit::Float(format!("-{f}")), self.fresh_id()),
                 _ => return Err((t.pos, "expected a number after `-`".into())),
             },
-            T::Int(n) => Pat::Lit(Lit::Int(n), self.fresh_id()),
+            T::Int(n) => Pat::Lit(Lit::Int(signed_int(n, false, t.pos)?), self.fresh_id()),
             T::Float(f) => Pat::Lit(Lit::Float(f), self.fresh_id()),
             T::Str(s) => Pat::Lit(Lit::Str(s), self.fresh_id()),
             T::Ident(n) if n == "_" => Pat::Wild,
@@ -1006,6 +1013,10 @@ impl Parser {
         }
         if let T::P(op @ ("-" | "!")) = t.t {
             self.next()?;
+            if op == "-" && self.peek()?.t == T::Int(i64::MIN.unsigned_abs()) {
+                self.next()?;
+                return Ok(self.mk(t.pos, EK::Lit(Lit::Int(i64::MIN))));
+            }
             let e = self.unary(no_rec)?;
             return Ok(self.mk(t.pos, EK::Un(op, Box::new(e))));
         }
@@ -1051,7 +1062,7 @@ impl Parser {
                 let t = self.lex(false)?;
                 let name = match t.t {
                     T::Ident(n) => n,
-                    T::Int(n) => n.to_string(),
+                    T::Int(n) => signed_int(n, false, t.pos)?.to_string(),
                     o => return Err((t.pos, format!("expected a field or method name, found {}", show(&o)))),
                 };
                 if self.is("(")? {
@@ -1083,7 +1094,7 @@ impl Parser {
         let t = self.next()?;
         let pos = t.pos;
         Ok(match t.t {
-            T::Int(n) => self.mk(pos, EK::Lit(Lit::Int(n))),
+            T::Int(n) => self.mk(pos, EK::Lit(Lit::Int(signed_int(n, false, pos)?))),
             T::Float(f) => self.mk(pos, EK::Lit(Lit::Float(f))),
             T::Str(s) => self.mk(pos, EK::Lit(Lit::Str(s))),
             T::P("(") => {
