@@ -1245,7 +1245,13 @@ impl Cx<'_> {
         // `&W` → `&Target` through W's Deref (`deref_mut` for a `&mut`), as many as reach the type wanted (deref
         // coercion: `is_str(&value)` of an `Either<String, &str>`, whose Deref gives the str through String's). Last,
         // after the coercions above, and never to a `dyn`, which `&W` itself coerces to
-        if let (Some(want @ Ty::Ref(m2, wi)), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
+        let (dv, dt) = match (expected, t) {
+            (Some(w @ Ty::Ref(_, wi)), Ty::Ref(_, Ty::Ref(..))) if !matches!(wi, Ty::Dyn(_)) && !self.prog.has_param(*wi) => {
+                self.deref_refs(v, t, w)
+            }
+            _ => (v, t),
+        };
+        if let (Some(want @ Ty::Ref(m2, wi)), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, dv, dt) {
             // (a program's type's Deref, and the prelude's Rc / Arc (`f(&rc)` with `fn f(v: &Vec<i32>)`,
             // `Vec::clone(&self.inner)` of proc-macro2's RcVec): not the prelude's others (`PathBuf` → `Path`), as
             // `ToolA::from(&path_buf)` with impls of `From<&Path>` and `From<&str>` is rustc's E0277, no coercion)
@@ -1296,7 +1302,16 @@ impl Cx<'_> {
             if m && name == "deref" {
                 return Ok(None);
             }
-            let Some(did) = self.prog.method(s, name) else { return Ok(None) };
+            let base = self.prog.base_of(s);
+            let did = if self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from) {
+                // Coercions call the trait implementation even beside an inherent method of the same name.
+                let method = if m { "deref_mut" } else { "deref" };
+                let key = format!("{}::{method}", self.prog.structs[base as usize].name);
+                self.trait_candidate_where(&key, if m { "DerefMut" } else { "Deref" }, |id| self.self_fits(id, Ty::Struct(s)) && self.prog.impl_bounds_hold(id, Ty::Struct(s)))
+            } else {
+                self.prog.method(s, name)
+            };
+            let Some(did) = did else { return Ok(None) };
             let (r, rt) = self.call_fn_vals(did, &[(cur, Ty::Ref(m, intern(Ty::Struct(s))))], SP)?;
             let (Some(r), Ty::Ref(_, inner)) = (r, rt) else { return Ok(None) };
             if *inner == want {
