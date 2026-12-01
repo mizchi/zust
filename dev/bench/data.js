@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796166593280,
+  "lastUpdate": 1796166602780,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -219763,6 +219763,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ee306d75cda571ab9c92b435bd1d6d962b3968d6"
         },
         "date": 1796164719667,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2021,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.41,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.01,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5688,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ac2844ab2fdb86d169032a0467a763251fc476d6",
+          "message": "Merge pull request #609 from mizchi/claude/focused-einstein-oeko82\n\nKPI: the prelude selection's text searches through the byte index from 16 KiB on",
+          "timestamp": "2026-12-02T07:27:34+09:00",
+          "tree_id": "e25b56c2277de5671c4c4482d37d839affabc23a",
+          "url": "https://github.com/mizchi/zust/commit/ac2844ab2fdb86d169032a0467a763251fc476d6"
+        },
+        "date": 1796166600726,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
