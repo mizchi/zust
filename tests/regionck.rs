@@ -8043,3 +8043,13 @@ fn part97_two_phase_reborrows_in_generic_impls_and_nonnull_as_ref() {
     // (a write or a `&mut` of the place while it is reserved still conflicts (E0506, E0499))
     errors_at("pub struct L1<T> {\n    head: Option<T>,\n    n: usize,\n}\npub struct C1<'a, T> {\n    l: &'a mut L1<T>,\n    h: usize,\n}\nimpl<'a, T> C1<'a, T> {\n    fn new(l: &'a mut L1<T>, h: usize) -> Self {\n        C1 { l, h }\n    }\n    fn two(l: &'a mut L1<T>, _m: &mut usize) -> Self {\n        C1 { l, h: 0 }\n    }\n}\nimpl<T> L1<T> {\n    pub fn a(&mut self) -> C1<'_, T> {\n        C1::new(self, { self.n = 1; 0 })\n    }\n    pub fn b(&mut self) -> C1<'_, T> {\n        C1::two(self, &mut self.n)\n    }\n}\nfn main() {}\n", &[(19, "cannot assign to `self.n` because it is borrowed"), (22, "cannot borrow `*self` as mutable more than once at a time")], "reserved");
 }
+
+#[test]
+fn part98_iterator_methods_of_mut_references_to_type_parameters_in_macros() {
+    // (a by-value method of `Iterator` called on `&mut L` with `L: Iterator`, written by a macro: the impl for `&mut I`
+    // takes the reference (either's `wrap_either!(&mut self.inner => .all(f))`, rustc 1.97 accepts each))
+    errors_at("pub enum Either<L, R> {\n    Left(L),\n    Right(R),\n}\nuse Either::*;\nmacro_rules! wrap_either {\n    ($value:expr => $( $tail:tt )*) => {\n        match $value {\n            Left(inner) => inner.map(Left) $($tail)*,\n            Right(inner) => inner.map(Right) $($tail)*,\n        }\n    };\n}\npub struct IterEither<L, R> {\n    inner: Either<L, R>,\n}\nimpl<L, R> Iterator for IterEither<L, R>\nwhere\n    L: Iterator,\n    R: Iterator,\n{\n    type Item = Either<L::Item, R::Item>;\n    fn next(&mut self) -> Option<Self::Item> {\n        None\n    }\n    fn all<F>(&mut self, f: F) -> bool\n    where\n        F: FnMut(Self::Item) -> bool,\n    {\n        wrap_either!(&mut self.inner => .all(f))\n    }\n}\nmacro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn g<L: Iterator>(r: &mut L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[], "&mut L");
+    // (through a shared reference, the method still moves L out (E0507; rustc reports it in the macro, at line 3, from
+    // the call at line 7))
+    errors_at("macro_rules! w0 {\n    ($v:ident) => {\n        $v.count()\n    };\n}\npub fn f<L: Iterator>(r: &L) -> usize {\n    w0!(r)\n}\nfn main() {}\n", &[(7, "cannot move out of a shared reference")], "&L");
+}

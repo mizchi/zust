@@ -2288,7 +2288,9 @@ impl Cx<'_> {
         if through_ref && !via_deref && derefs == 0 && wrap == Some(true) {
             let sg = &self.prog.sigs[id as usize];
             let default = sg.has_body && sg.impl_trait.is_none() && sg.trait_of.as_deref() == Some("Iterator") && matches!(sg.params.first(), Some(Ty::Param(0)));
-            if default && self.prog.method(sid, "next").is_some() && self.prog.implements(st, "Iterator") {
+            // (also a type parameter's placeholder, whose `next` is its bound's: `$v.count()` of `v: &mut L` written by a
+            // macro (either's `wrap_either!(&mut self.inner => .all(f))`))
+            if default && (self.prog.method(sid, "next").is_some() || self.prog.is_placeholder(sid)) && self.prog.implements(st, "Iterator") {
                 self.check_unsafe_call(id, msp.start)?;
                 // (not an adapter's type expected of it (`let t = r.take(2)`): the type inference's is of I's own
                 // method, `Take<I>`, whose Self is no `&mut I`; the receiver and the arguments give the adapter's)
