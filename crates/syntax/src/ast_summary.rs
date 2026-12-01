@@ -339,16 +339,9 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
             }
             (crate::parse::ty_text(t), original, bs.as_slice(), lts)
         }));
-    for (subj, original, bs, mut subj_lts) in subjects {
+    for (subj, original, bs, subj_lts) in subjects {
         if subj.starts_with('\'') { continue; }
         let original = if original.is_empty() { subj.as_str() } else { original };
-        // (and the lifetimes a fn pointer type in the subject names, which named_lifetimes_deep does not walk: `for<'x>
-        // fn(&'x ()): Tr<'static>` and `for<'y> fn(&'y ()): Tr<'static>` are both under binders of their own)
-        if original.contains("fn") {
-            if let Ok(toks) = crate::parse::tokenize(original) {
-                subj_lts.extend(toks.into_iter().filter(|t| t.kind == crate::parse::TokKind::Lifetime).map(|t| t.text));
-            }
-        }
         let shown = if subj.contains("fn(") || subj.contains("; N]") || subj.contains("{const}") { original } else { subj.as_str() };
         for b in bs {
             let Bound::Trait(false, p) = b else { continue };
