@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796136796600,
+  "lastUpdate": 1796136800778,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -207149,6 +207149,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3a19110e8239735cbff813cf7b8dbb736624c499"
         },
         "date": 1796133758566,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1613,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "562bfb5f79dce52ce700af135bf9ed80f48f1311",
+          "message": "Region check part 98: false move and borrow errors of real crates (Iterator methods of &mut type parameters in macros, closures that copy items out, NonNull is Copy) (higher-ranked bounds, 56) (#526)\n\nRegion check part 98: false move and borrow errors of real crates (Iterator methods of &mut type parameters in macros, closures that copy items out, NonNull is Copy) (higher-ranked bounds, 56)",
+          "timestamp": "2026-12-01T23:44:55+09:00",
+          "tree_id": "8df53d5d62564ef400976d8129d4eebee3ebf9bd",
+          "url": "https://github.com/mizchi/zust/commit/562bfb5f79dce52ce700af135bf9ed80f48f1311"
+        },
+        "date": 1796136800163,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
