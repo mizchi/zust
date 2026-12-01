@@ -7288,6 +7288,7 @@ compile-fail	return/return-unit-from-diverging.rs
 compile-fail	return/suggest-a-value.rs
 compile-fail	return/tail-expr-as-potential-return.rs
 compile-fail	return/tail-expr-if-as-return.rs
+compile-fail	rfcs/impl-trait/higher-ranked-regions-diag.rs
 compile-fail	rfcs/rfc-0000-never_patterns/ICE-119271-never-arm-attr-in-guard.rs
 run-pass	rfcs/rfc-0107-bind-by-move-pattern-guards/bind-by-move-no-guards.rs
 check-pass	rfcs/rfc-0107-bind-by-move-pattern-guards/former-E0008-now-pass.rs
@@ -7394,6 +7395,7 @@ compile-fail	rfcs/rfc-2361-dbg-macro/dbg-macro-move-semantics.rs
 compile-fail	rfcs/rfc-2361-dbg-macro/dbg-macro-requires-debug.rs
 check-pass	rfcs/rfc-2396-target_feature-11/check-pass.rs
 check-pass	rfcs/rfc-2396-target_feature-11/closures-inherit-target_feature.rs
+compile-fail	rfcs/rfc-2396-target_feature-11/fn-traits.rs
 check-pass	rfcs/rfc-2396-target_feature-11/issue-108655-inline-always-closure.rs
 check-pass	rfcs/rfc-2396-target_feature-11/issue-99876.rs
 run-pass	rfcs/rfc-2396-target_feature-11/return-fn-ptr.rs
@@ -9050,6 +9052,7 @@ run-pass	unboxed-closures/unboxed-closures-static-call-fn-once.rs
 run-pass	unboxed-closures/unboxed-closures-sugar-object.rs
 compile-fail	unboxed-closures/unboxed-closures-type-mismatch-closure-from-another-scope.rs
 compile-fail	unboxed-closures/unboxed-closures-type-mismatch.rs
+compile-fail	unboxed-closures/unboxed-closures-unsafe-extern-fn.rs
 compile-fail	unboxed-closures/unboxed-closures-wrong-arg-type-extern-fn.rs
 run-pass	unboxed-closures/unboxed-closures-zero-args.rs
 run-pass	underscore-lifetime/basic-underscore-lifetime-elision.rs

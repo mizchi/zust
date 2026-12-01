@@ -2237,13 +2237,31 @@ impl Cx<'_> {
         // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
         // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
         self.rg.member_lts = None;
+        // (an `impl Trait` result's bounds that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
+        // trait an impl of which relates regions: obligations of its hidden type, checked after rg_begin)
+        self.rg.opaque_hr.clear();
+        if self.user_code && self.rg.closure.is_none() && self.rg.inst_args.is_empty() && !sig.is_generic() && !self.prog.tdb.lt_traits.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                let own: Vec<String> = sig.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+                for b in bs {
+                    let crate::parse::Bound::Trait(false, p) = b else { continue };
+                    let Some(seg) = p.segs.last() else { continue };
+                    if !self.prog.tdb.lt_traits.contains(&seg.name) || seg.fn_args.is_some() {
+                        continue;
+                    }
+                    if regionck::bound_names(&seg.text).iter().any(|l| !own.contains(l)) {
+                        self.rg.opaque_hr.push(seg.text.clone());
+                    }
+                }
+            }
+        }
         // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
         // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
         // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
-        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) && f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
+        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && (!self.prog.assoc_regions.is_empty() || !self.prog.opaque_binds.is_empty()) && self.prog.opaque.contains(&self.rg.base) && f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                if let Some(m) = self.nested_opaque_binder_capture(f, bs, sig.ret) {
-                    let sp = crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default();
+                if let Some((m, at)) = self.nested_opaque_binder_capture(f, bs, sig.ret) {
+                    let sp = at.unwrap_or_else(|| crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default());
                     return Err(self.at(sp, m));
                 }
             }
@@ -2272,7 +2290,7 @@ impl Cx<'_> {
             // bounds a type parameter by 'static: its types' well-formedness may need T: 'static (`None::<Static<T>>`
             // with `struct Static<T: 'static>(T)`, E0310))
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds {
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
                 self.rg.late = Some((se, f.sig.recv.is_some() && !se));
@@ -2358,6 +2376,13 @@ impl Cx<'_> {
                             self.rg.where_trees.push((t, tr, trs));
                         }
                     }
+                }
+                if self.rg.on && !self.rg.opaque_hr.is_empty() {
+                    let sp = match f.block.stmts.last() {
+                        Some(crate::parse::Stmt::Expr(e, false)) => borrowck::pos(e),
+                        _ => crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default(),
+                    };
+                    self.rg_opaque_obligations(sig.ret, sp);
                 }
                 if self.rg.on && !self.prog.assoc_regions.is_empty() {
                     // (and a projection a parameter's type or the result's is requires what its impl's header declares
@@ -2561,8 +2586,21 @@ impl Cx<'_> {
     /// The message of a nested `impl Trait` that is an associated type binding of a bound whose binder lifetime the
     /// value of that associated type names, in the impl the hidden type `hidden` selects (nested_opaque check above).
     /// A binder lifetime is one the bound names that the function does not declare
-    fn nested_opaque_binder_capture(&self, f: &ItemFn, bs: &[crate::parse::Bound], hidden: Ty) -> Option<String> {
+    fn nested_opaque_binder_capture(&self, f: &ItemFn, bs: &[crate::parse::Bound], hidden: Ty) -> Option<(String, Option<Sp>)> {
         let prog = self.prog;
+        let msg = || "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string();
+        // (a body whose value is another fn's `impl Trait` result (`fn bar() -> impl for<'a> Trait<&'a (), Assoc = impl
+        // Sized> { foo() }`): the associated type of that is its projection, of the trait's arguments, unless its bound
+        // binds it; reported at the value (rfcs/impl-trait/higher-ranked-regions-diag.rs))
+        let tail = match f.block.stmts.last() {
+            Some(crate::parse::Stmt::Expr(e @ crate::parse::Expr::Call(callee, _), false)) => match &**callee {
+                crate::parse::Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                    prog.index.get(p.segs[0].name.as_str()).and_then(|&g| prog.opaque_binds.get(&g)).map(|b| (b, borrowck::pos(e)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
         // (the bindings written `= impl ..`, by trait and name: an associated type bound, `X: Sized`, is parsed into the
         // same argument)
@@ -2572,12 +2610,29 @@ impl Cx<'_> {
             let Some(seg) = p.segs.last() else { continue };
             let lts: Vec<&str> = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
             let bound: Vec<usize> = lts.iter().enumerate().filter(|(_, l)| **l != "'static" && **l != "'_" && !own.contains(l)).map(|(j, _)| j).collect();
-            if bound.is_empty() {
+            if bound.is_empty() && tail.is_none() {
                 continue;
             }
             for a in &seg.args {
                 let crate::parse::GArg::Bind(name, crate::parse::Ty::Impl(_)) = a else { continue };
                 if !opaque.iter().any(|q| q.split_once(':').is_some_and(|(t, n)| t == seg.name && n == name)) {
+                    continue;
+                }
+                if let Some((binds, sp)) = tail {
+                    // (the binder's lifetimes in the trait's arguments, types or lifetimes; a bound of the trait's that
+                    // binds the associated type, or none of it: not followed)
+                    let mut named = vec![];
+                    for x in &seg.args {
+                        match x {
+                            crate::parse::GArg::Lifetime(l) => named.push(l.clone()),
+                            crate::parse::GArg::Ty(t) => crate::regions::lifetimes_in(t, &mut named),
+                            _ => {}
+                        }
+                    }
+                    let binder = named.iter().any(|l| l != "'static" && l != "'_" && !own.contains(&l.as_str()));
+                    if binder && binds.iter().any(|(t, ns)| *t == seg.name && !ns.contains(name)) && !binds.iter().any(|(t, ns)| *t == seg.name && ns.contains(name)) {
+                        return Some((msg(), Some(sp)));
+                    }
                     continue;
                 }
                 let mut found = None;
@@ -2597,7 +2652,7 @@ impl Cx<'_> {
                     continue;
                 }
                 if bound.iter().any(|&j| trait_lts[j] < crate::types::R_STATIC && codes.contains(&trait_lts[j])) {
-                    return Some("hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string());
+                    return Some((msg(), None));
                 }
             }
         }

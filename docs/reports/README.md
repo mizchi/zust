@@ -184,3 +184,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-01 | [Region (lifetime) checking, part 84: projections of higher-ranked bounds told apart by their lifetimes (higher-ranked bounds, 42)](2026-12-01-09-region-check-84.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 85: a nested impl Trait in a higher-ranked binding that captures the binder's lifetime (higher-ranked bounds, 43)](2026-12-01-10-region-check-85.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 86: where clauses of impls on types under binders of their own (higher-ranked bounds, 44)](2026-12-01-11-region-check-86.md) |
+| 2026-12-01 | [Region (lifetime) checking, part 87: higher-ranked bounds of impl Trait results, where clauses of fns under binders of their own, unsafe fns as closures (higher-ranked bounds, 45)](2026-12-01-12-region-check-87.md) |

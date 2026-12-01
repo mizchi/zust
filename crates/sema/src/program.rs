@@ -949,6 +949,15 @@ pub struct Program {
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
     pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool, Option<crate::parse::Ty>)>>,
+    /// fns of the program returning `impl Trait`: the traits of its bounds (the path's last segment) with the
+    /// associated types each binds (`-> impl for<'a> Trait<&'a (), Assoc = ()>`: ("Trait", ["Assoc"])). A projection of
+    /// such a value through a trait it names but does not bind is opaque to other fns
+    pub opaque_binds: HashMap<u32, Vec<(String, Vec<String>)>>,
+    /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
+    /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
+    /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
+    /// the binder's lifetimes placeholders (regionck's rg_obligations)
+    pub fn_where_hr: HashMap<u32, Vec<crate::traits::Pred>>,
     /// Comparison impls' eq for a right-hand type (`Vec::<PartialEq<[T;N]>>::eq`): tried when `a == b`'s types differ
     pub peq: Vec<u32>,
     /// Type aliases: name → (type parameters, body)
@@ -1944,6 +1953,8 @@ impl Program {
             assocs: vec![],
             assoc_bounds: Default::default(),
             opaque_generic: Default::default(),
+            opaque_binds: Default::default(),
+            fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
             pord: vec![],
