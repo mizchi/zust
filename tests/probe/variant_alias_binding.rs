@@ -14,7 +14,14 @@ mod generic {
     use super::Color;
     #[allow(bindings_with_variant_name)]
     pub(super) fn bound<T, U>(c: Color) -> u8 where T: Copy, U: Copy {
-        match c { Green => match Green { Color::red => 1, Color::Green => 2 } }
+        match c {
+            Green if { let ok; ok = true; ok } => {
+                let result;
+                result = match Green { Color::red => 1u8, Color::Green => 2 };
+                result
+            }
+            _ => 0,
+        }
     }
 }
 fn main() {

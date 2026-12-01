@@ -31,11 +31,11 @@ const MAX_WORK: u32 = 20_000;
 
 impl Cx<'_> {
     /// The index of the first arm that no value can reach (the arms before it, without guards, cover all it matches)
-    pub(crate) fn unreachable_arm(&self, arms: &[crate::parse::Arm], ty: Ty) -> Option<usize> {
+    pub(crate) fn unreachable_arm(&self, arms: &[crate::parse::Arm], pats: &[&crate::parse::Pat], ty: Ty) -> Option<usize> {
         let mut rows: Vec<Vec<N>> = vec![];
         let mut work = 0;
-        for (i, a) in arms.iter().enumerate() {
-            let q = self.norm(&a.pat, ty, 0).ok()?;
+        for (i, (a, p)) in arms.iter().zip(pats).enumerate() {
+            let q = self.norm(p, ty, 0).ok()?;
             if !rows.is_empty() && !self.useful_q(&rows, &[q.clone()], &[ty], &mut work).ok()? {
                 return Some(i);
             }
@@ -185,8 +185,8 @@ impl Cx<'_> {
     }
 
     /// Some(witness) when the arms (those without a guard) do not cover `ty`
-    pub(crate) fn non_exhaustive(&self, arms: &[crate::parse::Arm], ty: Ty) -> Option<String> {
-        let pats: Vec<&crate::parse::Pat> = arms.iter().filter(|a| a.guard.is_none()).map(|a| &a.pat).collect();
+    pub(crate) fn non_exhaustive(&self, arms: &[crate::parse::Arm], pats: &[&crate::parse::Pat], ty: Ty) -> Option<String> {
+        let pats: Vec<&crate::parse::Pat> = arms.iter().zip(pats).filter_map(|(a, &p)| a.guard.is_none().then_some(p)).collect();
         self.non_exhaustive_pats(&pats, ty)
     }
 

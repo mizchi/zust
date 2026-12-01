@@ -260,7 +260,7 @@ impl Cx<'_> {
                 return self.match_(m2, expected);
             }
         }
-        let pats: Vec<&Pat> = arms.iter().map(|a| &a.pat).collect();
+        let mut pats: Vec<&Pat> = arms.iter().map(|a| &a.pat).collect();
         // (`match cap { V(s) => .. }` in a closure that holds `cap` by value: move it to a local first
         // (`let t = cap;` empties the closure's slot), then match the local; in place, both would drop `s`)
         if self.takes_capture(scrut, &pats) {
@@ -308,10 +308,10 @@ impl Cx<'_> {
         let scrut_drop = self.bk.scrut_drop.take();
         // A same-named variant outside scope is a binding. The lint level controls
         // the diagnostic; permitting it leaves a catch-all even for an uppercase name.
-        let adjusted = if self.user_code { self.variant_bindings(arms, place.ty())? } else { None };
-        let arms = adjusted.as_deref().unwrap_or(arms);
+        let adjusted = if self.user_code { self.variant_bindings(arms, place.ty())? } else { Vec::new() };
+        for (i, pat) in &adjusted { pats[*i] = pat; }
         if self.user_code {
-            if let Some(w) = self.non_exhaustive(arms, place.ty()) {
+            if let Some(w) = self.non_exhaustive(arms, &pats, place.ty()) {
                 // (no arms at all: rustc names the type, `match () {}`)
                 if arms.is_empty() {
                     let t = self.prog.tn(place.ty()).replace('#', "");
@@ -320,7 +320,7 @@ impl Cx<'_> {
                 return Err(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
             }
             if self.prog.deny_unreachable {
-                if let Some(i) = self.unreachable_arm(arms, place.ty()) {
+                if let Some(i) = self.unreachable_arm(arms, &pats, place.ty()) {
                     return Err(self.at(arms[i].pos, "unreachable pattern".into()));
                 }
             }
@@ -353,7 +353,7 @@ impl Cx<'_> {
         // earlier arm found its variant on that arm's path only); after it, what every arm that goes on knows)
         let kv0 = self.known_var.clone();
         let mut kv_out: Option<Vec<(StackSlot, u32, usize)>> = None;
-        for (ai, arm) in arms.iter().enumerate() {
+        for (ai, (arm, &pat)) in arms.iter().zip(&pats).enumerate() {
             self.known_var.clone_from(&kv0);
             let next = self.b.create_block();
             // (after a guard that failed, the next arm tests the scrutinee again: what the guard moved out of it is
@@ -361,20 +361,20 @@ impl Cx<'_> {
             if after_guard && self.bk_on() {
                 if let Some((sp, at)) = &bk_sp {
                     let mut tested = vec![];
-                    self.tested_places(&arm.pat, sp, place.ty(), &mut tested, 0);
+                    self.tested_places(pat, sp, place.ty(), &mut tested, 0);
                     for p in tested {
                         self.bk_acc_place(p, borrowck::Acc::Read, *at);
                     }
                     // (a binding of all of it by value (`x => x`) reads all of it, at the arm (a pattern has no
                     // position of its own))
-                    if matches!(arm.pat, Pat::Ident(false, _, _, None)) {
+                    if matches!(pat, Pat::Ident(false, _, _, None)) {
                         self.bk_acc_place(sp.clone(), borrowck::Acc::Read, arm.pos);
                     }
                 }
             }
             after_guard = arm.guard.is_some();
             // (a pattern has no position of its own: an error in it is reported at the arm's body)
-            self.pat_test(&arm.pat, place, next).map_err(|m| self.at(arm.pos, m))?;
+            self.pat_test(pat, place, next).map_err(|m| self.at(arm.pos, m))?;
             self.scopes.push(vec![]);
             let ob = self.owned_binds;
             let pm = self.bk.pat_moves;
@@ -386,13 +386,13 @@ impl Cx<'_> {
             self.bk.guard_arm = arm.guard.is_some();
             self.bk.arm_at = Some(arm.pos).filter(|p| p.line != 0);
             let pv0 = (self.pat_moved.len(), self.pat_vars.len());
-            let r = self.pat_bind(&arm.pat, place, BindMode::Move);
+            let r = self.pat_bind(pat, place, BindMode::Move);
             self.bk.arm_at = None;
             self.bk.guard_arm = false;
             self.bk_bind_end();
             r?;
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
-                self.or_group_types(g, &arm.pat, &mut group_tys)?;
+                self.or_group_types(g, pat, &mut group_tys)?;
             }
             if self.owned_binds > ob {
                 self.rel_parts = self.pat_parts(place, pv0);
@@ -409,13 +409,13 @@ impl Cx<'_> {
                 if let Some((sp, _)) = &bk_sp {
                     let mut gs: Vec<(borrowck::BPlace, bool)> = vec![];
                     let mut tested = vec![];
-                    for a in arms {
-                        self.tested_places(&a.pat, sp, place.ty(), &mut tested, 0);
+                    for p in &pats {
+                        self.tested_places(p, sp, place.ty(), &mut tested, 0);
                     }
                     gs.extend(tested.into_iter().map(|p| (p, true)));
                     let mut names = vec![];
-                    for a in arms {
-                        crate::ast_closure::pat_idents(&a.pat, &mut names);
+                    for p in &pats {
+                        crate::ast_closure::pat_idents(p, &mut names);
                     }
                     if names.iter().any(|n| n.starts_with(|c: char| c.is_lowercase() || c == '_')) {
                         for (i, x) in sp.proj.iter().enumerate() {
@@ -438,7 +438,7 @@ impl Cx<'_> {
             // (`|| { let bar = foo; }` with `ref mut foo`) is E0507, at the move)
             if let (Some(g), true) = (&arm.guard, self.bk_on()) {
                 let mut names = vec![];
-                crate::ast_closure::pat_idents(&arm.pat, &mut names);
+                crate::ast_closure::pat_idents(pat, &mut names);
                 names.retain(|n| self.lookup(n).is_some_and(|(_, t)| !self.bk_ty(t).0 || matches!(t, Ty::Ref(true, _))));
                 if !names.is_empty() {
                     let prog = self.prog;
@@ -457,7 +457,7 @@ impl Cx<'_> {
                 // (a `ref mut` binding is a shared reference in the guard: assigning through it or borrowing it
                 // mutably there, in a closure too, is E0594 / E0596)
                 let mut rm = vec![];
-                ref_mut_names(&arm.pat, &mut rm);
+                ref_mut_names(pat, &mut rm);
                 if let Some((at, n, assign)) = guard_mut_use(g, &rm) {
                     let msg = if assign { format!("cannot assign to `*{n}`, as it is immutable for the pattern guard (E0594)") } else { format!("cannot borrow `*{n}` as mutable, as it is immutable for the pattern guard (E0596)") };
                     return Err(self.at(at, msg));
@@ -528,7 +528,7 @@ impl Cx<'_> {
                 self.bk_ev(borrowck::Ev::Guard(None));
             }
             // (an arm that takes the whole scrutinee moves it: its drop holds nothing on this arm's path)
-            if let Some(id) = scrut_drop.filter(|_| self.takes_whole(&arm.pat)) {
+            if let Some(id) = scrut_drop.filter(|_| self.takes_whole(pat)) {
                 self.bk_ev(borrowck::Ev::Def(id, vec![]));
             }
             let t0 = self.temps.len();
@@ -547,7 +547,7 @@ impl Cx<'_> {
                 });
             }
             if track && t != Ty::Never {
-                let var = kept.and_then(|_| self.pat_variant(&arm.pat, place.ty()));
+                let var = kept.and_then(|_| self.pat_variant(pat, place.ty()));
                 on_vars = match on_vars {
                     Some(Some(x)) if var != Some(x) => Some(None),
                     Some(x) => Some(x),
@@ -1122,8 +1122,8 @@ impl Cx<'_> {
     /// arm (rustc 1.100's message)
     #[cold]
     #[inline(never)]
-    fn variant_bindings(&self, arms: &[crate::parse::Arm], t: Ty) -> R<Option<Vec<crate::parse::Arm>>> {
-        let Ty::Struct(sid) = self.strip_refs(t) else { return Ok(None) };
+    fn variant_bindings(&self, arms: &[crate::parse::Arm], t: Ty) -> R<Vec<(usize, Pat)>> {
+        let Ty::Struct(sid) = self.strip_refs(t) else { return Ok(vec![]) };
         let sd = &self.prog.structs[sid as usize];
         let base = self.prog.base_of(sid);
         let name = &self.prog.structs[base as usize].name;
@@ -1138,9 +1138,9 @@ impl Cx<'_> {
         // names by its own: convert_case's `Boundary::matches`)
         let named = |u: &String| u == name || name.strip_suffix(u.as_str()).is_some_and(|h| h.ends_with("__"));
         if !sd.is_enum || prelude || (!lower && self.prog.variant_binding_levels.is_empty() && self.prog.use_prefixes.iter().any(named)) {
-            return Ok(None);
+            return Ok(vec![]);
         }
-        let mut adjusted = None;
+        let mut adjusted = Vec::new();
         for (i, arm) in arms.iter().enumerate() {
             let mut p = &arm.pat;
             while let Pat::Ref(_, q) = p {
@@ -1163,10 +1163,11 @@ impl Cx<'_> {
                 return Err(self.at(arm.pos, format!("pattern binding `{n}` is named the same as one of the variants of the type `{name}` (E0170)")));
             }
             if unit_variant_ident(self.prog, p).is_some() {
-                let out = adjusted.get_or_insert_with(|| arms.to_vec());
-                let mut pat = &mut out[i].pat;
+                let mut binding = arm.pat.clone();
+                let mut pat = &mut binding;
                 while let Pat::Ref(_, q) = pat { pat = q; }
                 if let Pat::Ident(_, _, _, sub) = pat { *sub = Some(Box::new(Pat::Wild)); }
+                adjusted.push((i, binding));
             }
         }
         Ok(adjusted)
