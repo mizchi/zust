@@ -11141,7 +11141,7 @@ impl Program {
         None
     }
 
-    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)
+    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each declaration once)
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
         let mut out: Vec<u32> = self.traits.get(tr).cloned().unwrap_or_default();
@@ -11153,8 +11153,7 @@ impl Program {
             }
             seen.push(s.clone());
             for &d in self.traits.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let m = self.names[d as usize].rsplit("::").next();
-                if !out.iter().any(|&o| self.names[o as usize].rsplit("::").next() == m) {
+                if !out.contains(&d) {
                     out.push(d);
                 }
             }

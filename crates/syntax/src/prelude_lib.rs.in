@@ -13862,7 +13862,7 @@ pub trait Rem {
     fn rem(self, rhs: Self) -> Self::Output;
 }
 // std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
-pub trait Error {
+pub trait Error: Debug + Display {
     fn __err_mark(&self) {}
     /// (the lower-level error, none unless the impl says: std's default)
     fn source(&self) -> Option<&(dyn Error + 'static)> {
