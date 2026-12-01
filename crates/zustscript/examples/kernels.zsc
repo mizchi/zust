@@ -31,3 +31,13 @@
 @simd export fn imix(xs: Array<i32>, ys: Array<i32>, k: i32) -> Array<i32> {
   range(0, xs.len()).map((i) => xs[i] * k - ys[i] + 7)
 }
+
+// The range index shadows a scalar parameter, in vector lanes and in the scalar tail.
+@simd export fn indices(xs: Array<i32>, i: i32) -> Array<i32> {
+  range(0, xs.len()).map((i) => i + xs[i])
+}
+
+// The fold initializer sees the outer row. Its element and accumulator are scoped to the body.
+@simd export fn rows(xs: Array<i32>, row: i32) -> Array<i32> {
+  range(0, row).map((row) => xs.fold(row, (s, x) => s + x * row))
+}

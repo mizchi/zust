@@ -1,0 +1,4 @@
+// expect: @simd: a fold here
+@simd export fn extra(xs: Array<i32>, n: i32) -> Array<i32> {
+  range(0, n).map((r) => xs.fold(xs.fold(0, (s, x) => s + x), (s, x) => s + x))
+}
