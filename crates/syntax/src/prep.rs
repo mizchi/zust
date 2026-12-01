@@ -87,6 +87,9 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
     // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)
     let qualified = lexer::qualify_glob_variants(s2, fix);
     let s2: &str = qualified.as_deref().unwrap_or(s2);
+    // (`crate::io::Error` with the root's `use std::{error, io};`: std's io)
+    let std_alias = lexer::qualify_crate_std_aliases(s2, crates, fix);
+    let s2: &str = std_alias.as_deref().unwrap_or(s2);
     let flat = lexer::flatten_modules_fix(s2, crates, fix);
     let s3: &str = match &flat {
         Some(t) => t.as_str(),
