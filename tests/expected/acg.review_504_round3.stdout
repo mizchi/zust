@@ -1,0 +1,3 @@
+[9] [1, 2]
+unicode code point out of range Err(TryFromCharError(()))
+Ok(97) Ok(233)

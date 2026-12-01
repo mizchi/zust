@@ -17700,6 +17700,21 @@ impl Display for TryFromIntError {
     }
 }
 
+// `'日'.try_into()` into a u8 / u16 that cannot hold it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryFromCharError(());
+
+impl Display for TryFromCharError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_fmt_str::<()>(f, "unicode code point out of range");
+        Ok(())
+    }
+}
+
+impl Error for TryFromCharError {
+    fn __err_mark(&self) {}
+}
+
 // `std::ffi::c_void` (only behind a pointer)
 #[repr(u8)]
 pub enum c_void {

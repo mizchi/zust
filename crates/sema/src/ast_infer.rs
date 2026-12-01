@@ -4448,7 +4448,8 @@ impl Inf<'_> {
                 let tb = self.prog.tuple_base(2);
                 self.adt(tb, vec![rv, b])
             }
-            "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
+            // (a char's: std's TryFromCharError)
+            "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get(if recv_ty == Some(Ty::Char) { "TryFromCharError" } else { "TryFromIntError" }).copied()) {
                 (Some(rb), Some(eb)) => {
                     let t = self.var();
                     let e = self.known(Ty::Struct(eb));

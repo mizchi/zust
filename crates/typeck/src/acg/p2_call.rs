@@ -1039,7 +1039,15 @@ impl Cx<'_> {
         if let Some(target) = into_box {
             let rt = self.peek(recv);
             // (a Vec into a `Box<[T]>`, a String into a `Box<str>`: std's From impls, the same allocation)
+            // (not a call that names another trait (`Scramble::into(v)`), nor an unnamed one of a type with an `into` of
+            // its own: theirs. `Into::into(v)` is std's)
+            let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
+            let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
+            let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
             let boxed = match (Some(target), rt) {
+                _ if !std_into => None,
+                (Some(Ty::Box(Ty::Slice(_))), Some(Ty::Struct(sid))) if own(sid) => None,
+                (Some(Ty::Box(Ty::Str)), Some(Ty::Struct(sid))) if own(sid) => None,
                 (Some(Ty::Box(Ty::Slice(_))), Some(Ty::Struct(sid))) if self.vec_fields(sid).is_some() => Some("into_boxed_slice"),
                 (Some(Ty::Box(Ty::Str)), Some(Ty::Struct(sid))) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String" => Some("into_boxed_str"),
                 _ => None,

@@ -1696,7 +1696,7 @@ impl Cx<'_> {
             "try_into" => {
                 // the type comes from type inference's record (Result<T, TryFromIntError>)
                 let hint = self.try_into_hint.take();
-                let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| self.result_of(hint?, "TryFromIntError")).or_else(|| {
+                let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| self.result_of(hint?, if t == Ty::Char { "TryFromCharError" } else { "TryFromIntError" })).or_else(|| {
                     // (our own syntax tree has no pos_key records, so use peek)
                     if self.in_fmt_args > 0 {
                         self.peek(mc)
