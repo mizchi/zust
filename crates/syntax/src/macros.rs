@@ -2345,7 +2345,6 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     for i in 0..toks.len().saturating_sub(3) {
         if toks[i].0 == 0 && !opaque[i] && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 {
             if tk(i + 2) == b"stringify" && deferred_stringify[i] {
-                origins.has_forwarded_stringify = true;
                 continue;
             }
             let exported = text[..toks[i].1].trim_end().ends_with(']') && {
@@ -3009,7 +3008,6 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
 /// offset in generated text maps to the beginning of the call that supplied that text.
 #[derive(Default)]
 struct ExpansionOrigins {
-    has_forwarded_stringify: bool,
     // (edit count when collected, definition start, lexical scope end, unique macro name)
     stringify_bindings: Vec<(usize, usize, usize, String)>,
     edits: Vec<(usize, usize, usize)>,
@@ -3038,7 +3036,8 @@ impl ExpansionOrigins {
     }
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str) {
-        if self.has_forwarded_stringify && text.contains("stringify") {
+        // The transcriber can supply the definition's name through a metavariable.
+        if text.contains("stringify") {
             if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
             if let Some(renamed) = rename_shadowed_macros(text, self, Some(src)) { *text = renamed; }
         }
@@ -4152,6 +4151,15 @@ fn f() {
     }
     let sibling = stringify!(missing!());
 }
+macro_rules! define { ($name:ident, $result:ident) => {
+    macro_rules! $name { () => { 48 }; }
+    let $result = $name!();
+}; }
+fn generated_name() {
+    macro_rules! stringify { () => { 47 }; }
+    let written = stringify!();
+    define!(stringify, named);
+}
 macro_rules! tokens { ($($t:tt)*) => { $($t)* }; }
 fn nested() {
     tokens!(macro_rules! stringify { () => { 45 }; });
@@ -4164,7 +4172,7 @@ fn nested() {
             let flat: String = expand(src).unwrap().unwrap().chars().filter(|c| !c.is_whitespace()).collect();
             let flat = flat.replace("({", "").replace("})", "");
             for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
-                "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46"] {
+                "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
                 assert!(flat.contains(expected), "{expected}: {flat}");
             }
         }

@@ -13,7 +13,17 @@ fn shadow_after_forwarding() {
         println!("{}", tokens!(stringify!()));
     }
 }
+macro_rules! define { ($name:ident) => {
+    macro_rules! $name { () => { "generated" }; }
+    println!("{}", $name!());
+}; }
+fn generated_name() {
+    macro_rules! stringify { () => { "before" }; }
+    println!("{}", stringify!());
+    define!(stringify);
+}
 fn main() {
+    generated_name();
     shadow_after_forwarding();
     twice!({
         macro_rules! stringify { ($($t:tt)*) => { "forwarded" }; }
