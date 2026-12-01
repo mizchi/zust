@@ -1765,14 +1765,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         h.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
         h.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
             "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
             "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn",
+            "split_first", "split_last", "splitn", "split_at_checked",
             "cast_mut", "cast_const",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
@@ -2109,6 +2109,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    if sc.has("Hash") {
+        need.insert("__exr_derived_hash");
+    }
     if need.contains("HashSet") {
         need.extend(["HashMap", "keys", "into_iter", "contains_key", "next"]);
     }
@@ -2135,6 +2138,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (a `&CString` coerced to a `&CStr`: CString's Deref, its `as_c_str`)
     if need.contains("CString") && need.contains("CStr") {
         need.insert("as_c_str");
+    }
+    // A type-only projection such as `<str as ToOwned>::Owned` also needs String.
+    if need.contains("Owned") && need.contains("ToOwned") {
+        need.insert("String");
     }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
@@ -2366,7 +2373,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`s.split_first()` / `s.split_last()`, and a slice's `to_owned()`, its to_vec: no iterator (#256))
-    for (m, f) in [("split_first", "__exr_slice_split_first"), ("split_last", "__exr_slice_split_last"), ("to_owned", "__exr_slice_to_vec")] {
+    for (m, f) in [
+        ("split_first", "__exr_slice_split_first"),
+        ("split_last", "__exr_slice_split_last"),
+        ("split_at_checked", "__exr_slice_split_at_checked"),
+        ("to_owned", "__exr_slice_to_vec"),
+    ] {
         if need.contains(m) {
             need.insert(f);
         }
@@ -2503,7 +2515,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Range<") && sc.has(".len()") {
         need.insert("ExactSizeIterator");
     }
-    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug")) {
+    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
     }
     // (`x.fmt(f)` / `fmt::Debug::fmt(s, f)` of a value with no fmt of its own (a number, a str, a derive): `{}` / `{:?}`

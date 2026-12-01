@@ -14,6 +14,16 @@ pub enum DRef {
     Static(u32),
     /// a function (`static F: fn() = f;`: an index into Program::sigs)
     Func(u32),
+    /// The vtable for a concrete pointee coerced to this trait object.
+    Vtable(StaticVtable),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaticVtable {
+    pub concrete: Ty,
+    pub object: &'static str,
+    /// A named function uses the fn-pointer call shim, but its Rust type is zero-sized.
+    pub function_item: bool,
 }
 
 /// The function a constant of a fn pointer type names (`f` / `f as fn(..)` / `m::f`): a non-generic function with a
@@ -261,25 +271,40 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     (DRef::Anon(DataVal { bytes: b, align: 1, relocs: vec![] }), matches!(t, Ty::Slice(_)).then_some(n))
                 }
                 (Expr::Ref(_, x), t, _) => {
-                    if let Expr::Path(None, p) = &**x {
-                        if let Some(&ci) = ident(p).and_then(|id| prog.const_index.get(id)) {
-                            if prog.consts[ci as usize].stat.is_some() {
-                                let st = prog.consts[ci as usize].ty;
-                                let len = match (t, st) {
-                                    (Ty::Slice(_), Ty::Array(_, n)) => Some(n as usize),
-                                    _ => None,
-                                };
-                                v.relocs.push((off, DRef::Static(ci)));
-                                if let Some(n) = len {
-                                    put_int(v, off + 8, 8, n as i128);
-                                }
-                                return Ok(());
-                            }
+                    let mut x = x.as_ref();
+                    while let Expr::Paren(inner) = x {
+                        x = inner;
+                    }
+                    let named = match x {
+                        Expr::Path(None, p) => ident(p).and_then(|n| prog.const_index.get(n)).copied()
+                            .filter(|&ci| prog.consts[ci as usize].stat.is_some()),
+                        _ => None,
+                    };
+                    if let Ty::Dyn(tr) = t {
+                        let concrete = match named {
+                            Some(ci) => prog.consts[ci as usize].ty,
+                            None => crate::ast_infer::const_pointee(prog, x).ok_or_else(|| format!("cannot infer the concrete type for `dyn {tr}`"))?,
+                        };
+                        let data = match named {
+                            Some(ci) => DRef::Static(ci),
+                            None => DRef::Anon(eval(prog, x, concrete)?),
+                        };
+                        v.relocs.push((off, data));
+                        let function_item = matches!(concrete, Ty::Fn(_)) && matches!(x, Expr::Path(None, p)
+                            if !ident(p).is_some_and(|n| prog.const_index.contains_key(n)) && fn_of(prog, x).is_some());
+                        v.relocs.push((off + 8, DRef::Vtable(StaticVtable { concrete, object: tr, function_item })));
+                        return Ok(());
+                    }
+                    if let Some(ci) = named {
+                        v.relocs.push((off, DRef::Static(ci)));
+                        if let (Ty::Slice(_), Ty::Array(_, n)) = (t, prog.consts[ci as usize].ty) {
+                            put_int(v, off + 8, 8, n as i128);
                         }
+                        return Ok(());
                     }
                     match t {
                         Ty::Slice(et) => {
-                            let Expr::Array(xs) = &**x else {
+                            let Expr::Array(xs) = x else {
                                 return Err("slice constants must be `&[..]`".to_string());
                             };
                             let at = Ty::Array(et, xs.len() as u32);
@@ -443,6 +468,7 @@ pub fn dump(dv: &DataVal, indent: usize, out: &mut Vec<String>) {
     for (o, r) in &dv.relocs {
         match r {
             DRef::Static(c) => out.push(format!("{}@{o} static {c}", " ".repeat(indent + 1))),
+            DRef::Vtable(vt) => out.push(format!("{}@{o} vtable {:?} as {}", " ".repeat(indent + 1), vt.concrete, vt.object)),
             DRef::Func(f) => out.push(format!("{}@{o} fn {f}", " ".repeat(indent + 1))),
             DRef::Anon(inner) => {
                 out.push(format!("{}@{o} anon", " ".repeat(indent + 1)));

@@ -261,21 +261,6 @@ enum AdtShape {
 }
 
 /// The definition of a const / static
-impl ConstDef {
-    /// Whether the static's type may contain a function address, including one cast to a raw pointer.
-    pub fn may_hold_fn_address(&self) -> bool {
-        fn has(t: Ty, d: u32) -> bool {
-            d < 8 && match t {
-                Ty::Fn(_) | Ty::Struct(_) => true,
-                Ty::Ptr(_, e) => !e.is_fat(),
-                Ty::Array(e, _) | Ty::Ref(_, e) | Ty::Slice(e) => has(*e, d + 1),
-                _ => false,
-            }
-        }
-        has(self.ty, 0)
-    }
-}
-
 #[derive(Clone)]
 pub struct ConstDef {
     pub name: String,
@@ -1085,6 +1070,7 @@ fn gat_split(gn: &[&str]) -> (usize, usize) {
 pub const HOLE: u8 = 250;
 /// the key mark of a closure's fn-pointer instance in the instance table (not a type parameter)
 pub const FNPTR_MARK: u8 = 251;
+const FNONCE_MARK: u8 = 252;
 
 /// A lifted closure ([`crate::closure`])
 #[derive(Clone)]
@@ -1120,6 +1106,8 @@ pub struct Inst {
     pub sig: FnSig,
     /// a closure with no captures called through a fn pointer: no environment parameter (`let f: fn(i32) -> i32 = |x| x;`)
     pub fnptr: bool,
+    /// The by-value call entry takes ownership of the closure environment.
+    pub once: bool,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -1497,10 +1485,26 @@ impl Insts {
             args: args.clone(),
             sig,
             fnptr: false,
+            once: false,
         });
         self.map.insert((base, args), id);
         self.pending.push(id);
         Ok(id)
+    }
+
+    pub fn request_once(&mut self, prog: &Program, target: u32) -> u32 {
+        let base = self.body_of(target);
+        let args = self.get(target).map_or_else(Vec::new, |i| i.args.clone());
+        let mut key = args.clone();
+        key.push(Ty::Param(FNONCE_MARK));
+        if let Some(&id) = self.map.get(&(base, key.clone())) { return id; }
+        let mut sig = self.sig(prog, target).clone();
+        sig.symbol.push_str("#once");
+        let id = self.n_fns + self.list.len() as u32;
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true });
+        self.map.insert((base, key), id);
+        self.pending.push(id);
+        id
     }
 
     /// The fn-pointer instance of a closure with no captures: its signature without the environment parameter
@@ -1518,7 +1522,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -5681,7 +5685,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "split_at" | "split_at_mut" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -5762,6 +5766,26 @@ impl Program {
         Some(id)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fnptr_default(&self, t: Ty, name: &str) -> Option<u32> {
+        let mut found = None;
+        for (pt, tr) in &self.fnptr_impls {
+            if !pt.map_or_else(|| self.has_kind_impl(t, tr), |pt| pt == t) {
+                continue;
+            }
+            let d = self.traits.get(tr).into_iter().flatten().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name));
+            if let Some(d) = d {
+                // (two traits' defaults of the name: not this lookup's to choose)
+                if found.is_some_and(|f| f != d) {
+                    return None;
+                }
+                found = Some(d);
+            }
+        }
+        found
+    }
+
     pub fn prim_method(&self, t: Ty, name: &str) -> Option<u32> {
         // (not a program's own `struct v128`, which is not the vector `tn` names)
         let direct = self.tn(t);
@@ -5837,6 +5861,13 @@ impl Program {
                 if let Some(&d) = self.traits.get(tr).into_iter().flatten().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name)) {
                     return Some(d);
                 }
+            }
+        }
+        // (a default method of a trait the program implements for a raw pointer, a fn pointer or `!`: `unpack` of
+        // `unsafe impl<'a> Unpack<'a> for *mut String` (fnptr_impls; normalize-under-binder/issue-62529-6))
+        if matches!(t, Ty::Ptr(..) | Ty::Fn(_) | Ty::Never) && !self.fnptr_impls.is_empty() {
+            if let Some(d) = self.fnptr_default(t, name) {
+                return Some(d);
             }
         }
         let mut found = None;
@@ -6006,14 +6037,17 @@ impl Program {
                 };
                 if self.has_param(bt) {
                     // (with its trait, when another trait has an associated type of the name too: `<T as
-                    // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known)
+                    // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
+                    // `Owned` too, which also has a built-in impl.
                     let name = match tr {
-                        Some(tr) if self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC),
+                        Some(tr) if n == "Owned" || (self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1) => {
+                            format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
+                        }
                         _ => n.to_string(),
                     };
                     Ty::Assoc(intern_assoc(AssocTy { base: bt, name }))
                 } else {
-                    match tr.and_then(|tr| self.assoc_of_trait(bt, n, tr)).or_else(|| self.assoc_of_with(bt, n, std_impls)) {
+                    match self.assoc_of_qualified(bt, n, tr, std_impls) {
                         Some(t) => t,
                         None => {
                             return Err(format!(
@@ -8596,10 +8630,14 @@ impl Program {
     }
 
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
-    /// two traits give one of that name for t; None when only one does (assoc_of answers then)
+    /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
+    /// since the built-in `str: ToOwned` need not appear in the impl list.
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
+        if t == Ty::Str && name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
+            return self.struct_index.get("String").copied().map(Ty::Struct);
+        }
         let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
-        if self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
+        if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
             return None;
         }
         let of_tr = |a: &&AssocDef| a.trait_name == tr && fits(a);
@@ -8646,9 +8684,17 @@ impl Program {
         DEPTH.with(|d| d.set(d.get() + 1));
         // (`#tr:Tr:Abi`, of a qualified path with a parameter that is known now: Tr's impl gives it)
         let (name, tr) = crate::ast_types::split_trait_assoc(name);
-        let r = tr.and_then(|tr| self.assoc_of_trait(t, name, tr)).or_else(|| self.assoc_of0(t, name, std_impls));
+        let r = self.assoc_of_qualified(t, name, tr, std_impls);
         DEPTH.with(|d| d.set(d.get() - 1));
         r
+    }
+
+    fn assoc_of_qualified(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
+        let qualified = tr.and_then(|tr| self.assoc_of_trait(t, name, tr));
+        if name == "Owned" && tr.is_some() {
+            return qualified;
+        }
+        qualified.or_else(|| self.assoc_of0(t, name, std_impls))
     }
 
     fn assoc_of0(&self, t: Ty, name: &str, std_impls: bool) -> Option<Ty> {
@@ -8771,6 +8817,8 @@ impl Program {
             ("Output", Ty::Ref(_, i)) if prim(*i) => Some(*i),
             ("Target", Ty::Ref(_, i) | Ty::Box(i)) => Some(*i),
             ("Item" | "IntoIter", t) => self.std_into_iter_assoc(t, name),
+            // The built-in str::to_owned produces the prelude's String.
+            ("Owned", Ty::Str) => self.struct_index.get("String").copied().map(Ty::Struct),
             // (`<String as Deref>::Target` is str, `<Vec<T> as Deref>::Target` is [T]: their Deref is the compiler's)
             ("Target", Ty::Struct(sid)) if self.structs[sid as usize].name == "String" && self.structs[sid as usize].base.is_none() => Some(Ty::Str),
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
@@ -11109,7 +11157,7 @@ impl Program {
         None
     }
 
-    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)
+    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each declaration once)
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
         let mut out: Vec<u32> = self.traits.get(tr).cloned().unwrap_or_default();
@@ -11121,8 +11169,7 @@ impl Program {
             }
             seen.push(s.clone());
             for &d in self.traits.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let m = self.names[d as usize].rsplit("::").next();
-                if !out.iter().any(|&o| self.names[o as usize].rsplit("::").next() == m) {
+                if !out.contains(&d) {
                     out.push(d);
                 }
             }
@@ -11512,7 +11559,7 @@ const BUILTIN_STR: &[&str] = &[
 /// Program::builtin_static: std's own methods of a slice (by reference)
 const BUILTIN_SLICE: &[&str] = &[
     "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
-    "rchunks", "rchunks_exact", "split_at", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
+    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];
