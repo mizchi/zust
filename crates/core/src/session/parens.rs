@@ -347,7 +347,11 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
             continue;
         }
         // (parentheses around types, of any item)
-        let types = if text.contains('(') { type_parens(text) } else { vec![] };
+        if !text.contains('(') {
+            continue;
+        }
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let types = type_parens(text, &tokens);
         let mut found = vec![];
         if exprs {
             if let Ok(f) = crate::parse::parse_file(text) {
@@ -373,8 +377,6 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
             denied(at)
         };
         let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        let tb = text.as_bytes();
-        let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
         // (the first of the item's: an expression's or a type's, whichever comes first in its text)
         let mut first: Option<(usize, &'static str)> = None;
         let mut placed = |o: usize, what: &'static str, first: &mut Option<(usize, &'static str)>| {
@@ -395,28 +397,15 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         }
         for (p, before, at) in found {
             let Some(&ls) = starts.get(p.line as usize - 1) else { continue };
-            let Some(mut o) = text[ls..].char_indices().nth(p.col as usize).map(|(i, _)| ls + i) else { continue };
-            // (back from that token over the ones before it, each after any space or `/* */` comment; a word not the end
-            // of a longer one)
-            let ok = before.iter().all(|t| {
-                loop {
-                    while o > 0 && tb[o - 1].is_ascii_whitespace() {
-                        o -= 1;
-                    }
-                    match text[..o].strip_suffix("*/").and_then(|r| r.rfind("/*")) {
-                        Some(k) => o = k,
-                        None => break,
-                    }
-                }
-                if !text[..o].ends_with(t) || (id(t.as_bytes()[0]) && o > t.len() && id(tb[o - t.len() - 1])) {
-                    return false;
-                }
-                o -= t.len();
-                true
-            });
-            if !ok {
+            let Some((column, _)) = text[ls..].char_indices().nth(p.col as usize) else { continue };
+            // A labeled break/continue is positioned at its apostrophe, just before the lexer's label token.
+            let i = tokens.partition_point(|&(_, _, end)| end <= ls + column);
+            let Some(open) = i.checked_sub(before.len()) else { continue };
+            // The lexer already skipped whitespace and comments, including nested block comments.
+            if !tokens[open..i].iter().rev().zip(&before).all(|(&(_, a, b), &want)| &text[a..b] == want) {
                 continue;
             }
+            let o = tokens[open].1;
             // (on a line as written: not one an expansion, the moving of a nested item or a rewriting changed)
             placed(o, at.what(), &mut first);
             if first.is_some_and(|f| f.0 == o) {
@@ -566,9 +555,8 @@ pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
 /// type with a binder that is a where clause's whole subject, in a predicate without a binder of its own (`(for<'a>
 /// fn(Inv<'a>)): Trait`: without them the binder would be the predicate's, rust-lang/rust#105061). An array type's length
 /// in parentheses (`[u8; (3)]`) is a const expression's
-pub(super) fn type_parens(text: &str) -> Vec<(usize, &'static str)> {
+fn type_parens(text: &str, t: &[(u8, usize, usize)]) -> Vec<(usize, &'static str)> {
     let b = text.as_bytes();
-    let t = crate::lexer::tokenize(b);
     let n = t.len();
     let tk = |i: usize| &text[t[i].1..t[i].2];
     let sym = |i: usize, c: u8| i < n && t[i].0 == 1 && b[t[i].1] == c;
