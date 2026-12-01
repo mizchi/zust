@@ -11543,9 +11543,9 @@ impl Program {
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
                 ("atomic", "spin_loop_hint")
-                    if n == 2 || (n == 4 && matches!(name(0), "core" | "std") && name(1) == "sync") =>
+                    if n == 4 && matches!(name(0), "core" | "std") && name(1) == "sync" =>
                 {
-                    Some("__core_spin_loop_hint")
+                    Some("__core_spin_loop")
                 }
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),

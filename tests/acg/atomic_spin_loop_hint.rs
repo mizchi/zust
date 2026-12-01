@@ -1,9 +1,13 @@
 #![allow(deprecated)]
 
-use core::sync::atomic::{self, spin_loop_hint as spin, AtomicUsize, Ordering};
+use core::sync::atomic::{spin_loop_hint as spin, AtomicUsize, Ordering};
 
 fn run(f: fn()) {
     f();
+}
+
+mod atomic {
+    pub fn spin_loop_hint() -> u32 { 7 }
 }
 
 mod own {
@@ -13,9 +17,15 @@ mod own {
 }
 
 fn main() {
+    println!("{}", atomic::spin_loop_hint());
+    imported();
+    through_glob();
+}
+
+fn imported() {
+    use core::sync::atomic::{self};
     atomic::spin_loop_hint();
     std::sync::atomic::spin_loop_hint();
-    core::hint::spin_loop();
     run(spin);
     run(core::sync::atomic::spin_loop_hint);
     let counter = AtomicUsize::new(2);
@@ -23,4 +33,13 @@ fn main() {
         atomic::spin_loop_hint();
     }
     println!("{}", own::atomic::spin_loop_hint() + 22);
+}
+
+fn through_glob() {
+    use std::sync::atomic::*;
+    run(spin_loop_hint);
+    {
+        fn spin_loop_hint() -> u32 { 9 }
+        assert_eq!(spin_loop_hint(), 9);
+    }
 }

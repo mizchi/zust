@@ -1821,7 +1821,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn", "split_at_checked",
             "cast_mut", "cast_const",
-            "abort",
+            "abort", "spin_loop_hint",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2072,6 +2072,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has(path) {
             need.extend([f, "__core_forget", "forget"]);
         }
+    }
+    if need.contains("spin_loop_hint") {
+        need.insert("spin_loop");
     }
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
