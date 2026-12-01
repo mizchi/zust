@@ -3900,12 +3900,11 @@ fn attr_denies(src: &str) -> bool {
         from = i + 1;
         let rest = src[i + 1..].trim_start();
         let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
-        let Some(body) = rest.strip_prefix('[') else { continue };
-        let mut end = body.find(']').unwrap_or(body.len()).min(400);
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        let attr = &body[..end];
+        if !rest.starts_with('[') { continue; }
+        let open = src.len() - rest.len();
+        // Lint attributes can include nested brackets, strings and arbitrarily long cfg predicates.
+        let Some(end) = attr_close(src.as_bytes(), open) else { return true };
+        let attr = &src[open + 1..end];
         if attr.contains("deny") || attr.contains("forbid") {
             return true;
         }
