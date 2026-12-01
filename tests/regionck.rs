@@ -8556,3 +8556,16 @@ fn part106_bounds_apart_in_lifetimes_only() {
     // (dropck/dropck_traits))
     errors_at("pub trait Lifetime<'a> {}\npub struct Foo2<T: for<'a> Lifetime<'a>>(T) where for<'x> T: Lifetime<'x>;\nfn main() {}\n", &[], "one bound under two binders");
 }
+
+#[test]
+fn part107_bounds_proved_by_where_clauses() {
+    // (a callee's bound on a type parameter of the caller's, which the caller's where clause of the trait proves (`G:
+    // Get<&'a i32>`): a trait's arguments are invariant, so the bound's regions are the where clause's, and the
+    // argument's anonymous lifetime must outlive 'a (variance/variance-trait-matching, rustc's E0621), also when an
+    // instance of the caller is made (main's `get1(&c)`). Not where the where clause is under a binder of its own, names
+    // the same lifetime as the argument, or 'static; each checked against rustc 1.97)
+    let pre = "trait Get<T> { fn get(&self) -> T; }\nfn pick<'b, G>(get: &'b G, x: &'b i32) -> i32 where G: Get<&'b i32> { let _ = (get, x); 0 }\n";
+    errors_at(&format!("{pre}fn get1<'a, G>(get: &G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn main() {{}}\n"), &[(3, "lifetime may not live long enough")], "proved by a where clause");
+    errors_at(&format!("{pre}struct C;\nimpl<'x> Get<&'x i32> for C {{ fn get(&self) -> &'x i32 {{ &5 }} }}\nfn get1<'a, G>(get: &G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn main() {{ get1(&C); }}\n"), &[(5, "lifetime may not live long enough")], "with an instance");
+    errors_at(&format!("{pre}fn hr<G>(get: &G) -> i32 where G: for<'x> Get<&'x i32> {{ pick(get, &22) }}\nfn same<'a, G>(get: &'a G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn st<G>(get: &'static G) -> i32 where G: Get<&'static i32> {{ pick(get, &22) }}\nfn main() {{}}\n"), &[], "where clauses that prove it");
+}

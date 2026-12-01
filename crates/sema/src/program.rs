@@ -1151,6 +1151,10 @@ pub struct Insts {
     /// that its well-formedness needs (E0310), nothing else (an instance's T may be a type with a region the check
     /// takes as fresh)
     pub recheck_static: FxSet<u32>,
+    /// Of those, the instances of fns that instances were made of whose bounds' trait arguments name their lifetimes
+    /// (`G: Get<&'a i32>`, session's placeholder_wave): checked for the regions a callee's bound that one proves has
+    /// (regionck's rg_env_bound_args), which an instance's impl is no proof of; region errors only
+    pub recheck_env: FxSet<u32>,
     /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
     /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
     /// so are the closures they request
@@ -1288,6 +1292,7 @@ impl Insts {
             lenient: false,
             recheck: FxSet::default(),
             recheck_static: FxSet::default(),
+            recheck_env: FxSet::default(),
             record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),

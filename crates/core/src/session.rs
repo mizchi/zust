@@ -14948,7 +14948,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
-        let (recheck, recheck_static) = match made.get(&(id as u32)) {
+        let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -14964,15 +14964,21 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
                             static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                         }));
-                if !moves && !statics {
+                // (or one whose bounds' trait arguments name its lifetimes (`G: Get<&'a i32>`, not under a binder of their
+                // own): a callee's bound that one proves has its regions (variance-trait-matching), which only the
+                // placeholders tell, an instance's impl proving it for any)
+                let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
+                    b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
+                });
+                if !moves && !statics && !env {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics)
+                (moves, statics, env)
             }
-            None => (false, false),
+            None => (false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -15058,6 +15064,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             if recheck_static {
                 g.recheck_static.insert(iid);
+            }
+            if recheck_env {
+                g.recheck_env.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);

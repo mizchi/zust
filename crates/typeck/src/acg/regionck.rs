@@ -4491,6 +4491,72 @@ impl Cx<'_> {
         }
     }
 
+    /// The callee's bounds on a type parameter of the checked fn's own (its placeholder at the call), which its where
+    /// clause of the trait proves (`G: Get<&'a i32>`, its only bound of the trait): a trait's arguments are invariant, so
+    /// the bound's regions are the where clause's (variance-trait-matching's `pick(get, &22)` with `pick<'b, G>(get:
+    /// &'b G, ..) where G: Get<&'b i32>` asks `'b == 'a`, so that the argument's anonymous lifetime outlives 'a). Not a
+    /// bound or where clause under a binder of its own, nor a placeholder with two bounds of the trait (or none: a
+    /// supertrait's, an impl's)
+    pub(crate) fn rg_env_bound_args(&mut self, id: u32, sol: &[Option<Ty>], lts: &[u32], targs: &[Option<RT>], sp: Sp) {
+        let prog = self.prog;
+        if debug() {
+            eprintln!("regionck: env bound args of {} at {:?} (inst {:?}, sol {:?})", prog.names[id as usize], sp, self.rg.inst_args.iter().map(|&a| prog.tn(a)).collect::<Vec<_>>(), sol.iter().map(|a| a.map(|a| prog.tn(a))).collect::<Vec<_>>());
+        }
+        if self.rg.inst_args.is_empty() || !self.rg.inst_args.iter().all(|&a| prog.is_placeholder_ty(a)) {
+            return;
+        }
+        let sig0 = &prog.sigs[id as usize];
+        let Some(all) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else { return };
+        let Some(root) = prog.sigs.get(self.root as usize) else { return };
+        if root.generics.len() != self.rg.inst_args.len() {
+            return;
+        }
+        let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+        let gn: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+        let rn: Vec<&str> = root.generics.iter().map(|g| g.0.as_str()).collect();
+        let hr = |b: &str| b.trim_start().starts_with("for") || !nested_binder_lts(b).is_empty();
+        for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
+            let Some(&Some(t @ Ty::Struct(ps))) = sol.get(gi) else { continue };
+            let Some(env) = prog.structs[ps as usize].placeholder.as_ref() else { continue };
+            for b in bounds.iter().filter(|b| b.contains('\'') && !hr(b)) {
+                let tr = bound_trait(b);
+                let mut es = env.iter().filter(|e| bound_trait(e) == tr);
+                let (Some(e), None) = (es.next(), es.next()) else { continue };
+                if !e.contains('\'') || hr(e) {
+                    continue;
+                }
+                let (Some(gp), Some(ep)) = (bound_type_args(b), bound_type_args(e)) else { continue };
+                let (Some(ga), Some(ea)) = (crate::traits::preds_of(prog, t, &[b.as_str()], &gn).pop().and_then(|p| p.args), crate::traits::preds_of(prog, t, &[e.as_str()], &rn).pop().and_then(|p| p.args)) else { continue };
+                if gp.len() != ga.len() || ep.len() != ea.len() || ga.len() != ea.len() {
+                    continue;
+                }
+                let rg = &mut self.rg;
+                let (cn, cl) = (rg.lt_names.clone(), rg.lts.clone());
+                for ((gpt, &g), (ept, &x)) in gp.iter().zip(&ga).zip(ep.iter().zip(&ea)) {
+                    let (g, x) = (prog.subst(g, &all), prog.subst(x, &rg.inst_args));
+                    if prog.has_param(g) || prog.has_param(x) || prog.holds_placeholder(g, 0) || prog.holds_placeholder(x, 0) {
+                        continue;
+                    }
+                    let mut sl = crate::regions::Slots { lts: names.clone(), tparams: gn.clone(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                    let mut gc = vec![];
+                    sl.slots(gpt, false, &mut gc);
+                    let mut el = crate::regions::Slots { lts: cn.clone(), tparams: rn.clone(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                    let mut ec = vec![];
+                    el.slots(ept, false, &mut ec);
+                    let gt = rg.instantiate(prog, g, Some(&gc), lts, targs, &mut |me| me.var());
+                    let xt = rg.instantiate(prog, x, Some(&ec), &cl, &[], &mut |me| me.var());
+                    if let (Some(gt), Some(xt)) = (gt, xt) {
+                        if gt.len() == xt.len() {
+                            for (&a, &x) in gt.iter().zip(&xt) {
+                                rg.constrain(a, x, Var::Inv, sp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether the checked fn's where clauses on other than a parameter name trait tr (`where Option<T>: Tr`): those
     /// on a parameter (`T: Tr`) are of the placeholder alone
     fn env_names(&self, tr: &str) -> bool {
@@ -5276,6 +5342,10 @@ impl Cx<'_> {
                 }
             }
             self.rg_obligations(id, sol, &lts2, &targs2, sp);
+        }
+        {
+            let (lts2, targs2) = (lts.clone(), targs.clone());
+            self.rg_env_bound_args(id, sol, &lts2, &targs2, sp);
         }
         let rg = &mut self.rg;
         // (the regions a type argument brings are not the signature's own: elision does not see them)
