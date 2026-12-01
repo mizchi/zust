@@ -296,6 +296,8 @@ struct Inf<'p> {
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
+    /// A `char` conversion's success and error variables. The destination selects the error type.
+    char_try_into: Vec<(u32, u32)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -418,6 +420,7 @@ pub fn infer_ctx_margs(
         asmut,
         into_of: vec![],
         box_try_into: vec![],
+        char_try_into: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -497,6 +500,14 @@ pub fn infer_ctx_margs(
     s.finish_collects();
     s.finish_assocs();
     s.finish_gen_fns();
+    for (dst, error) in std::mem::take(&mut s.char_try_into) {
+        if let Some(name) = s.resolve(dst).and_then(crate::types::char_to_int_error) {
+            if let Some(&id) = s.prog.struct_index.get(name) {
+                let known = s.known(Ty::Struct(id));
+                s.unify(error, known);
+            }
+        }
+    }
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -4448,8 +4459,14 @@ impl Inf<'_> {
                 let tb = self.prog.tuple_base(2);
                 self.adt(tb, vec![rv, b])
             }
-            // (a char's: std's TryFromCharError)
-            "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get(if recv_ty == Some(Ty::Char) { "TryFromCharError" } else { "TryFromIntError" }).copied()) {
+            "try_into" if recv_ty == Some(Ty::Char) => {
+                let Some(&rb) = self.prog.struct_index.get("Result") else { return self.var() };
+                let dst = self.var();
+                let error = self.var();
+                self.char_try_into.push((dst, error));
+                self.adt(rb, vec![dst, error])
+            }
+            "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
                 (Some(rb), Some(eb)) => {
                     let t = self.var();
                     let e = self.known(Ty::Struct(eb));

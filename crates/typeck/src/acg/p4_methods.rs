@@ -1696,7 +1696,10 @@ impl Cx<'_> {
             "try_into" => {
                 // the type comes from type inference's record (Result<T, TryFromIntError>)
                 let hint = self.try_into_hint.take();
-                let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| self.result_of(hint?, if t == Ty::Char { "TryFromCharError" } else { "TryFromIntError" })).or_else(|| {
+                let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| {
+                    let dst = hint?;
+                    self.result_of(dst, if t == Ty::Char { crate::types::char_to_int_error(dst)? } else { "TryFromIntError" })
+                }).or_else(|| {
                     // (our own syntax tree has no pos_key records, so use peek)
                     if self.in_fmt_args > 0 {
                         self.peek(mc)
@@ -1713,6 +1716,17 @@ impl Cx<'_> {
                 if !dt.is_int() {
                     return err(SP, "`try_into` is only supported between integer types");
                 }
+                let rs = if t == Ty::Char {
+                    let Some(error) = crate::types::char_to_int_error(dt) else {
+                        return err(SP, format!("cannot convert `char` to `{}` with `try_into`", self.prog.tn(dt)));
+                    };
+                    let Some(Ty::Struct(rs)) = self.result_of(dt, error) else {
+                        return err(SP, "cannot find the result type of `try_into`");
+                    };
+                    rs
+                } else {
+                    rs
+                };
                 // widen to i128 and check the range (the upper half of u128 is compared unsigned)
                 let w = if ct == types::I128 {
                     a

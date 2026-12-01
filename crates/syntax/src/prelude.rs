@@ -2466,9 +2466,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
         need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
-        // (a char's into a u8 / u16: std's TryFromCharError)
+        // (`char`'s widening conversions use Infallible, its narrowing ones use TryFromCharError)
         if sc.has("char") || sc.has("'") {
-            need.insert("TryFromCharError");
+            need.extend(["TryFromCharError", "Infallible"]);
         }
     }
     if sc.any_pre("open_range", &["..)"], &open_range) {

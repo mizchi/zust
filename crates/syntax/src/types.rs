@@ -707,3 +707,12 @@ pub fn std_unit_name<'a>(segs: &[&'a str]) -> &'a str {
         [] => "",
     }
 }
+
+/// The standard conversion error from `char` to this integer type.
+pub fn char_to_int_error(dst: Ty) -> Option<&'static str> {
+    match dst {
+        Ty::U32 | Ty::U64 | Ty::U128 => Some("Infallible"),
+        Ty::U8 | Ty::U16 | Ty::Usize => Some("TryFromCharError"),
+        _ => None,
+    }
+}
