@@ -4653,6 +4653,33 @@ fn unused_parens_around_types() {
     assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\nstruct A { a: (u8,), b: (), c: (u8, u16) }\nfn f() -> u8 { 1u8 as u8 }\nfn main() {}\n"), None);
 }
 
+#[test]
+fn unused_parens_in_grouped_patterns_and_expressions() {
+    let mut session = Session::new(Options { no_cache: true, ..Default::default() });
+    for (body, at, what) in [
+        ("fn main(){let (x)=3;}", 15, "pattern"),
+        ("fn main(){let _=({1});}", 17, "assigned value"),
+        ("fn main(){let _=(..3);}", 17, "assigned value"),
+        ("fn main(){if let Some(n)=(Some(1)) {}}", 26, "`let` scrutinee expression"),
+        ("struct S;impl S{const C:u8=1;}fn main(){let _=(<S>::C);}", 47, "assigned value"),
+        ("fn main(){fn n()->i32{let v=(1);v} let _=n();}", 29, "assigned value"),
+    ] {
+        let ds = session.check(&format!("#![deny(unused_parens)]\n{body}"));
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.clone())), Some((2, at, format!("unnecessary parentheses around {what}"))), "{body}");
+    }
+    for body in [
+        "fn main(){loop { break (_ = 42); } return (_ = 42);}",
+        "fn main(){match &1 { &(1 | 2) => (), _ => () }}",
+        "fn main(){match 1 { n @ (1 | 2) => (), _ => () }}",
+        "fn main(){let (1 | 2) = 1 else {return;};}",
+        "fn main(){#[allow(unused_parens)] fn nested()->i32 { let v=(1);v } let _=nested();}",
+        "fn main(){#[cfg(any())] fn nested()->i32 {let v=(1);v} }",
+    ] {
+        let ds = session.check(&format!("#![deny(unused_parens)]\n{body}"));
+        assert!(ds.is_empty(), "{body}: {ds:?}");
+    }
+}
+
 /// A constant's or a static's initializer is checked in a fn of its own (const_check_item): an error in it is at its place
 /// in the initializer, as rustc 1.97 reports it, not at the line the initializer starts on; a constant written in a fn
 /// (hoisted) keeps its line
