@@ -261,21 +261,6 @@ enum AdtShape {
 }
 
 /// The definition of a const / static
-impl ConstDef {
-    /// Whether the static's type may contain a function address, including one cast to a raw pointer.
-    pub fn may_hold_fn_address(&self) -> bool {
-        fn has(t: Ty, d: u32) -> bool {
-            d < 8 && match t {
-                Ty::Fn(_) | Ty::Struct(_) => true,
-                Ty::Ptr(_, e) => !e.is_fat(),
-                Ty::Array(e, _) | Ty::Ref(_, e) | Ty::Slice(e) => has(*e, d + 1),
-                _ => false,
-            }
-        }
-        has(self.ty, 0)
-    }
-}
-
 #[derive(Clone)]
 pub struct ConstDef {
     pub name: String,
