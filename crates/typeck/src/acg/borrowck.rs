@@ -3370,8 +3370,10 @@ impl Cx<'_> {
         let ln = self.bk.loans.len() as u32;
         // (`&*w` with `w: Rc<u8>` or a type of the program: its deref borrows w itself (`Deref::deref(&w)`), which
         // returning it from the function that owns w cannot outlive (E0515))
-        if p.proj.last() == Some(&Proj::Shr) && matches!(e, Expr::Unary(op, ..) if op == "*") {
-            if let Some(&dl) = self.bk.loan_of.get(&(e as *const Expr as usize)) {
+        // (written in parentheses too, `&(*w)`: the deref's borrow is the inner expression's)
+        let inner = strip_paren(e);
+        if p.proj.last() == Some(&Proj::Shr) && matches!(inner, Expr::Unary(op, ..) if op == "*") {
+            if let Some(&dl) = self.bk.loan_of.get(&(inner as *const Expr as usize)) {
                 self.bk.deref_loan.insert(e as *const Expr as usize, dl);
             }
         }
