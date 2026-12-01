@@ -313,7 +313,7 @@ impl Cx<'_> {
     /// (t derefed k / 3 times, then taken by value, `&` or `&mut`), `Ok(None)` for an inherent method or none
     #[cold]
     #[inline(never)]
-    fn method_pick(&self, t: Ty, name: &str) -> Result<Option<(&str, usize)>, ()> {
+    fn method_pick(&self, t: Ty, name: &str, derived: Option<&'static str>) -> Result<Option<(&str, usize)>, ()> {
         let base = self.strip_refs(t);
         // (the candidates, in order: t and each type it derefs to, each followed by its `&` and `&mut`. The method is
         // the one at the first candidate any method takes; only those there compete: `A::foo(&self)` beats
@@ -355,6 +355,11 @@ impl Cx<'_> {
                     Some(tr) if !st.2.contains(&tr) => st.2.push(tr),
                     Some(_) => {}
                 }
+            }
+        }
+        if let Some(tr) = derived {
+            if let Some(i) = steps.iter().position(|&s| s == Ty::Ref(false, intern(base))) {
+                add(&mut st, i, Some(tr));
             }
         }
         let key = format!("{}::{name}", self.ty_key(base));
@@ -806,7 +811,7 @@ impl Cx<'_> {
                 ts.contains(&k).then_some(t)
             });
             if let Some(t) = maybe {
-                match self.method_pick(t, method) {
+                match self.method_pick(t, method, None) {
                     Err(()) => return err(SP, "multiple applicable items in scope (E0034)"),
                     // (the one trait's at the first candidate: the call is lowered as written, with that trait named
                     // for its lookup (as `Tr::m(x)` names it), so its receiver's borrow, its position and its type
@@ -1080,6 +1085,15 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
+            if std_into && matches!((target, rt), (Ty::Box(Ty::Str), Some(Ty::Ref(_, Ty::Str)))) {
+                // A borrowed str and a boxed str have the same data/length pair. Clone
+                // the bytes with the existing Box<str> glue before the borrow ends.
+                let (src, _) = self.expr(recv, rt)?;
+                let Some(src) = src else { return Ok((None, Ty::Never)); };
+                let dst = self.temp_fresh(target);
+                self.clone_into(src, dst, target)?;
+                return Ok((Some(dst), target));
+            }
             let boxed = match (Some(target), rt) {
                 _ if !std_into => None,
                 (Some(Ty::Box(Ty::Slice(_))), Some(Ty::Struct(sid))) if own(sid) => None,
@@ -1622,7 +1636,7 @@ impl Cx<'_> {
         // (`a.eq(&b)` / `a.lt(&b)` .. of a type whose PartialEq / PartialOrd is derived: the comparison `a == b`, which the
         // derive gives; not when the type has a method of the name)
         if margs.len() == 1 && matches!(&*method, "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
-            if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected)? {
+            if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
             }
         }
@@ -2716,7 +2730,10 @@ impl Cx<'_> {
         if into_recv {
             self.bk_frame();
         }
-        self.check_unsafe_call(id, msp.start)?;
+        // A safe inherent method may win over an unsafe trait method indexed first.
+        // In a mixed group, check the selected overload in call_fn_inner.
+        let defer_unsafe = self.unsafe_ok == 0 && self.prog.sigs[id as usize].is_unsafe && self.mixed_safety(id);
+        if !defer_unsafe { self.check_unsafe_call(id, msp.start)?; }
         if self.prog.tdb.hr_where {
             self.method_hr_where(id, recv, borrowck::pos(e));
         }
@@ -2752,7 +2769,8 @@ impl Cx<'_> {
         if expected.is_none() && self.prog.sigs[id as usize].is_generic() {
             self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
         }
-        let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP);
+        let call_pos = if defer_unsafe { msp.start } else { SP };
+        let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
         self.peek_ret = peek0;
         // (used there, by the callee's drop of it, so its loans are live while the arguments are made)
         if let Some(h) = consumed_holder {
@@ -3417,18 +3435,24 @@ impl Cx<'_> {
     /// orderings) is derived and which has no method of the name: `a == b` (b the argument through its `&`)
     #[cold]
     #[inline(never)]
-    fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>) -> R<Option<V>> {
-        let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) else { return Ok(None) };
+    fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
+        let Some(rt) = self.peek(recv) else { return Ok(None) };
+        let Ty::Struct(sid) = self.strip_refs(rt) else { return Ok(None) };
         let base = self.prog.base_of(sid);
         let want = if matches!(method, "eq" | "ne") { "PartialEq" } else { "PartialOrd" };
-        if self.prog.method(sid, method).is_some() || !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) {
-            return Ok(None);
-        }
-        // (nor a call that names another trait, `Other::eq(&a, &b)`, nor one a trait of the program's default method of
-        // the name may take, `trait Other { fn eq(self, _: &Self) -> bool { false } }` with `impl Other for S {}`)
-        let named_other = self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == method && tr.rsplit("::").next() != Some(want));
-        if named_other || self.prog.self_default_method(sid, method).is_some() {
-            return Ok(None);
+        if !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) { return Ok(None); }
+        let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr));
+        if named.is_some_and(|tr| tr != want) { return Ok(None); }
+        let other = self.prog.method(sid, method).is_some() || self.prog.self_default_method(sid, method).is_some();
+        if named.is_none() && other {
+            // Probe the derived shared receiver alongside explicit implementations and
+            // default methods. An earlier by-value candidate still wins.
+            if !self.user_code || self.prog.has_mods { return Ok(None); }
+            match self.method_pick(rt, method, Some(want)) {
+                Err(()) => return err(pos, "multiple applicable items in scope (E0034)"),
+                Ok(Some((tr, _))) if tr == want => {}
+                _ => return Ok(None),
+            }
         }
         let op = match method {
             "eq" => "==",
@@ -4495,11 +4519,17 @@ impl Cx<'_> {
                             (it == tr0 && self.self_fits(i, args[0])) || (it.is_none() && !user)
                         }))
                 }
-                // (only an impl of the trait the call named: `A::m(&0.0f32)` is not B's `f32::m`)
-                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) => self.prog.index.get(&format!("{}::{m}", self.prog.tn(t))).copied().filter(|&i| {
-                    let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-                    it.is_none() || it == sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim())
-                }),
+                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..)) => {
+                    let owner = match t {
+                        Ty::Slice(_) => "__slice".into(),
+                        Ty::Array(..) => "__array".into(),
+                        t => self.prog.tn(t),
+                    };
+                    let name = format!("{owner}::{m}");
+                    self.trait_candidate_where(&name, tr0.unwrap_or(""), |i| self.self_fits(i, t))
+                        .or_else(|| self.prog.index.get(&name).copied().filter(|&i|
+                            self.prog.sigs[i as usize].impl_trait.is_none() && !self.prog.tdb.user.contains(tr0.unwrap_or(""))))
+                }
                 // (an impl of the trait for a Box type, `impl ParseQuote for Box<Pat>` (syn): `Box::m`, the one of the
                 // trait whose self type is the call's)
                 t @ Ty::Box(_) => {
@@ -4510,6 +4540,8 @@ impl Cx<'_> {
                             && sg.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sg.generics.len()]))
                     })
                 }
+                // Unit impls are indexed with the name of the empty tuple.
+                Ty::Unit => self.trait_candidate_where(&format!("#tuple0::{m}"), tr0.unwrap_or(""), |i| self.self_fits(i, Ty::Unit)),
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
                 // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this
@@ -4517,6 +4549,8 @@ impl Cx<'_> {
                 t @ Ty::Ref(_, inner) => {
                     let owner = match *inner {
                         Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].name.clone(),
+                        Ty::Slice(_) => "__slice".into(),
+                        Ty::Array(..) => "__array".into(),
                         it => self.prog.tn(it),
                     };
                     let f = format!("{owner}::__ref_{m}");
@@ -4761,7 +4795,8 @@ impl Cx<'_> {
         let fits = |c: u32, at: Ty| {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
-            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol) && (sig.impl_trait.is_some() || self.prog.arg_refs_agree(pt, at)))
+            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)
+                && (sig.impl_trait.is_some() || self.prog.arg_refs_agree(pt, at) && self.prog.impl_sized_args_fit(c, &sol)))
         };
         // (impls of two traits of one name, `a::M` and `b::M` for u32: the one whose trait is in scope here)
         let base = |c: u32| self.prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
@@ -4892,7 +4927,7 @@ impl Cx<'_> {
             let exact = |c: u32, at: Ty| {
                 let sig = &self.prog.sigs[c as usize];
                 let mut sol = vec![None; sig.generics.len()];
-                sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol))
+                sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol) && self.prog.impl_sized_args_fit(c, &sol))
             };
             if let Some(&c) = cands.iter().find(|&&c| exact(c, at)) {
                 return c;
@@ -5059,6 +5094,13 @@ impl Cx<'_> {
         self.prog.traits_at_item(ii)
     }
 
+    fn mixed_safety(&self, id: u32) -> bool {
+        let name = &self.prog.names[id as usize];
+        self.prog.overloads.get(name.split('#').next().unwrap_or(name)).is_some_and(|group| {
+            group.iter().any(|&i| self.prog.sigs[i as usize].is_unsafe != self.prog.sigs[id as usize].is_unsafe)
+        })
+    }
+
     /// E0133: a call written in the source (pos.line != 0) to an `unsafe fn` outside `unsafe`
     pub(crate) fn check_unsafe_call(&self, id: u32, pos: Sp) -> R<()> {
         if self.unsafe_ok == 0 && pos.line != 0 && self.prog.sigs[id as usize].is_unsafe {
@@ -5190,11 +5232,9 @@ impl Cx<'_> {
         // the traits in scope, needs the same check)
         // (also when the group mixes safe and unsafe methods (a vector's `m` of two traits): the check before the choice
         // is left to here, on the one chosen, even when it is the first)
-        let mixed = || {
-            let g = self.prog.overloads.get(&self.prog.names[id0 as usize]);
-            g.is_some_and(|g| g.iter().any(|&i| self.prog.sigs[i as usize].is_unsafe) && g.iter().any(|&i| !self.prog.sigs[i as usize].is_unsafe))
-        };
-        if self.prog.sigs[id as usize].is_unsafe && ((id != id0 && !self.prog.sigs[id0 as usize].is_unsafe) || mixed()) && self.unsafe_ok == 0 && self.user_code {
+        if self.unsafe_ok == 0 && self.user_code && self.prog.sigs[id as usize].is_unsafe
+            && ((id != id0 && !self.prog.sigs[id0 as usize].is_unsafe) || self.mixed_safety(id0))
+        {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             return err(span, format!("call to unsafe function `{n}` is unsafe and requires unsafe block (E0133)"));
         }
@@ -6212,6 +6252,7 @@ impl Cx<'_> {
         } else {
             None
         };
+        let mut dyn_bindings = Vec::new();
         for (k, ((v, t, sp), &pt)) in vals.into_iter().zip(&sig.params).enumerate() {
             // (a value coerced to a `dyn` type with the names of the parameters not known then (dyn_unmarked): the
             // instance's type, as the parameters only name the trait's arguments)
@@ -6242,6 +6283,9 @@ impl Cx<'_> {
                 (Ty::Ptr(true, a), Ty::Ptr(false, b)) if a == b => (v, pt),
                 _ => (v, t),
             };
+            // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
+            // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
+            let t = if self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
@@ -7380,7 +7424,15 @@ impl Cx<'_> {
                 if let Some((first, rest)) = cargs.split_first() && let Some(call) = self.slice_io_ufcs(&tr, &ms, first, rest) {
                     return Some(call);
                 }
-                if self.prog.has_user_blanket_impl(&tr) && !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0]) {
+                let keep_path = if self.prog.has_user_blanket_impl(&tr) {
+                    !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0])
+                } else {
+                    self.prog.trait_method_shares_builtin_name(&tr, &ms) && self.peek(&cargs[0]).is_some_and(|t| {
+                        let t = self.strip_refs(t);
+                        t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))
+                    })
+                };
+                if keep_path {
                     return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
@@ -7821,7 +7873,11 @@ impl Cx<'_> {
         let (Ty::Param(k), Some((bps, bret))) = (pt, fb) else { return false };
         let plain = |t: Ty| t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64);
         let shared = |t: Ty| matches!(t, Ty::Ref(false, _)) || plain(t);
-        plain(*bret) && bps.iter().all(|&t| shared(t)) && !names_param(self.prog, sig.ret, k, 0)
+        // A hidden result can contain the callback, even if its bounds only mention the callback's output.
+        sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && plain(*bret)
+            && bps.iter().all(|&t| shared(t))
+            && !names_param(self.prog, sig.ret, k, 0)
     }
 }
 

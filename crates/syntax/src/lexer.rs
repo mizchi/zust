@@ -2096,6 +2096,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
         let c = s[i];
         if c.is_ascii_whitespace() {
             i += 1;
+            while i < n && s[i].is_ascii_whitespace() { i += 1; }
             continue;
         }
         if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
@@ -2129,6 +2130,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
         }
         if is_ident_start(c) {
             let st = i;
+            i += 1;
             while i < n && is_ident_cont(s[i]) {
                 i += 1;
             }
@@ -3883,6 +3885,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt", b"Error") => NS_ANY,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        (b"process", b"abort") => NS_VALUE,
         _ => 0,
     }
 }

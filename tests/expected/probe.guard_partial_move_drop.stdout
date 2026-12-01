@@ -1,0 +1,14 @@
+fallback 1 2
+drop S(2)
+drop S(1)
+end false
+drop S(1)
+end true
+drop S(2)
+end read false
+drop S(3)
+drop S(4)
+read 3
+drop S(3)
+end read true
+drop S(4)

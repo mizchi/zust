@@ -9879,6 +9879,11 @@ pub fn __core_process_exit(code: i32) -> ! {
     loop {}
 }
 
+pub fn __core_process_abort() -> ! {
+    unsafe { __exr_abort(); }
+    loop {}
+}
+
 fn __exr_eprint<G>(s: &String) {
     unsafe {
         __exr_write(2, s.vec.ptr as *const u8, s.vec.len);
@@ -18184,7 +18189,7 @@ fn __exr_str_parse<T: FromStr>(s: &str) -> Result<T, T::Err> {
     <T as FromStr>::from_str(s)
 }
 
-// char のメソッド (Unicode の表は持たないので、ASCII と Latin-1 / ギリシャ文字 / キリル文字 / 仮名・漢字の範囲で近似する)
+// char のメソッド
 // `char::is_ascii_digit` のような関数の値 (std では &self を取る)
 fn __exr_charfn_is_ascii_digit<G>(c: &char) -> bool {
     (*c).is_ascii_digit()
@@ -18230,28 +18235,88 @@ fn __exr_charfn_to_ascii_lowercase<G>(c: &char) -> char {
     (*c).to_ascii_lowercase()
 }
 
-fn __exr_char_is_alphabetic<G>(c: char) -> bool {
-    let u = c as u32;
-    if u < 0x80 {
-        return (u >= 65 && u <= 90) || (u >= 97 && u <= 122);
+fn __exr_char_read_u24(table: &[u8], at: usize) -> u32 {
+    (table[at] as u32) | ((table[at + 1] as u32) << 8) | ((table[at + 2] as u32) << 16)
+}
+
+fn __exr_char_properties(u: u32, index: &[u8], properties: &[u8]) -> u32 {
+    // Each index row names the first range in a group of 16 and its byte offset.
+    // Inside each group, the remaining ranges use variable-length start deltas.
+    let mut lo = 0usize;
+    let mut hi = index.len() / 5;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if __exr_char_read_u24(index, mid * 5) >> 2 <= u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
     }
-    (u >= 0xC0 && u <= 0x2FF && u != 0xD7 && u != 0xF7)
-        || u == 0xAA
-        || u == 0xB5
-        || u == 0xBA
-        || (u >= 0x370 && u <= 0x52F && u != 0x375 && u != 0x37E && u != 0x384 && u != 0x385 && u != 0x387)
-        || (u >= 0x3041 && u <= 0x30FF && u != 0x30A0 && u != 0x30FB)
-        || (u >= 0x4E00 && u <= 0x9FFF)
-        || (u >= 0xAC00 && u <= 0xD7A3)
+    let start = __exr_char_read_u24(index, lo * 5);
+    let mut codepoint = start >> 2;
+    let mut flags = start & 3;
+    let mut at = (index[lo * 5 + 3] as usize) | ((index[lo * 5 + 4] as usize) << 8);
+    let mut ranges = 1;
+    while ranges < 16 && at < properties.len() {
+        let mut delta = 0u32;
+        let mut shift = 0;
+        loop {
+            let byte = properties[at];
+            at += 1;
+            delta |= ((byte & 127) as u32) << shift;
+            if byte < 128 {
+                break;
+            }
+            shift += 7;
+        }
+        codepoint += delta >> 2;
+        if codepoint > u {
+            break;
+        }
+        flags = delta & 3;
+        ranges += 1;
+    }
+    flags
+}
+
+fn __exr_char_alphanumeric_properties(c: char) -> u32 {
+    let u = c as u32;
+    if u >= 0x80 {
+        return __exr_char_properties(u, __EXR_CHAR_ALPHANUMERIC_INDEX, __EXR_CHAR_ALPHANUMERIC_PROPERTIES);
+    }
+    if (u >= 65 && u <= 90) || (u >= 97 && u <= 122) {
+        return 1;
+    }
+    if u >= 48 && u <= 57 {
+        return 2;
+    }
+    0
+}
+
+fn __exr_char_case_properties(c: char) -> u32 {
+    let u = c as u32;
+    if u >= 0x80 {
+        return __exr_char_properties(u, __EXR_CHAR_CASE_INDEX, __EXR_CHAR_CASE_PROPERTIES);
+    }
+    if u >= 65 && u <= 90 {
+        return 1;
+    }
+    if u >= 97 && u <= 122 {
+        return 2;
+    }
+    0
+}
+
+fn __exr_char_is_alphabetic<G>(c: char) -> bool {
+    __exr_char_alphanumeric_properties(c) & 1 != 0
 }
 
 fn __exr_char_is_numeric<G>(c: char) -> bool {
-    let u = c as u32;
-    (u >= 48 && u <= 57) || u == 0xB2 || u == 0xB3 || u == 0xB9 || (u >= 0xBC && u <= 0xBE)
+    __exr_char_alphanumeric_properties(c) & 2 != 0
 }
 
 fn __exr_char_is_alphanumeric<G>(c: char) -> bool {
-    __exr_char_is_alphabetic::<()>(c) || __exr_char_is_numeric::<()>(c)
+    __exr_char_alphanumeric_properties(c) != 0
 }
 
 fn __exr_char_is_whitespace<G>(c: char) -> bool {
@@ -18266,14 +18331,11 @@ fn __exr_char_is_control<G>(c: char) -> bool {
 }
 
 fn __exr_char_is_uppercase<G>(c: char) -> bool {
-    let u = c as u32;
-    (u >= 65 && u <= 90) || (u >= 0xC0 && u <= 0xDE && u != 0xD7) || (u >= 0x391 && u <= 0x3A9) || (u >= 0x410 && u <= 0x42F)
+    __exr_char_case_properties(c) & 1 != 0
 }
 
 fn __exr_char_is_lowercase<G>(c: char) -> bool {
-    let u = c as u32;
-    (u >= 97 && u <= 122) || u == 0xAA || u == 0xB5 || u == 0xBA || (u >= 0xDF && u <= 0xFF && u != 0xF7)
-        || (u >= 0x3B1 && u <= 0x3C9) || (u >= 0x430 && u <= 0x44F)
+    __exr_char_case_properties(c) & 2 != 0
 }
 
 fn __exr_char_to_digit<G>(c: char, radix: u32) -> Option<u32> {
@@ -18344,20 +18406,22 @@ fn __exr_char_lower1<G>(c: char) -> char {
     unsafe { __exr_char_from_u32(r) }
 }
 
-// `c.to_uppercase()` / `to_lowercase()`: 1 文字のイテレータ (`.next()` / `collect` / `{}`)
+// `c.to_uppercase()` / `to_lowercase()` can yield up to three scalar values.
 pub struct ToCase {
-    c: char,
-    done: bool,
+    values: [char; 3],
+    at: usize,
+    len: usize,
 }
 
 impl Iterator for ToCase {
     type Item = char;
     fn next(&mut self) -> Option<char> {
-        if self.done {
+        if self.at == self.len {
             None
         } else {
-            self.done = true;
-            Some(self.c)
+            let c = self.values[self.at];
+            self.at += 1;
+            Some(c)
         }
     }
 }
@@ -18365,17 +18429,67 @@ impl Iterator for ToCase {
 impl Display for ToCase {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let mut s = String::new();
-        s.push(self.c);
+        let mut at = self.at;
+        while at < self.len {
+            s.push(self.values[at]);
+            at += 1;
+        }
         f.pad(s.as_str())
     }
 }
 
+fn __exr_char_case(c: char, table: &[u8], multi: &[u8]) -> ToCase {
+    // Each row is a start scalar, a count and stride, and a mapped start or expansion offset.
+    let mut lo = 0usize;
+    let mut hi = table.len() / 7;
+    let c0 = c as u32;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let row = mid * 7;
+        let key = __exr_char_read_u24(table, row);
+        let start = key & 0x1FFFFF;
+        let span = table[row + 3];
+        let stride = if span & 128 != 0 { 2 } else { 1 };
+        let end = start + (span & 127) as u32 * stride;
+        if c0 < start {
+            hi = mid;
+        } else if c0 > end {
+            lo = mid + 1;
+        } else {
+            let mapped = __exr_char_read_u24(table, row + 4);
+            if key & 0x800000 != 0 {
+                let at = mapped as usize;
+                let first = __exr_char_read_u24(multi, at);
+                let second = __exr_char_read_u24(multi, at + 3);
+                let third = __exr_char_read_u24(multi, at + 6);
+                let values = unsafe { [__exr_char_from_u32(first), __exr_char_from_u32(second), __exr_char_from_u32(third)] };
+                return ToCase { values, at: 0, len: if third == 0 { 2 } else { 3 } };
+            }
+            let offset = c0 - start;
+            if offset % stride == 0 {
+                let scalar = unsafe { __exr_char_from_u32(mapped + offset) };
+                return ToCase { values: [scalar, '\0', '\0'], at: 0, len: 1 };
+            }
+            break;
+        }
+    }
+    ToCase { values: [c, '\0', '\0'], at: 0, len: 1 }
+}
+
 fn __exr_char_to_uppercase<G>(c: char) -> ToCase {
-    ToCase { c: __exr_char_upper1::<()>(c), done: false }
+    if c.is_ascii() {
+        ToCase { values: [c.to_ascii_uppercase(), '\0', '\0'], at: 0, len: 1 }
+    } else {
+        __exr_char_case(c, __EXR_CHAR_UPPERCASE, __EXR_CHAR_UPPERCASE_MULTI)
+    }
 }
 
 fn __exr_char_to_lowercase<G>(c: char) -> ToCase {
-    ToCase { c: __exr_char_lower1::<()>(c), done: false }
+    if c.is_ascii() {
+        ToCase { values: [c.to_ascii_lowercase(), '\0', '\0'], at: 0, len: 1 }
+    } else {
+        __exr_char_case(c, __EXR_CHAR_LOWERCASE, __EXR_CHAR_LOWERCASE_MULTI)
+    }
 }
 
 // `c.escape_unicode()` / `c.escape_default()`: the escape's characters (`.next()` / `collect` / `{}`)

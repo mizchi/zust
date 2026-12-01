@@ -1991,6 +1991,26 @@ impl RgSt {
             }
             (Ty::Ptr(_, a), Ty::Ptr(m, b)) => self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Array(a, _), Ty::Slice(b)) => self.co(prog, *a, *b, sub, sup, (i, j), v, sp, depth + 1),
+            // Unsizing the tail of a struct preserves its other arguments and lifetimes.
+            // Their regions follow the same variance as in a relation between equal types.
+            (Ty::Struct(a), Ty::Struct(b)) if prog.base_of(a) == prog.base_of(b) && !is_closure(prog, a) => {
+                let (sa, base, tuple) = adt(prog, a);
+                let sb = &prog.structs[b as usize];
+                if sa.args.len() != sb.args.len() { return false; }
+                let n = lts_of(prog, base);
+                let variance = self.variance(prog, base);
+                for k in 0..n {
+                    let (Some(&x), Some(&y)) = (sub.get(*i), sup.get(*j)) else { return false };
+                    self.constrain(x, y, v.then(variance[k]), sp);
+                    *i += 1;
+                    *j += 1;
+                }
+                for (k, (&x, &y)) in sa.args.iter().zip(&sb.args).enumerate() {
+                    let w = if tuple { Var::Co } else { variance.get(n + k).copied().unwrap_or(Var::Inv) };
+                    if !self.co(prog, x, y, sub, sup, (i, j), v.then(w), sp, depth + 1) { return false; }
+                }
+                true
+            }
             (_, Ty::Dyn(_)) => {
                 let Some(c) = count(prog, from, 0) else { return false };
                 let (Some(xs), Some(&y)) = (sub.get(*i..*i + c), sup.get(*j)) else { return false };
@@ -3679,6 +3699,12 @@ impl Cx<'_> {
     /// (variance), so that `<T as Trait<'a>>::Type` is no `<T as Trait<'b>>::Type` unless 'a and 'b are one
     /// (associated-types/associated-types-subtyping-1.rs, -project-from-hrtb-in-fn-body.rs). Written as the shorthand
     /// (`I::A`), a fresh one. Only a trait path whose arguments name one lifetime of the function's, or 'static
+    /// A projection of a bound under a binder written as a type argument (`bar::<<T as MyTrait<'a>>::Output>()` with
+    /// `for<'x> T: MyTrait<'x>`), its placeholder with no region of the function's (rg.ph): its tree is a region that
+    /// T's and the trait's lifetimes outlive, so what the callee asks of it (`T: 'a` of `fn bar<'a, T: 'a>`) is asked of
+    /// them, as rustc's outlives components are. Or, where a where clause of the function bounds that very projection
+    /// (`<T as MyTrait<'a>>::Output: 'b`, by the trait's lifetime arguments: ty_outlives' `T::Output@'a`), that
+    /// clause's lifetime (nll/ty-outlives/projection-where-clause-env-wrong-lifetime.rs). None for any other type
     pub(crate) fn rg_hr_proj_ann(&mut self, ann: &PTy, t: Ty) -> Option<RT> {
         let (PTy::Path(q, path), Ty::Struct(asid)) = (ann, t) else { return None };
         let prog = self.prog;
@@ -4372,7 +4398,11 @@ impl Cx<'_> {
         // (not in a generic function's instance: rustc proves the bounds of its body's calls once, from its where
         // clauses, whatever its parameters are; an impl of the instance's types is no proof there
         // (implied-bounds-on-trait-hierarchy-2.rs, a check-pass test, with `S: for<'a, 'b> Subtrait<..>`))
-        if prog.tdb.lt_traits.is_empty() || !self.rg.inst_args.is_empty() {
+        // (but a placeholder instance (zustc check of a generic fn, its parameters placeholders) for goals of
+        // static_traits on types with placeholders in them: an impl proves those, and it asks 'static of the
+        // placeholder (lifetimes/issue-105507.rs))
+        let ph = !self.rg.inst_args.is_empty() && !prog.tdb.static_traits.is_empty() && self.rg.inst_args.iter().all(|&a| prog.is_placeholder_ty(a));
+        if prog.tdb.lt_traits.is_empty() || (!self.rg.inst_args.is_empty() && !ph) {
             return;
         }
         let sig0 = &prog.sigs[id as usize];
@@ -4386,11 +4416,11 @@ impl Cx<'_> {
         let all: Option<Vec<Ty>> = sol.iter().copied().collect();
         for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
             let (Some(&Some(t)), Some(Some(tree))) = (sol.get(gi), targs.get(gi)) else { continue };
-            if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+            if prog.has_param(t) || (prog.holds_placeholder(t, 0) && !ph) {
                 continue;
             }
             for b in bounds {
-                if !prog.tdb.lt_traits.contains(bound_trait(b)) {
+                if !prog.tdb.lt_traits.contains(bound_trait(b)) || (ph && !prog.tdb.static_traits.contains(bound_trait(b))) {
                     continue;
                 }
                 let Some(mut pr) = crate::traits::preds_of(prog, t, &[b.as_str()], &gn).pop() else { continue };
@@ -4414,6 +4444,9 @@ impl Cx<'_> {
         // (its where clauses on what is not a parameter under a binder of their own (Program::fn_where_hr): their
         // subjects' regions as written, of the callee's lifetimes at the call, the binder's a placeholder each)
         let (Some(ws), Some(all)) = (fw, all.as_ref()) else { return };
+        if ph {
+            return;
+        }
         for w in ws {
             let Some((codes, binder)) = w.hr.as_deref() else { continue };
             let wt = prog.subst(w.ty, all);
@@ -4439,6 +4472,14 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether the checked fn's where clauses on other than a parameter name trait tr (`where Option<T>: Tr`): those
+    /// on a parameter (`T: Tr`) are of the placeholder alone
+    fn env_names(&self, tr: &str) -> bool {
+        let prog = self.prog;
+        let root = self.root;
+        prog.fn_preds.get(&root).is_some_and(|ps| ps.iter().any(|p| p.2.iter().any(|b| bound_trait(b) == tr))) || prog.fn_where_hr.get(&root).is_some_and(|ws| ws.iter().any(|w| w.tr == tr))
+    }
+
     /// One trait obligation `t: b` (tree: t's regions) that selects impl c of the program's: c's head is t (and its
     /// trait's arguments the bound's), so their regions are equal; c's `'b: 'a` must hold of its lifetimes there, and
     /// its where clauses of such traits are obligations in turn. A lifetime b names that is not in `scope` is the
@@ -4452,6 +4493,11 @@ impl Cx<'_> {
             return;
         }
         let tr = bound_trait(b);
+        // (a goal on a type with placeholders in it: a placeholder itself, or one of a trait the checked fn's where
+        // clauses on other types name, may be the environment's, which rustc prefers to impls)
+        if prog.holds_placeholder(t, 0) && (prog.is_placeholder_ty(t) || self.env_names(tr)) {
+            return;
+        }
         let sel = prog.tdb.select(prog, t, tr, args);
         if debug() {
             eprintln!("regionck: obligation {}: {b} (args {:?}) selects {:?}", prog.tn(t), args.map(|a| a.iter().map(|&x| prog.tn(x)).collect::<Vec<_>>()), sel.as_ref().map(|x| (x.0.item, x.0.head.is_some())));
@@ -5138,9 +5184,14 @@ impl Cx<'_> {
         // (type arguments written (`f::<&'a u8>()`): with the regions they name)
         if let Some(tf) = turbofish {
             let first = sig0.trait_of.is_some() as usize;
-            for (i, a) in tf.iter().enumerate() {
+            // (the type arguments only, by their place among them: `bar::<'static, X>` gives X for the first)
+            for (i, a) in tf.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).enumerate() {
                 let (GArg::Ty(pt), Some(Some(t))) = (a, sol.get(first + i)) else { continue };
                 if !crate::regions::names_lt(pt) {
+                    continue;
+                }
+                if let Some(tr) = hr_proj_targ(prog, rg, pt, *t, sp) {
+                    targs[first + i] = Some(tr);
                     continue;
                 }
                 let mut s = crate::regions::Slots { lts: rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
@@ -6894,4 +6945,51 @@ pub(crate) fn has_fn_ty(t: Ty, depth: u32) -> bool {
         Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => has_fn_ty(*i, depth + 1),
         _ => false,
     }
+}
+
+fn hr_proj_targ(prog: &Program, rg: &mut Rg, pt: &PTy, t: Ty, sp: Sp) -> Option<RT> {
+    let Ty::Struct(asid) = t else { return None };
+    let (base, _, name) = prog.assoc_placeholder_of(asid)?;
+    if rg.ph.iter().any(|x| x.0 == asid) || count(prog, t, 0) != Some(1) {
+        return None;
+    }
+    let PTy::Path(Some(q), path) = pt else { return None };
+    let PTy::Path(None, qp) = &**q else { return None };
+    let [qs] = qp.segs.as_slice() else { return None };
+    if !qs.args.is_empty() || path.segs.last().is_none_or(|l| l.name != name || !l.args.is_empty()) {
+        return None;
+    }
+    let tseg = path.segs.get(path.segs.len().checked_sub(2)?)?;
+    let ls: Vec<&str> = tseg.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+    if ls.is_empty() || ls.len() != tseg.args.len() {
+        return None;
+    }
+    let region = |rg: &Rg, l: &str| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| rg.lts.get(p).copied()) };
+    let rl: Vec<u32> = ls.iter().map(|l| region(rg, l)).collect::<Option<Vec<u32>>>()?;
+    let vt = rg.ph.iter().find(|x| x.0 == base).map(|x| x.1)?;
+    // (the trait's declaration bounding it by a lifetime (`type Output: 'a;`): not read here)
+    let short = tseg.name.rsplit("::").next().unwrap_or(&tseg.name).to_string();
+    if prog.assoc_bounds.get(&(short, name.clone())).is_some_and(|d| d.iter().any(|b| b.starts_with('\''))) {
+        return None;
+    }
+    let key = format!("{}::{name}", qs.name);
+    let exact = format!("{key}@{}", ls.join(","));
+    let rs = prog.sigs.get(rg.base as usize).and_then(|s| s.regions.clone());
+    let to = rs.as_deref().map(|r| r.ty_outlives.clone()).unwrap_or_default();
+    // (a where clause on the projection by its shorthand (`T::Output: 'a`), which does not tell the trait's
+    // lifetimes: as before)
+    let plain = to.iter().filter(|x| x.0 == key).count();
+    let qualified = to.iter().filter(|x| x.0.strip_prefix(&key).is_some_and(|r| r.starts_with('@'))).count();
+    if plain > qualified {
+        return None;
+    }
+    if let Some(r) = to.iter().find(|x| x.0 == exact).and_then(|x| if x.1 == R_STATIC { Some(STATIC) } else { rg.lts.get(x.1 as usize).copied() }) {
+        return Some(vec![r]);
+    }
+    let w = rg.var();
+    rg.edge(vt, w, sp);
+    for r in rl {
+        rg.edge(r, w, sp);
+    }
+    Some(vec![w])
 }

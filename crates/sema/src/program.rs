@@ -301,6 +301,8 @@ pub struct ConstImpl {
     pub trait_args: Option<Vec<Ty>>,
     /// The impl's parameters
     pub ngen: usize,
+    /// Impl parameters explicitly declared `?Sized`, for choosing a constant on a DST instance.
+    maybe_unsized: Vec<usize>,
 }
 
 /// Associated consts such as `u32::MAX`
@@ -2656,9 +2658,8 @@ impl Program {
                                 if cs.impl_trait.is_some() {
                                     return false;
                                 }
-                                let apart = block_of(c).is_some()
-                                    && block_of(c) != own_block
-                                    && matches!((mine, cs.self_ty), (Some(a), Some(b)) if !p.self_tys_overlap(a, b));
+                                let apart = matches!((own_block, block_of(c), mine, cs.self_ty),
+                                    (Some(i), Some(j), Some(a), Some(b)) if i != j && !p.self_tys_overlap(a, b, [&sums[i as usize], &sums[j as usize]]));
                                 !apart
                             })
                         });
@@ -5522,6 +5523,12 @@ impl Program {
     /// Rewriting it as a method call would let autoderef change the inferred `Self` (#370).
     pub fn has_user_blanket_impl(&self, tr: &str) -> bool {
         self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
+    }
+
+    /// A dot call could select a builtin with this name before the trait named by the path.
+    pub fn trait_method_shares_builtin_name(&self, tr: &str, method: &str) -> bool {
+        self.tdb.user.contains(tr) && (crate::ast_infer::is_builtin_scalar_method(method)
+            || self.user_trait_methods(method).iter().any(|(name, _)| name == tr))
     }
 
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
@@ -8492,16 +8499,55 @@ impl Program {
                     }
                     continue;
                 }
-                match self.evaluate(st, tr) {
-                    Certainty::No => return Some(format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.tn(st))),
+                // (the bound's type arguments for these arguments too, normalized as the subject is (`where u8: FI<X>`,
+                // `for<'a> Self::Item<'a>: FuncInput<'a, Self::Item<'a>>`): the solver reads them as written, and a
+                // blanket impl's where clauses on them were unknown (generic-associated-types/issue-101020.rs))
+                let inst = self.pred_bound_args(tr, b, &names, args);
+                let text = inst.as_ref().map(|(n, ts)| format!("{n}<{}>", ts.iter().map(|&t| self.tn(t)).collect::<Vec<_>>().join(", ")));
+                let tri = text.as_deref().unwrap_or(tr);
+                match self.evaluate(st, tri) {
+                    Certainty::No => return Some(format!("the trait bound `{}: {tri}` is not satisfied (E0277)", self.tn(st))),
                     Certainty::Maybe(MaybeCause::Cycle) => {
-                        return Some(format!("overflow evaluating the requirement `{}: {tr}` (E0275)", self.tn(st)));
+                        return Some(format!("overflow evaluating the requirement `{}: {tri}` (E0275)", self.tn(st)));
                     }
                     _ => {}
+                }
+                // (and by the trait solver, where the bound has type arguments: a blanket impl's where clauses on its
+                // other parameters count (`impl<T, F> FI<F> for T where F: Foo<T>`), which evaluate does not read)
+                if inst.is_some() || (tr.contains('<') && !args.iter().any(|&a| self.names_placeholder(a, 0))) {
+                    let h = match inst {
+                        Some((n, ts)) => self.tdb.holds_with(self, st, &n, ts),
+                        None => self.tdb.holds_in(self, st, tr, &names, args),
+                    };
+                    if h == crate::traits::Ans::No {
+                        return Some(format!("the trait bound `{}: {tri}` is not satisfied (E0277)", self.tn(st)));
+                    }
                 }
             }
         }
         None
+    }
+
+    /// A bound `tr` of a fn's where clause: its trait's name, and its type arguments as these arguments `args` of the
+    /// fn's parameters `names` make them (pred_subject). None when it has none, or bindings or `Fn(..)` sugar, or one is
+    /// not known or names a placeholder or a closure
+    fn pred_bound_args(&self, tr: &str, sig: &FnSig, names: &[&str], args: &[Ty]) -> Option<(String, Vec<Ty>)> {
+        if !tr.contains('<') || tr.contains('=') || tr.contains('(') {
+            return None;
+        }
+        let (n, a) = crate::ast_summary::bound_args(tr)?;
+        if a.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(a.len());
+        for x in &a {
+            let t = self.pred_subject(x, "", sig, names, args)?;
+            if self.has_param(t) || self.names_placeholder(t, 0) || matches!(t, Ty::Struct(s) if self.closure_of_struct.contains_key(&self.base_of(s))) {
+                return None;
+            }
+            out.push(t);
+        }
+        Some((n, out))
     }
 
     /// fn_pred_error of a std trait `tr` that the program's struct or enum `t` is of derives: the first of its type
@@ -8597,6 +8643,18 @@ impl Program {
                         return None;
                     }
                     found = Some(v);
+                }
+            }
+            // (an impl whose value is a projection of its own parameter's (`impl<I: L2> L2 for &mut I { type It =
+            // I::It; }`), which normalize leaves: by the trait solver's normalization, of the program's traits)
+            if found.is_none() {
+                for tr in traits.iter().filter(|t| self.tdb.user.contains(t.rsplit("::").next().unwrap_or(t))) {
+                    if let Some(v) = self.tdb.normalize(self, base, &a.name, Some(tr)).filter(|&v| !self.has_param(v) && !self.mentions_assoc(v)) {
+                        if found.is_some_and(|f| f != v) {
+                            return None;
+                        }
+                        found = Some(v);
+                    }
                 }
             }
             found
@@ -9660,7 +9718,7 @@ impl Program {
     /// Whether two impls' self types could be one type: they unify, each impl's type and const parameters its own
     /// (`Cake<T>` and `Cake<Box<U>>` could, `[u8; N]` and `[u8; 1]` at N = 1, `fn(T)` and `fn(i32)`; `W<i32>` and
     /// `W<u8>` could not, nor `Either<&L, &R>` and `Either<&mut L, &mut R>`, nor `W<T, T>` and `W<u8, u16>`)
-    pub fn self_tys_overlap(&self, a: Ty, b: Ty) -> bool {
+    fn self_tys_overlap(&self, a: Ty, b: Ty, headers: [&Summary; 2]) -> bool {
         use crate::types::CONST_LEN_BASE;
         // (a binding: of impl s's parameter (a type parameter, or a const one), to a type of impl s2's. A const value is
         // `Array(Unit, n)`, as match_ty has it, and an array length `CONST_LEN_BASE + i` is const parameter i: one
@@ -9739,7 +9797,26 @@ impl Program {
                 }
             }
         }
-        U { p: self, tys: FxMap::default() }.ty(0, a, 1, b, 0)
+        let mut u = U { p: self, tys: FxMap::default() };
+        if !u.ty(0, a, 1, b, 0) { return false; }
+        // Unification can link parameters from both headers before one is fixed to a DST.
+        // Check the implicit Sized obligation against the final bindings on both sides.
+        fn unsized_binding(u: &U<'_>, side: u8, t: Ty, depth: u32) -> bool {
+            if t.is_unsized() { return true; }
+            if depth >= 32 { return false; }
+            match t {
+                Ty::Param(i) => u.tys.get(&(side, i)).is_some_and(|&(s, t)| unsized_binding(u, s, t, depth + 1)),
+                Ty::Struct(sid) => {
+                    let def = &u.p.structs[sid as usize];
+                    def.base.is_some_and(|base| u.p.instance_unsized_with(base, &def.args, &|arg| unsized_binding(u, side, arg, depth + 1)))
+                }
+                _ => false,
+            }
+        }
+        u.tys.iter().all(|(&(side, i), &(other, ty))| {
+            let header = headers[side as usize];
+            !unsized_binding(&u, other, ty, 0) || header.impl_generics.get(i as usize).is_some_and(|g| header.adt_unsized.contains(&g.0))
+        })
     }
 
     /// The impls of the consts of const_groups, once types resolve: their self types and trait arguments. Two inherent
@@ -9762,7 +9839,8 @@ impl Program {
                     None => (None, None),
                 };
                 let ngen = gn.len();
-                self.const_impls.insert(ci, ConstImpl { self_ty, trait_name, trait_args, ngen });
+                let maybe_unsized = gn.iter().enumerate().filter_map(|(i, n)| sm.adt_unsized.iter().any(|name| name == n).then_some(i)).collect();
+                self.const_impls.insert(ci, ConstImpl { self_ty, trait_name, trait_args, ngen, maybe_unsized });
             }
             let cs = &self.const_groups[g];
             for (k, &b) in cs.iter().enumerate() {
@@ -9771,7 +9849,12 @@ impl Program {
                     if ia.trait_name.is_some() || ib.trait_name.is_some() {
                         continue;
                     }
-                    let apart = matches!((ia.self_ty, ib.self_ty), (Some(x), Some(y)) if !self.self_tys_overlap(x, y));
+                    let header = |ci: u32| match items[self.consts[ci as usize].item as usize].kind {
+                        crate::lexer::ItemKind::ImplMember(h) => Some(&sums[h as usize]),
+                        _ => None,
+                    };
+                    let apart = matches!((ia.self_ty, ib.self_ty, header(a), header(b)),
+                        (Some(x), Some(y), Some(ha), Some(hb)) if !self.self_tys_overlap(x, y, [ha, hb]));
                     if !apart {
                         let c = &self.consts[a as usize];
                         return Err(format!("{}:1: duplicate definition of `{}`", items[c.item as usize].line, c.name));
@@ -9793,7 +9876,9 @@ impl Program {
             let Some(im) = self.const_impls.get(&c) else { return false };
             let mut sol = vec![None; im.ngen];
             if let Some(t) = t {
-                if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0)) {
+                if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0))
+                    || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
+                {
                     return false;
                 }
             }
@@ -9842,7 +9927,8 @@ impl Program {
         let Some(group) = self.overloads.get(name.split('#').next().unwrap_or(name)) else { return id };
         let fits = |c: u32| {
             let sig = &self.sigs[c as usize];
-            sig.self_ty.is_some_and(|st| self.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
+            let mut sol = vec![None; sig.generics.len()];
+            sig.self_ty.is_some_and(|st| self.match_ty_exact(st, t, &mut sol) && self.impl_sized_args_fit(c, &sol))
         };
         if fits(id) {
             return id;
@@ -9866,6 +9952,11 @@ impl Program {
         }
     }
 
+    /// Whether each impl parameter bound to a DST was declared `?Sized`.
+    pub fn impl_sized_args_fit(&self, id: u32, args: &[Option<Ty>]) -> bool {
+        args.iter().enumerate().all(|(i, t)| !t.is_some_and(Ty::is_unsized) || self.fn_maybe_unsized.get(&id).is_some_and(|gens| gens.contains(&i)))
+    }
+
     /// Of the inherent methods with `self` overloading `id` (in impls for other instances of the type), the one whose
     /// self type `t` is (match_ty and arg_refs_agree); `id` when there is not exactly one, or when `id` is not inherent
     pub fn inherent_overload_for(&self, id: u32, t: Ty) -> u32 {
@@ -9883,7 +9974,7 @@ impl Program {
             .filter(|&c| {
                 let sig = &self.sigs[c as usize];
                 let mut sol = vec![None; sig.generics.len()];
-                sig.has_self && sig.impl_trait.is_none() && sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut sol) && self.arg_refs_agree(st, t))
+                sig.has_self && sig.impl_trait.is_none() && sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut sol) && self.impl_sized_args_fit(c, &sol) && self.arg_refs_agree(st, t))
             })
             .collect();
         match fit.as_slice() {
@@ -10420,6 +10511,7 @@ impl Program {
         stack.extend(self.index.get("String::from").copied());
         // (`process::exit` is called without its name: a root when present; the summaries leave it out when unused)
         stack.extend(self.index.get("__core_process_exit").copied());
+        stack.extend(self.index.get("__core_process_abort").copied());
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
@@ -10431,8 +10523,9 @@ impl Program {
         // Fns called from const expressions (`const N: u32 = sq(4);`: a const is expanded as an expression where used)
         for c in &self.consts {
             if c.expr.contains('(') {
-                for w in c.expr.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
-                    stack.extend(self.index.get(w).copied());
+                // A parenthesis inside a string literal does not introduce a call.
+                for (kind, start, end) in crate::lexer::tokenize(c.expr.as_bytes()) {
+                    if kind == 0 { stack.extend(self.index.get(&c.expr[start..end]).copied()); }
                 }
             }
         }
@@ -11391,6 +11484,9 @@ impl Program {
         }
         if n >= 2 && name(n - 2) == "process" && name(n - 1) == "exit" {
             return self.index.get("__core_process_exit").copied();
+        }
+        if n == 3 && name(0) == "std" && name(1) == "process" && name(2) == "abort" {
+            return self.index.get("__core_process_abort").copied();
         }
         // (`alloc::alloc(layout)` after `use std::alloc;`, and the crate's `alloc::alloc::alloc(layout)`: std::alloc's
         // functions, the prelude's `__core_*`. `alloc` is kept as a path's head above, as it names the crate too; not
