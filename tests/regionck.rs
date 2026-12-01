@@ -8078,3 +8078,13 @@ fn part98_nonnull_and_phantomdata_are_copy_whatever_their_argument() {
     // (an `Option<String>`, or a type of the program that is not Copy, still moves out (E0507))
     errors_at("pub fn a(o: &Option<String>) -> usize {\n    o.unwrap().len()\n}\npub struct W<T>(T);\nimpl<T> W<T> {\n    fn take(self) -> T {\n        self.0\n    }\n}\npub fn b(w: &W<String>) -> String {\n    w.take()\n}\nfn main() {}\n", &[(2, "cannot move out of a shared reference"), (11, "cannot move out of a shared reference")], "moves");
 }
+
+#[test]
+fn part99_borrows_through_raw_pointers_of_temporaries() {
+    // (`&*p.as_ptr()`: a reference to what a temporary raw pointer points to, which the temporary does not own
+    // (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()` in `LinkedHashMap::back`, rustc 1.97 accepts
+    // each))
+    errors_at("use std::ptr::NonNull;\npub fn a<'a>(p: NonNull<u8>) -> &'a u8 {\n    unsafe {\n        let r = &*p.as_ptr();\n        r\n    }\n}\npub fn d<'a, K>(p: NonNull<(K, u16)>) -> (&'a K, &'a u16) {\n    unsafe {\n        let r = &*p.as_ptr();\n        let (x, y) = r;\n        (x, y)\n    }\n}\nfn main() {}\n", &[], "raw");
+    // (what a temporary Box owns still goes away with it (E0515))
+    errors_at("pub fn e<'a>() -> &'a u8 {\n    let r = &*Box::new(1u8);\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value")], "box");
+}

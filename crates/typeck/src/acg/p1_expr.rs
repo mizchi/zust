@@ -3048,7 +3048,10 @@ impl Cx<'_> {
             if !matches!(expected, Some(Ty::Ptr(..))) {
                 self.bk_borrow(rexpr, m, err_pos(rexpr));
                 // (`&*Box::new(1)`: a borrow of what a temporary owns, which goes away with it (E0716))
-                if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() {
+                // (not `&*p.as_ptr()` / `&*f()` of a raw pointer or a reference: what it points to is not the
+                // temporary's (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()`))
+                let through_ptr = matches!(strip_paren(rexpr), Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..))));
+                if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() && !through_ptr {
                     self.bk_temp_borrow(rexpr, m, pl.ty());
                 } else if let Some(t) = self.temp_root(rexpr).and_then(|r| self.peek(r)).filter(|_| self.bk_on() && self.bk_place(rexpr).is_none()) {
                     // (`&f().0`, `&x.borrow().1`: a borrow of a place in a temporary, which goes away with it)
