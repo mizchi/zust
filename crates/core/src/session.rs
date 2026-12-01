@@ -1258,8 +1258,9 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        let check_exports = has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export");
-        let has_binding_lint = src0.contains("bindings_with_variant_name");
+        let has_attrs = src0.contains('#');
+        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && src0.contains("macro_export");
+        let has_binding_lint = has_attrs && src0.contains("bindings_with_variant_name");
         let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             crate::macros::expand_cfg(src0, Some(&cfg))?
@@ -1522,7 +1523,8 @@ impl Session {
         // Generated item attributes have the coordinates of their expanded AST. Use the
         // same item origin that lowering uses for its patterns, including hoisted functions.
         let own_end = items[..user_src].last().map_or(0, |it| it.end);
-        if src[..own_end].contains("bindings_with_variant_name") {
+        let item_attrs = src[..own_end].contains('#');
+        if item_attrs && src[..own_end].contains("bindings_with_variant_name") {
             for (it, &col) in items[..user_src].iter().zip(&item_cols) {
                 let item = &src[it.start..it.end];
                 if !item.contains("bindings_with_variant_name") { continue; }
@@ -2188,11 +2190,8 @@ impl Session {
         // (ws_source), on lines of its own)
         let lib_wrap = self.ctx.lib.as_ref().map(|n| format!("pub mod {n} {{ "));
         let own_src0 = lib_wrap.as_deref().and_then(|w| src0.strip_prefix(w)).unwrap_or(src0);
-        let lib_attr = {
-            let mut end = src.len().min(4096);
-            while !src.is_char_boundary(end) {
-                end -= 1;
-            }
+        let end = src.floor_char_boundary(src.len().min(4096));
+        let lib_attr = if src[..end].contains('#') {
             let c: String = src[..end].chars().filter(|c| !c.is_whitespace()).collect();
             // (`#![deny(unreachable_patterns)]`: inner attributes come first in the file, so the head is enough)
             deny_unreachable = (c.contains("#![deny(") || c.contains("#![forbid(")) && c.contains("unreachable_patterns");
@@ -2319,12 +2318,12 @@ impl Session {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
             }
             ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].iter().any(|k| c.contains(&format!("#![crate_type=\"{k}\"]")))
-        };
+        } else { false };
         // (unused_parens: the first parentheses rustc finds unnecessary in the crate's own fns and consts (not its
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if attr_denies(own_src0) {
+        if has_attrs && attr_denies(own_src0) {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
@@ -2423,7 +2422,7 @@ impl Session {
         // all of the fn)
         // (or an item of the program's whose own attributes deny it: an item starts with its attributes. A `deny` on a
         // statement or an arm alone, with none on an item, is not seen: finding one would read all of the source)
-        let scoped_vars = !deny_unused_vars
+        let scoped_vars = item_attrs && !deny_unused_vars
             && items[..user_src].iter().any(|it| {
                 src.as_bytes().get(it.start) == Some(&b'#') && src.get(it.start..it.end).is_some_and(|t| t.starts_with("#[")) && {
                     let head = leading_attrs(&src[it.start..it.end]);
@@ -2619,11 +2618,16 @@ impl Session {
             }
             quoted
         };
-        prog.allow_overflowing_literals = src.match_indices("overflowing_literals").any(|(i, _)| {
+        // With no attributes in the user items, search only the generated tail for lint attributes.
+        let lint_start = if item_attrs { 0 } else { own_end };
+        let lint_src = &src[lint_start..];
+        prog.allow_overflowing_literals = lint_src.match_indices("overflowing_literals").any(|(i, _)| {
+            let i = lint_start + i;
             let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
         });
-        prog.allow_implicit_autorefs = src.match_indices("dangerous_implicit_autorefs").any(|(i, _)| {
+        prog.allow_implicit_autorefs = lint_src.match_indices("dangerous_implicit_autorefs").any(|(i, _)| {
+            let i = lint_start + i;
             let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
         });
@@ -2634,7 +2638,7 @@ impl Session {
         // comment, which the blanked copy keeps the positions of)
         // (the copy only for a source that names one: this runs on every check)
         let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
-        let named = lints.iter().any(|l| src.contains(l));
+        let named = lints.iter().any(|l| lint_src.contains(l));
         let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
         prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
             code.match_indices(lint).any(|(i, _)| {
