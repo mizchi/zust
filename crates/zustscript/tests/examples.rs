@@ -124,6 +124,22 @@ fn wasm_wrapper_bindings() {
 }
 
 #[test]
+fn wasm_specialization_symbols() {
+    let d = out_dir("wasm-specialization-symbols");
+    let src = d.join("symbols.zsc");
+    std::fs::write(&src, r#"
+        @wasm export fn f<T: Num>(x: T) -> T { x }
+        @wasm export fn f__i32(x: i32) -> i32 { x + 100 }
+        @wasm export fn ___f_u_ui32(x: i32) -> i32 { x + 200 }
+        @wasm export fn g(x: i32) -> i32 { f(x) + f__i32(x) }
+    "#).unwrap();
+    let o = zsc(&src, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = node(&d, "const m = await import('./symbols.js'); console.log(m.g(1), m.f$i32(3), m.f__i32(5), m.___f_u_ui32(7));");
+    assert_eq!(got.trim(), "102 3 105 207");
+}
+
+#[test]
 fn app_with_wasm() {
     let d = build("app");
     let out = node(
