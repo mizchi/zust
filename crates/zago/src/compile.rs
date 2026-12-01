@@ -596,7 +596,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             if c.test && !cfgs.iter().any(|x| x.0 == "test" && x.1.is_none()) {
                 cfgs.push(("test".to_string(), None));
             }
-            let cfg = zust_core::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, wasm, cfgs, env: c.env.clone(), ..Default::default() };
+            let cfg = zust_core::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, wasm, cfgs, env: c.env.clone(), test_harness: c.test, ..Default::default() };
             let text = match zust_core::srcmap::load_crate(&c.root, &c.display, &cfg) {
                 Ok((t, _)) => t,
                 Err(e) => match errs.as_mut() {

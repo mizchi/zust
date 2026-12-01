@@ -8481,3 +8481,46 @@ fn part104_trait_objects_with_the_callees_lifetimes_and_impls_for_unit() {
     errors_at("trait Q<T: ?Sized> {}\nimpl<T: ?Sized> Q<T> for u32 {}\ntrait Foo where u32: Q<Self> { fn foo(&self); }\nimpl Foo for () { fn foo(&self) {} }\npub fn f() { let _f: Box<dyn Foo> = Box::new(()); }\nfn main() {}\n", &[(5, "not dyn compatible")], "where clause naming Self");
     errors_at("trait Q<T: ?Sized> { type Out: ?Sized; }\nimpl<T: ?Sized> Q<T> for u32 { type Out = T; }\ntrait A where Box<Self>: Send { fn a(&self); }\ntrait B where u32: Q<(), Out = Self> { fn b(&self); }\npub fn fa(_: &dyn A) {}\npub fn fb(_: &dyn B) {}\nfn main() {}\n", &[], "where clause subjects naming Self");
 }
+
+#[test]
+fn part105_trait_objects_eliding_the_callees_lifetimes() {
+    // (`&dyn Bar` for `fn g<'a>(x: &dyn Bar<'a>)`, and `dyn Bar<()>` for `dyn Bar<'a, ()>`: an elided lifetime there is
+    // the call's too; another type argument is still E0308; each checked against rustc 1.97)
+    errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a, ()> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar<()>> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetimes for the callee's");
+    errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m5(b: &dyn Bar<'_, u8>) -> u8 { g(b) }\nfn main() {}\n", &[(3, "mismatched types")], "elided dyn lifetimes, other type argument");
+    errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
+    // (a default object lifetime of the callee's, from its trait's `T: 'a` (`Box<dyn Outer<'r, dyn Inner>>`), given a
+    // `dyn Inner + 'r` (object-lifetime/object-lifetime-default-trait-ref, a check-pass test of the suite's rustc;
+    // rustc 1.97 reports E0228 there, the off-by-one the test is about))
+    errors_at("trait Outer<'a, T: 'a + ?Sized> { fn o(&self) {} }\ntrait Inner {}\nfn dyn_trait<'r>(_: Box<dyn Outer<'r, dyn Inner>>) {}\npub fn check_dyn_trait<'r>(x: Box<dyn Outer<'r, dyn Inner + 'r>>) { dyn_trait(x) }\nfn main() {}\n", &[], "default object lifetime of the callee's");
+    // (one that names no lifetime of the callee's is still apart: `Box<dyn Tr>` is `+ 'static`)
+    errors_at("trait Tr {}\nfn take(_: Box<dyn Tr>) {}\npub fn give<'a>(x: Box<dyn Tr + 'a>) { take(x) }\nfn main() {}\n", &[(3, "")], "default 'static object lifetime");
+}
+
+#[test]
+fn part105_placeholders_of_the_function_in_closures_under_binders() {
+    // (`takes(|x| need::<T>(x))` with `F: for<'hr> FnOnce(*mut &'hr ())` and `fn need<'a, T: 'a>(_: *mut &'a ())`:
+    // T must outlive the closure's own placeholder, so 'static (E0310,
+    // nll/closure-requirements/thread_scope_incorrect_implied_bound); not through a covariant `&'hr ()`, nor with
+    // `T: 'static`; each checked against rustc 1.97)
+    let decls = "fn takes<F: for<'hr> FnOnce(*mut &'hr ())>(_f: F) {}\nfn need<'a, T: 'a>(_: *mut &'a ()) {}\nfn takes2<F: for<'hr> FnOnce(&'hr ())>(_f: F) {}\nfn need2<'a, T: 'a>(_: &'a ()) {}\n";
+    errors_at(&format!("{decls}pub fn r<T>() {{ takes(|x| need::<T>(x)); }}\nfn main() {{}}\n"), &[(5, "may not live long enough")], "placeholder in a closure under a binder");
+    errors_at(&format!("{decls}pub fn r<T: 'static>() {{ takes(|x| need::<T>(x)); }}\npub fn r2<T>() {{ takes2(|x| need2::<T>(x)); }}\nfn main() {{}}\n"), &[], "placeholder in a closure under a binder, met");
+    errors_at("struct Outlives<'hr: 'scope, 'scope>(*mut (&'scope (), &'hr ()));\nimpl<'hr, 'scope> Outlives<'hr, 'scope> {\n    fn outlives_hr<T: 'hr>(self) {}\n}\nfn takes_closure_implied_bound<'scope>(_f: impl for<'hr> FnOnce(Outlives<'hr, 'scope>)) {}\npub fn requires_external_outlives_hr<T>() {\n    takes_closure_implied_bound(|proof| proof.outlives_hr::<T>());\n}\nfn main() {}\n", &[(7, "may not live long enough")], "thread_scope_incorrect_implied_bound");
+}
+
+#[test]
+fn part105_trait_objects_eliding_the_fns_lifetimes() {
+    // (`tup as Box<dyn Trait>` returned for a `Box<dyn Trait<'t>>` of the impl's 't, a `let o: &dyn Trait` returned for a
+    // `&'a dyn Trait<'a>`, and a `Box<dyn Fn(&u8, &u8)>` returned for a `Box<dyn for<'b> Fn(&'b u8, &'b u8)>`, more
+    // general than it: each accepted, as by rustc 1.97; the other way is still E0308)
+    errors_at("pub trait Trait<'a> { fn short(&self) -> isize; }\nimpl<'s> Trait<'s> for (isize, isize) { fn short(&self) -> isize { self.1 } }\npub trait MakerTrait { fn mk() -> Self; }\nimpl<'t> MakerTrait for Box<dyn Trait<'t> + 'static> {\n    fn mk() -> Box<dyn Trait<'t> + 'static> {\n        let tup: Box<(isize, isize)> = Box::new((4, 5));\n        tup as Box<dyn Trait>\n    }\n}\npub fn f<'a>(t: &'a (isize, isize)) -> &'a dyn Trait<'a> { let o: &dyn Trait = t; o }\npub fn g() -> Box<dyn for<'b> Fn(&'b u8, &'b u8)> { let b: Box<dyn Fn(&u8, &u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[], "elided dyn lifetimes of the fn's");
+    errors_at("pub fn h() -> Box<dyn Fn(&u8, &u8)> { let b: Box<dyn for<'b> Fn(&'b u8, &'b u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[(1, "mismatched types")], "dyn binder less general");
+}
+
+#[test]
+fn part105_casts_to_an_expected_slice_reference() {
+    // (`&[1] as _` where a `&[i32]` or a `&mut &'static [i32]`'s referent is expected: the unsizing coercion, as `&[1]
+    // as &[i32]` is (rustc 1.97 accepts each))
+    errors_at("pub fn b() -> usize { let x: &[i32] = &[1] as _; x.len() }\npub fn c() -> usize { let out: &mut &'static [i32] = &mut (&[1] as _); out.len() }\nfn main() {}\n", &[], "as _ to an expected slice reference");
+}

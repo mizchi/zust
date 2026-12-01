@@ -2915,7 +2915,9 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
                 || pm_scope.as_ref().is_some_and(|sc| sc.aliases().any(|a| t.contains(a)))
         };
         let again = pm_done || reps.iter().any(|r| r.2.contains("macro_rules") || macros.keys().any(|m| r.2.contains(m.as_str())) || names_pm(&r.2));
-        let has_cfg = cfg.is_some() && (pm_done || reps.iter().any(|r| r.2.contains("cfg")));
+        let has_cfg = cfg.is_some_and(|c| {
+            pm_done || reps.iter().any(|r| r.2.contains("cfg") || (!c.test_harness && crate::cfg::may_have_test_attr(&r.2)))
+        });
         let has_select = !has_cfg && reps.iter().any(|r| r.2.contains("cfg_select"));
         // (`env!($k)` in a template: its name is known only now)
         let has_env = pm_done || reps.iter().any(|r| r.2.contains("env"));

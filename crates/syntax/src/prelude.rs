@@ -492,12 +492,28 @@ fn impls_cmp_trait(src: &str) -> bool {
 fn open_range(src: &str) -> bool {
     // `(1..)` / `(start..)`: only an identifier or digits between `(` and `..)`
     let b = src.as_bytes();
-    src.match_indices("..)").any(|(i, _)| {
+    src.contains("..)") && src.match_indices("..)").any(|(i, _)| {
         let mut k = i;
         while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
             k -= 1;
         }
         k < i && k > 0 && b[k - 1] == b'('
+    })
+}
+
+/// Look for `..` with neither bound. Keep ambiguous contexts so selection never drops a needed type.
+fn full_range(src: &str) -> bool {
+    src.contains("..") && src.match_indices("..").any(|(i, _)| {
+        let before = src[..i].trim_end();
+        let after = src[i + 2..].trim_start();
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let upper = after.split(|c| !ident(c)).next().unwrap_or("");
+        if !upper.is_empty() && !matches!(upper, "else" | "as") || after.starts_with(['=', '.']) {
+            return false;
+        }
+        let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
+        lower.is_empty() || matches!(lower, "return" | "break" | "yield" | "in" | "mut")
+            || before[..before.len() - lower.len()].ends_with('\'')
     })
 }
 
@@ -1826,7 +1842,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let bytes = user_src.as_bytes();
     let mut chain = false;
     let shadow_paths = cache.shadow_paths;
+    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     let old = std::mem::take(&mut cache.map);
+    // With an empty cache every item will be read. Rule out ranges once for the
+    // whole source. On an edit only cache misses need to inspect their text.
+    let may_have_range = !old.is_empty() || sc.has_text("..");
     for it in user_items {
         if let Some(r) = old.get(&it.hash) {
             need.extend(r.0.iter().copied());
@@ -1862,13 +1882,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
                 // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
                 // or as Formatter's path, `fmt::Formatter::align(f)`)
-                let fmt_member = method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member {
+                let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member() {
                     continue;
                 }
                 // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
                 // the name alone, for that type's)
                 if *n == "align" {
+                    let fmt_member = fmt_member();
                     if fmt_member && !names.contains(&FMT_ALIGN) {
                         names.push(FMT_ALIGN);
                     }
@@ -1924,6 +1945,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // An iterator chain appears only inside an item
         let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
+        // A bare range needs its unit struct even if no identifier spells its name.
+        if may_have_range && full_range(&user_src[it.start..it.end]) {
+            names.push("RangeFull");
+        }
         need.extend(names.iter().copied());
         chain |= c;
         cache.map.insert(it.hash, (names, c));
@@ -1935,7 +1960,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // own name)
     let user_io_new = need.contains("ErrorKind") || need.contains("other") || user_kind;
     let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
-    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
     // gives it. Asked of the program's names alone, before any rule adds the formatting names, Formatter among them)
     if need.contains("Formatter") {
@@ -3272,6 +3296,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         cache.items = Some(picked);
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn full_ranges_select_the_unit_struct_without_a_type_name() {
+    for src in ["fn f() { let r = ..; }", "fn f() { take(/* lower */ .. /* upper */); }", "fn f() { let r = &mut ..; }", "fn f() { let r = &mut (..); }", "#![no_std]\npub fn bare() { let _ = ..; }"] {
+        let items = crate::lexer::split(src).unwrap();
+        assert!(select(src, &items).contains("struct RangeFull"), "{src}");
+    }
+    for bounded in ["0..10", "from..", "..end", "..=10"] {
+        assert!(!full_range(bounded), "{bounded}");
+    }
 }
 
 #[cfg(test)]

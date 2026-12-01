@@ -1432,7 +1432,7 @@ impl RgSt {
 
     /// A tree of fresh variables for t
     pub fn fresh(&mut self, prog: &Program, t: Ty) -> Option<RT> {
-        if !self.ph.is_empty() {
+        if !self.ph.is_empty() || (self.in_closure && prog.holds_placeholder(t, 0)) {
             let mut out = vec![];
             return self.fresh_ph(prog, t, &mut out, 0).map(|_| out);
         }
@@ -1454,6 +1454,25 @@ impl RgSt {
             Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.fresh_ph(prog, *i, out, depth + 1)?,
             Ty::Struct(sid) => {
                 if let Some(&(_, v)) = self.ph.iter().find(|x| x.0 == sid) {
+                    out.push(v);
+                    return Some(());
+                }
+                // (in a closure's body, a placeholder of its function's: a region from outside, as a capture's is,
+                // which the closure's own placeholders (its signature's binder's) only 'static outlives; 'static
+                // itself where the function bounds the parameter by it (nll/closure-requirements/
+                // thread_scope_incorrect_implied_bound.rs))
+                if self.in_closure && prog.is_placeholder(sid) {
+                    let v = self.var();
+                    for a in self.externals.clone() {
+                        self.known.push((a, v));
+                        self.known.push((v, a));
+                    }
+                    if placeholder_static_bound(prog, sid) {
+                        self.known.push((v, STATIC));
+                    }
+                    self.univ.push((v, prog.structs[sid as usize].name.clone()));
+                    self.externals.push(v);
+                    self.ph.push((sid, v));
                     out.push(v);
                     return Some(());
                 }
@@ -6283,12 +6302,7 @@ impl Cx<'_> {
         // (a type parameter's placeholder the function bounds by 'static (`P: 'static`): its region is 'static here
         // too, as the function knows it (`move || Box::new(W(p)) as Box<dyn Tr + 'static>`))
         let static_ph = match t {
-            Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some() => prog.placeholder_owner(s).is_some_and(|(f, k)| {
-                let sig = &prog.sigs[f as usize];
-                sig.generics.get(k as usize).is_some_and(|(n, bs)| {
-                    bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC))
-                })
-            }),
+            Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some() => placeholder_static_bound(prog, s),
             _ => false,
         };
         let tr = match codes {
@@ -6992,4 +7006,12 @@ fn hr_proj_targ(prog: &Program, rg: &mut Rg, pt: &PTy, t: Ty, sp: Sp) -> Option<
         rg.edge(r, w, sp);
     }
     Some(vec![w])
+}
+
+/// Whether the function of placeholder s bounds its parameter by 'static (`P: 'static`)
+fn placeholder_static_bound(prog: &Program, s: u32) -> bool {
+    prog.placeholder_owner(s).is_some_and(|(f, k)| {
+        let sig = &prog.sigs[f as usize];
+        sig.generics.get(k as usize).is_some_and(|(n, bs)| bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC)))
+    })
 }

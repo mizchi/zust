@@ -76,6 +76,33 @@ fn macro_made_tests_run() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn test_attributes_outside_the_harness() {
+    let d = dir("test_attr_normal");
+    let src = d.join("main.rs");
+    std::fs::write(&src, r#"
+        #[test] fn direct() { unknown_test_helper(); }
+        #[cfg_attr(all(), test)] fn configured() { unknown_test_helper(); }
+        macro_rules! make_test {
+            () => { #[test] fn generated() { unknown_test_helper(); } }
+        }
+        make_test!();
+        #[cfg(test)] fn message() -> &'static str { "cfg enabled" }
+        #[cfg(not(test))] fn message() -> &'static str { "cfg disabled" }
+        fn main() { println!("{}", message()); }
+    "#).unwrap();
+    for cfg in [&[][..], &["--cfg", "test"][..]] {
+        let z = d.join("z");
+        let r = d.join("r");
+        let o = Command::new(ZUSTC).args(["--no-cache"]).args(cfg).arg(&src).arg("-o").arg(&z).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = Command::new("rustc").args(["--edition", "2021"]).args(cfg).arg(&src).arg("-o").arg(&r).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(out(&z, &[]), out(&r, &[]));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A `#[should_panic]` test passes on a panic only: an exit with 101 and no panic fails it. (Not in the comparison
 /// with rustc: there, `exit` ends every test of the process)
 #[test]
