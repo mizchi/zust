@@ -3843,9 +3843,14 @@ impl Cx<'_> {
             {
                 Some(if p.segs.iter().any(|s| s.name == "f32") { Ty::F32 } else { Ty::F64 })
             }
-            // `u64::MAX` / `i128::MIN` / `u32::BITS`
-            Expr::Path(None, p) if p.segs.len() == 2 && matches!(p.segs[1].name.as_str(), "MAX" | "MIN" | "BITS") && Ty::from_suffix(&p.segs[0].name).is_some() => {
-                if p.segs[1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[0].name) }
+            // `u64::MAX` / `i128::MIN` / `u32::BITS`, also through std's root (`core::isize::MAX`)
+            Expr::Path(None, p)
+                if (p.segs.len() == 2 || p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "core" | "std"))
+                    && matches!(p.segs[p.segs.len() - 1].name.as_str(), "MAX" | "MIN" | "BITS")
+                    && Ty::from_suffix(&p.segs[p.segs.len() - 2].name).is_some() =>
+            {
+                let n = p.segs.len();
+                if p.segs[n - 1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[n - 2].name) }
             }
             Expr::Path(None, p) if p.segs.len() == 2 && self.const_of(e).is_some() => Some(self.prog.consts[self.const_of(e)? as usize].ty),
             Expr::Path(None, _) if self.const_generic(e).is_some() => Some(self.const_generic_ty(e).unwrap_or(Ty::Usize)),
