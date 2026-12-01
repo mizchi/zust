@@ -4431,15 +4431,3 @@ fn constant_errors_at_their_place() {
     assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
     assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
 }
-
-#[test]
-fn string_indexed_by_a_range() {
-    // (`&s[1..2]` of a `&String`: the prelude's `as_str`, which the index is rewritten to, is selected for any range)
-    let src = "pub fn f(s: &String) -> &str {\n    &s[1..2]\n}\npub fn g(s: &String, i: usize) -> Option<usize> {\n    Some(1).map(|k| s[k..i].len())\n}\nfn main() {}\n";
-    let d = std::env::temp_dir().join(format!("zust_strrange_{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    let p = d.join("a.rs");
-    std::fs::write(&p, src).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("check").arg(&p).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-}

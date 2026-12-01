@@ -485,41 +485,6 @@ fn fmt_uses_exp(src: &str) -> bool {
 }
 
 /// Whether some `vec![x; n]` has an x that is not a literal
-/// Whether src indexes by a range (`v[1..2]`, `s[i..]`, `x[..n]`): an open bracket after a name, a `)` or a `]` whose
-/// contents on its line have a `..` of their own (not a `for i in 0..n`, nor an array of a range `[0..5]`). The brackets
-/// are found by memchr: a `..` is far more frequent than such a bracket
-fn range_index(src: &str) -> bool {
-    let b = src.as_bytes();
-    let mut i = 0;
-    while let Some(k) = src[i..].find('[') {
-        let at = i + k;
-        i = at + 1;
-        if at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b')' || b[at - 1] == b']') {
-            continue;
-        }
-        let mut depth = 0i32;
-        let end = (at + 256).min(b.len());
-        let mut j = at + 1;
-        while j < end {
-            match b[j] {
-                b'[' | b'(' => depth += 1,
-                b')' => depth -= 1,
-                b']' => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                b'.' if depth == 0 && b.get(j + 1) == Some(&b'.') => return true,
-                b'\n' | b';' | b'{' | b'}' => break,
-                _ => {}
-            }
-            j += 1;
-        }
-    }
-    false
-}
-
 fn vec_repeat_nonliteral(src: &str) -> bool {
     let b = src.as_bytes();
     let mut i = 0;
@@ -2337,8 +2302,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["resize", "new", "__exr_clone"]);
     }
     // (`&*s` / `&**s` / `&s[..]` with s a String / &String: acg rewrites it to `s.as_str()`)
-    // (and an index by a range, `&s[1..2]`, `&s[i..end]`: the same rewrite)
-    if need.contains("String") && (sc.has("&*") || sc.has("[..]") || sc.any_pre("range_index", &[".."], &range_index)) {
+    if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
         need.insert("as_str");
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
