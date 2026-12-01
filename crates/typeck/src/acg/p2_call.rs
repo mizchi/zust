@@ -7122,8 +7122,8 @@ impl Cx<'_> {
 
     /// `i32::pow(2, 10)` / `Trait::m(&x, a)` / `Ord::cmp(&a, &b)` / `HashMap::from([..])` などを
     /// メソッド呼び出しなどに書き換えたもの (front.rs の Program::prim_method_call。e は `Expr::Call` 全体)
-    /// The rewrite of `x.m(..)` when x's type is a primitive that a type parameter of this fn stands for, and a trait
-    /// of that parameter's bounds has an impl of m for it: `<T as Tr>::m(&x, ..)` (or `x` for a `self` method)
+    /// Resolve a method through the receiver's declared type parameter, before its monomorphized
+    /// type can select an inherent method with the same name.
     pub(crate) fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
         if self.env.params.is_empty() { return None; }
         let declared_param = || -> Option<String> {

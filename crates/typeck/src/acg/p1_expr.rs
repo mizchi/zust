@@ -6202,7 +6202,9 @@ impl Cx<'_> {
                                 self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
                         }
-                        if explicit_impl.is_none() && self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
+                        if let Some(selected) = explicit_impl {
+                            id = selected;
+                        } else if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
                             let m = p.segs[1].name.as_str();
                             if let Some(d) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))) {
                                 id = d;
