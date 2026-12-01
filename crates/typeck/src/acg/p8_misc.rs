@@ -970,7 +970,7 @@ impl Cx<'_> {
 
 impl Cx<'_> {
     /// A const embeds the expression itself
-    pub(crate) fn const_value(&mut self, p: &Expr, ci: u32) -> R<V> {
+    pub(crate) fn const_value(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
         // (E0391: a constant whose value needs its own (`const A: i32 = B; const B: i32 = A;`))
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -979,14 +979,14 @@ impl Cx<'_> {
             return err(SP, format!("cycle detected when const-evaluating `{}` (E0391)", self.prog.consts[ci as usize].name));
         }
         EVALUATING.with(|v| v.borrow_mut().push(ci));
-        let r = self.const_value_in(p, ci);
+        let r = self.const_value_in(p, ci, hint);
         EVALUATING.with(|v| {
             v.borrow_mut().pop();
         });
         r
     }
 
-    fn const_value_in(&mut self, p: &Expr, ci: u32) -> R<V> {
+    fn const_value_in(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
         if !self.prog.static_self_consts.is_empty() {
             self.rg_static_self_const(p, ci);
         }
@@ -1016,8 +1016,6 @@ impl Cx<'_> {
         let ce: Expr = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
         let ce = self.keep_expr(ce);
         // (no line numbers for now: Sp carries no location)
-        // (a type that names the impl's parameters is a hole: the expression takes the expected type at the use)
-        let hint = self.const_hint.take();
         // (an impl's const: `Self` in it is the impl's type, `const ALIGN: usize = Self::BYTES - 1;` of `S::ALIGN` /
         // `v128 as Vector::ALIGN`)
         let saved = (self.self_sid, self.env.self_ty);
@@ -1027,16 +1025,36 @@ impl Cx<'_> {
             Expr::Path(None, path) => prog.path_self(path, &this.env),
             _ => None,
         };
-        // (a generic impl's: its parameters are those of the instance the use names, and so is Self (const_generics),
-        // `Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
-        let inst = prog.const_generics.get(&ci).and_then(|(pat, names)| {
-            let ut = use_ty(self)?;
-            let mut sol = vec![None; names.len()];
-            crate::traits::mtch(prog, *pat, ut, &mut sol, false, 0).then(|| (ut, names.iter().zip(sol).filter_map(|(n, t)| Some((n.clone(), t?))).collect::<Vec<_>>()))
+        let mut t = t;
+        let inst = prog.const_generics.get(&ci).and_then(|decl| {
+            let written = use_ty(self);
+            let mut sol = vec![None; decl.params.len()];
+            let from_written = written.filter(|&ty| !prog.has_param(ty));
+            let self_ty = if let Some(ty) = from_written {
+                if !crate::traits::mtch(prog, decl.self_ty, ty, &mut sol, false, 0) {
+                    return None;
+                }
+                ty
+            } else {
+                let value_ty = decl.value_ty?;
+                let want = hint.filter(|&ty| !prog.has_param(ty))?;
+                if !prog.match_ty_exact(value_ty, want, &mut sol) {
+                    return None;
+                }
+                let ty = prog.partial_subst(decl.self_ty, &sol);
+                if prog.has_param(ty) || written.is_some_and(|w| w != ty && !prog.fits_holes(w, ty, 0)) {
+                    return None;
+                }
+                ty
+            };
+            let value_ty = decl.value_ty.map(|ty| prog.partial_subst(ty, &sol)).filter(|&ty| !prog.has_param(ty));
+            let bound = decl.params.iter().zip(sol).filter_map(|(name, ty)| Some((name.clone(), ty?))).collect::<Vec<_>>();
+            Some((self_ty, value_ty, bound))
         });
         let mut saved_params = None;
         let st = match inst {
-            Some((ut, mut bound)) => {
+            Some((ut, value_ty, mut bound)) => {
+                t = value_ty.unwrap_or(t);
                 bound.extend(self.env.params.iter().cloned());
                 saved_params = Some(std::mem::replace(&mut self.env.params, bound));
                 Some(ut)
