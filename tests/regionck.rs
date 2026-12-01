@@ -8502,3 +8502,12 @@ fn part105_placeholders_of_the_function_in_closures_under_binders() {
     errors_at(&format!("{decls}pub fn r<T: 'static>() {{ takes(|x| need::<T>(x)); }}\npub fn r2<T>() {{ takes2(|x| need2::<T>(x)); }}\nfn main() {{}}\n"), &[], "placeholder in a closure under a binder, met");
     errors_at("struct Outlives<'hr: 'scope, 'scope>(*mut (&'scope (), &'hr ()));\nimpl<'hr, 'scope> Outlives<'hr, 'scope> {\n    fn outlives_hr<T: 'hr>(self) {}\n}\nfn takes_closure_implied_bound<'scope>(_f: impl for<'hr> FnOnce(Outlives<'hr, 'scope>)) {}\npub fn requires_external_outlives_hr<T>() {\n    takes_closure_implied_bound(|proof| proof.outlives_hr::<T>());\n}\nfn main() {}\n", &[(7, "may not live long enough")], "thread_scope_incorrect_implied_bound");
 }
+
+#[test]
+fn part105_trait_objects_eliding_the_fns_lifetimes() {
+    // (`tup as Box<dyn Trait>` returned for a `Box<dyn Trait<'t>>` of the impl's 't, a `let o: &dyn Trait` returned for a
+    // `&'a dyn Trait<'a>`, and a `Box<dyn Fn(&u8, &u8)>` returned for a `Box<dyn for<'b> Fn(&'b u8, &'b u8)>`, more
+    // general than it: each accepted, as by rustc 1.97; the other way is still E0308)
+    errors_at("pub trait Trait<'a> { fn short(&self) -> isize; }\nimpl<'s> Trait<'s> for (isize, isize) { fn short(&self) -> isize { self.1 } }\npub trait MakerTrait { fn mk() -> Self; }\nimpl<'t> MakerTrait for Box<dyn Trait<'t> + 'static> {\n    fn mk() -> Box<dyn Trait<'t> + 'static> {\n        let tup: Box<(isize, isize)> = Box::new((4, 5));\n        tup as Box<dyn Trait>\n    }\n}\npub fn f<'a>(t: &'a (isize, isize)) -> &'a dyn Trait<'a> { let o: &dyn Trait = t; o }\npub fn g() -> Box<dyn for<'b> Fn(&'b u8, &'b u8)> { let b: Box<dyn Fn(&u8, &u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[], "elided dyn lifetimes of the fn's");
+    errors_at("pub fn h() -> Box<dyn Fn(&u8, &u8)> { let b: Box<dyn for<'b> Fn(&'b u8, &'b u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[(1, "mismatched types")], "dyn binder less general");
+}
