@@ -3021,6 +3021,11 @@ impl Session {
         if let Some(e) = gat_binder_outlives_error(&sums, &src, &items, user)? {
             return Err(e);
         }
+        // (a GAT bound under a binder in a where clause, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
+        // 'a`: a closure in the fn's body asks it of T for every 'a (generic-associated-types/collectivity-regression.rs))
+        if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
+            return Err(e);
+        }
         if let Some(e) = opaque_bound_error(&prog, &src, &items[..user.min(items.len())])? {
             return Err(e);
         }
@@ -14850,6 +14855,114 @@ fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], use
                 let line = items[ii].line + (at.line as usize).max(1) - 1;
                 return Ok(Some(format!("{line}:{}: `{n}` does not live long enough (the fn pointer type's binder makes a GAT's `{n}: 'a` hold for every lifetime 'a, so `{n}: 'static`)", at.col + 1)));
             }
+        }
+    }
+    Ok(None)
+}
+
+/// A fn whose where clause bounds its type parameter by a trait under a binder that binds a GAT of the binder's
+/// lifetime (`for<'a> T: Get<Value<'a> = ()>`), where the GAT asks `Self: 'a`: rustc proves the clause again for each
+/// closure in the body, for every 'a, so T outlives 'static there; a T without that bound "does not live long enough"
+/// at the first closure (generic-associated-types/collectivity-regression.rs)
+fn gat_binding_closure_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> R<Option<String>> {
+    use crate::parse::{Expr, GParam, Stmt};
+    if !writes_binder(src) || !src.contains('|') {
+        return Ok(None);
+    }
+    let mut gats: Vec<(String, String, usize)> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("Self") || !raw.contains("where") {
+            continue;
+        }
+        let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+        let text = blank_comments(raw);
+        let Some(decl) = assoc_type_decl(&text) else { continue };
+        for (g, k) in gat_self_outlives(decl) {
+            gats.push((tr.rsplit("::").next().unwrap_or(tr).to_string(), g, k));
+        }
+    }
+    if gats.is_empty() {
+        return Ok(None);
+    }
+    // (the binder's lifetimes of a predicate's text, on its subject or its bound: `for<'a> T` / `for<'a> Get<..>`)
+    let binder_of = |t: &str| -> Vec<String> {
+        let t = t.trim();
+        let Some(r) = t.strip_prefix("for").map(str::trim_start).and_then(|r| r.strip_prefix('<')) else { return vec![] };
+        r.split('>').next().unwrap_or("").split(',').map(|l| l.trim().to_string()).filter(|l| l.starts_with('\'')).collect()
+    };
+    // (whether a bound's text binds one of those GATs with a lifetime of the binder at its position: `Get<Value<'a> = ()>`)
+    let binds = |b: &str, binder: &[String]| -> bool {
+        let tr = bound_text_trait(b);
+        gats.iter().any(|(t, g, k)| {
+            *t == tr
+                && b.match_indices(g.as_str()).any(|(i, _)| {
+                    let rest = b[i + g.len()..].trim_start();
+                    let Some(r) = rest.strip_prefix('<') else { return false };
+                    let Some(close) = r.find('>') else { return false };
+                    let lts: Vec<&str> = r[..close].split(',').map(|x| x.trim()).collect();
+                    r[close + 1..].trim_start().starts_with('=') && lts.get(*k).is_some_and(|l| binder.iter().any(|x| x == l))
+                })
+        })
+    };
+    for ii in 0..user.min(items.len()) {
+        if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+            continue;
+        }
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        let rh = raw.split('{').next().unwrap_or("");
+        if !writes_binder(rh) || !raw.contains('|') || !rh.contains('=') {
+            continue;
+        }
+        let text = blank_comments(raw);
+        let head = text.split('{').next().unwrap_or("");
+        let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        let tparams: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        let statics: Vec<String> = where_preds(head)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(s, bs)| tparams.contains(&s.trim()) && bs.iter().any(|b| b.trim() == "'static"))
+            .map(|(s, _)| s.trim().to_string())
+            .chain(f.sig.generics.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")).then(|| n.clone()) } else { None }))
+            .collect();
+        // (the parameters so bounded: by a where clause, or inline `T: for<'a> Get<Value<'a> = ()>`)
+        let mut hit: Option<String> = None;
+        for (subj, bs) in where_preds(head).unwrap_or_default() {
+            let sb = binder_of(&subj);
+            let p = subj.trim().strip_prefix("for").map(|r| r.split_once('>').map_or(r, |x| x.1)).unwrap_or(subj.trim()).trim().to_string();
+            if !tparams.contains(&p.as_str()) || statics.contains(&p) {
+                continue;
+            }
+            if bs.iter().any(|b| {
+                let mut binder = sb.clone();
+                binder.extend(binder_of(b));
+                binds(b, &binder)
+            }) {
+                hit = Some(p);
+                break;
+            }
+        }
+        let Some(p) = hit else { continue };
+        fn first_closure(e: &Expr) -> Option<crate::parse::Pos> {
+            if let Expr::Closure(.., at) = e {
+                return Some(*at);
+            }
+            let mut found = None;
+            crate::ast_closure::each_child_pub(e, &mut |x| {
+                if found.is_none() {
+                    found = first_closure(x);
+                }
+            });
+            found
+        }
+        let at = f.block.stmts.iter().find_map(|st| match st {
+            Stmt::Let(_, _, Some(e), _, _) | Stmt::Expr(e, _) => first_closure(e),
+            _ => None,
+        });
+        if let Some(at) = at {
+            let line = items[ii].line + (at.line as usize).max(1) - 1;
+            return Ok(Some(format!("{line}:{}: `{p}` does not live long enough (a closure proves the where clause's GAT binding again for every lifetime 'a, so `{p}: 'static`)", at.col + 1)));
         }
     }
     Ok(None)

@@ -7699,3 +7699,13 @@ fn part89_gat_where_clauses_under_fn_pointer_binders() {
     errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\nfn foo<T>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn main() {}\n", &[(4, "`T` does not live long enough")], "a type parameter under the binder");
     errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\ntrait Lend { type Item<'a> where Self: 'a; }\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok3<'b, T>() where T: 'b {\n    let _: fn(<() as Foo<T>>::Type<'b>) = |_| ();\n}\nfn ok4<T>() where T: 'static {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>) = |_| ();\n}\nfn main() {}\n", &[], "'static parameters, concrete arguments, the fn's lifetimes");
 }
+
+#[test]
+fn part89_gat_bindings_under_binders_at_closures() {
+    // (a where clause that binds a GAT under a binder, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
+    // 'a`: rustc proves it again at each closure of the body, for every 'a, so T must be 'static there
+    // (generic-associated-types/collectivity-regression.rs). No closure, a 'static T, a GAT without the clause are fine.
+    // Each checked with rustc 1.97)
+    errors_at("pub trait Get { type Value<'a> where Self: 'a; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn b<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn c<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let f = || 1; f(); }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn e<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || 1; }\nfn main() {}\n", &[(3, "`T` does not live long enough")], "a closure in the body");
+    errors_at("pub trait Get { type Value<'a> where Self: 'a; }\npub trait Plain { type Value<'a>; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn p<T>(x: T) where for<'a> T: Plain<Value<'a> = ()> { || { let _x = x; }; }\nfn main() {}\n", &[], "no closure, a 'static T, a GAT without the clause");
+}
