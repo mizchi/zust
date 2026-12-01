@@ -3867,6 +3867,10 @@ impl Program {
         match t {
             Ty::Box(_) => true,
             Ty::Array(e, n) => n > 0 && self.needs_drop(*e),
+            // (what a pointer to an unsized value points to, `drop_in_place::<dyn Tr>` of an Rc's or Arc's value: a
+            // trait object's vtable tells at run time; a slice's elements as theirs)
+            Ty::Dyn(_) => true,
+            Ty::Slice(e) => self.needs_drop(*e),
             // (ManuallyDrop / MaybeUninit never drop what they hold)
             Ty::Struct(sid) if matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "ManuallyDrop" | "MaybeUninit")
                 && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>

@@ -6232,7 +6232,11 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_drop_in_place" && vals.len() == 1 {
             // (`*mut` only: `drop_in_place(p)` of a `*const` is E0308)
             if let Ty::Ptr(true, t) = vals[0].1 {
-                if t.is_dst_struct() && tf_ok(*t, self) {
+                // (and of a pointer to a trait object, a slice or a str, an Rc's or an Arc's value: the pair, too)
+                if (t.is_dst_struct() || matches!(*t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) && tf_ok(*t, self) {
+                    if !self.needs_drop(*t) {
+                        return Ok((None, Ty::Unit));
+                    }
                     let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return err(span, "internal: no drop glue") };
                     let iid = {
                         let mut ins = self.insts.lock().unwrap();

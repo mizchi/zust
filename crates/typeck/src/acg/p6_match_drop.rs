@@ -3967,6 +3967,18 @@ impl Cx<'_> {
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(done);
             }
+            // (`drop_in_place::<dyn Tr>(p)` / `::<[T]>(p)`, an Rc's or Arc's value: p is the address of the (data,
+            // metadata) pair; the value is dropped where it is, its memory is not freed)
+            Ty::Dyn(tr) => {
+                let data = self.b.ins().load(PTR, mf(), p, 0);
+                let vt = self.b.ins().load(PTR, mf(), p, 8);
+                self.vtable_drop_call(vt, tr.as_str(), data);
+            }
+            Ty::Slice(e) => {
+                let data = self.b.ins().load(PTR, mf(), p, 0);
+                let n = self.b.ins().load(types::I64, mf(), p, 8);
+                self.drop_elems(data, n, *e);
+            }
             // (`drop_in_place::<Wrap<[T]>>(p)`: p is the address of the (data, metadata) pair)
             Ty::Struct(_) if t.is_dst_struct() => {
                 let data = self.b.ins().load(PTR, mf(), p, 0);
