@@ -2874,13 +2874,8 @@ impl Cx<'_> {
             let p = self.place(e)?;
             return Ok(self.read(p));
         }
-        // `crate::...::NAME` (const / static) by its last segment
-        if segs.len() >= 2 && matches!(segs[0].as_str(), "crate" | "self") {
-            let e: &Expr = self.keep_expr(path_expr(&p.segs.last().unwrap().name));
-            return self.expr(e, _expected);
-        }
-        // (`std::marker::PhantomData` / `m::S`: a unit struct through a module path)
-        if segs.len() >= 2 && p.segs.iter().all(|s| s.args.is_empty()) {
+        // (a unit struct through a module path, including `crate::facade::fmt::Error` through a re-export)
+        if q.is_none() && segs.len() >= 2 && p.segs.iter().all(|s| s.args.is_empty()) {
             let names: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
             let last = &crate::types::std_unit_name(&names).to_string();
             let unit = self.prog.struct_index.get(last.as_str()).is_some_and(|&sid| {
@@ -2898,6 +2893,11 @@ impl Cx<'_> {
                 }
                 return self.expr(ne, _expected);
             }
+        }
+        // `crate::...::NAME` (const / static) by its last segment
+        if segs.len() >= 2 && matches!(segs[0].as_str(), "crate" | "self") {
+            let e: &Expr = self.keep_expr(path_expr(&p.segs.last().unwrap().name));
+            return self.expr(e, _expected);
         }
         // (`V::Half::BYTES` / `Self::Guard::new` (aho-corasick, parking_lot, #265): the instance's associated type's item,
         // `V16::BYTES`)

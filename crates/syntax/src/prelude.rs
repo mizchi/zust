@@ -307,6 +307,7 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                 let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
                 match ws.as_slice() {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
+                    ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
                     // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
@@ -1995,6 +1996,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_utf8_lossy") {
         need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
     }
+    if need.contains("process") {
+        if need.contains("ExitStatus") {
+            need.insert("__ExitStatus");
+        }
+        if need.contains("Output") {
+            need.extend(["__ProcOutput", "__ExitStatus"]);
+        }
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr"]
         .iter()
@@ -2645,6 +2654,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`; NonNull's: `NonNull::from(&x)`)
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
+    }
+    if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
+        op_impls.push("From");
+        need.extend(["__cstring_from", "from"]);
     }
     if need.contains("Mutex") {
         need.extend(["MutexGuard", "Deref", "deref", "Result"]);
