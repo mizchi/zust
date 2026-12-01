@@ -358,10 +358,14 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         let tokens = crate::lexer::tokenize(text.as_bytes());
         let types = type_parens(text, &tokens);
         let mut found = vec![];
+        let mut function_body = false;
         if exprs {
             if let Ok(f) = crate::parse::parse_file(text) {
                 match f.items.first().map(|i| &i.kind) {
-                    Some(crate::parse::ItemKind::Fn(_, Some(b))) => block(b, &mut found),
+                    Some(crate::parse::ItemKind::Fn(_, Some(b))) => {
+                        function_body = true;
+                        block(b, &mut found);
+                    }
                     Some(crate::parse::ItemKind::Const(_, _, Some(e)) | crate::parse::ItemKind::Static(_, _, _, e)) if value => {
                         check(e, At::Assigned, &mut found);
                         expr(e, &mut found);
@@ -385,7 +389,26 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         let local: Vec<_> = attrs.iter().filter_map(|&(a, z, level, names)| {
             Some(ScopedLevel { attr: original_at(a)?, start: original_at(a)?, end: original_at(z)?, level, names })
         }).collect();
-        let mut levels: Vec<_> = around.iter().chain(&local).collect();
+        // Inner attributes of an item apply to its signature too. Find this item's body delimiter in
+        // the tokens, so a brace in a comment, const argument, or nested block cannot select another item.
+        let body_open = if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
+            tokens.last().filter(|&&(_, a, b)| &text[a..b] == "{").map(|t| t.1)
+        } else if function_body && around.iter().any(|l| l.attr > l.start) {
+            let mut depth = 0;
+            tokens.iter().rev().find_map(|&(_, a, b)| match &text[a..b] {
+                "}" => { depth += 1; None }
+                "{" => { depth -= 1; (depth == 0).then_some(a) }
+                _ => None,
+            })
+        } else {
+            None
+        }.and_then(original_at);
+        let mut levels: Vec<_> = around.iter().copied().map(|mut l| {
+            if body_open == Some(l.start) {
+                l.start = original_at(0).unwrap_or(l.start);
+            }
+            l
+        }).chain(local).collect();
         levels.sort_by_key(|l| l.attr);
         let denied_at = |pos: usize| {
             let mut at = crate_levels;

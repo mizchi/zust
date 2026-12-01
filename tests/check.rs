@@ -4455,6 +4455,8 @@ fn unused_parens_levels() {
         (7, "fn main() {\n    #[deny(unused_parens)]\n    let _ = (17);\n}\n", e(3, 13, "assigned value")),
         (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    #[allow(unused_parens)] let _ = (1);\n    let _ = (2);\n}\n", e(5, 13, "assigned value")),
         (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    let _ = (1);\n}\n", e(4, 13, "assigned value")),
+        (7, "#![deny(unused_parens)]\nfn f(_: (u8)) { #![allow(unused_parens)] }\nfn main() {}\n", None),
+        (7, "struct S;\nimpl S {\n    fn f(_: (u8)) { #![deny(unused_parens)] }\n}\nfn main() {}\n", e(3, 13, "type")),
     ] {
         let d = s.check(src);
         match want {
