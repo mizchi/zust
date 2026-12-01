@@ -564,11 +564,9 @@ fn word_at(t: &[TokenTree], i: usize, w: &str) -> bool {
 }
 
 /// rustc's reserved words that start no path segment (`self` / `Self` / `super` / `crate` do)
-fn reserved_word(s: &str) -> bool {
-    matches!(
-        s,
-        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "try"
-    )
+fn reserved_word(s: &str, edition: u16) -> bool {
+    crate::parse::reserved_kw(s, false) || crate::parse::unused_kw(s) || matches!(s, "true" | "false" | "mut" | "ref" | "_")
+        || edition >= 2018 && matches!(s, "async" | "await" | "dyn" | "try") || edition >= 2024 && s == "gen"
 }
 
 /// Where the `<..>` that opens at t[i] closes (the `>` of a `->` in it closes nothing: `Box<dyn Fn() -> u8>`)
@@ -595,9 +593,43 @@ fn angle_end(t: &[TokenTree], i: usize) -> Option<usize> {
     None
 }
 
+/// A generic argument is a lifetime, a type or a const argument. An associated
+/// type may have arguments itself before its equality or bound.
+fn generic_end(args: &[TokenTree], open: usize, edition: u16) -> Option<usize> {
+    let mut i = open + 1;
+    loop {
+        if punct_at(args, i, '>') { return Some(i + 1); }
+        if i >= args.len() { return None; }
+        if punct_at(args, i, '\'') && matches!(args.get(i + 1), Some(TokenTree::Ident(_))) {
+            i += 2;
+        } else if matches!(args.get(i), Some(TokenTree::Literal(_)))
+            || matches!(args.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+            || word_at(args, i, "true") || word_at(args, i, "false")
+        {
+            i += 1;
+        } else if punct_at(args, i, '-') && matches!(args.get(i + 1), Some(TokenTree::Literal(_))) {
+            i += 2;
+        } else {
+            let start = i;
+            i = ty_end(args, i, true, edition)?;
+            if matches!(args.get(start), Some(TokenTree::Ident(_))) {
+                if punct_at(args, i, '=') {
+                    i = ty_end(args, i + 1, true, edition)?;
+                } else if punct_at(args, i, ':') && !pair_at(args, i, ':', ':') {
+                    i += 1;
+                    if !punct_at(args, i, '>') && !punct_at(args, i, ',') { i = bounds_end(args, i, true, edition)?; }
+                }
+            }
+        }
+        if punct_at(args, i, '>') { return Some(i + 1); }
+        if !punct_at(args, i, ',') { return None; }
+        i += 1;
+    }
+}
+
 /// Where the path at t[i..] ends, read as rustc reads a `path` fragment (a type's path): `a::B<T>::C`, `B::<T>`,
 /// `Fn(u8) -> u8`, `<T as Tr>::Out`, `::std::X`. None when no path starts there
-fn path_end(t: &[TokenTree], i: usize) -> Option<usize> {
+fn path_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
     let mut j = i;
     if punct_at(t, j, '<') {
         j = angle_end(t, j)?;
@@ -612,7 +644,7 @@ fn path_end(t: &[TokenTree], i: usize) -> Option<usize> {
         match t.get(j) {
             Some(TokenTree::Ident(id)) => {
                 let w = id.to_string();
-                if reserved_word(&w) {
+                if reserved_word(&w, edition) {
                     return None;
                 }
             }
@@ -622,13 +654,13 @@ fn path_end(t: &[TokenTree], i: usize) -> Option<usize> {
         // (generic arguments `B<T>` / `B::<T>`, or parenthesized ones `Fn(A) -> R` / `Fn::(A) -> R`)
         let paren = |k: usize| matches!(t.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
         if pair_at(t, j, ':', ':') && punct_at(t, j + 2, '<') {
-            j = angle_end(t, j + 2)?;
+            j = generic_end(t, j + 2, edition)?;
         } else if punct_at(t, j, '<') {
-            j = angle_end(t, j)?;
+            j = generic_end(t, j, edition)?;
         } else if paren(j) || (pair_at(t, j, ':', ':') && paren(j + 2)) {
             j += if paren(j) { 1 } else { 3 };
             if pair_at(t, j, '-', '>') {
-                j = ty_end(t, j + 2, false)?;
+                j = ty_end(t, j + 2, false, edition)?;
             }
         }
         if pair_at(t, j, ':', ':') && matches!(t.get(j + 2), Some(TokenTree::Ident(_))) {
@@ -640,7 +672,7 @@ fn path_end(t: &[TokenTree], i: usize) -> Option<usize> {
 }
 
 /// Where one bound at t[i..] ends: `'a`, `?Sized`, `for<'a> Fn(&'a u8)`, `(Tr)`, `use<'a>`, `~const Tr`
-fn bound_end(t: &[TokenTree], i: usize) -> Option<usize> {
+fn bound_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
     if punct_at(t, i, '\'') && matches!(t.get(i + 1), Some(TokenTree::Ident(_))) {
         return Some(i + 2);
     }
@@ -648,7 +680,7 @@ fn bound_end(t: &[TokenTree], i: usize) -> Option<usize> {
         return Some(i + 1);
     }
     let mut j = i;
-    while punct_at(t, j, '?') || punct_at(t, j, '~') || punct_at(t, j, '!') || word_at(t, j, "const") || word_at(t, j, "async") {
+    while punct_at(t, j, '?') || punct_at(t, j, '~') || punct_at(t, j, '!') || word_at(t, j, "const") || edition >= 2018 && word_at(t, j, "async") {
         j += 1;
     }
     if word_at(t, j, "use") {
@@ -657,20 +689,21 @@ fn bound_end(t: &[TokenTree], i: usize) -> Option<usize> {
     if word_at(t, j, "for") {
         j = angle_end(t, j + 1)?;
     }
-    path_end(t, j)
+    if word_at(t, j, "dyn") { return None; }
+    path_end(t, j, edition)
 }
 
 /// Bounds from t[i]: `Tr + Send + 'a`, and a `+` after the last (`dyn Debug +`, as rustc's parse_generic_bounds eats
 /// it); only the first bound when not `plus`
-fn bounds_end(t: &[TokenTree], i: usize, plus: bool) -> Option<usize> {
-    let j = bound_end(t, i)?;
-    Some(if plus { more_bounds(t, j) } else { j })
+fn bounds_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> {
+    let j = bound_end(t, i, edition)?;
+    Some(if plus { more_bounds(t, j, edition) } else { j })
 }
 
 /// Where the `+ Bound`s from t[j] end (j itself when there is no `+`)
-fn more_bounds(t: &[TokenTree], mut j: usize) -> usize {
+fn more_bounds(t: &[TokenTree], mut j: usize, edition: u16) -> usize {
     while punct_at(t, j, '+') {
-        match bound_end(t, j + 1) {
+        match bound_end(t, j + 1, edition) {
             Some(e) => j = e,
             None => return j + 1,
         }
@@ -679,7 +712,7 @@ fn more_bounds(t: &[TokenTree], mut j: usize) -> usize {
 }
 
 /// `fn(u8) -> u8`, `unsafe extern "C" fn()` from t[i]
-fn fn_ptr_end(t: &[TokenTree], i: usize) -> Option<usize> {
+fn fn_ptr_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
     let mut j = i;
     if word_at(t, j, "unsafe") {
         j += 1;
@@ -695,7 +728,7 @@ fn fn_ptr_end(t: &[TokenTree], i: usize) -> Option<usize> {
     }
     j += 2;
     if pair_at(t, j, '-', '>') {
-        return ty_end(t, j + 2, false);
+        return ty_end(t, j + 2, false, edition);
     }
     Some(j)
 }
@@ -704,15 +737,15 @@ fn fn_ptr_end(t: &[TokenTree], i: usize) -> Option<usize> {
 /// the token the matcher has next (`$($t:ty)|+ = $e:expr` of `u16|u32 = 1`, `|$p:ident: $t:ty| $e:expr` of
 /// `|x: F| f(x)`). None when no type starts there. `plus`: a path's bounds go on (`Tr + Send`), not after `&` / `*` /
 /// `->`
-fn ty_end(t: &[TokenTree], i: usize, plus: bool) -> Option<usize> {
+fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> {
     let path = |t: &[TokenTree], i: usize| -> Option<usize> {
-        let j = path_end(t, i)?;
+        let j = path_end(t, i, edition)?;
         // (a type macro, `m!(u8)`)
         if punct_at(t, j, '!') && matches!(t.get(j + 1), Some(TokenTree::Group(_))) {
             return Some(j + 2);
         }
         if plus && punct_at(t, j, '+') {
-            return bounds_end(t, i, true);
+            return Some(more_bounds(t, j, edition));
         }
         Some(j)
     };
@@ -721,25 +754,30 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool) -> Option<usize> {
             // (a parenthesized bound goes on with more: `(Debug) + Send`; a tuple, `(u8, char)`, ends at its group)
             Delimiter::Parenthesis if plus && punct_at(t, i + 1, '+') => {
                 let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                Some(if !inner.is_empty() && bound_end(&inner, 0) == Some(inner.len()) { more_bounds(t, i + 1) } else { i + 1 })
+                Some(if !inner.is_empty() && bound_end(&inner, 0, edition) == Some(inner.len()) { more_bounds(t, i + 1, edition) } else { i + 1 })
             }
             Delimiter::Parenthesis => Some(i + 1),
-            // (`[T]` or `[T; len]`, not `[u8;]`; the length, an expression, is not read. One of more than 64 tokens
-            //  is taken as it is)
             Delimiter::Bracket => {
-                let inner: Vec<TokenTree> = g.stream().into_iter().take(65).collect();
-                if inner.len() > 64 {
-                    return Some(i + 1);
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                let e = ty_end(&inner, 0, true, edition)?;
+                if e == inner.len() { return Some(i + 1); }
+                if !punct_at(&inner, e, ';') { return None; }
+                let len = &inner[e + 1..];
+                if len.is_empty() || !expr_may_begin(len) { return None; }
+                // Single literals and identifiers are the usual lengths. For a compound
+                // expression, check that the parser consumes it, including its last operand.
+                if len.len() != 1 || !matches!(len[0], TokenTree::Literal(_) | TokenTree::Ident(_)) {
+                    let ts: TokenStream = len.iter().cloned().collect();
+                    crate::parse::parse_expr(&ts.to_string()).ok()?;
                 }
-                let e = ty_end(&inner, 0, true)?;
-                (e == inner.len() || (punct_at(&inner, e, ';') && e + 1 < inner.len())).then_some(i + 1)
+                Some(i + 1)
             }
             _ => None,
         },
         TokenTree::Literal(_) => None,
         TokenTree::Punct(p) => match p.as_char() {
             '!' => Some(i + 1),
-            '*' if word_at(t, i + 1, "const") || word_at(t, i + 1, "mut") => ty_end(t, i + 2, false),
+            '*' if word_at(t, i + 1, "const") || word_at(t, i + 1, "mut") => ty_end(t, i + 2, false, edition),
             '&' => {
                 let mut j = i + 1;
                 if punct_at(t, j, '&') {
@@ -751,26 +789,34 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool) -> Option<usize> {
                 if word_at(t, j, "mut") {
                     j += 1;
                 }
-                ty_end(t, j, false)
+                ty_end(t, j, false, edition)
             }
             '<' | ':' => path(t, i),
             // (a bare trait object: `?Sized`, `'a + Tr`)
-            '?' | '\'' => bounds_end(t, i, plus),
+            '?' | '\'' => bounds_end(t, i, plus, edition),
             _ => None,
         },
         TokenTree::Ident(id) => {
             let w = id.to_string();
             match w.as_str() {
                 "_" => Some(i + 1),
-                "dyn" | "impl" => bounds_end(t, i + 1, plus),
-                "fn" | "unsafe" | "extern" => fn_ptr_end(t, i),
+                "dyn" if edition < 2018 && (t.get(i + 1).is_none() || punct_at(t, i + 1, '<') || punct_at(t, i + 1, '+') || pair_at(t, i + 1, ':', ':')) => path(t, i),
+                "dyn" | "impl" => {
+                    if let Some(end) = bounds_end(t, i + 1, plus, edition) { return Some(end); }
+                    // A captured type may have an empty bound list. Once a bound
+                    // modifier or an associated path has started, a failed parse commits.
+                    if word_at(t, i + 1, "async") || word_at(t, i + 1, "dyn") || punct_at(t, i + 1, '<') || punct_at(t, i + 1, '+') {
+                        None
+                    } else { Some(i + 1) }
+                }
+                "fn" | "unsafe" | "extern" => fn_ptr_end(t, i, edition),
                 // (`for<'a> fn(&'a u8)`, or a bound: `for<'a> Fn(&'a u8)`)
                 "for" => {
                     let j = angle_end(t, i + 1)?;
                     if word_at(t, j, "fn") || word_at(t, j, "unsafe") || word_at(t, j, "extern") {
-                        fn_ptr_end(t, j)
+                        fn_ptr_end(t, j, edition)
                     } else {
-                        bounds_end(t, i, plus)
+                        bounds_end(t, i, plus, edition)
                     }
                 }
                 _ => path(t, i),
@@ -780,11 +826,11 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool) -> Option<usize> {
 }
 
 /// Whether a type can begin at t[0], as rustc's `can_begin_type` reads it
-fn ty_may_begin(t: &[TokenTree]) -> bool {
+fn ty_may_begin(t: &[TokenTree], edition: u16) -> bool {
     match t.first() {
         Some(TokenTree::Ident(id)) => {
             let w = id.to_string();
-            !reserved_word(&w) || matches!(w.as_str(), "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for" | "typeof")
+            !reserved_word(&w, edition) || matches!(w.as_str(), "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for" | "typeof")
         }
         Some(TokenTree::Group(g)) => matches!(g.delimiter(), Delimiter::Parenthesis | Delimiter::Bracket),
         // (by the whole operator rustc's lexer glues there: `<` and `<<` begin a type (`<T as Tr>::X`), `<=` and
@@ -799,22 +845,22 @@ fn ty_may_begin(t: &[TokenTree]) -> bool {
 }
 
 thread_local! {
-    /// A rule's `ty` fragment (not one in a repetition) began where a type can, and did not parse: rustc's error of the
-    /// whole call, which tries no later rule then (`($t:ty) => ..; (impl async) => ..` of `impl async`)
-    static FRAG_FATAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Once a type or path has begun parsing, a syntax error commits the whole rule,
+    /// including a fragment inside a repetition. No later arm can consume it as text.
+    static FRAG_FATAL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// The error of a call whose `ty` fragment did not parse (FRAG_FATAL), at the call (col counted from 0)
+/// A committed fragment parse error, at the call (col counted from 0)
 #[cold]
-fn bad_ty_frag(line: usize, col: usize, name: &[u8]) -> String {
-    format!("{line}:{}: the tokens of `{}!`'s `ty` fragment do not parse as a type", col + 1, String::from_utf8_lossy(name))
+fn bad_type_fragment(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+    format!("{line}:{}: the tokens of `{}!`'s `{kind}` fragment do not parse as a {kind_name}", col + 1, String::from_utf8_lossy(name), kind_name = if kind == "ty" { "type" } else { "path" })
 }
 
 /// 1 つの断片を取る。取った数 (と、式として包むか)
-fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>) -> Option<(usize, bool)> {
+fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) -> Option<(usize, bool)> {
     match kind {
-        "ty" => return ty_end(toks, 0, true).map(|n| (n, false)),
-        "path" => return path_end(toks, 0).map(|n| (n, false)),
+        "ty" => return ty_end(toks, 0, true, edition).map(|n| (n, false)),
+        "path" => return path_end(toks, 0, edition).map(|n| (n, false)),
         _ => {}
     }
     match kind {
@@ -1017,13 +1063,13 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>) -> Option<(usi
 /// パターン pat を toks 全体に合わせる
 /// How far a rule's leading literal tokens reach into a call's tokens: its tokens and delimited groups (not looked
 /// into), `$x:tt`; it stops at a fragment of another kind or a repetition, whose length it does not know
-fn literal_reach(pat: &[Pt], toks: &[TokenTree]) -> usize {
+fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
     let mut i = 0;
     for p in pat {
         match (p, toks.get(i)) {
             (Pt::Tok(t), Some(x)) if same_tok(t, x) => i += 1,
             (Pt::Group(d, _), Some(TokenTree::Group(g))) if g.delimiter() == *d => i += 1,
-            (Pt::Var(_, k), Some(_)) if k == "tt" => i += take_frag(&toks[i..], "tt", None).map_or(1, |x| x.0),
+            (Pt::Var(_, k), Some(_)) if k == "tt" => i += take_frag(&toks[i..], "tt", None, edition).map_or(1, |x| x.0),
             _ => break,
         }
     }
@@ -1034,9 +1080,9 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree]) -> usize {
 /// tokens reach, when one reaches past the first: None when none does, or the arguments do not tokenize
 #[cold]
 #[inline(never)]
-fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) -> Option<String> {
+fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>, edition: u16) -> Option<String> {
     let args: Vec<TokenTree> = TokenStream::from_str(text.get(a..b)?).ok()?.into_iter().collect();
-    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args)).max()?;
+    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, edition)).max()?;
     let t = args.get(best).filter(|_| best > 0)?;
     let what = match t {
         TokenTree::Group(g) => match g.delimiter() {
@@ -1057,25 +1103,28 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) 
 
 /// The rule expansion selects, used to locate a parse error in the selected transcriber.
 pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
+    matching_rule_in_edition(definition, arguments, 2021)
+}
+
+pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16) -> Option<usize> {
     let args: Vec<_> = TokenStream::from_str(arguments).ok()?.into_iter().collect();
     let rules = parse_rules(definition).ok()?;
     FRAG_FATAL.with(|fatal| {
-        let previous = fatal.replace(false);
-        let selected = rules.iter().position(|r| !fatal.get() && match_pat(&r.pat, &args, &mut HashMap::default()));
+        let previous = fatal.take();
+        let selected = rules.iter().position(|r| fatal.get().is_none() && match_pat(&r.pat, &args, &mut HashMap::default(), edition));
         fatal.set(previous);
         selected
     })
 }
-
-fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>) -> bool {
-    match match_prefix(pat, toks, binds, None, true) {
+fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, edition: u16) -> bool {
+    match match_prefix(pat, toks, binds, None, true, edition) {
         Some(n) => n == toks.len(),
         None => false,
     }
 }
 
 /// pat を toks の前から合わせ、使ったトークン数を返す。full: the caller needs all of toks matched (a rule, a group)
-fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, follow: Option<&Stop>, full: bool) -> Option<usize> {
+fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, follow: Option<&Stop>, full: bool, edition: u16) -> Option<usize> {
     let mut i = 0;
     for (k, p) in pat.iter().enumerate() {
         match p {
@@ -1089,7 +1138,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
             Pt::Group(d, inner) => match toks.get(i) {
                 Some(TokenTree::Group(g)) if g.delimiter() == *d => {
                     let sub: Vec<TokenTree> = g.stream().into_iter().collect();
-                    if !match_pat(inner, &sub, binds) {
+                    if !match_pat(inner, &sub, binds, edition) {
                         return None;
                     }
                     i += 1;
@@ -1098,9 +1147,11 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
             },
             Pt::Var(name, kind) => {
                 let stop = next_lit(pat, k + 1, follow);
-                let Some((n, wrap)) = take_frag(&toks[i..], kind, stop.as_ref()) else {
-                    if kind == "ty" && ty_may_begin(&toks[i..]) {
-                        FRAG_FATAL.with(|c| c.set(true));
+                let Some((n, wrap)) = take_frag(&toks[i..], kind, stop.as_ref(), edition) else {
+                    if kind == "ty" && ty_may_begin(&toks[i..], edition) {
+                        FRAG_FATAL.with(|c| c.set(Some("ty")));
+                    } else if kind == "path" && (matches!(toks.get(i), Some(TokenTree::Ident(_))) || pair_at(toks, i, ':', ':')) {
+                        FRAG_FATAL.with(|c| c.set(Some("path")));
                     }
                     return None;
                 };
@@ -1140,13 +1191,10 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                         }
                     }
                     let mut b = HashMap::default();
-                    let Some(n) = match_prefix(inner, &toks[i..], &mut b, sep_stop.as_ref().or(stop.as_ref()), false) else {
-                        // (where a repetition ends is no error of the call: an item that matched set nothing, so
-                        // the flag is as it was before the repetition. An item after a separator is one rustc parses,
-                        // `$($t:ty),*` of `u8, impl async`)
-                        if sep_at.is_none() {
-                            FRAG_FATAL.with(|c| c.set(fatal));
-                        }
+                    let Some(n) = match_prefix(inner, &toks[i..], &mut b, sep_stop.as_ref().or(stop.as_ref()), false, edition) else {
+                        // A token that cannot begin the fragment ends the repetition.
+                        // A type/path whose parse has already started commits this rule.
+                        if FRAG_FATAL.with(|c| c.get()) != fatal { return None; }
                         break;
                     };
                     if n == 0 {
@@ -1197,7 +1245,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                         let at = if c == 0 { start } else { ends[c - 1] };
                         let mut b = binds.clone();
                         bind(&mut b, &items[..c]);
-                        if let Some(m) = match_prefix(&pat[k + 1..], &toks[at..], &mut b, follow, full) {
+                        if let Some(m) = match_prefix(&pat[k + 1..], &toks[at..], &mut b, follow, full, edition) {
                             if !full || at + m == toks.len() {
                                 *binds = b;
                                 return Some(at + m);
@@ -2539,6 +2587,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
     if !src.contains("macro_rules!") && pms.is_empty() {
         return Ok(None);
     }
+    let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
     let mut origins = ExpansionOrigins::default();
     let mut text = rename_shadowed_macros(src, &mut origins).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
@@ -2722,18 +2771,18 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
                     let ts = TokenStream::from_str(&text[toks[i + 2].2..toks[ge].1]).map_err(|e| format!("1:1: {e}"))?;
                     let args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
-                    FRAG_FATAL.with(|c| c.set(false));
+                    FRAG_FATAL.with(|c| c.set(None));
                     for r in rules {
                         let mut binds = HashMap::default();
-                        if match_pat(&r.pat, &args, &mut binds) {
+                        if match_pat(&r.pat, &args, &mut binds, edition) {
                             let mut body = String::new();
                             transcribe_h(&r.body, &binds, &mut body)?;
                             found = Some(body);
                             break;
                         }
-                        if FRAG_FATAL.with(|c| c.get()) {
+                        if let Some(kind) = FRAG_FATAL.with(|c| c.get()) {
                             let (line, col) = pos();
-                            return Err(bad_ty_frag(line, col, tk(i)));
+                            return Err(bad_type_fragment(line, col, tk(i), kind));
                         }
                     }
                     found
@@ -2750,7 +2799,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             let Some(body) = body else {
                 // (rustc's "no rules expected `!`", at the furthest token a rule's leading literal tokens reach: the
                 // `//!` a `(#[$m:meta])` rule cannot take)
-                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, macros.get(std::str::from_utf8(tk(i)).unwrap_or(""))) {
+                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, macros.get(std::str::from_utf8(tk(i)).unwrap_or("")), edition) {
                     return Err(e);
                 }
                 let (line, col) = pos();
@@ -3145,10 +3194,10 @@ fn find_calls(
                     if let Some(rules) = macros.get(&name.to_string()).filter(|_| !std_path_tt(&toks, i)) {
                         let args: Vec<TokenTree> = g.stream().into_iter().collect();
                         let mut done = false;
-                        FRAG_FATAL.with(|c| c.set(false));
+                        FRAG_FATAL.with(|c| c.set(None));
                         for r in rules {
                             let mut binds = HashMap::default();
-                            if match_pat(&r.pat, &args, &mut binds) {
+                            if match_pat(&r.pat, &args, &mut binds, 2021) {
                                 let mut body = String::new();
                                 transcribe_h(&r.body, &binds, &mut body)?;
                                 // 式の位置は `({ .. })`、トップレベルはアイテムとしてそのまま
@@ -3253,9 +3302,9 @@ fn find_calls(
                                 done = true;
                                 break;
                             }
-                            if FRAG_FATAL.with(|c| c.get()) {
+                            if let Some(kind) = FRAG_FATAL.with(|c| c.get()) {
                                 let lc = name.span().start();
-                                return Err(bad_ty_frag(lc.line, lc.column, name.to_string().as_bytes()));
+                                return Err(bad_type_fragment(lc.line, lc.column, name.to_string().as_bytes(), kind));
                             }
                         }
                         if !done {
@@ -3807,6 +3856,31 @@ mod env_tests {
     }
 
     /// `#![recursion_limit]` is read from the crate's attribute, not from a comment or a string
+    #[test]
+    fn type_and_path_fragment_syntax() {
+        let expand = |edition, kind: &str, input: &str| {
+            let cfg = crate::cfg::CfgSet { edition, ..Default::default() };
+            let src = format!("macro_rules! pick {{ ($x:{kind}) => {{ selected }}; ($($t:tt)*) => {{ fallback }}; }} fn f() {{ pick!({input}); }}");
+            super::expand_cfg(&src, Some(&cfg)).map(|s| s.unwrap().contains("selected"))
+        };
+        for input in ["Vec<,>", "Vec<u8,,>", "Vec<Vec<,>>", "Vec<u8 u16>", "[u8; +]", "[u8; 1 +]"] {
+            assert!(expand(2021, "ty", input).is_err(), "{input}");
+        }
+        for input in ["Vec<>", "Vec<u8,>", "Vec<Item: Copy + Send>", "Vec<fn(u8) -> u8>", "[u8; N + 1]"] {
+            assert_eq!(expand(2021, "ty", input), Ok(true), "{input}");
+        }
+        for name in ["async", "await", "dyn", "try"] {
+            for kind in ["ty", "path"] {
+                assert_eq!(expand(2015, kind, name), Ok(true), "{kind} {name}");
+            }
+            assert!(expand(2021, "path", name).is_err(), "{name}");
+        }
+        assert_eq!(expand(2015, "ty", "dyn + Send"), Ok(true));
+        assert_eq!(expand(2021, "ty", "async"), Ok(false));
+        let repeated = "macro_rules! m { ($($t:ty)*) => { 1 }; (u8 impl async) => { 2 }; } fn f() { m!(u8 impl async); }";
+        assert!(super::expand(repeated).unwrap_err().contains("ty` fragment"));
+    }
+
     #[test]
     fn recursion_limit_from_the_attribute_only() {
         assert_eq!(super::recursion_limit("// #![recursion_limit = \"0\"]\nfn main() {}"), 128);
