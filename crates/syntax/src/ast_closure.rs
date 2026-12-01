@@ -116,7 +116,6 @@ pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
     if let Some(es) = macro_args_at(g, base) {
         return es;
     }
-    let Some(inner) = strip_delims(g) else { return Vec::new() };
     // (`matches!(e, PAT if guard)`: the closures in the expression and the guard)
     if let Some((e, _, guard)) = matches_parts(g, base) {
         let mut out = vec![e];
@@ -124,10 +123,7 @@ pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
         return out;
     }
     // (`vec![x; n]`: parsed as an array expression, at the original position)
-    match parse_expr_at(&format!("[{inner}]"), base) {
-        Ok(e) => vec![e],
-        Err(_) => Vec::new(),
-    }
+    vec_body_at(g, base).into_iter().collect()
 }
 
 /// (e, PAT, guard) of `matches!(e, PAT if guard)`: one reading for type inference and codegen (same positions)
@@ -144,10 +140,15 @@ pub fn matches_parts(g: &str, base: Pos) -> Option<(Expr, Pat, Option<Expr>)> {
     Some((e, p, guard))
 }
 
-/// The x and n of `vec![x; n]` (read as macro_exprs_at reads them: the positions match too)
-pub fn vec_repeat_parts(g: &str, base: Pos) -> Option<(Expr, Expr)> {
+/// A vec! argument list or repetition as an array expression, at the original positions.
+pub fn vec_body_at(g: &str, base: Pos) -> Option<Expr> {
     let inner = strip_delims(g)?;
-    match parse_expr_at(&format!("[{inner}]"), base).ok()? {
+    parse_expr_at(&format!("[{inner}]"), base).ok()
+}
+
+/// The element and count of a `vec![x; n]` repetition.
+pub fn vec_repeat_parts(g: &str, base: Pos) -> Option<(Expr, Expr)> {
+    match vec_body_at(g, base)? {
         Expr::Repeat(x, n) => Some((*x, *n)),
         _ => None,
     }
@@ -703,7 +704,9 @@ fn by_value(p: &Pat, _: &str) -> bool {
     binds_by_value(p)
 }
 
-fn moves_in(e: &Expr, caps: &[String], by: MovesBy) -> bool {
+type TakesPlace<'a> = &'a dyn Fn(&Expr, &[String], Option<&Pat>) -> bool;
+
+fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
     if caps.is_empty() {
         return false;
     }
@@ -711,14 +714,18 @@ fn moves_in(e: &Expr, caps: &[String], by: MovesBy) -> bool {
         // (a nested closure that owns the capture: `|| { let c = move || t.0 = ..; }` moves `t` into the outer
         // closure too)
         Expr::Closure(mv, ..) => {
-            return if *mv { free_vars(e).iter().any(|n| caps.contains(n)) } else { moves_capture_by(e, caps, by) };
+            return if *mv { free_vars(e).iter().any(|n| caps.contains(n)) } else { moves_capture_places(e, caps, takes) };
         }
-        Expr::Call(_, a) if a.iter().any(|x| is_cap(x, caps)) => return true,
-        Expr::Return(Some(v), _) if is_cap(v, caps) => return true,
+        Expr::MethodCall(..) if takes(e, caps, None) => return true,
+        Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
+        Expr::Macro(path, args, pos) if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln" | "assert" | "assert_eq" | "assert_ne")) => {
+            return macro_args_at(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
+        }
+        Expr::Return(Some(v), _) if takes(v, caps, None) => return true,
         _ => {}
     }
     // (`let C(ref mut r, _) = c;` binds by reference: not a move)
-    scoped_children(e, caps, &mut |c, cs, let_pat| let_pat.is_some_and(|p| cap_name(unparen(c), cs).is_some_and(|n| by(p, n))) || moves_in(c, cs, by))
+    scoped_children(e, caps, &mut |c, cs, let_pat| let_pat.is_some_and(|p| takes(c, cs, Some(p))) || moves_in(c, cs, takes))
 }
 
 /// Whether the body of closure c moves one of caps by a `let` that binds it by value (`let bar = b;`). Not by passing
@@ -859,6 +866,14 @@ pub fn moves_capture(c: &Expr, caps: &[String]) -> bool {
 
 /// moves_capture, with what a `let` that destructures a capture moves decided by `by`
 pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
+    moves_capture_places(c, caps, &|e, names, pat| match pat {
+        Some(p) => cap_name(unparen(e), names).is_some_and(|n| by(p, n)),
+        None => is_cap(e, names),
+    })
+}
+
+/// As moves_capture_by, with a typed check for moving a capture or one of its fields.
+pub fn moves_capture_places(c: &Expr, caps: &[String], takes: TakesPlace) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     // (not what the closure's parameters name)
     let mut caps = caps.to_vec();
@@ -872,10 +887,10 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
         }),
         e => Some(e),
     };
-    if tail.is_some_and(|e| is_cap(e, &tail_caps(body, &caps))) {
+    if tail.is_some_and(|e| takes(e, &tail_caps(body, &caps), None)) {
         return true;
     }
-    moves_in(body, &caps, by)
+    moves_in(body, &caps, takes)
 }
 
 /// Where the body of closure c first moves one of caps out (what moves_capture finds), with that capture's name. Not

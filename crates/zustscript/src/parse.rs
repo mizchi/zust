@@ -6,7 +6,7 @@ use crate::ast::*;
 #[derive(Clone, Debug, PartialEq)]
 pub enum T {
     Ident(String),
-    Int(i64),
+    Int(u64),
     Float(String),
     Str(String),
     P(&'static str),
@@ -33,6 +33,13 @@ pub struct Parser {
 }
 
 pub type PResult<X> = Result<X, (Pos, String)>;
+
+// The sign is a separate token. Convert the magnitude after the grammar supplies its sign.
+fn signed_int(magnitude: u64, negative: bool, pos: Pos) -> PResult<i64> {
+    let n = i128::from(magnitude);
+    let signed = if negative { -n } else { n };
+    i64::try_from(signed).map_err(|_| (pos, format!("integer literal out of range: {signed}")))
+}
 
 const PUNCTS: &[&str] = &[
     "|>", "..", "::", "->", "=>", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "=", "<", ">", "!", "(", ")",
@@ -110,16 +117,16 @@ impl Parser {
                 let start = self.here();
                 self.bump();
                 self.bump();
-                loop {
-                    if self.i < self.src.len() {
+                let mut depth = 1;
+                while depth > 0 {
+                    if self.i >= self.src.len() {
                         return Err((start, "unterminated block comment".into()));
                     }
-                    if self.at(0) == '*' && self.at(1) == '/' {
-                        self.bump();
-                        self.bump();
-                        break;
+                    match self.bump() {
+                        '/' if self.at(0) == '*' => { self.bump(); depth += 1; }
+                        '*' if self.at(0) == '/' => { self.bump(); depth -= 1; }
+                        _ => {}
                     }
-                    self.bump();
                 }
             } else {
                 return Ok(());
@@ -127,7 +134,7 @@ impl Parser {
         }
     }
 
-    fn lex(&mut self) -> PResult<Tok> {
+    fn lex(&mut self, allow_float: bool) -> PResult<Tok> {
         self.skip_ws()?;
         let pos = self.here();
         let start = self.i;
@@ -144,7 +151,7 @@ impl Parser {
         } else if c.is_ascii_digit() {
             let mut s = String::new();
             let mut float = false;
-            while self.at(0).is_ascii_digit() || self.at(0) == '_' || (self.at(0) == '.' && self.at(1).is_ascii_digit() && !float) {
+            while self.at(0).is_ascii_digit() || self.at(0) == '_' || (allow_float && self.at(0) == '.' && self.at(1).is_ascii_digit() && !float) {
                 if self.at(0) == '.' {
                     float = true;
                 }
@@ -154,7 +161,7 @@ impl Parser {
                 }
             }
             // (an exponent: `1.0e10`, `2e-3`)
-            if (self.at(0) == 'e' || self.at(0) == 'E')
+            if allow_float && (self.at(0) == 'e' || self.at(0) == 'E')
                 && (self.at(1).is_ascii_digit() || ((self.at(1) == '-' || self.at(1) == '+') && self.at(2).is_ascii_digit()))
             {
                 float = true;
@@ -214,7 +221,7 @@ impl Parser {
 
     fn peek(&mut self) -> PResult<&Tok> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.lex()?);
+            self.peeked = Some(self.lex(true)?);
         }
         Ok(self.peeked.as_ref().unwrap())
     }
@@ -674,6 +681,23 @@ impl Parser {
                 return Err((pos, "unclosed `{`".into()));
             }
             let c = self.at(0);
+            if c == 'r' {
+                let hashes = self.src[self.i + 1..].iter().take_while(|&&c| c == '#').count();
+                if self.at(1 + hashes) == '"' {
+                    let lit = self.here();
+                    for _ in 0..hashes + 2 { self.bump(); }
+                    loop {
+                        if self.i >= self.src.len() {
+                            return Err((lit, "unterminated raw string".into()));
+                        }
+                        if self.bump() == '"' && (0..hashes).all(|j| self.at(j) == '#') {
+                            for _ in 0..hashes { self.bump(); }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             if c == '"' {
                 let lit = self.here();
                 self.bump();
@@ -877,11 +901,11 @@ impl Parser {
                 if ps.is_empty() { Pat::Lit(Lit::Unit, self.fresh_id()) } else { Pat::Tuple(ps) }
             }
             T::P("-") => match self.next()?.t {
-                T::Int(n) => Pat::Lit(Lit::Int(-n), self.fresh_id()),
+                T::Int(n) => Pat::Lit(Lit::Int(signed_int(n, true, t.pos)?), self.fresh_id()),
                 T::Float(f) => Pat::Lit(Lit::Float(format!("-{f}")), self.fresh_id()),
                 _ => return Err((t.pos, "expected a number after `-`".into())),
             },
-            T::Int(n) => Pat::Lit(Lit::Int(n), self.fresh_id()),
+            T::Int(n) => Pat::Lit(Lit::Int(signed_int(n, false, t.pos)?), self.fresh_id()),
             T::Float(f) => Pat::Lit(Lit::Float(f), self.fresh_id()),
             T::Str(s) => Pat::Lit(Lit::Str(s), self.fresh_id()),
             T::Ident(n) if n == "_" => Pat::Wild,
@@ -1006,6 +1030,10 @@ impl Parser {
         }
         if let T::P(op @ ("-" | "!")) = t.t {
             self.next()?;
+            if op == "-" && self.peek()?.t == T::Int(i64::MIN.unsigned_abs()) {
+                self.next()?;
+                return Ok(self.mk(t.pos, EK::Lit(Lit::Int(i64::MIN))));
+            }
             let e = self.unary(no_rec)?;
             return Ok(self.mk(t.pos, EK::Un(op, Box::new(e))));
         }
@@ -1046,12 +1074,12 @@ impl Parser {
                     _ => {}
                 }
                 e = self.mk(pos, EK::Try(Box::new(e)));
-            } else if self.is(".")? {
-                self.next()?;
-                let t = self.next()?;
+            } else if self.eat(".")? {
+                // A numeric field ends before the next dot: `t.1.0` has two projections.
+                let t = self.lex(false)?;
                 let name = match t.t {
                     T::Ident(n) => n,
-                    T::Int(n) => n.to_string(),
+                    T::Int(n) => signed_int(n, false, t.pos)?.to_string(),
                     o => return Err((t.pos, format!("expected a field or method name, found {}", show(&o)))),
                 };
                 if self.is("(")? {
@@ -1083,7 +1111,7 @@ impl Parser {
         let t = self.next()?;
         let pos = t.pos;
         Ok(match t.t {
-            T::Int(n) => self.mk(pos, EK::Lit(Lit::Int(n))),
+            T::Int(n) => self.mk(pos, EK::Lit(Lit::Int(signed_int(n, false, pos)?))),
             T::Float(f) => self.mk(pos, EK::Lit(Lit::Float(f))),
             T::Str(s) => self.mk(pos, EK::Lit(Lit::Str(s))),
             T::P("(") => {
@@ -1481,4 +1509,36 @@ fn callback_ty(s: &str) -> Option<WTy> {
         None => return None,
     };
     Some(WTy::Callback(args, Box::new(ret), owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_comments_and_raw_strings_preserve_inline_rust() {
+        let body = r####"{ /* } /* } */ still a comment } */ let a = r##"a"# } /* "##; let b = br"\";
+    a.len() as i32 + b.len() as i32 }"####;
+        let source = format!("/* top /* nested */ }} */ wasm fn f() -> i32 {body}\nexport fn answer() -> i32 {{ 1 }}");
+        let items = Parser::new(&source).file().unwrap();
+        assert_eq!(items.len(), 2);
+        let Item::WasmFn { text, .. } = &items[0] else { panic!("expected embedded Rust") };
+        assert!(text.ends_with(body));
+    }
+
+    #[test]
+    fn consecutive_tuple_fields_are_separate_projections() {
+        let mut parser = Parser::new("(0.125e1, t.12.0.1)");
+        let expr = parser.expr(false).unwrap();
+        assert_eq!(parser.peek().unwrap().t, T::Eof);
+        let EK::Tuple(parts) = &expr.kind else { panic!("expected a tuple") };
+        assert!(matches!(&parts[0].kind, EK::Lit(Lit::Float(f)) if f == "0.125e1"));
+        let mut field = &parts[1];
+        for index in ["1", "0", "12"] {
+            let EK::Field(base, name) = &field.kind else { panic!("expected field {index}") };
+            assert_eq!(name, index);
+            field = base;
+        }
+        assert!(matches!(&field.kind, EK::Var(n) if n == "t"));
+    }
 }

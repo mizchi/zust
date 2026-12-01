@@ -132,6 +132,7 @@ impl Cx<'_> {
             "clone_from_slice" => Some(("__exr_slice_clone_from", true)),
             "split_at" => Some(("__exr_slice_split_at", false)),
             "split_at_mut" => Some(("__exr_slice_split_at_mut", true)),
+            "split_at_checked" => Some(("__exr_slice_split_at_checked", false)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
@@ -268,6 +269,7 @@ impl Cx<'_> {
         // Methods of String that String itself does not have (split etc.) are &str's methods
         if let Ty::Struct(sid) = rt {
             let sd = &self.prog.structs[sid as usize];
+            let str_method = crate::prelude::str_method_name(&name);
             if sd.base.is_none()
                 && sd.name == "String"
                 && self.prog.self_method(sid, &name).is_none()
@@ -275,12 +277,15 @@ impl Cx<'_> {
                     name.as_str(),
                     "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains"
                         | "find" | "chars"
-                ) || self.prog.index.contains_key(&format!("__exr_str_{name}"))
+                ) || self.prog.index.contains_key(&format!("__exr_str_{str_method}"))
                     // (a trait's method for str, the program's or the prelude's (`__PathExt`'s `to_string_lossy` of an
                     // OsString, which is a String here): through the deref, as rustc's probe reaches it (#256))
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
+                if str_method != name {
+                    self.bk_builtin_recv(mc, r, false, true);
+                }
                 let e: Expr = Expr::MethodCall(
                     Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
                     mc_name.clone(),
@@ -331,7 +336,7 @@ impl Cx<'_> {
                 // `let it = a.first(); a[0] = 5;` is E0506, as for any `&self` method)
                 if matches!(rt, Ty::Array(..)) {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
-                    self.bk_array_recv(mc, mc_recv, m, flows);
+                    self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
@@ -381,7 +386,7 @@ impl Cx<'_> {
                 // (an array's receiver is borrowed, and the iterator holds the loan: `let it = a.iter(); a[0] = 5;` is
                 // E0506, an iterator of a parameter's array returned as `impl Iterator` before 2024 E0700)
                 if matches!(rt, Ty::Array(..)) {
-                    self.bk_array_recv(mc, mc_recv, m, true);
+                    self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let fat = self.make_fat_v(base, len);
@@ -464,7 +469,7 @@ impl Cx<'_> {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
                 if matches!(rt, Ty::Array(..)) {
-                    self.bk_array_recv(mc, mc_recv, name == "get_mut", true);
+                    self.bk_builtin_recv(mc, mc_recv, name == "get_mut", true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
@@ -517,7 +522,7 @@ impl Cx<'_> {
                 }
                 // (an array's element borrowed through it: `let r = a.first(); a[0] = 5;` is E0506)
                 if matches!(rt, Ty::Array(..)) {
-                    self.bk_array_recv(mc, mc_recv, name.ends_with("_mut"), true);
+                    self.bk_builtin_recv(mc, mc_recv, name.ends_with("_mut"), true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let i = match name.as_str() {
@@ -727,7 +732,7 @@ impl Cx<'_> {
                 return self.call_named("__exr_str_get", vec![Ty::Unit], &[(fat, sr), (lo, Ty::Usize), (hi, Ty::Usize)], SP).map(Some);
             }
         }
-        Ok(Some(match mc_name.to_string().as_str() {
+        Ok(Some(match crate::prelude::str_method_name(mc_name) {
             "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
             "is_empty" => {
                 let l = self.b.ins().load(types::I64, mf(), fat, 8);
@@ -858,7 +863,7 @@ impl Cx<'_> {
                 if let Some(r) = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))))? {
                     return Ok(Some(r));
                 }
-                return err(SP, format!("no method `{m}` on `&str`"));
+                return err(SP, format!("no method `{mc_name}` on `&str`"));
             }
         }))
     }
@@ -1893,11 +1898,8 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
-    /// An array's receiver of a method of slices (`a.iter()`, `a.first()`, `a.sort()`): borrowed by the autoref, as
-    /// a `&self` / `&mut self` method's receiver is, and the call's value holds the loan when `flows` (it borrows from
-    /// self: `let it = a.iter(); a[0] = 5;` is E0506, an iterator of a parameter's array returned as `impl Iterator`
-    /// before 2024 E0700). The lowering takes the array's address itself, with no borrow of its own
-    fn bk_array_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+    /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
+    fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
         if !self.bk_on() {
             return;
         }

@@ -2958,7 +2958,7 @@ impl Cx<'_> {
         let r = self.rt_expr_inner(e);
         if r.is_none() && debug() {
             self.rg.missed.push(kind(e));
-            eprintln!("regionck: {} not followed at line {}", kind(e), self.line_base + super::borrowck::pos(e).line);
+            eprintln!("regionck: {} not followed at line {}", kind(e), self.origin.line_base + super::borrowck::pos(e).line);
             if let Expr::Path(_, p) = strip(e) {
                 let n = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
                 let lt = p.segs.last().and_then(|s| self.lookup(&s.name)).map(|(_, t)| self.prog.tn(t));
@@ -6272,8 +6272,37 @@ impl Cx<'_> {
         }
         let prog = self.prog;
         let Some(n) = count(prog, t, 0).filter(|&n| n > 0) else { return };
-        let Some((Ty::Ref(..), rtr)) = self.rt_expr(recv) else { return };
-        let Some(&r) = rtr.first() else { return };
+        let Some((rt @ Ty::Ref(..), rtr)) = self.rt_expr(recv) else { return };
+        // (through the references the receiver is reached by (`s.split_at(i)` with `s: &'m mut &'a [u8]`, `&**s`): the
+        // reborrow lives as long as the innermost one, and through a `&mut` no longer than the one it is behind, up to
+        // a shared one (quick-xml's `self.split_at(i)` in `impl XmlSource<'a> for &'a [u8]`, for 'a))
+        let mut layers = vec![];
+        let (mut lt, mut k) = (rt, 0);
+        while let Ty::Ref(m, i) = lt {
+            let Some(&lr) = rtr.get(k) else { return };
+            layers.push((m, lr));
+            lt = *i;
+            k += 1;
+        }
+        let mut ds = vec![];
+        for &(m, lr) in layers.iter().rev() {
+            ds.push(lr);
+            if !m {
+                break;
+            }
+        }
+        let r = match ds.as_slice() {
+            [] => return,
+            [one] => *one,
+            _ => {
+                let v = self.rg.var();
+                let sp = super::borrowck::pos(recv);
+                for d in ds {
+                    self.rg.edge(d, v, sp);
+                }
+                v
+            }
+        };
         // (a placeholder's region in the result is its own, not the receiver's: `v.iter()` of `&[T]` is `Iter<T>`)
         let tree = match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
             Some(tr) => tr.into_iter().map(|v| if self.rg.ph.iter().any(|x| x.1 == v) { v } else { r }).collect(),

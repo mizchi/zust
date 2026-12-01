@@ -454,6 +454,13 @@ impl Cx<'_> {
             return Ok(None);
         }
         if let Some(pt) = self.peek(receiver) {
+            if self.explicit_trait.is_none() && self.prog.struct_index.contains_key("ManuallyDrop") {
+                let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
+                if let Some(want) = self.prog.manually_drop_ref_clone(pt, declared) {
+                    let (value, ty) = self.operand(receiver, Some(pt), false)?;
+                    return Ok(Some(self.deref_refs(value, ty, want)));
+                }
+            }
             // (`r.clone()` with `r: &S` and S not Clone: the reference's own clone, a copy of r (`&S`). Not Clone: a type
             // of the program with no clone and no derive, or an instance with such an argument (`Option<NoClone>`), but
             // for the shared pointers)

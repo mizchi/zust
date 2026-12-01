@@ -213,46 +213,6 @@ fn mcall(recv: Expr, name: &str, args: Vec<Expr>) -> Expr {
     Expr::MethodCall(Box::new(Expr::Paren(Box::new(recv))), name.to_string(), vec![], args, crate::parse::Span::default())
 }
 
-/// マクロの引数を、トップレベルの区切り (`,` / `;`) で分けたテキスト
-fn split_top(g: &str, sep: &str) -> Vec<String> {
-    let inner = g.trim();
-    let inner = if inner.len() >= 2 { &inner[1..inner.len() - 1] } else { inner };
-    let Ok(toks) = crate::parse::tokenize(inner) else { return vec![] };
-    let mut out = vec![];
-    let mut cur: Vec<crate::parse::Tok> = vec![];
-    let mut d = 0i32;
-    for t in toks {
-        match t.kind {
-            crate::parse::TokKind::Open => d += 1,
-            crate::parse::TokKind::Close => d -= 1,
-            _ => {}
-        }
-        if d == 0 && t.kind == crate::parse::TokKind::Punct && t.text == sep {
-            out.push(join_toks(&cur));
-            cur.clear();
-        } else {
-            cur.push(t);
-        }
-    }
-    if !cur.is_empty() {
-        out.push(join_toks(&cur));
-    }
-    out
-}
-
-/// トークンの列をテキストに戻す (parse し直せればよいので空白で区切る)
-fn join_toks(ts: &[crate::parse::Tok]) -> String {
-    let mut out = String::new();
-    for t in ts {
-        out.push_str(&t.text);
-        // (`::` / `->` のように続けて書いた記号はつなげる)
-        if !(t.joint && t.kind == crate::parse::TokKind::Punct) {
-            out.push(' ');
-        }
-    }
-    out
-}
-
 /// 整数・浮動小数点のリテラルの (浮動小数点か, 接尾辞)
 fn num_suffix(t: &str) -> (bool, String) {
     // (most literals have no `_`: no copy then)
@@ -376,6 +336,29 @@ pub fn infer_ctx_margs(
     gen_params: &[(String, Ty)],
 ) -> (Full, MacroArgs, TextTypes) {
 
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params)
+}
+
+/// The concrete type before a static's pointee is coerced to a trait object.
+pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
+    let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
+    let ((_, ty, _), _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
+    ty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_block(
+    prog: &Program,
+    recv: bool,
+    params: &[(Pat, PTy)],
+    body: &Block,
+    (param_types, generics): (&[Ty], &[(String, Vec<String>)]),
+    env: &TyEnv,
+    extra: &[(String, Ty)],
+    ret: Option<Ty>,
+    root: Option<(u32, u32)>,
+    gen_params: &[(String, Ty)],
+) -> (Full, MacroArgs, TextTypes) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -395,7 +378,7 @@ pub fn infer_ctx_margs(
             }
         }
     };
-    as_targets(&sig.generics);
+    as_targets(generics);
     if let Some((r, _)) = root {
         as_targets(&prog.sigs[r as usize].generics);
     }
@@ -449,7 +432,7 @@ pub fn infer_ctx_margs(
             _ => None,
         });
     }
-    for (name, &t) in names.into_iter().zip(&sig.params) {
+    for (name, &t) in names.into_iter().zip(param_types) {
         let Some(name) = name else {
             let v = s.var();
             pvars.push(v);
@@ -466,11 +449,11 @@ pub fn infer_ctx_margs(
     }
     // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    let into_bound = sig.generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
     for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
         let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
         let [seg] = &tp.segs[..] else { continue };
-        let Some((_, bs)) = sig.generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
         let targets: Vec<Ty> = bs
             .iter()
             .filter_map(|b| {
@@ -1193,6 +1176,12 @@ impl Inf<'_> {
                     return;
                 };
                 self.pat_elems(elems, &fts, mode);
+            }
+            // (`|()| 3`: the unit type, not the struct of an empty tuple (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`))
+            Pat::Tuple(elems) if elems.is_empty() => {
+                let (v, _) = self.auto_deref(v, mode);
+                let u = self.known(Ty::Unit);
+                self.unify(v, u);
             }
             Pat::Tuple(elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
@@ -2218,21 +2207,35 @@ impl Inf<'_> {
         }
         if name == "vec" && self.prog.struct_index.contains_key("Vec") {
             let el = self.var();
-            let parts = split_top(g, ";");
-            let xs: Vec<Expr> = if parts.len() == 2 {
-                crate::parse::parse_expr(&parts[0]).ok().into_iter().collect()
-            } else {
-                ast_closure::macro_args_at(g, self.mbase).unwrap_or_default()
-            };
-            self.no_record += 1;
-            let ki = self.keep.len();
-            self.keep.push(xs);
-            for i in 0..self.keep[ki].len() {
-                let x: *const Expr = &self.keep[ki][i];
-                let v = self.expr(unsafe { &*x });
-                self.unify(el, v);
+            let key = g.as_ptr() as usize;
+            if !self.margs.contains_key(&key) {
+                if let Some(body) = ast_closure::vec_body_at(g, self.mbase) {
+                    self.margs.insert(key, self.keep.len());
+                    self.keep.push(vec![body]);
+                }
             }
-            self.no_record -= 1;
+            if let Some(&ki) = self.margs.get(&key) {
+                // SAFETY: the argument tree stays in keep until it is transferred to codegen.
+                let body: *const Expr = &self.keep[ki][0];
+                self.pos_record += 1;
+                match unsafe { &*body } {
+                    Expr::Array(xs) => {
+                        for x in xs {
+                            let v = self.expr(x);
+                            self.unify(el, v);
+                        }
+                    }
+                    Expr::Repeat(x, count) => {
+                        let v = self.expr(x);
+                        self.unify(el, v);
+                        let n = self.expr(count);
+                        let usize_ty = self.known(Ty::Usize);
+                        self.unify(n, usize_ty);
+                    }
+                    _ => {}
+                }
+                self.pos_record -= 1;
+            }
             let vb = self.prog.struct_index["Vec"];
             return self.adt(vb, vec![el]);
         }
@@ -3507,6 +3510,12 @@ impl Inf<'_> {
             return self.seq_method(recv, n, args);
         }
         let r = self.expr(recv);
+        if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
+            let declared = self.gen_root.zip(self.gen_ty(recv, 0));
+            if let Some(t) = self.resolve(r).and_then(|t| self.prog.manually_drop_ref_clone(t, declared)) {
+                return self.known(t);
+            }
+        }
         // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
         // String, as the code generator's; the others are str's, through the deref below)
         if args.is_empty() && matches!(n, "clone" | "to_owned" | "into_string") {
@@ -4007,6 +4016,7 @@ impl Inf<'_> {
         if callee.is_none() {
             if let Some(b) = sid {
                 if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
+                    let n = zust_syntax::prelude::str_method_name(n);
                     // (splitn's pattern is its second argument)
                     let k = (n == "splitn") as usize;
                     let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
@@ -4123,7 +4133,7 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -4270,6 +4280,7 @@ impl Inf<'_> {
             _ => None,
         };
         if let Some(pre) = pre {
+            let name = if pre == "__exr_str_" { zust_syntax::prelude::str_method_name(name) } else { name };
             let k = (name == "splitn") as usize;
             let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
             let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {

@@ -17,33 +17,33 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-01 16:23 UTC on `25a0876`: 78 of 273 crates build (30.4% of their downloads); 717 errors in 149 packages.
+Survey of 2026-12-01 19:54 UTC on `7bc5f89`: 83 of 273 crates build (32.7% of their downloads); 700 errors in 146 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.3% | 5 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.5% | 5 |
 | 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 5.5% | 6 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.3% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.1% | 0 |
 | 4 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 3.0% | 1 |
-| 5 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 2.2% | 2 |
+| 5 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 2.4% | 2 |
 | 6 | expected `…` or `…` (found …) | none yet | 1.9% | 4 |
-| 7 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 1.6% | 1 |
-| 8 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.5% | 1 |
-| 9 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 3 |
-| 10 | conflicting implementations of trait `…` for type `…` | none yet | 1.5% | 3 |
-| 11 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.4% | 0 |
-| 12 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.4% | 0 |
+| 7 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.7% | 1 |
+| 8 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 3 |
+| 9 | conflicting implementations of trait `…` for type `…` | none yet | 1.5% | 3 |
+| 10 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.5% | 1 |
+| 11 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.4% | 0 |
+| 12 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.1% | 32 | prelude: type `Weak` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.3% | 1 | mismatched types (to sort by cause) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 9.6% | 31 | prelude: type `Weak` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.5% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 5.5% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#261](https://github.com/mizchi/zust/issues/261) | 3.0% | 1 | false E0277: a bound zustc does not see |
-| T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.4% | 1 | parser: syntax zustc does not parse |
+| T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.7% | 1 | parser: syntax zustc does not parse |
 | T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 1 | value paths zustc cannot resolve |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.7% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
@@ -52,7 +52,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#266](https://github.com/mizchi/zust/issues/266) | 0.1% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: conflicting implementations of trait `…` for type `…` (E0119… (2.2%); expected `…` or `…` (found …) (1.9%); cannot infer the return type of this closure; annotate it (`… (1.6%); the trait bound `…` is not satisfied (for `…`) (1.5%); conflicting implementations of trait `…` for type `…` (1.5%).
+No issue yet, the next to file: conflicting implementations of trait `…` for type `…` (E0119… (2.4%); expected `…` or `…` (found …) (1.9%); conflicting implementations of trait `…` for type `…` (1.5%); the trait bound `…` is not satisfied (for `…`) (1.5%); the trait bound `…` is not satisfied (for `…`) (E0277) (1.4%).
 
 <!-- /crate-priorities -->
 
