@@ -7535,6 +7535,7 @@ compile-fail	self/suggest-self.rs
 run-pass	self/ufcs-explicit-self.rs
 run-pass	self/ufcs-self-method-in-method-body.rs
 run-pass	self/uniq-self-in-mut-slot.rs
+run-pass	self/where-for-self.rs
 check-pass	shadowed/primitive-type-shadowing.rs
 compile-fail	shadowed/shadow-unit-struct-in-closure.rs
 compile-fail	shadowed/shadowed-lifetime.rs

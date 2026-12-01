@@ -915,6 +915,59 @@ impl Solver<'_> {
         }
     }
 
+    /// An integer literal's variable passed as a type parameter that a where clause of the fn's bounds through a
+    /// reference to it (`fn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b>` and `impl<'a, 'b> Bar<'b> for &'a u32`
+    /// only, called as `foo1(&42)`): the one integer type whose reference implements those traits, as rustc selects
+    /// `&{integer}: Bar<'b>`, not the i32 default
+    #[inline]
+    pub fn int_lit_by_preds(&mut self, id: u32, pv: &[Option<u32>]) {
+        let prog = self.prog;
+        let any = *prog.ref_preds.get_or_init(|| prog.fn_preds.values().flatten().any(|p| matches!(p.0, crate::types::TySyn::Ref(..))));
+        if any {
+            self.int_lit_by_ref_preds(id, pv);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn int_lit_by_ref_preds(&mut self, id: u32, pv: &[Option<u32>]) {
+        let prog = self.prog;
+        let Some(preds) = prog.fn_preds.get(&id) else { return };
+        let generics = &prog.sigs[id as usize].generics;
+        for (t, q, bounds) in preds {
+            let crate::types::TySyn::Ref(m, inner) = t else { continue };
+            let crate::types::TySyn::Named(n) = &**inner else { continue };
+            if !q.is_empty() || bounds.is_empty() {
+                continue;
+            }
+            let Some(v) = generics.iter().position(|g| &g.0 == n).and_then(|g| pv.get(g).copied().flatten()) else { continue };
+            let root = self.find(v);
+            if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let user = |tr: &str| prog.traits.get(tr).is_some_and(|ds| ds.iter().all(|&d| prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < prog.prelude_from)));
+            let trs: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).collect();
+            if !trs.iter().all(|tr| user(tr)) {
+                continue;
+            }
+            let mut hit = None;
+            for it in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
+                let rt = Ty::Ref(*m, crate::types::intern(it));
+                if trs.iter().all(|tr| prog.implements(rt, tr)) {
+                    if hit.is_some() {
+                        hit = None;
+                        break;
+                    }
+                    hit = Some(it);
+                }
+            }
+            if let Some(it) = hit {
+                let k = self.known(it);
+                self.unify(v, k);
+            }
+        }
+    }
+
     /// An integer literal's variable passed as a type parameter bounded by traits of the program's (`foo2(42)` with
     /// `fn foo2<I: Foo>` and `impl Foo for isize` only): the one integer type that implements them, as rustc selects
     /// `{integer}: Foo`, not the i32 default
@@ -1351,6 +1404,7 @@ impl Solver<'_> {
                 }
                 let prog = self.prog;
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+                self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
                 // (a generic fn returning `impl Trait`, with its arguments known: the type of its body for them)
                 if let Some(body) = prog.opaque_generic.get(&id).cloned().filter(|_| OPAQUE_DEPTH.with(|d| d.get() < 4)) {
