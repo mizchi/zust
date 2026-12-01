@@ -2122,7 +2122,12 @@ impl Cx<'_> {
                     }
                 }
                 // `&x as &dyn Trait` is the same as evaluating with an expected type (a coercion)
-                // (`&mut a as &mut [u8]` (a: an array) is a coercion too)
+                // (`&mut a as &mut [u8]` (a: an array) is a coercion too, and `&[1] as _` where a `&[i32]` is expected
+                // (nll/closure-requirements/propagate-multiple-requirements.rs))
+                let to = match (to, expected) {
+                    (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
+                    _ => to,
+                };
                 if let Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)) = to {
                     // (`#![deny(trivial_casts)]`: `&a as &[u8]` with a: [u8; N], or a cast to the type it has, is a
                     // coercion)

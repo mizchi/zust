@@ -8517,3 +8517,10 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     errors_at("pub trait Trait<'a> { fn short(&self) -> isize; }\nimpl<'s> Trait<'s> for (isize, isize) { fn short(&self) -> isize { self.1 } }\npub trait MakerTrait { fn mk() -> Self; }\nimpl<'t> MakerTrait for Box<dyn Trait<'t> + 'static> {\n    fn mk() -> Box<dyn Trait<'t> + 'static> {\n        let tup: Box<(isize, isize)> = Box::new((4, 5));\n        tup as Box<dyn Trait>\n    }\n}\npub fn f<'a>(t: &'a (isize, isize)) -> &'a dyn Trait<'a> { let o: &dyn Trait = t; o }\npub fn g() -> Box<dyn for<'b> Fn(&'b u8, &'b u8)> { let b: Box<dyn Fn(&u8, &u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[], "elided dyn lifetimes of the fn's");
     errors_at("pub fn h() -> Box<dyn Fn(&u8, &u8)> { let b: Box<dyn for<'b> Fn(&'b u8, &'b u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[(1, "mismatched types")], "dyn binder less general");
 }
+
+#[test]
+fn part105_casts_to_an_expected_slice_reference() {
+    // (`&[1] as _` where a `&[i32]` or a `&mut &'static [i32]`'s referent is expected: the unsizing coercion, as `&[1]
+    // as &[i32]` is (rustc 1.97 accepts each))
+    errors_at("pub fn b() -> usize { let x: &[i32] = &[1] as _; x.len() }\npub fn c() -> usize { let out: &mut &'static [i32] = &mut (&[1] as _); out.len() }\nfn main() {}\n", &[], "as _ to an expected slice reference");
+}
