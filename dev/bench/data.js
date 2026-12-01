@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796137399759,
+  "lastUpdate": 1796137403736,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -207520,6 +207520,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/562bfb5f79dce52ce700af135bf9ed80f48f1311"
         },
         "date": 1796136800163,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1613,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9143b357336d1e083fc98b4a71daee3abed20416",
+          "message": "Merge pull request #527 from mizchi/codex/futures-io-vectored\n\nSupport std vectored I/O for byte slices and vectors",
+          "timestamp": "2026-12-01T23:55:29+09:00",
+          "tree_id": "250ba141b0e11821537f8c07c3f536c4dd34776e",
+          "url": "https://github.com/mizchi/zust/commit/9143b357336d1e083fc98b4a71daee3abed20416"
+        },
+        "date": 1796137403152,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
