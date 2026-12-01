@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796145265678,
+  "lastUpdate": 1796145270036,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -211972,6 +211972,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a17352e212d28a30a7bca88806b4b2f5e646d39e"
         },
         "date": 1796144490077,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1614,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5668,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fb5e42285c692b104b58733fc4c103fda6bb43fe",
+          "message": "Merge pull request #555 from mizchi/fix/zustscript-reentrant-simd\n\nIsolate active SIMD kernel calls from nested JS getters",
+          "timestamp": "2026-12-02T02:00:05+09:00",
+          "tree_id": "4c29d376293b831e7eb652efb3807e09fc0ba84d",
+          "url": "https://github.com/mizchi/zust/commit/fb5e42285c692b104b58733fc4c103fda6bb43fe"
+        },
+        "date": 1796145269332,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
