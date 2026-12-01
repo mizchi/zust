@@ -293,6 +293,9 @@ struct Inf<'p> {
     /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
     /// `iter::once(token.into())` with `U: Into<TokenTree>`)
     into_of: Vec<(u32, Ty)>,
+    /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
+    /// decide it (finish_box_try_into)
+    box_try_into: Vec<(u32, u32)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -414,6 +417,7 @@ pub fn infer_ctx_margs(
         asref,
         asmut,
         into_of: vec![],
+        box_try_into: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -486,6 +490,7 @@ pub fn infer_ctx_margs(
     let tail = s.block(body);
     let ret = s.ret;
     s.unify(tail, ret);
+    s.finish_box_try_into();
     s.finish_unsize();
     s.finish_late_bounds();
     s.finish_bound_hints();
@@ -972,6 +977,16 @@ impl Inf<'_> {
         self.unify(b, rv);
         self.ret = saved;
         self.scopes.pop();
+    }
+
+    /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
+    fn finish_box_try_into(&mut self) {
+        for (t, el) in std::mem::take(&mut self.box_try_into) {
+            if let Some(Ty::Box(Ty::Array(e, _))) = self.resolve(t) {
+                let k = self.known(**e);
+                self.unify(el, k);
+            }
+        }
     }
 
     fn finish_closures(&mut self, mark: usize) {
@@ -1821,6 +1836,12 @@ impl Inf<'_> {
                         }
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
+                            // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
+                            Some(Ty::Char) if segs.len() == 2 && segs[1] == "UNICODE_VERSION" => {
+                                let base = self.prog.tuple_base(3);
+                                let u = self.known(Ty::U8);
+                                self.adt_ctor(base, None, (0..3).map(|i| (i.to_string(), u)).collect())
+                            }
                             Some(t) if segs.len() == 2 => self.known(t),
                             // (`f32::consts::PI`: the float)
                             None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
@@ -3383,6 +3404,27 @@ impl Inf<'_> {
             let rr = self.with(Shape::Ref(n == "get_mut", sl));
             return self.option_of(rr);
         }
+        // (`copy_within(a..=b, d)` of a slice, an array or a Vec: a range of usize and a usize, the range as written)
+        if n == "copy_within" && args.len() == 2 && {
+            let r = self.expr(recv);
+            self.elem_of(r).is_some()
+        } {
+            let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
+            let mut a0 = &args[0];
+            while let Expr::Paren(i) = a0 {
+                a0 = i;
+            }
+            if let Expr::Range(lo, hi, _) = a0 {
+                for x in lo.iter().chain(hi.iter()) {
+                    let v = self.expr(x);
+                    let k = self.known(Ty::Usize);
+                    self.unify(v, k);
+                }
+            }
+            let k = self.known(Ty::Usize);
+            self.unify(avs[1], k);
+            return self.known(Ty::Unit);
+        }
         if self.expr_peek_elem(recv).is_some() {
             return self.seq_method(recv, n, args);
         }
@@ -4011,6 +4053,19 @@ impl Inf<'_> {
                 }
                 self.known(Ty::Unit)
             }
+            // (a `Box<[T]>`'s, into a `Box<[T; N]>`: `Result<Box<[T; N]>, Box<[T]>>`, its T the uses' (miniz_oxide's
+            // `vec![0; N].into_boxed_slice().try_into().unwrap()` as a `Box<[u8; N]>` field))
+            "try_into" if self.prog.struct_index.contains_key("Result") && {
+                let root = self.find(r);
+                matches!(self.shape[root as usize], Some(Shape::Bx(_)) | Some(Shape::Known(Ty::Box(Ty::Slice(_)))))
+            } => {
+                let rb = self.prog.struct_index["Result"];
+                let t = self.var();
+                self.box_try_into.push((t, el));
+                let sl = self.with(Shape::Slc(el));
+                let bx = self.with(Shape::Bx(sl));
+                self.adt(rb, vec![t, bx])
+            }
             "try_into" if self.prog.struct_index.contains_key("TryFromSliceError") => {
                 let rb = self.prog.struct_index["Result"];
                 let eb = self.prog.struct_index["TryFromSliceError"];
@@ -4075,7 +4130,15 @@ impl Inf<'_> {
                 let sl = self.with(Shape::Slc(el));
                 self.with(Shape::Ref(n == "as_mut", sl))
             }
-            _ => self.var(),
+            // (a trait's method the program implements for the array or slice type, `[1u8, 2, 3].hash()` of
+            // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
+            _ => {
+                let d = self.deref_expr(r);
+                match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
+                    Some(id) => self.apply_recv(Some(id), avs, d),
+                    None => self.var(),
+                }
+            }
         }
     }
 
@@ -4378,6 +4441,8 @@ impl Inf<'_> {
             "abs_diff" => self.var(),
             // (受け手の型がまだ分からない `c.len()` (chunks の要素など) も usize)
             "len" => self.known(Ty::Usize),
+            // (a number's `into()`: the type its uses ask for, `let s = x.into(); .. (s, n)` as an i32 (miniz_oxide))
+            "into" if args.is_empty() => self.var(),
             _ => self.known(Ty::Bool),
         }
     }

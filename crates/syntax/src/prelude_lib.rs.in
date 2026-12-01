@@ -2356,6 +2356,46 @@ fn __exr_slice_fill<T: Clone>(s: &mut [T], x: T) {
         i += 1;
     }
 }
+// (`s.copy_within(src, dest)`: the range's elements to dest, as memmove, so the two may overlap; std's panics for a
+// range or a dest out of bounds)
+fn __exr_slice_copy_within<T: Copy, R: RangeBounds<usize>>(s: &mut [T], src: R, dest: usize) {
+    let n = s.len();
+    let lo = match src.start_bound() {
+        Bound::Included(a) => *a,
+        Bound::Excluded(a) if *a == usize::MAX => panic!("range start index {} out of range for slice of length {}", *a, n),
+        Bound::Excluded(a) => *a + 1,
+        Bound::Unbounded => 0,
+    };
+    let hi = match src.end_bound() {
+        Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
+        Bound::Included(e) => *e + 1,
+        Bound::Excluded(e) => *e,
+        Bound::Unbounded => n,
+    };
+    if lo > hi {
+        panic!("slice index starts at {} but ends at {}", lo, hi);
+    }
+    if hi > n {
+        panic!("range end index {} out of range for slice of length {}", hi, n);
+    }
+    let count = hi - lo;
+    if dest > n - count {
+        panic!("dest is out of bounds");
+    }
+    if dest <= lo {
+        let mut i = 0;
+        while i < count {
+            s[dest + i] = s[lo + i];
+            i += 1;
+        }
+    } else {
+        let mut i = count;
+        while i > 0 {
+            i -= 1;
+            s[dest + i] = s[lo + i];
+        }
+    }
+}
 fn __exr_slice_rotate_left<T>(s: &mut [T], k: usize) {
     let n = s.len();
     if n == 0 {
@@ -13942,6 +13982,19 @@ impl<T: Debug> Debug for Wrapping<T> {
 impl<T: Debug> Debug for Saturating<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(&self.0, f);
+        Ok(())
+    }
+}
+// (`{}` of a Wrapping / Saturating: the value's, as std's)
+impl<T: Display> Display for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_display(&self.0, f);
+        Ok(())
+    }
+}
+impl<T: Display> Display for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_display(&self.0, f);
         Ok(())
     }
 }

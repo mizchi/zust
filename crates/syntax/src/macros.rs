@@ -1395,7 +1395,16 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String]) -> 
                         && !(k > 1 && matches!(&body[k - 2], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.')))
                     // (nor a path's segment, `ptr::read(ptr)` beside `let ptr` (yoke): a module's or a type's name)
                     && !(matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == ':' && q.spacing() == Spacing::Joint)
-                        && punct(k + 2, ':')) =>
+                        && punct(k + 2, ':'))
+                    // (nor a method's name, `fn hash(&self)` of an impl beside `let mut hash` (simd-adler32): a method is
+                    // no hygienic name, and its calls, `.hash()`, keep the name too. A free fn's name and its calls are
+                    // renamed alike)
+                    && !(k > 0
+                        && matches!(&body[k - 1], Pt::Tok(TokenTree::Ident(kw)) if kw.to_string() == "fn")
+                        && matches!(body.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, ps)) if {
+                            let first = ps.iter().find(|p| !matches!(p, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '&') && !matches!(p, Pt::Tok(TokenTree::Ident(m)) if m.to_string() == "mut"));
+                            matches!(first, Some(Pt::Tok(TokenTree::Ident(s))) if s.to_string() == "self")
+                        })) =>
             {
                 out.push_str(&i.to_string());
                 out.push_str("__mh ");

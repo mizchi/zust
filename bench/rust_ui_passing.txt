@@ -3983,6 +3983,7 @@ check-pass	inference/closure-arg-lifetime-by-ref.rs
 run-pass	inference/collection-type-copy-behavior-12909.rs
 compile-fail	inference/deref-suggestion.rs
 compile-fail	inference/dont-collect-stmts-from-parent-body.rs
+compile-fail	inference/downcast-fn-ptr-placeholder.rs
 compile-fail	inference/erase-type-params-in-label.rs
 run-pass	inference/fnonce-closure-call.rs
 run-pass	inference/generic-type-inference-10436.rs
@@ -4395,6 +4396,7 @@ compile-fail	lint/dead-code/allow-trait-or-impl.rs
 check-pass	lint/dead-code/allow-unused-trait.rs
 run-pass	lint/dead-code/associated-type.rs
 compile-fail	lint/dead-code/basic.rs
+check-pass	lint/dead-code/const-and-self.rs
 check-pass	lint/dead-code/const-arg-used-in-pub-trait.rs
 check-pass	lint/dead-code/const-fn-used-in-impl-header.rs
 check-pass	lint/dead-code/const-underscore-issue-101532.rs
@@ -5114,6 +5116,7 @@ compile-fail	mir/issue-106062.rs
 check-pass	mir/issue-109004-drop-large-array.rs
 compile-fail	mir/issue-121103.rs
 run-pass	mir/issue-29227.rs
+build-pass	mir/issue-75419-validation-impl-trait.rs
 run-pass	mir/issue-76803-branches-not-same.rs
 run-pass	mir/issue-77359-simplify-arm-identity.rs
 compile-fail	mir/issue-83499-input-output-iteration-ice.rs
@@ -5708,6 +5711,7 @@ compile-fail	or-patterns/mismatched-bindings-async-fn.rs
 compile-fail	or-patterns/missing-bindings.rs
 run-pass	or-patterns/mix-with-wild.rs
 compile-fail	or-patterns/multiple-pattern-typo.rs
+compile-fail	or-patterns/nested-undelimited-precedence.rs
 compile-fail	or-patterns/or-patterns-binding-type-mismatch.rs
 check-pass	or-patterns/or-patterns-default-binding-modes.rs
 compile-fail	or-patterns/or-patterns-syntactic-fail.rs

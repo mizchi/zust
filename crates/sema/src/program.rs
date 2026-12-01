@@ -5541,6 +5541,43 @@ impl Program {
         trs.iter().any(|tr| self.self_consts.contains(&format!("{tr}::{n}")))
     }
 
+    /// The const a module path names (`ffi::MZ_NO_FLUSH`, `crate::ffi::MZ_NO_FLUSH`): its flattened name in
+    /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
+    /// module of the same file). None unless the modules are lowercase names, as a type's path is not
+    pub fn module_const(&self, p: &crate::parse::Path) -> Option<String> {
+        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).skip_while(|s| matches!(*s, "crate" | "self" | "super")).collect();
+        if segs.len() < 2 || !segs[..segs.len() - 1].iter().all(|s| s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) {
+            return None;
+        }
+        // (not a primitive type's constant, `usize::BITS` beside the program's `const BITS`, nor std's
+        // (`core::u32::MAX`): those are theirs, not a module's)
+        if segs[..segs.len() - 1].iter().any(|s| matches!(*s, "std" | "core" | "alloc") || Ty::prim(s).is_some()) {
+            return None;
+        }
+        let flat = segs.join("__");
+        if self.const_index.contains_key(&flat) {
+            return Some(flat);
+        }
+        let tail = format!("__{flat}");
+        let mut hits = self.const_index.keys().filter(|k| k.ends_with(&tail));
+        if let (Some(k), None) = (hits.next(), hits.next()) {
+            return Some(k.clone());
+        }
+        // (a module of the same file keeps its consts' own names, the modules flattened away: `ffi::C` is `C`)
+        let last = segs[segs.len() - 1];
+        if self.const_index.contains_key(last) {
+            return Some(last.to_string());
+        }
+        // (or one the module re-exports from a module of its own, `pub use self::miniz_oxide::*` in flate2's ffi: the
+        // one const of that name)
+        let tail = format!("__{last}");
+        let mut hits = self.const_index.keys().filter(|k| k.ends_with(&tail));
+        match (hits.next(), hits.next()) {
+            (Some(k), None) => Some(k.clone()),
+            _ => None,
+        }
+    }
+
     pub fn std_inherent(t: Ty, name: &str) -> bool {
         let mut t = t;
         while let Ty::Ref(_, i) = t {
@@ -6838,9 +6875,19 @@ impl Program {
                         None => (d, None),
                     });
                 }
+                // (a module's const, `ffi::MZ_NO_FLUSH` in an enum's discriminant (flate2, #265): the item by its
+                // flattened name)
+                if let Some(k) = self.module_const(p) {
+                    return self.const_int_t(&k, depth);
+                }
                 // (through an alias of a primitive: `type Mask = u16;` and `Mask::BITS`)
                 let t = Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))).ok_or("unsupported path in constant")?;
                 self.prim_const_t(t, &p.segs[1].name)
+            }
+            // (`crate::ffi::MZ_NO_FLUSH`, `super::m::C`: a module's const by its flattened name)
+            Expr::Path(None, p) if p.segs.len() > 2 && self.module_const(p).is_some() => {
+                let k = self.module_const(p).unwrap();
+                self.const_int_t(&k, depth)
             }
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, _, args, sp) => {
@@ -8583,7 +8630,9 @@ impl Program {
             Ty::Ref(m, i) => Ty::Ref(m, intern(self.subst(*i, args))),
             Ty::Ptr(m, i) => Ty::Ptr(m, intern(self.subst(*i, args))),
             Ty::Array(i, n) => {
-                let n = match n.checked_sub(CONST_LEN_BASE).map(|k| args[k as usize]) {
+                // (a const parameter with no argument stays, as a type parameter does above: block-buffer's
+                // `[u8; N]` substituted with fewer arguments panicked here)
+                let n = match n.checked_sub(CONST_LEN_BASE).and_then(|k| args.get(k as usize).copied()) {
                     Some(Ty::Array(_, m)) => m,
                     _ => n,
                 };
@@ -11232,3 +11281,20 @@ const BUILTIN_SLICE: &[&str] = &[
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];
+
+#[cfg(test)]
+mod subst_tests {
+    use super::*;
+
+    /// `[u8; N]` substituted with no argument for N keeps its length, as a type parameter with none keeps itself
+    /// (block-buffer and the crates that use it panicked here, index out of bounds)
+    #[test]
+    fn const_len_without_its_argument_stays() {
+        let p = Program::build_with(&[], &mut [], false, 0).unwrap();
+        let t = Ty::Array(intern(Ty::U8), CONST_LEN_BASE);
+        assert_eq!(p.subst(t, &[]), t);
+        let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
+        assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
+        assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+}

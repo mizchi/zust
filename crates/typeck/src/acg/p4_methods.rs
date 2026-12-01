@@ -40,6 +40,34 @@ impl Cx<'_> {
         }
     }
 
+    /// `b.try_into()` of a `Box<[T]>` into a `Box<[T; N]>` (miniz_oxide's `vec![0; N].into_boxed_slice().try_into()`),
+    /// rs the Result: the same allocation, Ok when the length is N, else Err with the box back
+    pub(crate) fn box_slice_try_into(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+        let (v, vt) = self.expr(recv, None)?;
+        let Some(v) = v else { return Ok((None, Ty::Never)) };
+        let vs = &self.prog.structs[rs as usize].variants;
+        let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
+        let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
+        let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
+        let p = self.b.ins().load(PTR, mf(), v, 0);
+        let len = self.b.ins().load(types::I64, mf(), v, 8);
+        let out = self.temp(Ty::Struct(rs));
+        let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
+        let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(c, yes, &[], no, &[]);
+        self.b.switch_to_block(yes);
+        self.store_tag(out, rs, okv);
+        self.b.ins().store(mf(), p, out, ok_off as i32);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(no);
+        self.store_tag(out, rs, errv);
+        let dst = self.addr_plus(out, err_off as i32);
+        self.copy(dst, v, vt);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok((Some(out), Ty::Struct(rs)))
+    }
+
     pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
@@ -80,6 +108,7 @@ impl Cx<'_> {
             "reverse" => Some(("__exr_slice_reverse", true)),
             "fill" => Some(("__exr_slice_fill", true)),
             "rotate_left" => Some(("__exr_slice_rotate_left", true)),
+            "copy_within" => Some(("__exr_slice_copy_within", true)),
             "rotate_right" => Some(("__exr_slice_rotate_right", true)),
             // (a slice's: not a str's, which has its own (a receiver known to be no text))
             "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),

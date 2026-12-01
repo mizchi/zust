@@ -2107,6 +2107,8 @@ impl Cx<'_> {
                             _ => to,
                         },
                     },
+                    // (`strip_pos as fn(_) -> _`: the fn's own pointer type, when it fits the holes)
+                    Ty::Fn(_) if has_hole(self.prog, to) && crate::acg::hole_fits(self.prog, to, from) => from,
                     t => t,
                 };
                 if matches!(to, Ty::Ptr(..)) && has_hole(self.prog, to) {
@@ -2319,6 +2321,12 @@ impl Cx<'_> {
             Expr::Macro(p, g, sp) => {
                 let saved = std::mem::replace(&mut self.mbase, sp.at);
                 let saved_s = std::mem::replace(&mut self.mstart, sp.start);
+                // (`vec![7; 6].into_boxed_slice()`: a receiver expects nothing, inference's type of the macro gives its
+                // elements, which the macro's text read again has no record of)
+                let expected = match expected {
+                    None if p.segs.last().is_some_and(|s| s.name == "vec") => self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| !self.prog.has_param(*t)),
+                    x => x,
+                };
                 let r = self.macro_(p, g, expected);
                 self.mbase = saved;
                 self.mstart = saved_s;

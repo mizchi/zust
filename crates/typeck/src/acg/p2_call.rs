@@ -923,6 +923,14 @@ impl Cx<'_> {
             _ => None,
         };
         if let Some(Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
+            // (into a `Box<[T; N]>`: the box itself)
+            if method == "try_into" && margs.is_empty() {
+                if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
+                    if let Some(&Ty::Box(Ty::Array(_, n))) = self.prog.structs[rs as usize].args.first() {
+                        return self.box_slice_try_into(recv, rs, *n);
+                    }
+                }
+            }
             let mutating = matches!(method.as_str(), "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right" | "as_mut_ptr" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut");
             if !matches!(method.as_str(), "clone" | "into_vec" | "into_iter") {
                 let r = Expr::Ref(mutating, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default())));

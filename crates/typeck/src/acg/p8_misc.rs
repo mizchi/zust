@@ -802,6 +802,8 @@ impl Cx<'_> {
                         exp.filter(|&e| {
                             self.prog.aliases.contains_key(x.as_str())
                                 || matches!(e, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == *x)
+                                // (`huff: Box::default()` / `let b: Box<S> = Box::default();` (miniz_oxide))
+                                || (x == "Box" && matches!(e, Ty::Box(_)))
                         })
                     };
                     // (a struct generic with defaults too, before them: `let b: Buf<5> = Buf::default();`)
