@@ -1,0 +1,5 @@
+// expect: `read` is already defined at
+enum State { Get -> i32 }
+fn read() -> i32 { perform Get }
+fn read() -> i32 { 0 }
+export fn run() -> i32 { read() }

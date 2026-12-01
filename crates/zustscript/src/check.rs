@@ -685,15 +685,24 @@ impl Checker {
 
     pub fn check_file(&mut self, items: &[Item], rust_output: bool) {
         self.record_types = rust_output || items.iter().any(|it| matches!(it, Item::Fn { wasm: true, .. } | Item::Fn { simd: true, .. }));
-        // types first (records and enums may refer to each other)
+        // Types first (records and enums may refer to each other). Signatures and bodies
+        // are indexed by name, so gather duplicate-name diagnostics before checking either.
+        let mut names = HashMap::new();
+        let mut duplicate_names = false;
         for it in items {
             // (`Promise` is the built-in type of `async` / `await`: no record or enum takes its name)
             // (`Map` / `Set` are the built-in collections, in every output: an extern type of another JS class named so
             // would be `ReadonlyMap` / `ReadonlySet` in the .d.ts)
-            if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } | Item::ExternType { name, pos, .. } = it
-                && (name == "Map" || name == "Set")
-            {
-                self.err(*pos, format!("`{name}` is the built-in collection: name this type otherwise"));
+            if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } | Item::ExternType { name, pos, .. } = it {
+                if name == "Map" || name == "Set" {
+                    self.err(*pos, format!("`{name}` is the built-in collection: name this type otherwise"));
+                }
+                let prelude_type = matches!(it, Item::ExternType { .. }) && (PRELUDE.iter().any(|p| p.0 == name) || name == "Promise");
+                let duplicate = self.info.records.contains_key(name) || self.info.enums.contains_key(name) || self.info.ext_types.contains_key(name);
+                duplicate_names |= duplicate;
+                if prelude_type || duplicate {
+                    self.err(*pos, format!("the type `{name}` is defined twice"));
+                }
             }
             if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } = it {
                 if name == "Promise" {
@@ -711,28 +720,27 @@ impl Checker {
                 _ => {}
             }
             match it {
-                Item::Record { name, params, pos, .. } => {
-                    if self.info.records.contains_key(name) || self.info.enums.contains_key(name) || self.info.ext_types.contains_key(name) {
-                        self.err(*pos, format!("the type `{name}` is defined twice"));
-                    }
+                Item::Record { name, params, .. } => {
                     self.info.records.insert(name.clone(), RecordDef { params: params.clone(), fields: vec![] });
                 }
-                Item::Enum { name, params, pos, .. } => {
-                    if self.info.records.contains_key(name) || self.info.enums.contains_key(name) || self.info.ext_types.contains_key(name) {
-                        self.err(*pos, format!("the type `{name}` is defined twice"));
-                    }
+                Item::Enum { name, params, .. } => {
                     self.info.enums.insert(name.clone(), EnumDef { params: params.clone(), variants: vec![], ops: HashMap::new(), ts: None });
                 }
-                Item::ExternType { name, params, pos, .. } => {
-                    if self.info.records.contains_key(name) || self.info.enums.contains_key(name) || self.info.ext_types.contains_key(name) || PRELUDE.iter().any(|p| p.0 == name) || name == "Promise" {
-                        self.err(*pos, format!("the type `{name}` is defined twice"));
-                    }
+                Item::ExternType { name, params, .. } => {
                     self.info.ext_types.insert(name.clone(), ExtType { params: params.clone(), props: vec![], methods: vec![] });
+                }
+                Item::Fn { name, pos, .. } | Item::Extern { name, pos, .. } | Item::WasmFn { name, pos, .. } => {
+                    if let Some(p) = names.insert(name, *pos) {
+                        self.err(*pos, format!("`{}` is already defined at {p}", name.replace('$', "::")));
+                        duplicate_names = true;
+                    }
                 }
                 _ => {}
             }
         }
-        let mut names: HashMap<String, Pos> = HashMap::new();
+        if duplicate_names {
+            return;
+        }
         for it in items {
             match it {
                 Item::Record { name, params, fields, .. } => {
@@ -772,9 +780,6 @@ impl Checker {
                     if *is_async && (*wasm || *simd) {
                         self.err(*pos, format!("`{name}` cannot be both async and @wasm / @simd (a Promise does not cross into wasm)"));
                     }
-                    if let Some(p) = names.insert(name.clone(), *pos) {
-                        self.err(*pos, format!("`{}` is already defined at {p}", name.replace('$', "::")));
-                    }
                     self.prelude_name(name, *pos);
                     for (_, b) in bounds {
                         if !BOUNDS.contains(&b.as_str()) {
@@ -796,9 +801,6 @@ impl Checker {
                     self.info.fns.insert(name.clone(), FnSig { generics: generics.clone(), bounds, args: a, ret: r });
                 }
                 Item::Extern { name, module, generics, args, ret, js, pos, zsc } => {
-                    if let Some(p) = names.insert(name.clone(), *pos) {
-                        self.err(*pos, format!("`{}` is already defined at {p}", name.replace('$', "::")));
-                    }
                     self.prelude_name(name, *pos);
                     let a = args.iter().map(|t| self.ty_of(t, generics)).collect();
                     let r = self.ty_of(ret, generics);
@@ -809,10 +811,7 @@ impl Checker {
                     }
                     self.info.externs.insert(name.clone(), (FnSig { generics: generics.clone(), bounds: HashMap::new(), args: a, ret: r }, module.clone(), js.clone()));
                 }
-                Item::WasmFn { name, args, ret, pos, .. } => {
-                    if let Some(p) = names.insert(name.clone(), *pos) {
-                        self.err(*pos, format!("`{}` is already defined at {p}", name.replace('$', "::")));
-                    }
+                Item::WasmFn { name, args, ret, .. } => {
                     self.info.wasm.insert(name.clone(), (args.clone(), ret.clone()));
                 }
                 Item::ExternType { name, params, members, .. } => {

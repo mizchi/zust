@@ -68,9 +68,20 @@ pub(crate) fn local(n: &str) -> String {
     }
 }
 
+/// Keep the usual `sum$f64` → `sum__f64` spelling when it decodes to the same JS name.
+/// Other names, including any starting with the escape prefix, use a disjoint encoding.
+pub(crate) fn rust_symbol(name: &str) -> String {
+    let plain = name.replace('$', "__");
+    if !plain.starts_with("___") && plain.replace("__", "$") == name {
+        plain
+    } else {
+        format!("___{}", name.replace('_', "_u").replace('$', "_s"))
+    }
+}
+
 /// The Rust name of an instance: `zs_sum__f64`
 fn rs_name(name: &str, targs: &[Ty]) -> String {
-    format!("zs_{}", inst_name(name, targs).replace('$', "__"))
+    format!("zs_{}", rust_symbol(&inst_name(name, targs)))
 }
 
 fn subst_ty(t: &Ty, m: &HashMap<String, Ty>) -> Ty {

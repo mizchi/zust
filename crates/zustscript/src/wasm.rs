@@ -245,8 +245,7 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
     // (the out area: 3 words for a String / Vec, 8 bytes a slot for a record / enum)
     let mut out_slots = 3;
     for (name, args, ret, _, rs_name) in &fns {
-        // (`$` is not in Rust names: the wrapper of `sum$f64` is `__zsc_w_sum__f64`)
-        let wname = name.replace('$', "__");
+        let wname = crate::lower::rust_symbol(name);
         let mut ps = vec![]; // the wrapper's parameters
         let mut pre = vec![]; // Rust statements before the call
         let mut call = vec![]; // the call's arguments

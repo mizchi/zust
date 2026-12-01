@@ -545,6 +545,16 @@ impl Cx<'_> {
             t => t,
         };
         let hint = deref_num(hint);
+        // An unsuffixed left operand's f64 is only the default. A written f32 on the right, or an f32
+        // result with two unsuffixed literals, determines the type even when the expression was reparsed.
+        let hint = if hint == Some(Ty::F64) && !is_shift && super::p2_call::is_float_lit(left)
+            && (deref_num(self.peek(right)) == Some(Ty::F32)
+                || (!cmp && expected == Some(Ty::F32) && super::p2_call::is_float_lit(right)))
+        {
+            Some(Ty::F32)
+        } else {
+            hint
+        };
         let (l, lt) = self.operand(left, hint, cmp).map_err(|m| self.int_float_op(e, left, m))?;
         let Some(mut l) = l else {
             // (a `()` has no value either, but it does not diverge: `() + 1` has no `Add` (E0369))
@@ -2074,15 +2084,25 @@ impl Cx<'_> {
     pub(crate) fn slice_range(&mut self, base: &Expr, rg: &Expr, m: bool) -> R<V> {
         let Expr::Range(start, end, inclusive) = rg else { unreachable!() };
         // `&s[a..b]` (String / &str): cuts at byte positions, panics if not on a char boundary
-        let bt = self.peek(base).map(|t| self.strip_refs(t));
+        let base_ty = self.peek(base);
+        let bt = base_ty.map(|t| self.strip_refs(t));
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
         let str_fat = if is_string {
             let ne = mcall(paren(base), "as_str", vec![]);
             let ne = self.keep_expr(ne);
             Some(self.expr(ne, None)?)
-        } else if matches!(self.peek(base), Some(Ty::Ref(_, Ty::Str))) {
-            Some(self.expr(base, None)?)
+        } else if bt == Some(Ty::Str) {
+            // A range can index through several references. Coerce the receiver to the
+            // fat &str pair before reading its data pointer and length.
+            let sref = Ty::Ref(false, intern(Ty::Str));
+            if base_ty == Some(Ty::Str) {
+                let borrow = self.keep_expr(Expr::Ref(false, Box::new(base.clone())));
+                Some(self.expr(borrow, Some(sref))?)
+            } else {
+                let (value, ty) = self.expr(base, None)?;
+                Some(self.deref_coerce(value, ty, sref))
+            }
         } else {
             None
         };

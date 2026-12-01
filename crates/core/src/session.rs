@@ -62,6 +62,8 @@ pub struct Analysis {
     pub iface_fp: u64,
     pub src: String,
     pub items: Vec<SrcItem>,
+    /// First-line character offsets of the user items in the original source.
+    item_cols: Vec<u32>,
     pub prog: Program,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
@@ -2129,11 +2131,6 @@ impl Session {
         let mut deny_unused_alloc = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
-        // (unused_parens denied for the crate; or only by the attributes of items of the program's (marked); the
-        // crate's levels (parens::denied))
-        let mut deny_unused_parens = false;
-        let mut marked_parens = false;
-        let mut parens_levels = (1u8, false);
         let mut deny_trivial_casts = (false, false);
         let mut deny_unused_lifetimes = (false, false);
         let mut deny_mismatched_lts = false;
@@ -2275,24 +2272,6 @@ impl Session {
             deny_unused_alloc = lint("unused_allocation")
                 || (!levels.contains(&"unused_allocation") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             deny_unused_mut = lint("unused_mut") || (!levels.contains(&"unused_mut") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
-            // (unused_parens: the crate's level of it and whether `warnings` is denied, which makes it an error while it
-            // is at warn (parens::crate_levels, from the head's inner attributes in order). Read where the head denies
-            // something, or the attributes an item of the program's starts with do (`#[deny(unused_parens)] fn f`):
-            // those items are checked then, under the crate's levels)
-            let marked = || {
-                items[..user_src].iter().any(|it| {
-                    src.as_bytes().get(it.start) == Some(&b'#')
-                        && src.get(it.start..it.end).is_some_and(|t| {
-                            let head = leading_attrs(t);
-                            (head.contains("deny") || head.contains("forbid")) && (head.contains("unused") || head.contains("warnings"))
-                        })
-                })
-            };
-            if !levels.is_empty() || marked() {
-                parens_levels = parens::crate_levels(own_src0);
-                deny_unused_parens = parens::denied(parens_levels);
-                marked_parens = !deny_unused_parens && marked();
-            }
             for (k, n) in ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"].iter().enumerate() {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
             }
@@ -2302,12 +2281,15 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if deny_unused_parens || marked_parens {
+        if (own_src0.contains("unused") || own_src0.contains("warnings"))
+            && (own_src0.contains("deny") || own_src0.contains("forbid"))
+        {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(around) = parens::levels_around(own0) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens_levels, &around) {
+            let offset = src0.len() - own_src0.len();
+            if let Some(around) = parens::levels_around(own0, offset) {
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
                     return Err(e);
                 }
             }
@@ -3336,7 +3318,8 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { late_err, iface_fp, src, items, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let mut a = Analysis { late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -3396,7 +3379,31 @@ fn fn_name_at(src: &str, it: &SrcItem) -> String {
     }
 }
 
+fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::Ty>) {
+    let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.opaque_binds.entry(id).or_insert_with(|| {
+        bs.iter().filter_map(|b| {
+            let crate::parse::Bound::Trait(false, path) = b else { return None };
+            let seg = path.segs.last()?;
+            let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
+            Some((seg.name.clone(), names))
+        }).collect()
+    });
+}
+
 fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
+    // A trailing closure's type is already resolved by the summary. Its caller still sees the
+    // declared call trait, even when the underlying closure could also be called by reference.
+    let parents: FxSet<_> = prog.closures.values().filter_map(|cl| {
+        let Ty::Struct(sid) = prog.sigs[cl.parent as usize].ret else { return None };
+        (prog.base_of(sid) == cl.sid).then_some(cl.parent)
+    }).collect();
+    for id in parents {
+        let Some(ii) = prog.item_of[id as usize] else { continue };
+        if let Some(f) = parse_fn(src, &items[ii as usize])? {
+            record_opaque_bounds(prog, id, &f.sig.ret);
+        }
+    }
     if prog.opaque.is_empty() {
         return Ok(());
     }
@@ -3412,19 +3419,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let Some(ii) = prog.item_of[id as usize] else { continue };
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
-            // (the traits its bounds name, with the associated types each binds (Program::opaque_binds))
-            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                if !prog.opaque_binds.contains_key(&id) {
-                    let mut v = vec![];
-                    for b in bs {
-                        let crate::parse::Bound::Trait(false, p) = b else { continue };
-                        let Some(seg) = p.segs.last() else { continue };
-                        let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
-                        v.push((seg.name.clone(), names));
-                    }
-                    prog.opaque_binds.insert(id, v);
-                }
-            }
+            record_opaque_bounds(prog, id, &f.sig.ret);
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
             if sig.is_generic() {
@@ -3837,6 +3832,32 @@ fn ambiguous_assoc_at(e: &str, it: &SrcItem, src: &str) -> Option<String> {
     let line = src[..off].matches('\n').count() + 1;
     let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
     Some(format!("{line}:{col}: {e}"))
+}
+
+/// First-line offsets for diagnostics and the editor's type table. Items are in source order,
+/// so each prefix on a line with multiple items is counted only once.
+fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
+    let Some(last) = items.last() else { return Vec::new() };
+    let marks = crate::prep::hoist_marks(&src[..last.end]);
+    let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
+    let mut previous = (0, 0, 0);
+    items.iter().map(|it| {
+        if let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+            let text = &src[it.start..it.end];
+            let first = text.split('\n').next().unwrap_or("");
+            let end = first.floor_char_boundary(first.len().min(40));
+            let head = &first[..end];
+            let written = original_lines.get(line.wrapping_sub(1)).copied().unwrap_or("");
+            return written.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |at| written[..at].chars().count() as u32);
+        }
+        let col = if previous.0 == it.line && previous.1 <= it.start {
+            previous.2 + src[previous.1..it.start].chars().count() as u32
+        } else {
+            src[..it.start].rsplit('\n').next().unwrap_or("").chars().count() as u32
+        };
+        previous = (it.line, it.start, col);
+        col
+    }).collect()
 }
 
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
@@ -10600,7 +10621,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
     let p = &a.prog;
     let mut inl = acg::Inline::default();
     let special = [
-        crate::prelude::DROP_GLUE, "__exr_hash", "__exr_cmp", "__exr_eq", "__exr_clone", "__exr_default", "__exr_display", "__exr_debug",
+        crate::prelude::DROP_GLUE, "__exr_hash", "__exr_derived_hash", "__exr_cmp", "__exr_eq", "__exr_clone", "__exr_default", "__exr_display", "__exr_debug",
         "__exr_rt_init", "__exr_on_trap", "Option::unwrap", "Option::expect", "Result::unwrap", "Result::expect", "Result::unwrap_err", "Result::expect_err",
     ];
     // (read once: getenv scans the whole environment)
@@ -10625,7 +10646,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
                     inl.bodies.insert(id as u32, f);
                     let it = &a.items[ii as usize];
                     if ii < p.prelude_from {
-                        inl.user_lines.insert(id as u32, it.line as u32 - 1);
+                        inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                     }
                 }
             }
@@ -10651,7 +10672,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
             if ok {
                 inl.bodies.insert(id as u32, f);
                 if ii < p.prelude_from {
-                    inl.user_lines.insert(id as u32, it.line as u32 - 1);
+                    inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                 }
             }
         }
@@ -10841,10 +10862,10 @@ impl Session {
             }
             h.add(&a.sig_key(r));
             // (展開しうるユーザの関数は、本体と行も効く)
-            if let Some(&lb) = a.inl.user_lines.get(&r) {
+            if let Some(origin) = a.inl.user_origins.get(&r) {
                 if let Some(ri) = a.prog.item_of[r as usize] {
                     h.add(&a.items[ri as usize].hash);
-                    h.add(&lb);
+                    h.add(&origin.line_base);
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
                     if !a.prog.trait_scopes.is_empty() {
@@ -10852,7 +10873,7 @@ impl Session {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_lines.contains_key(&r2) {
+                            if a.inl.user_origins.contains_key(&r2) {
                                 if let Some(vis) = a.prog.item_of[r2 as usize].and_then(|ri2| a.prog.traits_at_item(ri2)) {
                                     h.add(&vis.join(","));
                                 }
@@ -10932,7 +10953,7 @@ impl Session {
             Some(inst) => {
                 let mut h = KeyHasher::new();
                 h.add(&k);
-                h.add(&7u8);
+                h.add(&if inst.once { 8u8 } else { 7u8 });
                 for &t in &inst.args {
                     a.prog.hash_ty(t, &mut h);
                 }
@@ -11061,32 +11082,14 @@ fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize)
 fn leading_attrs(t: &str) -> &str {
     let b = t.as_bytes();
     let mut i = 0;
-    while b.get(i) == Some(&b'#') && b.get(i + 1) == Some(&b'[') {
-        let mut d = 0;
-        while i < b.len() {
-            match b[i] {
-                b'[' => d += 1,
-                b']' => d -= 1,
-                _ => {}
-            }
-            i += 1;
-            if d == 0 && b[i - 1] == b']' {
-                break;
-            }
+    while b.get(i) == Some(&b'#') {
+        // Macro expansion can spell an outer attribute as `# [doc = "..."]`.
+        let open = skip_space(b, i + 1);
+        if b.get(open) != Some(&b'[') {
+            break;
         }
-        // (the space and the comments after it: `#[deny(x)] // note`)
-        loop {
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if b[i..].starts_with(b"//") {
-                i += b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
-            } else if b[i..].starts_with(b"/*") {
-                i += t[i + 2..].find("*/").map_or(b.len() - i, |k| k + 4);
-            } else {
-                break;
-            }
-        }
+        let Some(close) = attr_close(b, open) else { return t };
+        i = skip_space(b, close + 1);
     }
     &t[..i]
 }
@@ -11126,7 +11129,7 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
     let mut d = 0i32;
     while i < b.len() {
-        if let Some(e) = literal_or_comment_end(b, i) {
+        if let Some(e) = lit_end(b, i) {
             i = e.max(i + 1);
             continue;
         }
@@ -11303,7 +11306,8 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
         a.line_shift(&*g, id)
     };
     let l0 = insts.lock().unwrap().fx_log.len();
-    let (c, req) = acg::compile(&a.prog, insts, id, f, lb, &a.inl)
+    let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
+    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, &a.inl)
         .map_err(|e| {
             if acg::has_loc(&e) {
                 return untag_lines(&e, shift);
@@ -11313,13 +11317,13 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
             let at = a.prog.closures.get(&body).and_then(|cd| {
                 let encl = a.encl.lock().unwrap();
                 match encl.get(&(ii as u32)).and_then(|cs| cs.get(cd.k as usize)).map(|c| &c.0) {
-                    Some(Expr::Closure(.., p)) if p.line != 0 => Some((lb + p.line, p.col + 1)),
+                    Some(Expr::Closure(.., p)) if p.line != 0 => Some(origin.diagnostic_pos(*p)),
                     _ => None,
                 }
             });
             match at {
-                Some((l, c)) => format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]),
-                None => format!("{}:1: in `{}`: {e}", it.line, a.prog.names[body as usize]),
+                Some((l, c)) => untag_lines(&format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]), shift),
+                None => format!("{}:{}: in `{}`: {e}", it.line, origin.first_col + 1, a.prog.names[body as usize]),
             }
         })?;
     // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
@@ -14337,7 +14341,7 @@ impl Session {
                 }
                 keep
             });
-            self.type_table = rec.table(&a, src);
+            self.type_table = rec.table(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
@@ -14899,7 +14903,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
 /// from 0, type) is at line `line + off`; start and end are its first and last entries' lines so placed. Parts can
 /// overlap (two fns on a line, a fn written in another's body): `reach` is the last line of this part and the ones
 /// before it in the table (seg_sort). The entries of the item's first line (line 1) have their columns from the item's
-/// start, as its errors' are: `col0` is that start's column (a fn after another on its line)
+/// start: `col0` is that start's column (a fn after another on its line)
 #[derive(Clone, Debug)]
 pub struct TypeSeg {
     /// The top-level fn's name
@@ -14970,7 +14974,7 @@ impl RecState {
     /// The table of the analyzed source: each top-level fn's part, at its place now (lines from its item's line base,
     /// put back where the source wrote them as its errors are, unhoist_err). A part is made again only for a fn whose
     /// records changed; the others' are placed again, not copied
-    fn table(&mut self, a: &Analysis, orig: &str) -> Vec<TypeSeg> {
+    fn table(&mut self, a: &Analysis) -> Vec<TypeSeg> {
         let mut by_root: FxMap<&str, Vec<&Vec<(u32, u32, std::sync::Arc<str>)>>> = FxMap::default();
         for (root, _, v) in self.types.values() {
             if !root.is_empty() && !v.is_empty() {
@@ -15000,20 +15004,7 @@ impl RecState {
             let lb = a.items[ii as usize].line as i64 - 1;
             let at = |line: usize| if line == 0 || (a.prelude_line0 > 0 && line >= a.prelude_line0) { line } else { crate::prep::hoisted_at(&marks, line).unwrap_or(line) };
             let off = at((lb + 1) as usize) as i64 - 1;
-            // (the item's start's column where it was written, in characters: a hoisted item's (past its mark, moved
-            // to its own line) found in the line it was written on, as item_pos finds it)
-            let it = &a.items[ii as usize];
-            let col0 = match crate::prep::hoisted_at(&marks, it.line) {
-                Some(at) => {
-                    let text = a.src.get(it.start..it.end).unwrap_or("");
-                    let first = &text[..text.find('\n').unwrap_or(text.len())];
-                    let end = (0..=first.len().min(40)).rev().find(|&n| first.is_char_boundary(n)).unwrap_or(0);
-                    let head = &first[..end];
-                    let l = orig.split('\n').nth(at.wrapping_sub(1)).unwrap_or("");
-                    l.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |f| l[..f].chars().count())
-                }
-                None => a.src.get(..it.start).map_or(0, |b| b[b.rfind('\n').map_or(0, |p| p + 1)..].chars().count()),
-            } as u32;
+            let col0 = a.item_cols.get(ii as usize).copied().unwrap_or(0);
             let (start, end) = ((first.0 as i64 + off) as u32, (last.0 as i64 + off) as u32);
             out.push(TypeSeg { root: name, start, end, reach: end, off, col0, ents });
         }
@@ -19777,8 +19768,9 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
     let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
     let sym = |k: usize, c: &str| k < toks.len() && toks[k].0 == 1 && tx(k) == c;
+    let mut attr_end = 0;
     for k in 0..toks.len() {
-        if !sym(k, "#") {
+        if !sym(k, "#") || toks[k].1 < attr_end {
             continue;
         }
         let mut j = k + 1;
@@ -19788,6 +19780,8 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
         if !sym(j, "[") {
             continue;
         }
+        // An attribute may itself contain macro input, e.g. `doc = stringify!(#[used(linker)])`.
+        attr_end = attr_close(&b[from..to], toks[j].1)? + 1;
         j += 1;
         // (`#[unsafe(ffi_const)]`)
         if j + 1 < toks.len() && toks[j].0 == 0 && tx(j) == "unsafe" && sym(j + 1, "(") {
@@ -19797,10 +19791,11 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             continue;
         }
         let name = tx(j);
-        let at = |k: usize| {
-            let i = from + toks[k].1;
+        let attr_start = from + toks[k].1;
+        let at = |i: usize| {
             let line = src[..i].matches('\n').count() + 1;
-            (line, i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1)
+            let start = src[..i].rfind('\n').map_or(0, |n| n + 1);
+            (line, src[start..i].chars().count() + 1)
         };
         // (`#[target_feature(enable = "apxf,avx2")]`: a feature of the target that is unstable)
         if name == "target_feature" {
@@ -19811,7 +19806,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                         let Some(gate) = unstable_target_feature(tf) else { continue };
                         let enabled = feats.get_or_insert_with(|| enabled_features(src));
                         if !enabled.iter().any(|f| f == gate) {
-                            let (line, col) = at(k);
+                            let (line, col) = at(attr_start);
                             return Some(format!("{line}:{col}: the target feature `{tf}` is currently unstable (E0658)"));
                         }
                     }
@@ -19822,6 +19817,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
         }
         // (the first-level names of its arguments: `doc(cfg(..))` / `repr(C, simd)`)
         let mut args: Vec<&str> = vec![];
+        let mut linkage = None;
         if sym(j + 1, "(") {
             let (mut q, mut d) = (j + 2, 1);
             while q < toks.len() && d > 0 {
@@ -19833,6 +19829,11 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                     args.push(tx(q));
                 }
                 q += 1;
+            }
+            if d == 0 && matches!(name, "link" | "used") {
+                let start = from + toks[j + 1].2;
+                let list = &src[start..from + toks[q - 1].1];
+                linkage = linkage_arg_gate(name, list, attr_start, start);
             }
         }
         // (`#[repr(transparent)] union U`: rustc points at the union)
@@ -19914,19 +19915,43 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             }
             if rw(q) == "union" && !feats.get_or_insert_with(|| enabled_features(src)).iter().any(|f| f == "transparent_unions") {
                 let i = start + rt[q].1;
-                let line = src[..i].matches('\n').count() + 1;
-                return Some(format!("{line}:{}: transparent unions are unstable (E0658)", i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1));
+                let (line, col) = at(i);
+                return Some(format!("{line}:{col}: transparent unions are unstable (E0658)"));
             }
         }
-        let Some((feat, msg)) = attr_gate(name, &args) else { continue };
+        let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| (f, m, attr_start))) else { continue };
         // (the source's enabled features: read once, at the first gated attribute)
         let enabled = feats.get_or_insert_with(|| enabled_features(src));
         if !enabled.iter().any(|f| f == feat) {
-            let (line, col) = at(k);
+            let (line, col) = at(pos);
             return Some(format!("{line}:{col}: {msg} (E0658)"));
         }
     }
     None
+}
+
+/// The gate and its source position for `#[used(linker|compiler)]` and a `cfg(predicate)` in `#[link(..)]`.
+fn linkage_arg_gate(name: &str, list: &str, attr_start: usize, list_start: usize) -> Option<(&'static str, String, usize)> {
+    let list = crate::cfg::blank_comments(list);
+    let entries = attr_entries(&list);
+    if name == "used" {
+        let [arg] = entries.as_slice() else { return None };
+        let arg = arg.strip_prefix("r#").unwrap_or(arg);
+        return matches!(arg, "linker" | "compiler").then(|| ("used_with_arg", format!("`#[used({arg})]` is currently unstable"), attr_start));
+    }
+    entries.into_iter().find_map(|entry| {
+        let (key, predicate) = entry.strip_suffix(')')?.split_once('(')?;
+        if !matches!(key.trim_end(), "cfg" | "r#cfg") {
+            return None;
+        }
+        let predicates = attr_entries(predicate);
+        if !matches!(predicates.as_slice(), [p] if !p.is_empty()) {
+            return None;
+        }
+        // attr_entries returns subslices and blank_comments preserves their byte offsets.
+        let pos = list_start + (entry.as_ptr() as usize - list.as_ptr() as usize);
+        Some(("link_cfg", "link cfg is unstable".to_string(), pos))
+    })
 }
 
 /// The feature gate of an attribute named `name` with the first-level argument names `args`, and rustc's message
@@ -20137,77 +20162,38 @@ fn unstable_target_feature(tf: &str) -> Option<&'static str> {
     })
 }
 
-/// The attributes `#[..]` / `#![..]` at the start of b, with the space and comments between them: Some(their length)
-/// when one is behind a feature gate, None when none is. A raw string or a character literal inside one gives up and
-/// reads all of b (the tokens then tell what they are)
+/// The end of the leading attributes if any may be gated. Include an extern block's foreign items too.
 fn gated_attrs_len(b: &[u8]) -> Option<usize> {
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut i = 0;
+    let mut i = skip_space(b, 0);
     let mut gated = false;
-    loop {
-        i = skip_space(b, i);
-        if i >= b.len() || b[i] != b'#' {
-            // (an extern block after its outer attributes: its items' attributes are read too, the whole item)
-            if extern_block(b, i) {
-                return Some(b.len());
-            }
-            return gated.then_some(i);
+    while b.get(i) == Some(&b'#') {
+        let mut open = skip_space(b, i + 1);
+        if b.get(open) == Some(&b'!') {
+            open = skip_space(b, open + 1);
         }
-        i += 1;
-        let mut depth = 0;
-        while i < b.len() {
-            match b[i] {
-                b'[' if depth == 0 => {
-                    depth = 1;
-                    // (the attribute's name: `#[name`, `#[unsafe(name`; not a path `#[tool::name`)
-                    let mut j = i + 1;
-                    let skip = |j: &mut usize| *j = skip_space(b, *j);
-                    skip(&mut j);
-                    if b[j..].starts_with(b"unsafe") && !b.get(j + 6).is_some_and(|&c| ident(c)) {
-                        let mut k = j + 6;
-                        skip(&mut k);
-                        if b.get(k) == Some(&b'(') {
-                            depth = 2;
-                            j = k + 1;
-                            skip(&mut j);
-                        }
-                    }
-                    let n0 = j;
-                    while j < b.len() && ident(b[j]) {
-                        j += 1;
-                    }
-                    let name = &b[n0..j];
-                    skip(&mut j);
-                    // (a name some gate is on: `attr_gate`'s, or one whose arguments decide, `doc(..)` / `repr(..)`)
-                    let gate_named = std::str::from_utf8(name).is_ok_and(|n| attr_gate(n, &[]).is_some() || matches!(n, "doc" | "repr" | "target_feature"));
-                    if !name.is_empty() && b.get(j) != Some(&b':') && gate_named {
-                        gated = true;
-                    }
-                    i = j;
-                    continue;
-                }
-                b'[' | b'(' | b'{' => depth += 1,
-                b']' | b')' | b'}' => {
-                    depth -= 1;
-                    if depth <= 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                b'"' => {
-                    i += 1;
-                    while i < b.len() && b[i] != b'"' {
-                        i += if b[i] == b'\\' { 2 } else { 1 };
-                    }
-                }
-                b'\'' => return Some(b.len()),
-                b'r' if matches!(b.get(i + 1), Some(b'#' | b'"')) => return Some(b.len()),
-                _ => {}
-            }
-            i += 1;
+        if b.get(open) != Some(&b'[') {
+            break;
         }
-        i = i.min(b.len());
+        let close = attr_close(b, open)?;
+        let mut start = skip_space(b, open + 1);
+        if b[start..].starts_with(b"unsafe") {
+            let paren = skip_space(b, start + 6);
+            if b.get(paren) == Some(&b'(') {
+                start = skip_space(b, paren + 1);
+            }
+        }
+        let mut end = start;
+        while b.get(end).is_some_and(|&c| ident(c)) {
+            end += 1;
+        }
+        if end > start && b.get(skip_space(b, end)) != Some(&b':') {
+            let name = std::str::from_utf8(&b[start..end]).ok()?;
+            gated |= matches!(name, "doc" | "repr" | "target_feature" | "link" | "used") || attr_gate(name, &[]).is_some();
+        }
+        i = skip_space(b, close + 1);
     }
+    if extern_block(b, i) { Some(b.len()) } else { gated.then_some(i) }
 }
 
 /// An extern block starts at b[i..]: `extern "C" {` / `unsafe extern {`, not an `extern "C" fn` (whose body's macro

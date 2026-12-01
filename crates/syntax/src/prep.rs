@@ -92,41 +92,72 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
         Some(t) => t.as_str(),
         None => s2,
     };
-    let mut moved: Option<Vec<(usize, usize)>> = None;
-    // (where the moved items start in the hoisted text: after the body, which renaming may have made shorter than s3)
-    let mut appended_at = 0usize;
-    let hoisted = match lexer::hoist_nested_items_parts(s3) {
-        Some((body, parts)) => {
-            if parts.is_empty() {
-                Some(body)
-            } else {
-                // (Start lines of the moved ones: the body has the same sequence of lines as the input)
-                let bb = body.as_bytes();
-                let mut info = vec![];
-                appended_at = body.len();
-                let mut out = body.clone().into_bytes();
-                let (mut at, mut line) = (0usize, 0usize);
-                for (pos, t) in &parts {
-                    line += count_nl(&bb[at..*pos]);
-                    at = *pos;
-                    info.push((line, count_nl(t.as_bytes())));
-                    out.push(b'\n');
-                    out.extend_from_slice(t.as_bytes());
-                }
-                out.push(b'\n');
-                moved = Some(info);
-                Some(String::from_utf8(out).map_err(|e| e.to_string())?)
+    let mut moved = None;
+    let hoisted = lexer::hoist_nested_items_parts(s3).map(|(mut body, mut parts)| {
+        let mut info: Vec<(usize, usize)> = Vec::new();
+        let mut multiple_layers = false;
+        let mut has_mod = false;
+        let first_appended_line = count_nl(s3.as_bytes()) + 1;
+        while !parts.is_empty() {
+            // Probe only the extracted items. If one contains another item, resolve that next layer
+            // against the whole crate so its names cannot collide with already lifted siblings.
+            let nested = parts.iter().any(|(_, item)| lexer::hoist_nested_items_parts(item).is_some_and(|(_, children)| !children.is_empty()));
+            let mut at = 0;
+            let mut line = 0;
+            let (mut piece, mut piece_line) = (0, first_appended_line);
+            for (pos, item) in parts {
+                line += count_nl(&body.as_bytes()[at..pos]);
+                at = pos;
+                let source_line = if line < first_appended_line {
+                    line
+                } else {
+                    while line > piece_line + info[piece].1 {
+                        piece_line += info[piece].1 + 1;
+                        piece += 1;
+                    }
+                    info[piece].0 + (line - piece_line)
+                };
+                let newlines = count_nl(item.as_bytes());
+                info.push((source_line, newlines));
+                has_mod |= item.contains("mod ");
+                body.push('\n');
+                body.push_str(&item);
             }
+            if !nested { break; }
+            let Some((next, children)) = lexer::hoist_nested_items_parts(&body) else { break };
+            multiple_layers |= !children.is_empty();
+            body = next;
+            parts = children;
         }
-        None => None,
-    };
-    // (a `mod` moved out of a function body is flattened like the others)
-    let reflat = match &hoisted {
-        // (in the moved items only, by bytes)
-        Some(t) if moved.is_some() && t.as_bytes()[appended_at.min(t.len())..].windows(4).any(|w| w == b"mod ") => lexer::flatten_modules_fix(t, crates, fix),
-        _ => None,
-    };
-    let hoisted = reflat.or(hoisted);
+        if !info.is_empty() {
+            body.push('\n');
+            if multiple_layers {
+                // The incremental path joins chunks in input order. Keep children with the
+                // chunk they came from, including when several items start on the same line.
+                let mut newlines = body.match_indices('\n').map(|(i, _)| i);
+                let sep = newlines.nth(first_appended_line - 1).unwrap();
+                let mut start = sep;
+                let mut pieces = Vec::with_capacity(info.len());
+                for &(line, count) in &info {
+                    let end = newlines.nth(count).unwrap();
+                    pieces.push((line, count, &body[start..end]));
+                    start = end;
+                }
+                pieces.sort_by_key(|&(line, _, _)| line);
+                let mut ordered = String::with_capacity(body.len());
+                ordered.push_str(&body[..sep]);
+                info.clear();
+                for (line, count, item) in pieces {
+                    ordered.push_str(item);
+                    info.push((line, count));
+                }
+                ordered.push('\n');
+                body = ordered;
+            }
+            moved = Some(info);
+        }
+        if has_mod { lexer::flatten_modules_fix(&body, crates, fix).unwrap_or(body) } else { body }
+    });
     let s4: &str = match &hoisted {
         Some(t) => t.as_str(),
         None => s3,

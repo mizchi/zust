@@ -3027,6 +3027,7 @@ compile-fail	feature-gates/feature-gate-lang-items.rs
 compile-fail	feature-gates/feature-gate-large-assignments.rs
 compile-fail	feature-gates/feature-gate-lifetime-capture-rules-2024.rs
 compile-fail	feature-gates/feature-gate-link-enzyme-intrinsics-no-gate.rs
+compile-fail	feature-gates/feature-gate-link_cfg.rs
 compile-fail	feature-gates/feature-gate-linkage.rs
 compile-fail	feature-gates/feature-gate-log_syntax.rs
 compile-fail	feature-gates/feature-gate-log_syntax2.rs
@@ -3090,6 +3091,7 @@ compile-fail	feature-gates/feature-gate-unboxed-closures-ufcs-calls.rs
 check-pass	feature-gates/feature-gate-unqualified-local-imports.rs
 compile-fail	feature-gates/feature-gate-unsized_locals.rs
 compile-fail	feature-gates/feature-gate-unsized_tuple_coercion.rs
+compile-fail	feature-gates/feature-gate-used_with_arg.rs
 compile-fail	feature-gates/feature-gate-with_negative_coherence.rs
 compile-fail	feature-gates/feature-gate-x86_amx_intrinsics.rs
 compile-fail	feature-gates/feature-gate-xop_target_feature.rs
@@ -3556,11 +3558,15 @@ check-pass	higher-ranked/trait-bounds/issue-90177.rs
 compile-fail	higher-ranked/trait-bounds/normalize-under-binder/assoc-type-projection-in-dyn-and-fn.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-44005.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-56556.rs
+check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-1.rs
+check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-2.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-4.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-5.rs
+check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-62529-6.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-70120.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-74261.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-76956.rs
+build-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-80706.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-80956.rs
 check-pass	higher-ranked/trait-bounds/normalize-under-binder/issue-81809.rs
 compile-fail	higher-ranked/trait-bounds/normalize-under-binder/issue-89118.rs
@@ -4371,6 +4377,7 @@ check-pass	lifetimes/unsafe-transmute-in-find-11740.rs
 compile-fail	lifetimes/unusual-rib-combinations.rs
 build-pass	limits/limit-huge-struct-derive-debug.rs
 compile-fail	link-native-libs/issue-109144.rs
+compile-fail	link-native-libs/issue-43925.rs
 compile-fail	link-native-libs/issue-43926.rs
 compile-fail	link-native-libs/link-attr-validation-early.rs
 compile-fail	linkage-attr/linkage4.rs
@@ -8074,6 +8081,7 @@ compile-fail	suggestions/js-style-comparison-op.rs
 compile-fail	suggestions/late-bound-in-borrow-closure-sugg.rs
 compile-fail	suggestions/let-binding-init-expr-as-ty.rs
 compile-fail	suggestions/let-binding-suggest-issue-133713.rs
+compile-fail	suggestions/lifetimes/explicit-lifetime-suggestion-in-proper-span-issue-121267.rs
 compile-fail	suggestions/lifetimes/implicit-static-lifetime-in-dyn-trait-return-type.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature-before-const.rs
 compile-fail	suggestions/lifetimes/missing-lifetimes-in-signature.rs

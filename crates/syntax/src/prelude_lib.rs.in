@@ -1590,6 +1590,14 @@ fn __exr_slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) 
     unsafe { (core::slice::from_raw_parts_mut(p, mid), core::slice::from_raw_parts_mut(p.add(mid), n - mid)) }
 }
 
+fn __exr_slice_split_at_checked<T>(s: &[T], mid: usize) -> Option<(&[T], &[T])> {
+    if mid <= s.len() {
+        Some(__exr_slice_split_at(s, mid))
+    } else {
+        None
+    }
+}
+
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
 fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     if s.len() == 0 {
@@ -11813,8 +11821,14 @@ impl Drop for Thread {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThreadId(u64);
+
+impl Hash for ThreadId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0);
+    }
+}
 
 impl Thread {
     pub fn id(&self) -> ThreadId {
@@ -12121,10 +12135,17 @@ impl SubAssign<Duration> for SystemTime {
 }
 
 // `std::time::Duration` (seconds and nanoseconds, as std)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Duration {
     secs: u64,
     nanos: u32,
+}
+
+impl Hash for Duration {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.secs);
+        state.write_u32(self.nanos);
+    }
 }
 
 impl Duration {
@@ -12749,6 +12770,12 @@ impl<T: ?Sized> ManuallyDrop<T> {
     }
     pub fn deref_mut(&mut self) -> &mut T {
         &mut self.__md_value
+    }
+}
+
+impl<T: Clone> Clone for ManuallyDrop<T> {
+    fn clone(&self) -> Self {
+        ManuallyDrop::new(<T as Clone>::clone(&self.__md_value))
     }
 }
 
@@ -13848,7 +13875,7 @@ pub trait Rem {
     fn rem(self, rhs: Self) -> Self::Output;
 }
 // std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
-pub trait Error {
+pub trait Error: Debug + Display {
     fn __err_mark(&self) {}
     /// (the lower-level error, none unless the impl says: std's default)
     fn source(&self) -> Option<&(dyn Error + 'static)> {
@@ -14921,6 +14948,9 @@ fn __exr_min<T>(a: T, b: T) -> T {
 }
 
 // --- HashMap<K, V> (オープンアドレス法・線形探索。ハッシュは型ごとに codegen が作る __exr_hash) --
+
+// The compiler lowers this body for each derived type and concrete state.
+fn __exr_derived_hash<T, H>(__hv: &T, __hs: &mut H) {}
 
 fn __exr_hash<T>(x: &T) -> u64 {
     0
@@ -20052,11 +20082,17 @@ fn __exr_fmt_pointer<T: Pointer>(x: &T, f: &mut Formatter) {
 }
 
 // `std::time::Instant`: CLOCK_MONOTONIC's time (through the threads' `__exr_clock_gettime`)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
     // (CLOCK_MONOTONIC's time plus __EXR_INSTANT_BASE: an Instant before the clock's origin, `now - 1 day` on a
     // machine up for an hour, as std's signed seconds can)
     __in_d: Duration,
+}
+
+impl Hash for Instant {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.__in_d.hash(state);
+    }
 }
 
 const __EXR_INSTANT_BASE: u64 = 4294967296;
