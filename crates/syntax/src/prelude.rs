@@ -1583,6 +1583,16 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
+fn box_of_slice_or_str(src: &str) -> bool {
+    src.match_indices("Box").any(|(i, _)| {
+        src[i + 3..].trim_start().strip_prefix('<').is_some_and(|r| {
+            let r = r.trim_start();
+            r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    })
+}
+
 /// Whether src writes a C string literal, `c"..."` / `cr"..."`: a `c` that starts a token (not the end of `"abc"` or of a
 /// name)
 /// Whether the source has a format spec ending in `p`: `:` with fill / flags / width (`#`, `018`, `*>20`, `>w$`) between
@@ -2182,7 +2192,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_char_from_u32_checked");
     }
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
-    if need.contains("into") && (sc.has("Box<[") || sc.has("Box<str>")) {
+    // (whatever the spaces in the type, `Box < [u8] >`)
+    if need.contains("into") && sc.has("Box") && box_of_slice_or_str(sc.src) {
         need.extend(["into_boxed_slice", "into_boxed_str"]);
     }
     // (`char::try_from(b)`: by a u8's or a u32's code point)
