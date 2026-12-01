@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796089153866,
+  "lastUpdate": 1796089157707,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -197874,6 +197874,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2ac6a7ea19082110c7a38c4b32f46493f93ab35b"
         },
         "date": 1796088016947,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2011,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1610,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5627,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a914374edf5d378fa57f7b63291c59de92c02157",
+          "message": "Region check part 77: trait object coercions in generic bodies proved by the parameters' bounds (E0277), closures' captures of 'static-bounded type parameters (higher-ranked bounds, 35) (#492)\n\nRegion check part 77: trait object coercions in generic bodies proved by the parameters' bounds (E0277), closures' captures of 'static-bounded type parameters (higher-ranked bounds, 35)",
+          "timestamp": "2026-12-01T10:33:39+09:00",
+          "tree_id": "4a36238ea52e5fa87b6a096ff7c419aaf4158ab5",
+          "url": "https://github.com/mizchi/zust/commit/a914374edf5d378fa57f7b63291c59de92c02157"
+        },
+        "date": 1796089157059,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
