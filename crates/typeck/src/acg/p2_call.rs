@@ -2091,16 +2091,24 @@ impl Cx<'_> {
         let p_recv = p;
         // (or `&Box<str>`'s, `Box::__ref_into_abi` among the impls for references to Boxes: the one whose self type
         // is the receiver's)
+        // (and, through a reference to one, a `&self` / `&mut self` method of an impl for a reference to a slice or an
+        // array: `self.read(buf)` with `self: &mut &[u8]` in Read's default read_exact, of `impl Read for &[u8]`)
         let ref_impl = |t: Ty| -> Option<String> {
             let Ty::Ref(_, it) = t else { return None };
-            let base = match *it {
-                Ty::Box(_) => "Box".to_string(),
-                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.tn(it),
+            let (base, st_of, by_ref_self) = match *it {
+                Ty::Box(_) => ("Box".to_string(), t, false),
+                Ty::Ref(_, Ty::Slice(_)) => ("__slice".to_string(), *it, true),
+                Ty::Ref(_, Ty::Array(..)) => ("__array".to_string(), *it, true),
+                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => (self.prog.tn(it), t, false),
                 _ => return None,
             };
             let f = format!("{base}::__ref_{method}");
             let &first = self.prog.index.get(&f)?;
-            let fits = |c: u32| self.prog.sigs[c as usize].self_ty.is_none_or(|st| self.prog.match_ty_exact(st, t, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
+            let fits = |c: u32| {
+                let sg = &self.prog.sigs[c as usize];
+                (!by_ref_self || (sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(..)))))
+                    && sg.self_ty.is_none_or(|st| self.prog.match_ty_exact(st, st_of, &mut vec![None; sg.generics.len()]))
+            };
             let c = std::iter::once(first).chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).find(|&c| fits(c))?;
             Some(self.prog.names[c as usize].clone())
         };
@@ -2256,6 +2264,36 @@ impl Cx<'_> {
                                     self.bk_call_temps_end(t0);
                                 }
                                 return r;
+                            }
+                        }
+                        // (a trait's default method of a reference to a slice or an array whose impl for that reference
+                        // has the trait's other fns: `r.read_exact(..)` with `R = &[u8]` of `impl Read for &[u8]`,
+                        // which writes only read)
+                        if let Ty::Ref(_, inner @ (Ty::Slice(_) | Ty::Array(..))) = p0_ty {
+                            let base = if matches!(inner, Ty::Slice(_)) { "__slice" } else { "__array" };
+                            let short = |d: u32| self.prog.names[d as usize].rsplit("::").next().unwrap_or("").to_string();
+                            let found = self.prog.traits.values().find_map(|ds| {
+                                let d = ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body && short(d) == *method)?;
+                                ds.iter().any(|&o| self.prog.index.contains_key(&format!("{base}::__ref_{}", short(o)))).then_some(d)
+                            });
+                            if let Some(d) = found {
+                                self.check_unsafe_call(d, msp.start)?;
+                                let args: Vec<&Expr> = margs.iter().collect();
+                                // (Self is the reference: a `&mut self` / `&self` method takes a reference to the place
+                                // that holds it, `&mut r`)
+                                let by_ref = match self.prog.sigs[d as usize].params.first() {
+                                    Some(Ty::Ref(m, _)) => Some(*m),
+                                    _ => None,
+                                };
+                                if is_place_expr(recv) {
+                                    let re: &Expr = match by_ref {
+                                        Some(m) => self.keep_expr(Expr::Ref(m, Box::new(recv.clone()))),
+                                        None => recv,
+                                    };
+                                    let (v, t) = self.expr(re, None)?;
+                                    let Some(v) = v else { return Ok((None, Ty::Never)) };
+                                    return self.call_fn(d, Some((v, t)), &args, tf, expected, SP);
+                                }
                             }
                         }
                         let t = self.prog.tn(p.ty());
