@@ -8805,7 +8805,7 @@ struct DupDef<'a> {
 }
 
 /// The names a `use` tree from token k binds: (name, path, the first token of its part of the tree, whether it is a
-/// `self` of a list, which names a module only). An empty first segment records a leading `::`. A glob and `as _` bind none. Returns the token past the tree
+/// `self` of a list, which names a module only). An empty first segment records a leading `::`. A glob is named `*`. Returns the token past the tree
 fn use_tree_names<'a>(
     b: &'a [u8],
     toks: &[(u8, usize, usize)],
@@ -8838,8 +8838,11 @@ fn use_tree_names<'a>(
             break e + 1;
         }
         if !is_id(k) {
-            // (a glob, or what this does not read)
-            break k + usize::from(t(k) == b"*");
+            if t(k) == b"*" {
+                out.push((b"*", prefix.clone(), at, false));
+                break k + 1;
+            }
+            break k;
         }
         // (`r#foo` is the name `foo`: the tokens split it into `r`, `#`, `foo`)
         let s = if t(k) == b"r" && t(k + 1) == b"#" && is_id(k + 2) { k + 2 } else { k };
@@ -9171,6 +9174,7 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                     uses.clear();
                     use_tree_names(b, &toks, &close, k + 1, &mut prefix, &mut uses);
                     for (name, mut path, at, own) in uses.drain(..) {
+                        if name == b"*" { continue }
                         if path.first() == Some(&&b""[..]) {
                             path.remove(0);
                         }
@@ -13268,8 +13272,9 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
     let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
     let close = delimiter_ends(b, &toks);
     let mut imports = vec![];
+    let mut leaves = vec![];
     // A local type path starts with `crate`; a path into an external crate starts with its name.
-    let mut locals: crate::fxhash::FxSet<Vec<&[u8]>> = Default::default();
+    let mut declared: FxMap<Vec<&[u8]>, Vec<&[u8]>> = FxMap::default();
     let mut module = vec![&b"crate"[..]];
     let mut module_ends = vec![];
     let mut externs = vec![];
@@ -13295,19 +13300,30 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
             b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 1 => {
                 let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
                 module.push(t(n));
-                locals.insert(module.clone());
+                declared.insert(module.clone(), module.clone());
                 if t(k) == b"mod" && t(n + 1) == b"{" {
                     module_ends.push(close[n + 1]);
                 } else {
                     module.pop();
                 }
             }
-            b"extern" if depth == 0 && t(k + 1) == b"crate" => {
+            b"extern" if depth == module.len() - 1 && t(k + 1) == b"crate" => {
                 let name = if t(k + 3) == b"as" { t(k + 4) } else { t(k + 2) };
-                externs.push((name, t(k + 2)));
+                let origin = if t(k + 2) == b"self" { &b"crate"[..] } else { t(k + 2) };
+                let mut dst = module.clone();
+                dst.push(name);
+                declared.insert(dst, vec![origin]);
+                if depth == 0 {
+                    externs.push((name, origin));
+                }
             }
-            b"use" if depth == 0 => {
-                k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut imports);
+            b"use" if depth == module.len() - 1 => {
+                k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
+                for (name, path, at, module_only) in leaves.drain(..) {
+                    let mut dst = module.clone();
+                    dst.push(name);
+                    imports.push((dst, path, at, module_only));
+                }
                 export_attr = false;
                 continue;
             }
@@ -13329,51 +13345,83 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
         export_attr = false;
         k += 1;
     }
-    let mut bindings: crate::fxhash::FxMap<&[u8], Vec<&[u8]>> = Default::default();
-    let resolve = |path: &[&'a [u8]], binding: Option<&[u8]>, bindings: &crate::fxhash::FxMap<&'a [u8], Vec<&'a [u8]>>| -> Vec<&'a [u8]> {
+    let collides = |dst: &[&[u8]]| dst.len() == 2 && exported.iter().any(|n| n.as_bytes() == dst[1]);
+    if !imports.iter().any(|(dst, _, _, module_only)| !module_only && collides(dst)) {
+        return None;
+    }
+    // Resolve the module prefix one segment at a time. A module may itself be an import,
+    // including one reexported under a new name. Only type-namespace bindings qualify.
+    let resolve = |path: &[&'a [u8]], dst: &[&'a [u8]], types: &FxMap<Vec<&'a [u8]>, Vec<&'a [u8]>>| {
         let external = path.strip_prefix(&[&b""[..]]);
-        let local_root = external.is_none() || edition < 2018;
         let path = external.unwrap_or(path);
-        let Some((&root, tail)) = path.split_first() else { return vec![] };
-        let mut out = if root == b"crate" || root == b"self" {
-            vec![&b"crate"[..]]
-        } else if local_root && locals.contains([&b"crate"[..], root].as_slice()) {
-            vec![&b"crate"[..], root]
-        } else if let Some(bound) = bindings.get(root).filter(|_| local_root && binding != Some(root)) {
-            bound.clone()
-        } else {
-            vec![externs.iter().find(|(n, _)| *n == root).map_or(root, |(_, n)| if *n == b"self" { &b"crate"[..] } else { *n })]
+        let mut scope = if edition < 2018 { vec![&b"crate"[..]] } else { dst[..dst.len() - 1].to_vec() };
+        let mut segs = path.iter().copied();
+        let Some(root) = segs.next() else { return scope };
+        let mut p = match root {
+            b"crate" => vec![&b"crate"[..]],
+            b"self" => scope,
+            b"super" => { scope.pop(); scope }
+            _ => {
+                scope.push(root);
+                if (external.is_none() || edition < 2018) && scope != dst && types.contains_key(&scope) {
+                    scope
+                } else {
+                    vec![externs.iter().find(|(n, _)| *n == root).map_or(root, |(_, n)| *n)]
+                }
+            }
         };
-        out.extend_from_slice(tail);
-        out
+        for seg in segs {
+            if seg == b"super" {
+                p.pop();
+                continue;
+            }
+            if let Some(bound) = types.get(&p) {
+                p = bound.clone();
+            }
+            p.push(seg);
+        }
+        p
     };
-    // Only types and modules can resolve a path's root. A function imported as `std`
-    // shares its spelling with the external crate without hiding it.
+    let is_std_type = |p: &[&[u8]]| matches!(p.first().copied(), Some(b"std" | b"core" | b"alloc"))
+        && (std_path_ns(p) & 1 != 0 || matches!(p, [_, b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024"]));
+    let mut types = declared.clone();
+    let mut macros = FxSet::default();
     for _ in 0..=imports.len() {
-        let mut next = crate::fxhash::FxMap::default();
-        for (name, path, _, _) in &imports {
-            let p = resolve(path, Some(name), &bindings);
-            let is_type = match p.first().copied() {
-                Some(b"crate") => locals.contains(&p) || p.len() == 1,
-                Some(b"std" | b"core" | b"alloc") => std_path_ns(&p) & 1 != 0 || matches!(p.as_slice(),
-                    [_, b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024"]),
-                _ => false,
-            };
-            if is_type {
-                next.insert(*name, p);
+        let mut next = declared.clone();
+        let mut next_macros = FxSet::default();
+        for (dst, path, _, module_only) in &imports {
+            let p = resolve(path, dst, &types);
+            if dst.last() == Some(&&b"*"[..]) {
+                // A glob brings the module's type bindings into its caller. Explicit bindings take precedence.
+                let target = types.get(&p).unwrap_or(&p);
+                for (from, to) in &types {
+                    if from.len() == target.len() + 1 && from.starts_with(target) {
+                        let mut at = dst.clone();
+                        *at.last_mut().unwrap() = from[from.len() - 1];
+                        next.entry(at).or_insert_with(|| to.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(bound) = types.get(&p) {
+                next.insert(dst.clone(), bound.clone());
+            } else if is_std_type(&p) || p == [b"crate".as_slice()] {
+                next.insert(dst.clone(), p.clone());
+            }
+            if !module_only && (macros.contains(&p) || std_macro_reexport(&p)) {
+                next_macros.insert(dst.clone());
             }
         }
-        if next == bindings {
+        if next == types && next_macros == macros {
             break;
         }
-        bindings = next;
+        types = next;
+        macros = next_macros;
     }
-    let (name, _, at, _) = imports.iter().find(|(name, path, _, module_only)| {
-        !*module_only && exported.iter().any(|n| n.as_bytes() == *name) && std_macro_reexport(&resolve(path, Some(name), &bindings))
-    })?;
+    let (dst, _, at, _) = imports.iter().find(|(dst, _, _, _)| collides(dst) && macros.contains(dst))?;
     // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
     // including a definition passed through an item macro. A synthesized name can point at its import.
-    let (name, import_at) = (*name, toks[*at].1);
+    let (name, import_at) = (dst[1], toks[*at].1);
     let at = definitions.into_iter().find(|(n, _)| *n == name).map(|(_, at)| at).or_else(|| {
         (0..toks.len()).find(|&i| t(i) == b"macro_rules" && t(i + 1) == b"!" && t(i + 2) == name).map(|i| toks[i].1)
     }).unwrap_or(import_at);
