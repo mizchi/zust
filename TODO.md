@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-01 23:26 UTC on `37dc5ea`: 93 of 273 crates build (36.5% of their downloads); 687 errors in 139 packages.
+Survey of 2026-12-01 23:49 UTC on `82b9754`: 94 of 273 crates build (36.7% of their downloads); 678 errors in 137 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.1% | 32 | prelude: type `Weak` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 9.8% | 31 | prelude: type `Weak` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.1% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
@@ -46,8 +46,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.3% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#297](https://github.com/mizchi/zust/issues/297) | 0.9% | 1 | duplicate associated items of two impls |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.8% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 1 | value paths zustc cannot resolve |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.6% | 1 | value paths zustc cannot resolve |
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.2% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#266](https://github.com/mizchi/zust/issues/266) | 0.1% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
