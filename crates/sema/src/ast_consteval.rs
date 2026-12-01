@@ -626,7 +626,9 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         let t = t.or(want);
         Ok((t.map_or(v, |it| it.wrap(v)), t))
     }
-    fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, ann: &dyn Fn(&Option<crate::parse::Ty>) -> Option<It>) -> R<Option<String>> {
+    // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
+    // are u8 for a `[u8; 1]`)
+    fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, tail: Option<&str>) -> R<Option<String>> {
         let bad = || "unsupported array constant".to_string();
         for (k, st) in stmts.iter().enumerate() {
             *steps += 1;
@@ -635,7 +637,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             }
             match st {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
-                    let want = ann(ty);
+                    let want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
                     let v = match init {
                         Expr::Repeat(x, len) => {
                             let (x, t) = eval(prog, x, env, want)?;
@@ -674,7 +676,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         break;
                     }
                     let n0 = env.len();
-                    if run(prog, &body.stmts, env, steps, eit, ann)?.is_some() {
+                    if run(prog, &body.stmts, env, steps, eit, tail)?.is_some() {
                         return Err(bad());
                     }
                     env.truncate(n0);
@@ -721,7 +723,11 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         }
         Ok(None)
     }
-    let name = run(prog, &b.stmts, &mut env, &mut steps, eit, &ann)?.ok_or_else(unsupported)?;
+    let tail = match b.stmts.last() {
+        Some(Stmt::Expr(Expr::Path(None, p), false)) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
+        _ => None,
+    };
+    let name = run(prog, &b.stmts, &mut env, &mut steps, eit, tail)?.ok_or_else(unsupported)?;
     match env.iter().rev().find(|(k, _)| *k == name) {
         Some((_, CVal::Arr(xs, _))) if xs.len() == n as usize => Ok(xs.clone()),
         Some((_, CVal::Arr(..))) => Err(format!("expected an array with {n} elements")),
