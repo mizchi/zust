@@ -138,7 +138,7 @@ impl Session {
         let mut live = a.prog.reachable(&a.refs);
         // (a function only a static points to (`static F: fn() = f;`) is compiled too)
         for c in &a.prog.consts {
-            if c.stat.is_some() && c.ty_has_fn() {
+            if c.stat.is_some() && c.may_hold_fn_address() {
                 if let Ok(e) = crate::parse::parse_expr(&c.expr) {
                     let mut ids = vec![];
                     static_fns(&a.prog, &e, &mut ids, 0);
@@ -384,7 +384,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         .collect();
     // (a function a static points to: `static F: fn() = f;`)
     for c in &prog.consts {
-        if c.stat.is_some() && c.ty_has_fn() {
+        if c.stat.is_some() && c.may_hold_fn_address() {
             if let Ok(e) = crate::parse::parse_expr(&c.expr) {
                 let mut ids = vec![];
                 static_fns(prog, &e, &mut ids, 0);
@@ -2234,6 +2234,16 @@ fn static_fns(prog: &crate::program::Program, e: &crate::parse::Expr, out: &mut 
         return;
     }
     match e {
+        Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() => {
+            if let Some(&i) = prog.const_index.get(&p.segs[0].name) {
+                let c = &prog.consts[i as usize];
+                if c.stat.is_none() && c.may_hold_fn_address() {
+                    if let Ok(init) = crate::parse::parse_expr(&c.expr) {
+                        static_fns(prog, &init, out, depth + 1);
+                    }
+                }
+            }
+        }
         Expr::Paren(x) | Expr::Ref(_, x) | Expr::Cast(x, _) => static_fns(prog, x, out, depth + 1),
         // (a block of only its tail (`{ f }`), as the constant evaluation reads it)
         Expr::Block(None, _, b) if b.stmts.len() == 1 => {
@@ -2241,6 +2251,7 @@ fn static_fns(prog: &crate::program::Program, e: &crate::parse::Expr, out: &mut 
                 static_fns(prog, x, out, depth + 1);
             }
         }
+        Expr::Repeat(x, _) => static_fns(prog, x, out, depth + 1),
         Expr::Array(xs) | Expr::Tuple(xs) | Expr::Call(_, xs) => xs.iter().for_each(|x| static_fns(prog, x, out, depth + 1)),
         Expr::Struct(_, fs, _) => fs.iter().for_each(|f| static_fns(prog, &f.1, out, depth + 1)),
         _ => {}

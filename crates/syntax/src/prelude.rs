@@ -354,13 +354,24 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             }
             skip_ws(&mut j);
         }
-        let start = j;
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b':') {
-            j += 1;
+        // Macro expansion can put spaces around a path's `::` separators.
+        if b[j..].starts_with(b"::") {
+            j += 2;
         }
-        let name = src[start..j].rsplit("::").next().unwrap_or("");
+        let name = loop {
+            skip_ws(&mut j);
+            let start = j;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let segment = &src[start..j];
+            skip_ws(&mut j);
+            if !b[j..].starts_with(b"::") || segment.is_empty() {
+                break segment;
+            }
+            j += 2;
+        };
         // (skip the type arguments of `impl Mul<i32> for V`; a macro's expansion spaces them out, `Mul  < i32 > for V`)
-        skip_ws(&mut j);
         if j < b.len() && b[j] == b'<' {
             let mut depth = 0;
             while j < b.len() {
@@ -3104,4 +3115,13 @@ mod cstr_literal_tests {
         assert!(!super::has_cstr_literal("let abc\" = 1;"));
         assert!(!super::has_cstr_literal("let spec\"x\" = 1;"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn impl_trait_paths_with_spaced_separators() {
+    let src = "impl<T> :: core :: ops :: Index < U0 > for (T,) {}\n\
+               impl<T> core::ops::IndexMut<U0> for (T,) {}\n\
+               impl<T> Wrapper<T> {}";
+    assert_eq!(user_impl_traits(src), ["Index", "IndexMut"]);
 }

@@ -1382,6 +1382,7 @@ impl Inf<'_> {
                 | Expr::Struct(..)
                 | Expr::Call(..)
                 | Expr::MethodCall(..)
+                | Expr::Match(..)
                 | Expr::Path(..)
                 | Expr::Macro(..)
                 | Expr::Try(_)
