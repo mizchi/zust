@@ -597,6 +597,9 @@ pub struct Program {
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
+    /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
+    /// the solver reads those of a call only then (Solver::int_lit_by_preds)
+    pub ref_preds: std::sync::OnceLock<bool>,
     /// normalize's answers so far, by (type, trait, associated type)
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
@@ -1810,6 +1813,7 @@ impl Program {
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
+            ref_preds: std::sync::OnceLock::new(),
             normalized: Default::default(),
             overflow_checks: false,
             trait_supers: FxMap::default(),

@@ -1274,7 +1274,6 @@ impl Cx<'_> {
                 self.dst_hint = self.sret;
                 let r = match e {
                     Expr::Call(..) => self.call(e, expected),
-                    Expr::MethodCall(..) if self.bk_on() && (!self.bk.confined.is_empty() || borrowck::chain_has_closure(e, 0)) => self.method_call_confined(e, expected),
                     Expr::MethodCall(..) => self.method_call(e, expected),
                     _ => self.struct_lit(e, expected),
                 };
@@ -1959,7 +1958,6 @@ impl Cx<'_> {
                 Ok(self.read(p))
             }
             Expr::For(..) => self.for_(e),
-            Expr::MethodCall(..) if self.bk_on() && (!self.bk.confined.is_empty() || borrowck::chain_has_closure(e, 0)) => self.method_call_confined(e, expected),
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;

@@ -911,18 +911,6 @@ fn may_exit(e: &Expr, depth: u32) -> bool {
     }
 }
 
-/// Whether a method call's receivers (`a.f(..).g(..)`) or arguments write a closure: one that may confine its capture
-/// loans (Bk::confined) before the call's result is made
-pub fn chain_has_closure(e: &Expr, depth: u32) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    match e {
-        Expr::MethodCall(r, _, _, args, _) => args.iter().any(|a| matches!(strip_paren(a), Expr::Closure(..))) || chain_has_closure(strip_paren(r), depth + 1),
-        _ => false,
-    }
-}
-
 /// Whether a value of type t cannot hold a closure (Bk::confined): numbers, strs, references, slices, arrays, tuples and
 /// boxes of such types, the prelude's collections, `Option` and `Result` of them, and the program's structs that have
 /// no type or lifetime parameter. A closure's type, a trait object, a type parameter, a fn pointer or an iterator
@@ -4894,7 +4882,15 @@ impl Cx<'_> {
                 self.bk.locals[l as usize].refs = true;
             }
             if self.bk.locals[l as usize].refs {
-                self.bk_ev(Ev::Def(l, srcs.to_vec()));
+                // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
+                // not what the closures whose results hold no reference borrow (Bk::confined))
+                let ty = self.bk.locals[l as usize].ty;
+                if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty, 0) {
+                    let kept: Vec<Src> = srcs.iter().copied().filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    self.bk_ev(Ev::Def(l, kept));
+                } else {
+                    self.bk_ev(Ev::Def(l, srcs.to_vec()));
+                }
                 let mut direct = vec![];
                 self.bk_direct(init, &mut direct);
                 if !direct.is_empty() {

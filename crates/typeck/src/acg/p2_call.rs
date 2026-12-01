@@ -100,24 +100,6 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
-    /// A method call while some closure's capture loans are confined to it (Bk::confined): its result holds them only
-    /// where its type may hold the closure (`filter(..)`'s `Filter<I, P>`), not where it cannot (`collect()`'s `Vec<&T>`)
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn method_call_confined(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
-        self.bk_frame();
-        let r = self.method_call(e, expected);
-        let srcs = self.bk_frame_end_quiet();
-        let apart = r.as_ref().is_ok_and(|x| borrowck::holds_no_closure(self.prog, x.1, 0));
-        for s in srcs {
-            if apart && matches!(s, borrowck::Src::Loan(ln) if self.bk.confined.contains_key(&ln)) {
-                continue;
-            }
-            self.bk.src(s);
-        }
-        r
-    }
-
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
@@ -3377,8 +3359,10 @@ impl Cx<'_> {
         // (a receiver under more references than that: the probe's steps deref it to where a method of `impl Tr for
         // &X` takes it as it is, `rr.f()` of `rr: &&&str` (its `&self` one at `&&str`), `(&x).g()` of `x: &S` (a `self`
         // one at `&S`, where a method of X's own of the name would come first, which is left to the lookup))
-        if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected)? {
-            return Ok(Some(r));
+        if matches!(t, Ty::Ref(_, Ty::Ref(..))) {
+            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected)? {
+                return Ok(Some(r));
+            }
         }
         // (`impl Tr for &i32` / `impl Tr for &S`: `T::__ref_m` with self `&&T`, for a receiver of type &T)
         if let Ty::Ref(_, inner) = t {

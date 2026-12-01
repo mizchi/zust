@@ -919,7 +919,18 @@ impl Solver<'_> {
     /// reference to it (`fn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b>` and `impl<'a, 'b> Bar<'b> for &'a u32`
     /// only, called as `foo1(&42)`): the one integer type whose reference implements those traits, as rustc selects
     /// `&{integer}: Bar<'b>`, not the i32 default
+    #[inline]
     pub fn int_lit_by_preds(&mut self, id: u32, pv: &[Option<u32>]) {
+        let prog = self.prog;
+        let any = *prog.ref_preds.get_or_init(|| prog.fn_preds.values().flatten().any(|p| matches!(p.0, crate::types::TySyn::Ref(..))));
+        if any {
+            self.int_lit_by_ref_preds(id, pv);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn int_lit_by_ref_preds(&mut self, id: u32, pv: &[Option<u32>]) {
         let prog = self.prog;
         let Some(preds) = prog.fn_preds.get(&id) else { return };
         let generics = &prog.sigs[id as usize].generics;
