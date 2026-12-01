@@ -176,6 +176,8 @@ type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
 
 thread_local! {
+    // Active only while recovering the source declaration of a failed scalar initializer.
+    static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -261,21 +263,6 @@ enum AdtShape {
 }
 
 /// The definition of a const / static
-impl ConstDef {
-    /// Whether the static's type may contain a function address, including one cast to a raw pointer.
-    pub fn may_hold_fn_address(&self) -> bool {
-        fn has(t: Ty, d: u32) -> bool {
-            d < 8 && match t {
-                Ty::Fn(_) | Ty::Struct(_) => true,
-                Ty::Ptr(_, e) => !e.is_fat(),
-                Ty::Array(e, _) | Ty::Ref(_, e) | Ty::Slice(e) => has(*e, d + 1),
-                _ => false,
-            }
-        }
-        has(self.ty, 0)
-    }
-}
-
 #[derive(Clone)]
 pub struct ConstDef {
     pub name: String,
@@ -883,6 +870,8 @@ pub struct Program {
     pub panic_handler: Option<u32>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
+    /// Anonymous values are checked at their declarations and have no name for lookup.
+    pub anonymous_consts: Vec<ConstDef>,
     pub const_index: FxMap<String, u32>,
     /// Associated consts (`S::N`) by their last name (`N`) (for over-approximating references)
     pub const_by_last: FxMap<String, Vec<u32>>,
@@ -1077,6 +1066,7 @@ fn gat_split(gn: &[&str]) -> (usize, usize) {
 pub const HOLE: u8 = 250;
 /// the key mark of a closure's fn-pointer instance in the instance table (not a type parameter)
 pub const FNPTR_MARK: u8 = 251;
+const FNONCE_MARK: u8 = 252;
 
 /// A lifted closure ([`crate::closure`])
 #[derive(Clone)]
@@ -1112,6 +1102,8 @@ pub struct Inst {
     pub sig: FnSig,
     /// a closure with no captures called through a fn pointer: no environment parameter (`let f: fn(i32) -> i32 = |x| x;`)
     pub fnptr: bool,
+    /// The by-value call entry takes ownership of the closure environment.
+    pub once: bool,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -1489,10 +1481,26 @@ impl Insts {
             args: args.clone(),
             sig,
             fnptr: false,
+            once: false,
         });
         self.map.insert((base, args), id);
         self.pending.push(id);
         Ok(id)
+    }
+
+    pub fn request_once(&mut self, prog: &Program, target: u32) -> u32 {
+        let base = self.body_of(target);
+        let args = self.get(target).map_or_else(Vec::new, |i| i.args.clone());
+        let mut key = args.clone();
+        key.push(Ty::Param(FNONCE_MARK));
+        if let Some(&id) = self.map.get(&(base, key.clone())) { return id; }
+        let mut sig = self.sig(prog, target).clone();
+        sig.symbol.push_str("#once");
+        let id = self.n_fns + self.list.len() as u32;
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true });
+        self.map.insert((base, key), id);
+        self.pending.push(id);
+        id
     }
 
     /// The fn-pointer instance of a closure with no captures: its signature without the environment parameter
@@ -1510,7 +1518,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -1890,6 +1898,7 @@ impl Program {
             impls: HashSet::default(),
             panic_handler: None,
             consts: vec![],
+            anonymous_consts: vec![],
             const_index: FxMap::default(),
             derived_peq: FxSet::default(),
             derived: FxMap::default(),
@@ -2482,9 +2491,14 @@ impl Program {
         }
         // The types of consts / statics
         let mut k = 0;
-        for (it, sm) in items.iter().zip(sums) {
+        for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
+                    if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
+                        if let Ok(ty) = p.resolve(t) {
+                            p.anonymous_consts.push(ConstDef { item: ii as u32, name: n.clone(), expr: e.clone(), ty, stat: None });
+                        }
+                    }
                     continue;
                 }
                 // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
@@ -4386,17 +4400,29 @@ impl Program {
                         x2.push(c);
                     }
                 }
-                match self.structs[self.base_of(sid) as usize].name.as_str() {
-                    "Vec" => {
-                        if let Some(&e) = self.structs[sid as usize].args.first() {
-                            let en: String = self.tn(e).chars().filter(|c| !c.is_whitespace()).collect();
-                            if x2 == en || (x2 == format!("&{en}") && self.implements(e, "Copy")) {
-                                return true;
-                            }
+                let base = self.base_of(sid);
+                let name = self.structs[base as usize].name.as_str();
+                if self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+                    let args = self.structs[sid as usize].args.as_slice();
+                    let item_name = |t| self.tn(t).split_whitespace().collect::<String>();
+                    let valid_key = |key| match name {
+                        "HashSet" | "HashMap" => self.implements(key, "Eq") && self.implements(key, "Hash"),
+                        "BinaryHeap" | "BTreeSet" | "BTreeMap" => self.implements(key, "Ord"),
+                        _ => true,
+                    };
+                    match (name, args) {
+                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) if valid_key(e) => {
+                            let item = item_name(e);
+                            if x2 == item || (x2 == format!("&{item}") && self.implements(e, "Copy")) { return true; }
                         }
+                        ("HashMap" | "BTreeMap", &[k, v]) if valid_key(k) => {
+                            let (key, value) = (item_name(k), item_name(v));
+                            if x2 == format!("({key},{value})") || x2 == format!("(&{key},&{value})")
+                                && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
+                        }
+                        ("String", _) if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
+                        _ => {}
                     }
-                    "String" if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
-                    _ => {}
                 }
                 // (a program's own impls for the type: one whose argument is the bound's (`impl Extend<u8> for Bits`
                 // is no `Extend<bool>`), or one with the impl's parameters in it, which is taken to fit)
@@ -5472,6 +5498,12 @@ impl Program {
         }
     }
 
+    /// A path call to a user trait with a blanket impl must keep its receiver argument intact.
+    /// Rewriting it as a method call would let autoderef change the inferred `Self` (#370).
+    pub fn has_user_blanket_impl(&self, tr: &str) -> bool {
+        self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
+    }
+
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
     /// `self`: Some(None)); None when tr declares no method m taking self
     pub fn trait_recv_kind(&self, tr: &str, m: &str) -> Option<Option<bool>> {
@@ -5669,7 +5701,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "split_at" | "split_at_mut" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -5750,6 +5782,26 @@ impl Program {
         Some(id)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fnptr_default(&self, t: Ty, name: &str) -> Option<u32> {
+        let mut found = None;
+        for (pt, tr) in &self.fnptr_impls {
+            if !pt.map_or_else(|| self.has_kind_impl(t, tr), |pt| pt == t) {
+                continue;
+            }
+            let d = self.traits.get(tr).into_iter().flatten().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name));
+            if let Some(d) = d {
+                // (two traits' defaults of the name: not this lookup's to choose)
+                if found.is_some_and(|f| f != d) {
+                    return None;
+                }
+                found = Some(d);
+            }
+        }
+        found
+    }
+
     pub fn prim_method(&self, t: Ty, name: &str) -> Option<u32> {
         // (not a program's own `struct v128`, which is not the vector `tn` names)
         let direct = self.tn(t);
@@ -5825,6 +5877,13 @@ impl Program {
                 if let Some(&d) = self.traits.get(tr).into_iter().flatten().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name)) {
                     return Some(d);
                 }
+            }
+        }
+        // (a default method of a trait the program implements for a raw pointer, a fn pointer or `!`: `unpack` of
+        // `unsafe impl<'a> Unpack<'a> for *mut String` (fnptr_impls; normalize-under-binder/issue-62529-6))
+        if matches!(t, Ty::Ptr(..) | Ty::Fn(_) | Ty::Never) && !self.fnptr_impls.is_empty() {
+            if let Some(d) = self.fnptr_default(t, name) {
+                return Some(d);
             }
         }
         let mut found = None;
@@ -6302,6 +6361,17 @@ impl Program {
         Ok(self.const_int_t(name, depth)?.0)
     }
 
+    /// Recover the declaration that produced E0080 while evaluating an initializer.
+    pub fn const_error_origin(&self, evaluate: impl FnOnce() -> Option<String>) -> Option<(String, Option<&ConstDef>)> {
+        CONST_ERROR_ROOT.with(|root| {
+            let previous = root.replace(Some(None));
+            let error = evaluate();
+            let index = root.replace(previous).flatten();
+            let error = error.filter(|e| e.ends_with("(E0080)"))?;
+            Some((error, index.map(|i| &self.consts[i as usize])))
+        })
+    }
+
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
     /// consts), and whether it is another constant's (parsed from that constant's text)
     fn const_part(&self, b: &crate::parse::Expr, depth: u32, pick: &dyn Fn(&crate::parse::Expr) -> Option<crate::parse::Expr>) -> R<(crate::parse::Expr, bool)> {
@@ -6623,7 +6693,14 @@ impl Program {
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
         // (its places are in its initializer's text, not the source's)
-        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(unplaced)?;
+        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
+            if e.ends_with("(E0080)") {
+                CONST_ERROR_ROOT.with(|root| {
+                    if root.get() == Some(None) { root.set(Some(Some(ci))); }
+                });
+            }
+            unplaced(e)
+        })?;
         Ok(match decl {
             Some(it) => (it.wrap(v), Some(it)),
             None => (v, t),
@@ -7528,6 +7605,39 @@ impl Program {
         Some(s)
     }
 
+    /// Whether the bounds of a placeholder's associated type (assoc_placeholder) are all that may make it implement a
+    /// trait: the bounds the trait puts on it, and the owning fn's where clauses on it as `T::Out: Bound`. So where
+    /// the owning fn is a free fn none of whose other where clauses names the associated type (`<T as Tr>::Out:
+    /// Copy`, `for<'a> <&'a T as Tr>::Out: Copy`), and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`)
+    pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
+        fn names(t: &TySyn, n: &str, depth: u32) -> bool {
+            if depth > 16 {
+                return true;
+            }
+            match t {
+                TySyn::Assoc(b, a) => crate::ast_types::split_trait_assoc(a).0.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == n || names(b, n, depth + 1),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, n, depth + 1),
+                TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| names(x, n, depth + 1)),
+                TySyn::Dyn(d) => d.contains(n),
+                _ => false,
+            }
+        }
+        let Some((base, _, name)) = self.assoc_placeholder_of(s) else { return false };
+        let Some((id, k)) = self.placeholder_owner(base) else { return false };
+        let Some(sg) = self.sigs.get(id as usize) else { return false };
+        if sg.self_ty.is_some() || sg.impl_of.is_some() || sg.trait_of.is_some() || self.closures.contains_key(&id) {
+            return false;
+        }
+        let word = |x: &str| x.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
+        if self.structs[base as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| word(b))) {
+            return false;
+        }
+        let Some(gname) = sg.generics.get(k as usize).map(|g| g.0.as_str()) else { return false };
+        self.fn_preds.get(&id).is_none_or(|ps| {
+            ps.iter().all(|(t, q, _)| !names(t, &name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
+        })
+    }
+
     /// t is a placeholder or has one in it (`&G#`, `Vec<T#>`)
     pub fn holds_placeholder(&self, t: Ty, depth: u32) -> bool {
         if depth > 16 {
@@ -8309,6 +8419,12 @@ impl Program {
 
     /// The first of fn `base`'s where clauses on other than a parameter that its instance for `args` does not meet
     /// (`where T::A: Bar`), as the instance's error: none when they hold or cannot be told
+    /// Whether an impl of the program's of trait tr is for a reference (`impl Tr for &S`, `impl<T> Tr for &W<T>`,
+    /// `impl<T: Tr> Tr for &T`)
+    pub fn ref_impls_trait(&self, tr: &str) -> bool {
+        self.ref_impls.iter().any(|(_, t)| t == tr) || self.ref_impl_pats.iter().any(|(_, t, _, _)| t == tr) || self.ref_impls_of.contains_key(tr)
+    }
+
     pub fn fn_pred_error(&self, base: u32, args: &[Ty]) -> Option<String> {
         // (the where clauses on other than a parameter, `where T::A: Bar`: the type each names for these arguments,
         // normalized by the trait that gives it, must meet the bound. Bounds of the program's traits only, as for the
@@ -8322,6 +8438,17 @@ impl Program {
             // trait object in it; as for the supertraits and item bounds of impls)
             if self.opaque_to_impls(st) {
                 continue;
+            }
+            // (`for<'b> &'b I: Iterator<Item = &'b ()>` with I a Map: no impl of std's makes a shared reference an
+            // iterator, nor one of the program's but one for a reference. Whatever the reference is to, a placeholder's
+            // closure too (`self.bar(collection)` in bar's own body, relate-bound-region-ice-144033); not in the
+            // instance that checks the fn's own body, nor of a placeholder itself, which a where clause may give)
+            if let Ty::Ref(false, inner) = st {
+                let own_body = args.iter().all(|&a| matches!(a, Ty::Struct(s) if self.is_placeholder(s)));
+                let iter = bounds.iter().any(|tr| tr.split('<').next().unwrap_or(tr).trim() == "Iterator");
+                if iter && !own_body && !matches!(*inner, Ty::Struct(s) if self.is_placeholder(s)) && !self.ref_impls_trait("Iterator") {
+                    return Some(format!("`{}` is not an iterator: the trait `Iterator` is not implemented for it {}", self.tn(st), crate::traits::SOLVED_NO));
+                }
             }
             // (nor one with a placeholder in it: the instance checks the generic fn's own body, where its where
             // clauses are what it may assume, not what it must prove (`where &'max G: Get`))
@@ -11115,7 +11242,7 @@ impl Program {
         None
     }
 
-    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each name once)
+    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each declaration once)
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
         let mut out: Vec<u32> = self.traits.get(tr).cloned().unwrap_or_default();
@@ -11127,8 +11254,7 @@ impl Program {
             }
             seen.push(s.clone());
             for &d in self.traits.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let m = self.names[d as usize].rsplit("::").next();
-                if !out.iter().any(|&o| self.names[o as usize].rsplit("::").next() == m) {
+                if !out.contains(&d) {
                     out.push(d);
                 }
             }
@@ -11521,7 +11647,7 @@ const BUILTIN_STR: &[&str] = &[
 /// Program::builtin_static: std's own methods of a slice (by reference)
 const BUILTIN_SLICE: &[&str] = &[
     "len", "is_empty", "first", "last", "split_first", "split_last", "get", "get_unchecked", "as_ptr", "as_ptr_range", "iter", "windows", "chunks", "chunks_exact",
-    "rchunks", "rchunks_exact", "split_at", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
+    "rchunks", "rchunks_exact", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];

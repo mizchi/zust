@@ -8232,3 +8232,93 @@ fn part101_type_parameters_of_fn_pointers_solved_by_closures() {
     // lines 3, 10 and 14))
     errors_at("pub struct D<O>(fn(u8) -> O);\npub fn a() -> String {\n    let c = D::<String>(|_| 3);\n    c.0(1)\n}\npub fn g<O>(f: fn(u8) -> O) -> O {\n    f(1)\n}\npub fn h() -> u8 {\n    g::<u8>(|_| \"x\")\n}\npub fn k() -> i32 {\n    let y = 2;\n    let c = D(|_| y);\n    c.0(1)\n}\nfn main() {}\n", &[(3, "mismatched types"), (10, "mismatched types"), (14, "mismatched types")], "mismatched");
 }
+
+#[test]
+fn part102_paths_through_associated_types_of_type_parameters() {
+    // (`P::E::inject(&())` in an instance where P::E is `Fam<usize>`, of `impl<T: 'static> Inject for Fam<T>`: the impl's
+    // type arguments come from that type, as `T::dec(r)`'s do (normalize-under-binder/issue-62529-1, rustc 1.97 accepts
+    // it))
+    errors_at("use std::marker::PhantomData;\npub trait Inject {\n    fn inject(_: &()) -> u8;\n}\npub struct Fam<T>(PhantomData<T>);\nimpl<T: 'static> Inject for Fam<T> {\n    fn inject(_: &()) -> u8 {\n        1\n    }\n}\npub trait Execute {\n    type E: Inject;\n    fn execute(self, v: u8);\n}\npub struct W<Q>(PhantomData<Q>);\nimpl<Q: Inject> Execute for W<Q> {\n    type E = Q;\n    fn execute(self, _v: u8) {}\n}\npub fn task<P: Execute>(p: P) {\n    let q = P::E::inject(&());\n    p.execute(q);\n}\npub fn main2() {\n    task(W::<Fam<usize>>(PhantomData));\n}\nfn main() {}\n", &[], "assoc path");
+}
+
+#[test]
+fn part102_type_parameters_from_where_clauses_only_candidate() {
+    // (a type parameter that only a where clause on another type names: the one impl of the trait for that type
+    // decides it, under a binder too, and in a generic body the caller's where clause does
+    // (normalize-under-binder/issue-80706); each checked against rustc 1.97)
+    errors_at("trait Tr<S> {}\nstruct A;\nstruct M;\nimpl Tr<M> for A {}\nfn run<S>() where A: Tr<S> {}\ntrait Hr<S> { fn get(&self) -> S; }\nstruct B<'a>(&'a u8);\nimpl<'a> Hr<u32> for B<'a> { fn get(&self) -> u32 { *self.0 as u32 } }\nfn make<S: Default>() -> S where for<'a> B<'a>: Hr<S> { S::default() }\nfn inner<S>() -> usize where for<'a> B<'a>: Hr<S> { std::mem::size_of::<S>() }\nfn outer<S>() -> usize where for<'a> B<'a>: Hr<S> { inner() }\npub fn f() -> u32 {\n    run();\n    let x = make();\n    x + outer::<u32>() as u32\n}\nfn main() {}\n", &[], "only candidate");
+    // (two impls (rustc's E0283), or none for the type (E0277): still not inferred)
+    errors_at("trait Tr<S> {}\nstruct A;\nstruct C;\nstruct M;\nstruct N;\nimpl Tr<M> for A {}\nimpl Tr<N> for A {}\nimpl Tr<M> for C {}\nfn run<S>() where A: Tr<S> {}\nfn other<S>() where M: Tr<S> {}\npub fn f() {\n    run();\n}\npub fn g() {\n    other();\n}\nfn main() {}\n", &[(12, "cannot infer type parameter `S`"), (15, "cannot infer type parameter `S`")], "no single candidate");
+}
+
+#[test]
+fn part102_default_methods_of_impls_for_raw_and_fn_pointers() {
+    // (`p.get()` with `impl Tr for *mut String {}` and Tr's default `get(&self)`, in a generic body too, and of an impl
+    // for a fn pointer type (normalize-under-binder/issue-62529-6's `self.1.unpack()`); each checked against rustc 1.97)
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for *mut String { fn own(&self) -> u8 { 3 } }\ntrait Fp { fn twice(&self) -> u8 { 2 } }\nimpl Fp for fn() -> u8 {}\nfn g<U: Tr>(u: U) -> u8 { u.get() + u.own() }\nfn h() -> u8 { 1 }\npub fn f() -> u8 {\n    let mut s = String::new();\n    let p: *mut String = &mut s;\n    let k: fn() -> u8 = h;\n    p.own() + p.get() + g(p) + k.twice()\n}\nfn main() {}\n", &[], "pointer defaults");
+    // (a pointer type the impl is not for: rustc's E0599)
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } }\nimpl Tr for *mut String {}\npub fn f() -> u8 {\n    let s = String::new();\n    let q: *const String = &s;\n    q.get()\n}\nfn main() {}\n", &[(6, "raw pointer method `get`")], "other pointer type");
+    // (a fn item is not a fn pointer: an impl's method for a fn pointer type, its trait's default, or a where clause on
+    // Self that only such an impl gives (`main.do_stuff()`, traits/fn-pointer/suggest-wrap-parens-method.rs) is an error
+    // on it (rustc's E0599, E0277))
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for fn() -> u8 { fn own(&self) -> u8 { 3 } }\ntrait Foo {}\nimpl Foo for fn() {}\ntrait Bar { fn do_stuff(&self) where Self: Foo {} }\nimpl<T> Bar for T {}\nfn h() -> u8 { 1 }\nfn k() {}\npub fn a() -> u8 { h.own() }\npub fn b() -> u8 { h.get() }\npub fn c() { k.do_stuff() }\npub fn d() -> u8 { let p: fn() -> u8 = h; p.own() + p.get() }\nfn main() {}\n", &[(9, "no method named `own` found for fn item"), (10, "no method named `get` found for fn item"), (11, "`fn(): Foo` is not satisfied")], "fn items");
+}
+
+#[test]
+fn part102_unit_patterns_of_closure_parameters() {
+    // (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`: the `()` pattern makes the parameter the unit type, not the
+    // struct of an empty tuple (normalize-under-binder/issue-62529-2's `C::<Id<_>, _>(|()| 3)`, checked against rustc 1.97))
+    errors_at("struct E<I>(fn(I) -> u8);\nstruct C<I, O>(fn(I) -> O);\nfn g<I>(f: fn(I) -> u8, i: I) -> u8 { f(i) }\npub fn f() -> String {\n    let e = E::<_>(|()| 3);\n    let e2: E<()> = E(|()| 4);\n    let r = g(|()| 5, ());\n    let c = |()| 6u8;\n    let d = C(|()| 7u8);\n    let h = C::<(), _>(|()| 8u16);\n    let k = |((), x): ((), u8)| x;\n    format!(\"{} {} {} {} {} {} {}\", (e.0)(()), (e2.0)(()), r, c(()), (d.0)(()), (h.0)(()), k(((), 9)))\n}\nfn main() {}\n", &[], "unit patterns");
+}
+
+#[test]
+fn part103_impl_where_clauses_on_rigid_projections_of_placeholders() {
+    // (a coercion to a trait object whose impl asks a trait of a projection of its parameter (`<P as ProcA>::Item:
+    // Clone`), in a generic body whose parameter's bounds are all it has: the projection is rigid, and only the
+    // bounds the trait puts on the associated type give it a trait (rustc's E0277,
+    // leak-check/trait-object-assoc-type-bound-unsatisfied.rs); each checked against rustc 1.97)
+    errors_at("trait Wrap { fn foo(&mut self); }\npub trait ProcA { type Item; }\npub trait MyT {}\nimpl MyT for u8 {}\nstruct WA<P>(P); struct WB<P>(P); struct WC<P>(P);\nimpl<P> Wrap for WA<P> where P: ProcA, <P as ProcA>::Item: Clone { fn foo(&mut self) {} }\nimpl<P> Wrap for WB<P> where P: ProcA, <P as ProcA>::Item: MyT { fn foo(&mut self) {} }\nimpl<P> Wrap for WC<P> where P: ProcA, P::Item: Iterator { fn foo(&mut self) {} }\npub fn a<P: ProcA + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WA(p)) }\npub fn b<P: ProcA + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WB(p)) }\npub fn c<P: ProcA + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WC(p)) }\nfn main() {}\n", &[(9, "`WA<P>: Wrap` is not satisfied"), (10, "`WB<P>: Wrap` is not satisfied"), (11, "`WC<P>: Wrap` is not satisfied")], "rigid projections");
+    // (the declaration's bounds, the trait's where clauses on it, a blanket impl, Sized, and the fn's own where clause
+    // on the projection give it)
+    errors_at("trait Wrap { fn foo(&mut self); }\nstruct Wrapper<P>(P);\npub trait Process<'a> { type Item; fn bar(&'a self); }\npub trait ProcB { type Item: Iterator<Item = u8>; }\npub trait ProcC where Self::Item: Clone { type Item; }\npub trait ProcD { type Item: DoubleEndedIterator; }\npub trait Mine {}\nimpl<T> Mine for T {}\nstruct WB<P>(P); struct WC<P>(P); struct WD<P>(P); struct WE<P>(P); struct WF<P>(P);\nimpl<P> Wrap for WB<P> where P: ProcB, <P as ProcB>::Item: Iterator { fn foo(&mut self) {} }\nimpl<P> Wrap for WC<P> where P: ProcC, <P as ProcC>::Item: Clone { fn foo(&mut self) {} }\nimpl<P> Wrap for WD<P> where P: ProcD, <P as ProcD>::Item: Iterator { fn foo(&mut self) {} }\nimpl<P> Wrap for WE<P> where P: ProcB, <P as ProcB>::Item: Mine { fn foo(&mut self) {} }\nimpl<P> Wrap for WF<P> where P: ProcB, <P as ProcB>::Item: Sized { fn foo(&mut self) {} }\npub fn b<P: ProcB + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WB(p)) }\npub fn c<P: ProcC + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WC(p)) }\npub fn d<P: ProcD + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WD(p)) }\npub fn e<P: ProcB + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WE(p)) }\npub fn f<P: ProcB + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WF(p)) }\npub fn g<P>(p: P) -> Box<dyn Wrap> where P: ProcB + 'static, <P as ProcB>::Item: Clone { Box::new(WB(p)) }\nfn main() {}\n", &[], "projections given");
+}
+
+#[test]
+fn part103_where_clauses_that_a_shared_reference_is_an_iterator() {
+    // (`need(c)` with `fn need<I>(_: I) where for<'b> &'b I: Iterator<Item = &'b ()>` and c a Map: no impl makes a
+    // shared reference an iterator, in a generic body too (rustc's E0277, relate-bound-region-ice-144033); each checked
+    // against rustc 1.97)
+    errors_at("fn need<I>(_: I) where for<'b> &'b I: Iterator<Item = &'b ()> {}\nfn need2<I>(_: I) where for<'b> &'b I: Iterator {}\npub fn a() { let c = std::iter::empty::<()>().map(|_| &()); need(c); }\npub fn b() { need2(vec![1u8]); }\npub fn g<T>(_: T) { let c = std::iter::empty::<()>().map(|_| &()); need(c); }\nfn main() {}\n", &[(3, "is not an iterator"), (4, "`&Vec<u8>` is not an iterator"), (5, "is not an iterator")], "shared reference iterators");
+    // (an impl of the program's for a reference, `&mut I`, the fn's own clause, and a caller's clause on its parameter)
+    errors_at("pub struct MyIter(u8);\nimpl<'a> Iterator for &'a MyIter { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\nfn need<I>(_: I) where for<'b> &'b I: Iterator {}\nfn needm<I>(_: I) where for<'b> &'b mut I: Iterator {}\npub fn own<I>(_: I) where for<'b> &'b I: Iterator {}\npub fn fwd<T>(t: T) where for<'b> &'b T: Iterator { need(t) }\npub fn a() { need(MyIter(1)); needm(std::iter::empty::<u8>()); needm(vec![1u8].into_iter()); }\nfn main() {}\n", &[], "reference iterators given");
+}
+
+#[test]
+fn part103_closure_trait_objects_under_binders() {
+    // (`dyn for<'b> Fn(&'b u8) -> u8` is `dyn Fn(&u8) -> u8`, and a higher-ranked one is a subtype of its instances
+    // (`&dyn Fn(&'static i32) -> &'static i32`): codegen/issue-55976, codegen/sub-principals-in-codegen; each checked
+    // against rustc 1.97)
+    errors_at("pub fn a() -> u8 {\n    let f: Box<dyn for<'b> Fn(&'b u8) -> u8> = Box::new(|x| *x);\n    let g: Box<dyn Fn(&u8) -> u8> = f;\n    g(&1)\n}\npub fn b() -> i32 {\n    let subtype: &(dyn for<'a> Fn(&'a i32) -> &'a i32) = &|x| x;\n    let supertype: &(dyn Fn(&'static i32) -> &'static i32) = subtype;\n    *supertype(&3)\n}\nfn type_error<T>(_selector: for<'a> fn(&'a Vec<Box<dyn for<'b> Fn(&'b u8)>>) -> &'a Vec<Box<dyn Fn(T)>>) {}\npub fn c() { type_error(|x| &x); }\nfn main() {}\n", &[], "dyn binders");
+    // (an instance is no higher-ranked one, and `for<'b> Fn(&'b u8, &'b u8)` is not `Fn(&u8, &u8)`: rustc's E0308)
+    errors_at("pub fn a(supertype: &(dyn Fn(&'static i32) -> &'static i32)) -> i32 {\n    let back: &(dyn Fn(&i32) -> &i32) = supertype;\n    *back(&1)\n}\npub fn b(f: Box<dyn for<'b> Fn(&'b u8, &'b u8) -> u8>) -> u8 {\n    let g: Box<dyn Fn(&u8, &u8) -> u8> = f;\n    g(&1, &2)\n}\nfn main() {}\n", &[(2, "mismatched types"), (6, "mismatched types")], "dyn binders apart");
+}
+
+#[test]
+fn part103_moves_of_placeholders_associated_types() {
+    // (a value of a placeholder's associated type that nothing bounds by Copy is moved: `a(g1) + a(g1)` with `g1:
+    // B::Gamma` (rustc's E0382, moves/region-var-in-moved-ty-issue-133118's shape); each checked against rustc 1.97)
+    errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn r<B: Beta>(g1: B::Gamma) -> usize where B::Gamma: Alpha { a(g1) + a(g1) }\npub fn s<B: Beta>(g1: B::Gamma) -> (B::Gamma, B::Gamma) { (g1, g1) }\nfn main() {}\n", &[(4, "use of moved value: `g1`"), (5, "use of moved value: `g1`")], "projection moves");
+    // (Copy from the declaration, the trait's where clause, the fn's where clause, qualified or not; a reference)
+    errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub trait Cpy { type Out: Copy; }\npub trait Wc where Self::Out: Copy { type Out; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn c1<B: Cpy>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c2<B: Wc>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c3<B: Beta>(g: B::Gamma) -> usize where B::Gamma: Copy { a(g) + a(g) }\npub fn c4<B: Beta>(g: <B as Beta>::Gamma) -> usize where <B as Beta>::Gamma: Copy { a(g) + a(g) }\npub fn c5<B: Beta>(g: &B::Gamma) -> usize { a(g) + a(g) }\nfn main() {}\n", &[], "projection copies");
+}
+
+#[test]
+fn part103_struct_where_clauses_on_themselves_with_no_bounds() {
+    // (`struct Bar where for<'a> &'a mut Self:;`: a predicate with no bounds asks its type to be well formed, which asks
+    // the struct's where clauses again: rustc's E0275 (higher-ranked/trait-bounds/issue-95230.rs); each checked against
+    // rustc 1.97)
+    errors_at("pub struct Bar\nwhere\n    for<'a> &'a mut Self:;\nfn main() {}\n", &[(3, "overflow evaluating whether")], "self wf");
+    errors_at("pub struct Bar(u8) where Vec<Bar>:;\nfn main() {}\n", &[(1, "overflow evaluating whether `Vec")], "self wf vec");
+    // (with bounds, or of another type: no overflow)
+    errors_at("pub struct Bar where for<'a> &'a Self: Sized;\npub struct Baz<T>(T) where Vec<T>:, for<'a> &'a mut T:;\nfn main() {}\n", &[], "no overflow");
+}

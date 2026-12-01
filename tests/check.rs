@@ -663,6 +663,33 @@ fn feature_gated_attributes_and_abis() {
     assert_eq!(first("#[doc = \"x\"]\n#[repr(C)]\nstruct S;\nfn main() {}\n"), None);
 }
 
+#[test]
+fn linkage_attribute_argument_feature_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    for (attr, item, feat, line, col, message) in [
+        ("#[link(name = \"m\", /*注*/ cfg(false))]", "extern \"C\" {}", "link_cfg", 1, 26, "link cfg is unstable"),
+        ("#[used(linker)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(linker)]` is currently unstable"),
+        ("#[used(r#compiler,)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(compiler)]` is currently unstable"),
+        ("#[link(name = \"cfg(foo)\",\n  /* note */ cfg(any(unix, windows)))]", "extern \"C\" {}", "link_cfg", 2, 14, "link cfg is unstable"),
+    ] {
+        let src = format!("{attr}\n{item}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((line, col, format!("{message} (E0658)"))));
+        assert_eq!(first(&format!("#![feature({feat})]\n{src}")), None);
+    }
+    assert_eq!(first("#[used]\nstatic X: u8 = 0;\n#[link(name = \"cfg(foo)\")]\nextern \"C\" {}\nfn main() {}"), None);
+}
+
+#[test]
+fn gated_attr_stops_before_macro_input_in_a_function_body() {
+    let src = r##"#[doc = r#"]"#]
+#[doc = stringify!(#[used(linker)])]
+fn main() { let _ = stringify!(#[used(linker)]); }"##;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 /// unused_imports reads a `use` past its outer attributes: `#[deprecated] #[cfg(not(FALSE))] use std::fs;` is unused;
 /// a `cfg` that is false strips it, an allow of the lint leaves it alone
 #[test]
@@ -2562,6 +2589,30 @@ fn link_names_and_members_rustc_rejects() {
 }
 
 #[test]
+fn documented_associated_type_in_macro_expansion() {
+    let src = r#"
+macro_rules! members {
+    () => {
+        /// Error type.
+        #[doc = "May contain a closing ] in its documentation."]
+        type Error;
+        fn make() -> Result<Self, Self::Error>;
+    };
+}
+trait Fallible: Sized { members!(); }
+struct W;
+impl Fallible for W {
+    type Error = u8;
+    fn make() -> Result<Self, Self::Error> { Err(42) }
+}
+fn main() { assert_eq!(W::make().err(), Some(42)); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn elided_lifetimes_and_foreign_bodies() {
     // (E0726, and a fn with a body in an extern block, at the lines rustc 1.100 reports them)
     let first = |src: &str| {
@@ -3325,24 +3376,28 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let div = |l: usize, c: usize| e(l, c, "attempt to divide `1_u8` by zero");
     let max1 = |l: usize, c: usize| over(l, c, "u8::MAX + 1_u8");
     assert_eq!(all(src), vec![div(1, 18), max1(2, 24), div(3, 17), max1(4, 26), max1(5, 16), max1(6, 16), max1(8, 22)]);
-    // (one zustc cannot place is still an error, at its constant's line: through an associated constant (rustc's is
-    // at that constant), from a macro (rustc's is in its body))
+    // Referenced associated constants and macro-generated declarations point to the failing operator.
     let src = "struct T;\nimpl T {\n    const W: u8 = 0 - 1;\n}\nconst X: u8 = T::W + 0;\nmacro_rules! k {\n    ($n:ident) => {\n        const $n: u8 = 255 + 1;\n    };\n}\nk!(M);\nfn main() {}\n";
-    let d = all(src);
-    assert_eq!(d.iter().map(|d| d.0).collect::<Vec<_>>(), vec![5, 11], "{d:?}");
-    assert!(d[0].2.ends_with("attempt to compute `0_u8 - 1_u8`, which would overflow (E0080)") && d[1].2.ends_with("attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)"), "{d:?}");
-    // (not when another constant has the same error placed and this one does not read it: A's and T::W's (at X's
-    // line, zustc's place; rustc's is at W, 4:19))
+    assert_eq!(all(src), vec![over(3, 19, "0_u8 - 1_u8"), max1(8, 24)]);
+    // Independent constants with identical messages both have a primary diagnostic.
     let src = "const A: u8 = 200 + 100;\nstruct T;\nimpl T {\n    const W: u8 = 200 + 100;\n}\nconst X: u8 = T::W + 0;\nfn main() {}\n";
-    assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8"), (6, 1, "in constant `X`: attempt to compute `200_u8 + 100_u8`, which would overflow (E0080)".to_string())]);
+    assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8"), over(4, 19, "200_u8 + 100_u8")]);
     // (one a macro writes that reads a constant whose error is placed: that one's only)
     let src = "const Y: u8 = 200 + 100;\nmacro_rules! k {\n    ($n:ident) => {\n        const $n: u8 = Y + 0;\n    };\n}\nk!(X);\nfn main() {}\n";
     assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8")]);
-    // (through `&`, `==`, `^` / `|` and `!` of an associated constant that fails: at each one's line (zustc's place;
-    // rustc's is at W, 3:19, with a note at each))
+    // These uses all report the operation in the same associated constant.
     let src = "struct T;\nimpl T {\n    const W: u8 = 255 + 1;\n}\nconst X: u8 = T::W & 1;\nconst B: bool = T::W == 0;\nconst C: u8 = T::W ^ 1 | 0;\nconst D: u8 = !T::W;\nfn main() {}\n";
-    let at = |l: usize, n: &str| (l, 1, format!("in constant `{n}`: attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)"));
-    assert_eq!(all(src), vec![at(5, "X"), at(6, "B"), at(7, "C"), at(8, "D")]);
+    assert_eq!(all(src), vec![max1(3, 19)]);
+    let src = "macro_rules! unused { () => { const A: u8 = 1 / 0; }; }\nconst A: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15)]);
+    let src = "static mut A: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(1, 20)]);
+    let src = "const B: u8 = 255+1;\nconst A: u8 = if false { B } else { 255+1 };\nfn main() { let _ = A; }";
+    assert_eq!(all(src), vec![max1(1, 15), max1(2, 37)]);
+    let src = "struct S { bytes: [u8; 2] }\nconst _: u8 = 255+1;\nconst _: (u8, u8) = (1, 255+1);\nconst X: S = S { bytes: [0, 255+1] };\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15), max1(3, 25), max1(4, 29)]);
+    let src = "#![allow(arithmetic_overflow)]\nstruct T<X>(X);\nimpl<X> T<X> { const BAD: u8 = 255+1; }\nfn main() {}";
+    assert!(all(src).is_empty());
     // (the declaration, not one in a comment or a string)
     let src = "// const A: u8 = 1 / 0;\n/* const A: u8 = 1 / 0; */\nconst S: &str = \"const A: u8 = 1 / 0;\";\nconst A: u8 = 255 + 1;\nfn main() {}\n";
     assert_eq!(all(src), vec![max1(4, 15)]);

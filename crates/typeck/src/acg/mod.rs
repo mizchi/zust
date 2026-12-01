@@ -502,6 +502,121 @@ fn record_types(prog: &Program, inl: &Inline, body_id: u32, root: u32, line_base
     sink.lock().unwrap().insert(prog.names[body_id as usize].clone(), (prog.names[root as usize].clone(), v));
 }
 
+impl<'p> Cx<'p> {
+    fn new(prog: &'p Program, insts: &'p Mutex<Insts>, inl: &'p Inline, signature: &Signature, margs: crate::ast_infer::MacroArgs) -> Self {
+        Self {
+            b: FunctionBuilder::new(signature),
+            bk: Default::default(),
+            rg: Default::default(),
+            prog,
+            scopes: vec![vec![]],
+            loops: vec![],
+            ret: Ty::Unit,
+            is_main: false,
+            user_code: true,
+            int_as_float: 0,
+            raw_ref: 0,
+            const_hint: None,
+            unsafe_ok: 0,
+            overflow_checks: prog.overflow_checks,
+            traps: vec![],
+            origin: ItemOrigin::default(),
+            fn_aliases: vec![],
+            stmt_i: 0,
+            loc_used: false,
+            index_panic_block: None,
+            caller_loc: false,
+            caller_locs: vec![],
+            caller_in: None,
+            self_sid: None,
+            sret: None,
+            fresh: Default::default(),
+            env_rigid: false,
+            ret_call: None,
+            dst_hint: None,
+            adt_targs: None,
+            peek_ret: None,
+            frefs: HashMap::default(),
+            lets: Default::default(),
+            addr_taken: Default::default(),
+            caps: vec![],
+            fake_reads: vec![],
+            root: u32::MAX,
+            generic_args: vec![],
+            gen_params: vec![],
+            gen_lets: vec![],
+            gen_pending: None,
+            closure_ix: Default::default(),
+            explicit_traits: HashMap::default(),
+            explicit_trait: None,
+            keep_overload: std::cell::Cell::new(None),
+            closure_hint: None,
+            closure_bound: None,
+            closure_prelude: false,
+            closure_fn_only: false,
+            lub_fnptr: 0,
+            hr_lost: vec![],
+            clo_ann: vec![],
+            clo_ret_param: vec![],
+            clo_ret_from: vec![],
+            seg_self: None,
+            seg_targs: None,
+            loop_bounds: vec![],
+            pending_bound: None,
+            pending_pair: None,
+            checked: (None, vec![]),
+            hoisted: vec![],
+            in_fmt_args: 0,
+            late_flags: vec![],
+            parts: vec![],
+            pat_moved: vec![],
+            pat_vars: vec![],
+            or_groups: Default::default(),
+            rel_parts: None,
+            index_owns: false,
+            index_read: 0,
+            scrut_mut: false,
+            ann_init: 0,
+            part_vars: vec![],
+            known_var: vec![],
+            owned: vec![],
+            temps: vec![],
+            owned_binds: 0,
+            at_binds: vec![],
+            at_pat_at: None,
+            dead_stmt: false,
+            last_scrut: None,
+            env: Default::default(),
+            insts,
+            requested: vec![],
+            datas: vec![],
+            data_relocs: vec![],
+            vtables: vec![],
+            cmp_depth: 0,
+            pending_label: None,
+            keep: vec![],
+            margs: std::sync::Arc::new(margs),
+            texts: Default::default(),
+            mbase: Default::default(),
+            mstart: Default::default(),
+            inl,
+            inline_ret: None,
+            inline_depth: 0,
+            deref_depth: 0,
+            inlined: 0,
+            try_into_hint: None,
+            types_rec: false,
+        }
+    }
+}
+
+/// Builds a static initializer's vtable before code placement, requesting its generic methods and drop glue.
+pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: crate::ast_consteval::StaticVtable) -> R<Vec<u32>> {
+    let mut cx = Cx::new(prog, insts, inl, &Signature::default(), Default::default());
+    let layout = if vt.function_item { (0, 1) } else { prog.size_align(vt.concrete) };
+    cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
@@ -572,131 +687,53 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     if rec_types {
         rec_begin();
     }
-    let mut cx = Cx {
-        b: FunctionBuilder::new(&clif_sig(&sig)),
-        bk: borrowck::Bk { on: bk_level > 0, level: bk_level, origin, fnmut_ret, ..Default::default() },
-        // (a function's own body, not a generic one's instance nor a closure's: see regionck)
-        // (a generic function's instance: the generic signature, its type parameters' regions not followed)
-        // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
-        rg: regionck::Rg {
-            on: bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled(),
-            base: body_id,
-            inst_args: if clo_rg.is_some() { vec![] } else { inst_args.unwrap_or_default() },
-            closure: clo_rg,
-            force: force_rg,
-            ..Default::default()
-        },
-        prog,
-        scopes: vec![vec![]],
-        loops: vec![],
-        ret: sig.ret,
-        is_main: sig.is_main,
-        user_code,
-        int_as_float: 0,
-        raw_ref: 0,
-        const_hint: None,
-        // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
-        unsafe_ok: (!user_code || sig.is_unsafe) as u32,
-        overflow_checks: prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks"))),
-        traps: vec![],
-        origin,
-        fn_aliases: vec![],
-        stmt_i: 0,
-        loc_used: false,
-        index_panic_block: None,
-        caller_loc: caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id),
-        caller_locs: vec![],
-        caller_in: None,
-        self_sid: env.self_sid,
-        sret: None,
-        fresh: Default::default(),
-        env_rigid: prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty())))),
-        ret_call: None,
-        dst_hint: None,
-        adt_targs: None,
-        peek_ret: None,
-        frefs: HashMap::default(),
-        lets,
-        addr_taken: taken,
-        caps,
-        fake_reads: prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default(),
-        root,
-        generic_args: {
-            let mut g = generic_args_of(prog, &f.sig.params, root);
-            if root != body_id {
-                g.extend(capture_generic_args(prog, root, body_id));
-            }
-            g
-        },
-        gen_params,
-        gen_lets: vec![],
-        gen_pending: None,
-        closure_ix,
-        explicit_traits: HashMap::default(),
-        explicit_trait: None,
-        keep_overload: std::cell::Cell::new(None),
-        closure_hint: None,
-        closure_bound: None,
-        closure_prelude: false,
-        closure_fn_only: false,
-        lub_fnptr: 0,
-        hr_lost: vec![],
-        clo_ann: vec![],
-        clo_ret_param: vec![],
-        clo_ret_from: vec![],
-        seg_self: None,
-        seg_targs: None,
-        loop_bounds: vec![],
-        pending_bound: None,
-        pending_pair: None,
-        checked: (None, vec![]),
-        hoisted: vec![],
-        in_fmt_args: 0,
-        late_flags: vec![],
-        parts: vec![],
-        pat_moved: vec![],
-        pat_vars: vec![],
-        or_groups: Default::default(),
-        rel_parts: None,
-        index_owns: false,
-        index_read: 0,
-        scrut_mut: false,
-        ann_init: 0,
-        part_vars: vec![],
-        known_var: vec![],
-        owned: vec![],
-        temps: vec![],
-        owned_binds: 0,
-        at_binds: vec![],
-        at_pat_at: None,
-        dead_stmt: false,
-        last_scrut: None,
-        env,
-        insts,
-        requested: vec![],
-        datas: vec![],
-        data_relocs: vec![],
-        vtables: vec![],
-        cmp_depth: 0,
-        pending_label: None,
-        keep: vec![],
-        margs: std::sync::Arc::new(margs),
-        texts,
-        mbase: Default::default(),
-        mstart: Default::default(),
-        inl,
-        inline_ret: None,
-        inline_depth: 0,
-        deref_depth: 0,
-        inlined: 0,
-        try_into_hint: None,
-        // (a user fn's own body, or the placeholder instance of a generic one: its types name its parameters)
-        types_rec: rec_types,
+    let mut cx = Cx::new(prog, insts, inl, &clif_sig(&sig), margs);
+    cx.bk.on = bk_level > 0;
+    cx.bk.level = bk_level;
+    cx.bk.origin = origin;
+    cx.bk.fnmut_ret = fnmut_ret;
+    // (a function's own body, not a generic one's instance nor a closure's: see regionck)
+    // (a generic function's instance: the generic signature, its type parameters' regions not followed)
+    // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
+    cx.rg.on = bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled();
+    cx.rg.base = body_id;
+    cx.rg.inst_args = if clo_rg.is_some() { vec![] } else { inst_args.unwrap_or_default() };
+    cx.rg.closure = clo_rg;
+    cx.rg.force = force_rg;
+    cx.ret = sig.ret;
+    cx.is_main = sig.is_main;
+    cx.user_code = user_code;
+    // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
+    cx.unsafe_ok = (!user_code || sig.is_unsafe) as u32;
+    cx.overflow_checks = prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks")));
+    cx.origin = origin;
+    cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
+    cx.self_sid = env.self_sid;
+    cx.env_rigid = prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
+    cx.lets = lets;
+    cx.addr_taken = taken;
+    cx.caps = caps;
+    cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
+    cx.root = root;
+    cx.generic_args = {
+        let mut g = generic_args_of(prog, &f.sig.params, root);
+        if root != body_id {
+            g.extend(capture_generic_args(prog, root, body_id));
+        }
+        g
     };
+    cx.gen_params = gen_params;
+    cx.closure_ix = closure_ix;
+    cx.env = env;
+    cx.texts = texts;
+    // (a user fn's own body, or the placeholder instance of a generic one: its types name its parameters)
+    cx.types_rec = rec_types;
     let r = if prog.index.get(crate::prelude::DROP_GLUE) == Some(&body_id) {
         cx.drop_glue_body(&sig)
     } else if prog.index.get("__exr_hash") == Some(&body_id) {
         cx.hash_glue_body(&sig)
+    } else if prog.index.get("__exr_derived_hash") == Some(&body_id) {
+        cx.derived_hash_body(f, &sig)
     } else if prog.index.get("__exr_cmp") == Some(&body_id) {
         cx.cmp_glue_body(&sig)
     } else if prog.index.get("__exr_eq") == Some(&body_id) {
@@ -1846,6 +1883,20 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether t is a type of closure trait objects higher-ranked in all their lifetimes (`dyn Fn(&i32) -> &i32`, its
+    /// text naming none) and want the same with lifetimes written: an instance of it, which t is a subtype of. Not the
+    /// other way (`dyn Fn(&'static i32)` is no `dyn Fn(&i32)`, rustc's "one type is more general than the other")
+    pub fn hr_dyn_subtype(&self, t: Ty, want: Ty) -> bool {
+        let x = self.prog.tn(t);
+        if x.contains('\'') || !x.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
+            return false;
+        }
+        x.match_indices("dyn ").all(|(i, _)| {
+            let r = &x[i + 4..];
+            ["Fn(", "FnMut(", "FnOnce("].iter().any(|p| r.starts_with(p))
+        })
+    }
+
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
     pub fn apart_in_lifetimes(&self, a: Ty, b: Ty) -> bool {
         let (x, y) = (self.prog.tn(a), self.prog.tn(b));
@@ -2452,12 +2503,15 @@ impl Cx<'_> {
                 None => None,
             };
             let env = env.ok_or("closure without environment")?;
+            let first_capture = self.owned.len();
+            let owns_env = sig.symbol.ends_with("#once");
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
                 let a = if by_ref { self.b.ins().load(PTR, mf(), env, off as i32) } else { self.addr_plus(env, off as i32) };
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
                 if !by_ref {
+                    if owns_env { self.own_local(loc, t); }
                     let id = self.bk.locals.len() as u32;
                     self.bk_local(loc, &n, t);
                     if self.bk.locals.len() as u32 > id {
@@ -2476,6 +2530,10 @@ impl Cx<'_> {
                 self.rg_capture(ci, loc, t);
                 self.scopes.last_mut().unwrap().push((n, loc, t));
             }
+            // Locals unwind in reverse order. Environment fields drop in declaration order.
+            self.owned[first_capture..].reverse();
+            // Drop explicit arguments before the captures owned by the implicit self parameter.
+            self.owned.rotate_left(first_capture);
         }
         if self.is_main && self.prog.panic_handler.is_none() && self.prog.index.contains_key("__exr_rt_init") {
             let _ = self.call_named("__exr_rt_init", vec![Ty::Unit], &[], SP);
@@ -3131,7 +3189,7 @@ impl Cx<'_> {
                         }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
-                    if self.prog.gen_tracked() {
+                    if self.prog.gen_tracked() || !self.gen_params.is_empty() {
                         let g = match ann_ty {
                             Some(t) => self.gen_ann(t),
                             None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
@@ -3372,11 +3430,20 @@ impl Cx<'_> {
                             t = ty;
                         }
                     }
+                    // (a higher-ranked closure trait object where one of its instances is written: `&dyn Fn(&i32) ->
+                    // &i32` as a `&dyn Fn(&'static i32) -> &'static i32`, a subtype (codegen/sub-principals-in-codegen))
+                    if t != ty && self.hr_dyn_subtype(t, ty) {
+                        t = ty;
+                    }
                     // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
                     self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
+                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
                     self.bind(name.clone(), ty, v);
+                    if opaque_once {
+                        if let Some((loc, _)) = self.lookup(&name) { self.bk.opaque_once.push(loc); }
+                    }
                     self.bk_def_named(&name, &srcs, init);
                     self.rg_let(&name, ann_ty.as_ref(), init, rg_init);
                     self.rg.let_sp = let_sp0;
@@ -4355,10 +4422,10 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// Param, for the method lookup of #144 (Cx::gen_params): only when the program has such impls, and not of a closure's
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
-    if !prog.gen_tracked() {
+    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
+    if !prog.gen_tracked() && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) {
         return vec![];
     }
-    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let mut out = vec![];
     // (a closure's body: its captures that are root's parameters (ClosureDef::param_caps), and its own parameters whose
     // types the closure's signature writes with root's type parameters alone (`|x: &T|`; one inferred, `|t|`, is its own

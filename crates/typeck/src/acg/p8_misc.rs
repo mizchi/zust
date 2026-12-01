@@ -40,20 +40,21 @@ impl Cx<'_> {
         };
         let Ty::Struct(sid) = rt else { return Ok(None) };
         let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
-        let is_vec = matches!(bname.as_str(), "Vec" | "BinaryHeap") && self.prog.method(sid, "__extend_ref").is_some();
+        let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
         // (other collections and String: make the argument an iterator, then go to the prelude's extend)
         let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque")
             && self.prog.method(sid, "extend").is_some();
-        if !is_vec && !other {
+        if !accepts_refs && !other {
             return Ok(None);
         }
-        let elem = if is_vec {
+        let elem = if accepts_refs {
             *self.prog.structs[sid as usize].args.first().ok_or("internal: bad Vec")?
         } else {
             Ty::Unit
         };
         let arg = &margs[0];
         let at = self.peek(arg);
+        let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
         let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
         let iter_e: Option<Expr> = match at {
             None => None,
@@ -66,7 +67,10 @@ impl Cx<'_> {
                 _ => Some(mcall(paren(arg), "iter", vec![])),
             },
             // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
-            Some(Ty::Array(e, _)) if self.needs_drop(*e) => Some(mcall(super::vec_from(paren(arg)), "into_iter", vec![])),
+            Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(paren(arg)), "into_iter", vec![])),
+            Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque") => {
+                Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
+            }
             Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),
             Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
         };
@@ -74,7 +78,7 @@ impl Cx<'_> {
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
         match (at, strip_paren(arg)) {
-            (Some(Ty::Array(e, _)), _) if !self.needs_drop(*e) => {
+            (Some(Ty::Array(..)), _) if !move_array => {
                 let (v, t) = self.expr(arg, None)?;
                 self.bind("__exr_arr".into(), t, v);
             }
@@ -110,15 +114,15 @@ impl Cx<'_> {
             t = t2;
         }
         let item = self.prog.assoc_of(t, "Item");
-        let by_ref = is_vec && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
+            if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
+                if self.prog.structs[sid as usize].args.as_slice() == [**k, **v]));
         self.bind("__exr_ext".into(), t, v);
         self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
         let r = Expr::Paren(receiver.clone());
-        let e: Expr = if by_ref {
-            mcall(r, "__extend_ref", vec![path_expr("__exr_ext")])
-        } else {
-            mcall(r, "extend", vec![path_expr("__exr_ext")])
-        };
+        let method = if by_ref { "__extend_ref" } else if pair_refs { "__extend_pair_refs" } else { "extend" };
+        let e = mcall(r, method, vec![path_expr("__exr_ext")]);
         let e = self.keep_expr(e);
         // (the argument was evaluated before: the receiver's `&mut` is taken while it is held (as an operator's, not
         // two-phase after it), so an iterator of the receiver (`v.extend(v.iter())`) conflicts with it (E0502))
