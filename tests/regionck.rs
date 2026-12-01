@@ -8558,6 +8558,14 @@ fn part106_bounds_apart_in_lifetimes_only() {
 }
 
 #[test]
+fn part107_fn_pointer_subjects_under_binders() {
+    // (two where clauses on fn pointer types under binders of their own that differ in the binders' names only are
+    // not E0283; one on a fn pointer type of a declared lifetime and one under a binder are, as rustc 1.97 reports)
+    errors_at("trait Tr<'a> {}\nfn f() where for<'x> fn(&'x ()): Tr<'static>, for<'y> fn(&'y ()): Tr<'static> {}\nfn main() {}\n", &[], "alpha-equivalent");
+    errors_at("trait Tr<'a> {}\nfn g<'a>() where fn(&'a ()): Tr<'static>, for<'y> fn(&'y ()): Tr<'static> {}\nfn main() {}\n", &[(2, "cannot satisfy")], "one of a declared lifetime");
+}
+
+#[test]
 fn part107_bounds_proved_by_where_clauses() {
     // (a callee's bound on a type parameter of the caller's, which the caller's where clause of the trait proves (`G:
     // Get<&'a i32>`): a trait's arguments are invariant, so the bound's regions are the where clause's, and the
