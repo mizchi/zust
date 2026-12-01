@@ -1260,6 +1260,13 @@ const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u
     }
 
     #[test]
+    fn hoisted_names_leave_existing_identifiers_in_scope() {
+        let src = "const N__h0: u8 = 10; const N__h0_: u8 = 5; struct A; const _: () = { const N: u8 = 7; impl A { fn get() -> u8 { N + N__h0 + N__h0_ } } };";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("N__h0__ + N__h0 + N__h0_"), "{out}");
+    }
+
+    #[test]
     fn scoped_extern_crates_stay_with_their_impls() {
         for body in ["me::X", "me::X + N"] {
             let src = format!("const X: u8 = 1; struct A; const _: () = {{ extern crate self as me; const N: u8 = 7; impl A {{ fn get() -> u8 {{ {body} }} }} }};");
@@ -3586,6 +3593,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     //  その関数の本体の中でだけ `TABLE__h1` などに名前を変えてからやり直す)
     let mut renames: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = vec![];
     let mut rename_ns: Vec<u8> = vec![];
+    let mut existing_names: Option<LSet<&[u8]>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
         if !dup && !(redo == 0 && lifted_anons.contains(b)) {
@@ -3616,6 +3624,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
             let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
             nn.extend_from_slice(format!("__h{first}").as_bytes());
+            // Avoid capturing any identifier already present in a declaration or a use.
+            let existing = existing_names.get_or_insert_with(|| toks.iter().filter(|t| t.0 == 0)
+                .map(|&(_, a, b)| &s[a..b]).collect());
+            while existing.contains(nn.as_slice()) { nn.push(b'_'); }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
         }
