@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796161912146,
+  "lastUpdate": 1796161916143,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -134224,6 +134224,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 179.82,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "488452288990094f75d08d89d52eb98d19f8680a",
+          "message": "Region check part 104: projections of bounds under binders as type arguments (E0309), trait objects under binders as their instances, impl where clauses under binders on GATs, fn where clauses by their bounds' type arguments, trait objects with the callee's lifetimes, impls for () as trait objects, where clauses naming Self (E0038) (higher-ranked bounds, 62) (#601)\n\nRegion check part 104: projections of bounds under binders as type arguments (E0309), trait objects under binders as their instances, impl where clauses under binders on GATs, fn where clauses by their bounds' type arguments, trait objects with the callee's lifetimes, impls for () as trait objects, where clauses naming Self (E0038) (higher-ranked bounds, 62)",
+          "timestamp": "2026-12-02T06:39:09+09:00",
+          "tree_id": "e72f0f091eaf568442cc6affc6c429d255afc2a3",
+          "url": "https://github.com/mizchi/zust/commit/488452288990094f75d08d89d52eb98d19f8680a"
+        },
+        "date": 1796161915594,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.873,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.404,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.489,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 30.433,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 13.467,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.455,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.435,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 333.982,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 118.723,
             "unit": "MiB"
           }
         ]
