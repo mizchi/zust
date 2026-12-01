@@ -1932,7 +1932,7 @@ impl Cx<'_> {
                 pairs.push((name, given));
             } else {
                 let Some(code) = regions.lts.iter().position(|l| l == name) else { return false };
-                if pl.iter().filter(|&&l| l == name).count() != 1 || !elided_call_lifetime(regions, code as u8, position, args, slot, skip) {
+                if pl.iter().filter(|&&l| l == name).count() != 1 || !elided_call_lifetime(&prog.sigs[id as usize], regions, code as u8, position, args, slot, skip) {
                     return false;
                 }
                 elided = true;
@@ -4734,7 +4734,7 @@ fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
 
 /// A lifetime hidden by elision at this argument may instantiate an independent
 /// callee parameter. Repeated uses must refer to the same input value.
-fn elided_call_lifetime(r: &crate::types::RSigSyn, code: u8, position: usize, args: &[&Expr], slot: usize, skip: usize) -> bool {
+fn elided_call_lifetime(sig: &crate::program::FnSig, r: &crate::types::RSigSyn, code: u8, position: usize, args: &[&Expr], slot: usize, skip: usize) -> bool {
     if r.outlives.iter().any(|&(a,b)| a == code || b == code) || r.ty_outlives.iter().any(|(_, b)| *b == code)
         || r.derived.iter().any(|(_, a,b)| *a == code || *b == code) || r.derived_ty.iter().any(|(_,_,b)| *b == code)
         || r.self_slots.contains(&code) { return false; }
@@ -4747,9 +4747,14 @@ fn elided_call_lifetime(r: &crate::types::RSigSyn, code: u8, position: usize, ar
             if slots[i] == crate::types::R_DYN_ARGS {
                 let Some(&n) = slots.get(i + 1) else { return false };
                 let Some(ls) = slots.get(i + 2..i + 2 + n as usize) else { return false };
-                for (other, &lifetime) in ls.iter().enumerate() {
-                    if lifetime != code { continue; }
-                    if other != position || idx + 1 == r.slots.len()
+                // R_DYN_ARGS lists distinct named lifetimes. Only the formal type preserves
+                // the position of static, inferred and repeated trait arguments.
+                if ls.contains(&code) {
+                    let Some(&ty) = sig.params.get(idx) else { return false };
+                    let Some((pat, _)) = dyn_lifetime_texts(ty, ty) else { return false };
+                    let name = r.lts[code as usize].as_str();
+                    if named_lifetimes(pat).filter(|&(_, l)| l == name).count() != 1
+                        || !dyn_type_arguments(pat).is_some_and(|(_, a)| a.get(position) == Some(&name))
                         || idx != slot && local(idx).zip(local(slot)).is_none_or(|(a, b)| a != b) { return false; }
                 }
                 i += n as usize + 2;

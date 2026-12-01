@@ -8500,6 +8500,9 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at(&format!("{shared}pub fn f(a: &dyn T) {{ take(a, a) }}\nfn main() {{}}\n"), &[], "repeated use of one unnamed input");
     errors_at("trait T<'a, 'b> {}\nfn take<'a, 'b>(_: &dyn T<'a, 'b>, _: &dyn T<'b, 'a>) {}\npub fn f(x: &dyn T<'_, '_>) { take(x, x) }\nfn main() {}\n", &[(3, "mismatched types")], "reusing an input does not swap its lifetimes");
     errors_at("trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'a, 'static>) {}\npub fn f(x: &dyn T<'_, 'static>) { take(x) }\nfn main() {}\n", &[], "matching a fixed slot beside an elided slot");
+    let second = "trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'static, 'a>, _: &dyn T<'static, 'a>) {}\n";
+    errors_at(&format!("{second}fn f(x: &dyn T<'static, '_>) {{ take(x, x) }}\nfn main() {{}}"), &[], "an elided trait argument after a static argument");
+    errors_at(&format!("{second}fn f(x: &dyn T<'static, '_>, y: &dyn T<'static, '_>) {{ take(x, y) }}\nfn main() {{}}"), &[(3, "mismatched types")], "distinct inputs after a static argument");
     // (a default object lifetime of the callee's, from its trait's `T: 'a` (`Box<dyn Outer<'r, dyn Inner>>`), given a
     // `dyn Inner + 'r` (object-lifetime/object-lifetime-default-trait-ref, a check-pass test of the suite's rustc;
     // rustc 1.97 reports E0228 there, the off-by-one the test is about))
