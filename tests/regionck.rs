@@ -2,6 +2,64 @@
 //! the constraints that are known require it, and nothing on code rustc accepts
 use zustc::{Options, Session};
 
+#[test]
+fn by_value_reference_receiver_is_live_through_arguments() {
+    let src = r#"
+struct Owner(String);
+trait Length { fn length(self, arg: ()) -> usize; }
+impl Length for Owner { fn length(self, _: ()) -> usize { self.0.len() } }
+impl Length for &Owner { fn length(self, _: ()) -> usize { self.0.len() } }
+
+fn main() {
+    let value = Owner(String::from("abc"));
+    let borrowed = &value;
+    let _ = borrowed.length(drop(value));
+}
+"#;
+    for receiver in ["borrowed", "(&value)", "({ &value })"] {
+        let with_receiver = src.replace("borrowed.length", &format!("{receiver}.length"));
+        let errors = check(&with_receiver);
+        assert_eq!(errors.len(), 1, "{receiver}: {errors:?}");
+        assert!(errors[0].1.contains("cannot move out of `value` because it is borrowed"), "{receiver}: {errors:?}");
+    }
+
+    let valid = src.replace("borrowed.length(drop(value));", "borrowed.length(());\n    drop(value);");
+    assert!(check(&valid).is_empty());
+
+    let unrelated = src.replace("    let borrowed = &value;\n    let _ = borrowed.length(drop(value));", r#"
+    let unrelated = String::from("unrelated");
+    let pair = (value, &unrelated);
+    let borrowed = &pair.0;
+    let _ = borrowed.length(drop(unrelated));"#);
+    for receiver in ["borrowed", "({ &pair.0 })"] {
+        let with_receiver = unrelated.replace("borrowed.length", &format!("{receiver}.length"));
+        let errors = check(&with_receiver);
+        assert!(errors.is_empty(), "{receiver}: {errors:?}");
+    }
+}
+
+#[test]
+fn by_value_copy_receiver_ends_its_borrow_before_arguments() {
+    let src = r#"
+#[derive(Clone, Copy)]
+struct Value(u32);
+impl Value {
+    fn add(self, arg: u32) -> u32 { self.0 + arg }
+}
+fn main() {
+    let mut value = Value(1);
+    let borrowed = &value;
+    let _ = borrowed.add({ value = Value(2); value.0 });
+
+    let mut number = 1u32;
+    let borrowed = &number;
+    let _ = borrowed.wrapping_add({ number = 2; number });
+}
+"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 fn check(src: &str) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
     s.check(src).into_iter().map(|d| (d.line, d.msg)).collect()
