@@ -6603,9 +6603,54 @@ impl __FWr for Formatter {
     }
 }
 
+// std::io's vectored buffers. A slice is the pointer/length pair used by iovec on Unix.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct IoSlice<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> IoSlice<'a> {
+    pub fn new(buf: &'a [u8]) -> Self { Self { buf } }
+}
+
+impl<'a> Deref for IoSlice<'a> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { self.buf }
+}
+
+#[repr(transparent)]
+pub struct IoSliceMut<'a> {
+    buf: &'a mut [u8],
+}
+
+impl<'a> IoSliceMut<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self { Self { buf } }
+}
+
+impl<'a> Deref for IoSliceMut<'a> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &*self.buf }
+}
+
+impl<'a> DerefMut for IoSliceMut<'a> {
+    fn deref_mut(&mut self) -> &mut [u8] { &mut *self.buf }
+}
+
 // std::io::Read / BufRead (バイト列 `&[u8]` の実装。Stdin などは固有のメソッドを持つ)
 pub trait Read {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        while i < bufs.len() {
+            let buf = &mut bufs[i];
+            if !buf.buf.is_empty() {
+                return self.read(&mut *buf.buf);
+            }
+            i += 1;
+        }
+        self.read(&mut [])
+    }
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), IoError> {
         let mut at = 0;
         while at < buf.len() {
@@ -6625,6 +6670,17 @@ pub trait Read {
 // std::io::Write (bytes; Stdout and the others have methods of their own)
 pub trait Write {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        while i < bufs.len() {
+            let buf = bufs[i].buf;
+            if !buf.is_empty() {
+                return self.write(buf);
+            }
+            i += 1;
+        }
+        self.write(&[])
+    }
     fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
@@ -6645,6 +6701,17 @@ impl Write for Vec<u8> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         self.extend_from_slice(buf);
         Ok(buf.len())
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        let mut written = 0;
+        while i < bufs.len() {
+            let buf = bufs[i].buf;
+            self.extend_from_slice(buf);
+            written += buf.len();
+            i += 1;
+        }
+        Ok(written)
     }
 }
 
@@ -6800,6 +6867,16 @@ impl Read for &[u8] {
         }
         *self = &self[n..];
         Ok(n)
+    }
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
+        let mut i = 0;
+        let mut read = 0;
+        while i < bufs.len() && !self.is_empty() {
+            let buf = &mut bufs[i];
+            read += (*self).read(&mut *buf.buf)?;
+            i += 1;
+        }
+        Ok(read)
     }
 }
 
