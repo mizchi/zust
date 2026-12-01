@@ -706,12 +706,17 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
-        // (`haystack[span].iter()` of the program's `impl Index<Span> for [u8]` whose Output is a slice or a str
-        // (regex-automata): the method of what `&haystack[span]` points to, `&mut` for a `&mut self` one)
-        if let Expr::Index(b, k, _) = strip_paren(recv) {
-            if let Some(rt @ (Ty::Slice(_) | Ty::Str)) = self.peek(recv).filter(|_| !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k)) {
-                let m = crate::program::Program::mut_self_inherent(rt, method) || self.prog.prim_self_method(rt, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))));
-                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(m, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
+        // A receiver's autoref selects Index or IndexMut before the indexed place
+        // is evaluated. Unsized outputs also need their reference representation.
+        let mut root = strip_paren(recv);
+        while let Expr::Field(base, ..) = root { root = strip_paren(base); }
+        if let Expr::Index(b, k, _) = root
+            && !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k)
+            && let Some(rt) = self.peek(recv)
+        {
+            let mutable = self.takes_mut_self(rt, method) || crate::program::Program::mut_self_inherent(rt, method) || self.deref_mut_recv(rt, method).is_some();
+            if mutable || matches!(rt, Ty::Slice(_) | Ty::Str) {
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(mutable, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
         }
