@@ -4135,8 +4135,17 @@ impl Inf<'_> {
                 _ => None,
             };
             if let Some(e @ Ty::Struct(es)) = elem {
-                if n == "concat" && self.prog.base_of(es) == self.prog.struct_index.get("Vec").copied().unwrap_or(u32::MAX) {
-                    return self.known(e);
+                let base = self.prog.base_of(es);
+                if let Some(&vec) = self.prog.struct_index.get("Vec") {
+                    if n == "concat" && base == vec {
+                        return self.known(e);
+                    }
+                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                        && let Some(&t) = self.prog.structs[es as usize].args.first()
+                    {
+                        let element = self.known(t);
+                        return self.adt(vec, vec![element]);
+                    }
                 }
             }
             if elem.is_some() || t.is_none() {
