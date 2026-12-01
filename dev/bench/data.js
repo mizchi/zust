@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796140334746,
+  "lastUpdate": 1796140339046,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -128752,6 +128752,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 112.164,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4b15278ca457e03be100b09e74a97059a5127cf",
+          "message": "Merge pull request #531 from mizchi/fix/adt-default-definition-scope\n\nResolve omitted ADT arguments in the declaration scope",
+          "timestamp": "2026-12-02T00:46:08+09:00",
+          "tree_id": "056a20323695be629c33f5a2afe65020eff05848",
+          "url": "https://github.com/mizchi/zust/commit/e4b15278ca457e03be100b09e74a97059a5127cf"
+        },
+        "date": 1796140338468,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.414,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.141,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.209,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 6.884,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.793,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.317,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.267,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 266.605,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 111.996,
             "unit": "MiB"
           }
         ]
