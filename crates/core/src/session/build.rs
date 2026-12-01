@@ -1298,11 +1298,15 @@ fn mkdir_all(dir: &std::path::Path) -> R<()> {
 /// A crate's features, cfgs and compile-time environment, for its fingerprints (and its dependents': a `cfg!` or an
 /// `env!($k)` in a macro_rules! body is only evaluated after expansion, so the text alone does not show a change of
 /// them)
-fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec) {
+fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, force_harness: bool) {
     // (the lists as they are: no string built for each, as every no-op build computes this)
     h.add(&c.features);
     h.add(&c.cfgs);
     h.add(&c.env);
+    if c.test || force_harness {
+        // Macro expansion can remove a generated #[test] function without changing the input text.
+        h.add("test harness");
+    }
     // (and the names it gives its dependencies: its paths, and its dependents' through its items, mean other crates)
     h.add(&c.aliases);
     // (a proc macro's dylib: also when it is rebuilt in place)
@@ -1441,6 +1445,7 @@ impl Session {
             features: Some(c.features.clone()),
             cfgs: c.cfgs.clone(),
             env: c.env.clone(),
+            test_harness: c.test,
             dep_ranges: ranges,
         };
         src
@@ -1563,7 +1568,10 @@ impl Session {
         }
         let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps);
         let mut r = BuildReport::default();
-        let a = self.analyze(&src).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e)))?;
+        let a = self.analyze(&src).map_err(|e| {
+            let e = self.unhoist_analysis_err(&src, e);
+            format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&e))
+        })?;
         r.items_parsed = a.n_parsed;
         let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| format!("crate `{}`: {}", c.name, self.ctx.map.relocate_err(&build_const_err(e, &src, &a))))?;
         r.object_bytes = obj.len();
@@ -1651,7 +1659,7 @@ impl Session {
         // (the backend: a wasm32 crate's object is its module parts, an x86-64 one an ELF object)
         h.add(&self.opts.backend_id());
         h.add(&(c.lib as u8));
-        add_crate_cfg(&mut h, c);
+        add_crate_cfg(&mut h, c, self.opts.test);
         h.add(own);
         for f in &own_map.files {
             h.add(f);
@@ -1754,7 +1762,7 @@ impl Session {
             let c = &crates[i];
             // (a workspace's crates have no edition of their own here (zago gives each package's to rustc only): the
             // edition-dependent token checks stay off, as an edition 2018 package may write `m!(foo#bar)`)
-            let cfg = crate::cfg::CfgSet { edition: 0, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
+            let cfg = crate::cfg::CfgSet { edition: 0, test_harness: c.test || self.opts.test, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
             let (text, map) = match crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay) {
                 Ok(v) => v,
                 Err(e) if checking => {
@@ -1763,7 +1771,7 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
-            let text = if c.test { with_harness(&text, &c.display, &self.opts.cfg_of(&c.features, &c.cfgs, &c.env)) } else { text };
+            let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
             let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
             loaded[i] = Some((text, map));
         }
@@ -1817,7 +1825,7 @@ impl Session {
             .iter()
             .map(|c| {
                 let mut h = KeyHasher::new();
-                add_crate_cfg(&mut h, c);
+                add_crate_cfg(&mut h, c, self.opts.test);
                 h.finish()
             })
             .collect();
@@ -1984,11 +1992,11 @@ impl Session {
                 }
                 // (the expansion's cfg follows the target: `cfg(target_arch = "wasm32")` in a macro's output)
                 kh.add(&self.opts.backend_id());
-                add_crate_cfg(&mut kh, &crates[i]);
+                add_crate_cfg(&mut kh, &crates[i], self.opts.test);
                 // (the proc macros' dylibs: also when one is rebuilt in place)
                 for &j in &dependencies {
                     if crates[j].proc_macro.is_some() {
-                        add_crate_cfg(&mut kh, &crates[j]);
+                        add_crate_cfg(&mut kh, &crates[j], self.opts.test);
                     }
                 }
                 for l in &pms {
@@ -2026,7 +2034,8 @@ impl Session {
                     let mut full = text.clone();
                     full.push_str(marker);
                     full.push_str(&dd);
-                    let cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
+                    let mut cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
+                    cfg.test_harness |= crates[i].test;
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let expanded = crate::macros::expand_with(&full, Some(&cfg), &pms).and_then(|expanded| {
                         let own = match expanded {
