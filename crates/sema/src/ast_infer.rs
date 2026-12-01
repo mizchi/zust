@@ -721,17 +721,6 @@ impl Inf<'_> {
         self.known_g(ret, &mut pv)
     }
 
-    /// 式が (参照越しの) 配列 / スライスなら Some。受け手の型を見るためだけに先に推論する
-    fn expr_peek_elem(&mut self, e: &Expr) -> Option<u32> {
-        let v = self.expr(e);
-        let d = self.deref_expr(v);
-        let r = self.find(d);
-        if !matches!(self.shape[r as usize], Some(Shape::Arr(..)) | Some(Shape::Slc(_))) {
-            return None;
-        }
-        self.elem_of(v)
-    }
-
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
@@ -3529,10 +3518,12 @@ impl Inf<'_> {
             self.unify(avs[1], k);
             return self.known(Ty::Unit);
         }
-        if self.expr_peek_elem(recv).is_some() {
-            return self.seq_method(recv, n, args);
-        }
         let r = self.expr(recv);
+        let mut rv = self.deref_expr(r);
+        let mut root = self.find(rv);
+        if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
+            return self.seq_method(r, el, n, args);
+        }
         if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
             let declared = self.gen_root.zip(self.gen_ty(recv, 0));
             if let Some(t) = self.resolve(r).and_then(|t| self.prog.manually_drop_ref_clone(t, declared)) {
@@ -3551,8 +3542,6 @@ impl Inf<'_> {
                 }
             }
         }
-        let mut rv = self.deref_expr(r);
-        let mut root = self.find(rv);
         // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
         // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take
         // other methods)
@@ -4145,9 +4134,7 @@ impl Inf<'_> {
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
-    fn seq_method(&mut self, recv: &Expr, n: &str, args: &[Expr]) -> u32 {
-        let r = self.expr(recv);
-        let el = self.elem_of(r).unwrap();
+    fn seq_method(&mut self, r: u32, el: u32, n: &str, args: &[Expr]) -> u32 {
         let mut avs = vec![];
         for a in args {
             avs.push(self.expr(a));
