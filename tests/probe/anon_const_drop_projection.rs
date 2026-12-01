@@ -11,7 +11,8 @@ struct Other(u8);
 const _: () = { struct Projection(u8); impl Drop for Other { fn drop(&mut self) { println!("other {}", self.project().0); } } impl Other { fn project(&self) -> Projection { Projection(self.0) } } };
 
 struct Tag;
-const _: () = { const VALUE: u8 = 7; fn value() -> u8 { VALUE } impl Tag { fn get() -> u8 { value() } } };
+#[allow(non_upper_case_globals)]
+const _: () = { const answer: u8 = 7; fn value() -> u8 { answer } struct Data { value: u8, answer: u8 } impl Tag { fn get() -> u8 { let d = Data { value: value(), answer }; d.value + d.answer } } };
 
 fn main() {
     let mut h = Holder { list: vec![1u8, 2] };

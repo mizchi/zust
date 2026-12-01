@@ -1241,6 +1241,21 @@ mod tests {
         assert!(out.contains("-> d__sep__P { d__sep__P { len } }"), "{out}");
     }
 
+    #[test]
+    fn lifted_const_imports_keep_each_scopes_binding() {
+        let src = "struct A; struct B;
+const _: () = { use std::mem::{size_of, align_of as align}; const N: usize = size_of::<u8>() + align::<u8>(); impl A { fn get() -> usize { N } } };
+const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B { fn get() -> usize { N } } };";
+        let out = hoist_nested_items(src).unwrap();
+        let names: Vec<_> = out.match_indices("size_of as ").map(|(i, prefix)| {
+            out[i + prefix.len()..].split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap()
+        }).collect();
+        assert_eq!(names.len(), 2, "{out}");
+        assert_ne!(names[0], names[1], "{out}");
+        assert!(out.contains(&format!("{}::<u8>()", names[0])), "{out}");
+        assert!(out.contains(&format!("{}::<u64>()", names[1])), "{out}");
+    }
+
     fn ren(src: &str) -> String {
         rename_module_collisions_in(src, &["d".to_string()]).unwrap_or_else(|| src.to_string())
     }
@@ -2493,6 +2508,9 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     let mut anons: Vec<(usize, Vec<&[u8]>)> = vec![];
     // Body openers whose items are moved together. Even a unique local name needs a scoped name.
     let mut lifted_anons = Vec::new();
+    // A block import's definition token, and whether it needs an explicit `as` when renamed.
+    let mut import_defs = LMap::default();
+    let mut scoped_use_ranges = Vec::new();
     // (a top-level `const` / `static` whose initializer is a block, `const F: fn() = { fn broken() {..} broken };`: the
     // block's items are hoisted as a fn body's are. Set at the item's keyword, until its `;`)
     let mut init_item = false;
@@ -2749,6 +2767,18 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 // E0585. Between two tokens there are only whitespace and comments)
                 let from = doc_start(s, if st > 0 { toks[st - 1].2 } else { 0 }, toks[st].1);
                 moves.push((from, toks[e].2));
+                if redo == 0 && t == b"use" {
+                    let block = block_of(k);
+                    if lifted_anons.contains(&block) {
+                        scoped_use_ranges.push((ik, e));
+                        use_walk_in(&toks, s, ik + 1, e, vec![], &mut vec![], &mut vec![], &mut |token, implicit, name| {
+                            if name != b"_" {
+                                import_defs.insert(nested_names.len(), (token, implicit));
+                                nested_names.push((name.to_vec(), block, HOIST_NS_BOTH));
+                            }
+                        });
+                    }
+                }
                 let nk = if matches!(t, b"static") && tok(ik + 1) == b"mut" { ik + 2 } else { ik + 1 };
                 if nk < toks.len() && toks[nk].0 == 0 && t != b"use" && t != b"impl" && !extern_block {
                     let ns = match t {
@@ -2880,6 +2910,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     //  その関数の本体の中でだけ `TABLE__h1` などに名前を変えてからやり直す)
     let mut renames: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = vec![];
     let mut rename_ns: Vec<u8> = vec![];
+    let mut renamed_imports = LMap::default();
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
         if !dup && !(redo == 0 && lifted_anons.contains(b)) {
@@ -2907,6 +2938,9 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         if let Some((open, close)) = bodies.iter().find(|x| x.0 == *b).copied().or_else(|| close_of(*b).map(|c| (*b, c))) {
             let mut nn = n.clone();
             nn.extend_from_slice(format!("__h{i}").as_bytes());
+            if let Some(&def) = import_defs.get(&i) {
+                renamed_imports.insert(renames.len(), def);
+            }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
         }
@@ -3087,7 +3121,20 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         for (ri, r) in renames.iter().enumerate() {
             let mut k = r.0 + 1;
             while k < r.1 {
-                if toks[k].0 == 0 && !no_item[k] && !member_decl[k] && !member_ref(k) && &s[toks[k].1..toks[k].2] == r.2.as_slice() && !number_suffix(s, toks[k].1) && !after_path(k) {
+                if let Some(&(def, _)) = renamed_imports.get(&ri) {
+                    if k == def {
+                        at.push((k, ri));
+                        k += 1;
+                        continue;
+                    }
+                    if scoped_use_ranges.iter().any(|&(start, end)| start <= k && k < end && k != start + 1)
+                        || k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":") {
+                        k += 1;
+                        continue;
+                    }
+                }
+                if toks[k].0 == 0 && tok(k) == r.2 && !no_item[k] && !member_decl[k] && !member_ref(k)
+                    && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) {
                     at.push((k, ri));
                 }
                 k += 1;
@@ -3229,6 +3276,21 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 out.extend_from_slice(&s[last..toks[st].1]);
                 out.extend_from_slice(format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2)).as_bytes());
                 last = toks[st].1;
+            }
+            if renamed_imports.get(&ri) == Some(&(k, true)) {
+                out.extend_from_slice(&s[last..t.2]);
+                out.extend_from_slice(b" as ");
+                last = t.2;
+                out.extend_from_slice(&renames[ri].3);
+                continue;
+            }
+            let mut first = k;
+            while first > 0 && matches!(tok(first - 1), b"ref" | b"mut") { first -= 1; }
+            if is_shorthand_field(&toks, s, first, k, true) {
+                out.extend_from_slice(&s[last..toks[first].1]);
+                out.extend_from_slice(tok(k));
+                out.extend_from_slice(b": ");
+                last = toks[first].1;
             }
             out.extend_from_slice(&s[last..t.1]);
             out.extend_from_slice(&renames[ri].3);
@@ -3705,7 +3767,7 @@ pub(crate) fn use_walk(
     prefix: Vec<Vec<u8>>,
     out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
 ) -> usize {
-    use_walk_in(toks, s, j, end, prefix, out, &mut vec![])
+    use_walk_in(toks, s, j, end, prefix, out, &mut vec![], &mut |_, _, _| {})
 }
 
 /// use_walk, and the places in out of the `self` entries (`use a::m::{self};`), which bring the type namespace only:
@@ -3718,6 +3780,7 @@ fn use_walk_in(
     prefix: Vec<Vec<u8>>,
     out: &mut Vec<(Vec<Vec<u8>>, Vec<u8>)>,
     selfs: &mut Vec<usize>,
+    binding: &mut impl FnMut(usize, bool, &[u8]),
 ) -> usize {
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut path = prefix.clone();
@@ -3733,6 +3796,7 @@ fn use_walk_in(
                 if as_x || !kw_prefix {
                     let local = if as_x { tk(j + 2).to_vec() } else { prefix.last().cloned().unwrap_or_default() };
                     selfs.push(out.len());
+                    binding(if as_x { j + 2 } else { j }, !as_x, &local);
                     out.push((prefix.clone(), local));
                     path = prefix.clone();
                     j += if as_x { 3 } else { 1 };
@@ -3743,6 +3807,7 @@ fn use_walk_in(
                 // 別名
                 if j + 1 < end {
                     let alias = tk(j + 1).to_vec();
+                    binding(j + 1, false, &alias);
                     out.push((path.clone(), alias));
                     path = prefix.clone();
                     j += 2;
@@ -3755,13 +3820,14 @@ fn use_walk_in(
             let next_is_as = j < end && toks[j].0 == 0 && tk(j) == b"as";
             if !next_is_sep && !next_is_as {
                 let last = path.last().cloned().unwrap_or_default();
+                binding(j - 1, true, &last);
                 out.push((path.clone(), last));
                 path = prefix.clone();
             }
         } else if t == b":" {
             j += 1;
         } else if t == b"{" {
-            j = use_walk_in(toks, s, j + 1, end, path.clone(), out, selfs);
+            j = use_walk_in(toks, s, j + 1, end, path.clone(), out, selfs, binding);
             path = prefix.clone();
         } else if t == b"}" {
             return j + 1;
@@ -3866,6 +3932,25 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
         _ => 0,
     }
+}
+
+/// An explicit field label sits directly in braces. An argument or a tuple pattern sits in parentheses.
+fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let tok = |i: usize| &s[toks[i].1..toks[i].2];
+    if k == 0 || k + 1 >= toks.len() || tok(k + 1) != b":" || k + 2 < toks.len() && tok(k + 2) == b":"
+        || !matches!(tok(k - 1), b"{" | b"," | b"pub" | b"]" | b")") {
+        return false;
+    }
+    let mut depth = 0;
+    for j in (0..k).rev().filter(|&j| toks[j].0 == 1) {
+        match tok(j) {
+            b"}" | b")" | b"]" => depth += 1,
+            b"{" | b"(" | b"[" if depth == 0 => return tok(j) == b"{",
+            b"{" | b"(" | b"[" => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
@@ -4536,7 +4621,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         use_ranges.push((k, e));
         let mut items = vec![];
         let mut selfs = vec![];
-        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
+        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs, &mut |_, _, _| {});
         // (a `pub use`: a glob of this module brings what it imports)
         if pub_before(&toks, s, k) {
             import_pub.extend(items.iter().filter(|it| !matches!(it.1.as_slice(), b"*" | b"_")).map(|it| (sc, it.1.clone())));
