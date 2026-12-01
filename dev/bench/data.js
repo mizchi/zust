@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796129486707,
+  "lastUpdate": 1796129491648,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -206036,6 +206036,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e569637fd1a78d1c4aabdef1560146a31a86f019"
         },
         "date": 1796125556373,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1613,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ff887c4af218730503a6a6ebf61c0d23310d27b2",
+          "message": "Region check part 96: false lifetime errors of real crates (implied bounds of Self, Self::X of trait impls, captures of closures) (higher-ranked bounds, 54) (#513)\n\nRegion check part 96: false lifetime errors of real crates (implied bounds of Self, Self::X of trait impls, captures of closures) (higher-ranked bounds, 54)",
+          "timestamp": "2026-12-01T21:40:44+09:00",
+          "tree_id": "08fa63dbfb5d7844f6473632463b61dab3acc1da",
+          "url": "https://github.com/mizchi/zust/commit/ff887c4af218730503a6a6ebf61c0d23310d27b2"
+        },
+        "date": 1796129490762,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
