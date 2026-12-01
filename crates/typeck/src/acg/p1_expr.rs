@@ -5220,17 +5220,60 @@ impl Cx<'_> {
         r
     }
 
+    pub(crate) fn opaque_once_expr(&self, expr: &Expr) -> bool {
+        if self.prog.opaque_binds.is_empty() { return false; }
+        let id = match strip_paren(expr) {
+            Expr::Path(None, p) => return !self.bk.opaque_once.is_empty() && ident_of(p).and_then(|n| self.lookup(n)).is_some_and(|(loc, _)| self.bk.opaque_once.contains(&loc)),
+            Expr::Call(f, _) => self.callee(f).map(|p| p.0),
+            Expr::MethodCall(r, m, ..) => self.peek(r).and_then(|t| match self.strip_refs(t) {
+                Ty::Struct(s) => self.prog.self_method_of(s, m),
+                _ => None,
+            }),
+            Expr::Block(_, _, b) => return matches!(b.stmts.last(), Some(Stmt::Expr(v, false)) if self.opaque_once_expr(v)),
+            Expr::If(_, b, els) => return matches!(b.stmts.last(), Some(Stmt::Expr(v, false)) if self.opaque_once_expr(v)) || els.as_deref().is_some_and(|e| self.opaque_once_expr(e)),
+            _ => None,
+        };
+        id.is_some_and(|id| self.returns_fn_once(id))
+    }
+
+    fn returns_fn_once(&self, id: u32) -> bool {
+        self.prog.opaque_binds.get(&id).is_some_and(|bs|
+            bs.iter().any(|(t, _)| t == "FnOnce") && !bs.iter().any(|(t, _)| t == "Fn" || t == "FnMut"))
+    }
+
+    fn consumes_closure(&self, func: &Expr, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        let base = self.prog.base_of(sid);
+        let Some(cid) = self.prog.closure_of_struct.get(&base) else { return false };
+        if self.bk.fnonce.contains(&ty) { return true; }
+        // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
+        if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
+            if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
+                let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(kind, _, _)| kind));
+                if let Some(first) = kinds.next() {
+                    return first == "FnOnce" && kinds.all(|k| k == "FnOnce");
+                }
+            }
+        }
+        // A factory's trailing closure retains its exposed trait through a struct field.
+        let parent = self.prog.closures[cid].parent;
+        let exposed_once = self.root != parent && self.returns_fn_once(parent)
+            && matches!(self.prog.sigs[parent as usize].ret, Ty::Struct(s) if self.prog.base_of(s) == base);
+        exposed_once || self.opaque_once_expr(func)
+    }
+
     fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
-        // A call does not move (Fn / FnMut are called by reference). A temporary is owned until the end of the statement
+        // Hold a temporary callee while its arguments are evaluated.
         self.bk_frame();
+        let mut temporary = None;
         let (v, mut t) = if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
             let p = self.place(func)?;
             self.read(p)
         } else {
             let r = self.expr(func, None)?;
             if let (Some(v), t) = r {
-                self.own_temp(v, t);
+                temporary = self.own_temp(v, t).and_then(|_| self.temps.last().copied());
             }
             r
         };
@@ -5238,6 +5281,7 @@ impl Cx<'_> {
         let Some(mut v) = v else {
             return err(SP, "expected a function");
         };
+        let raw_callee = (v, t);
         loop {
             match t {
                 Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => break,
@@ -5251,12 +5295,13 @@ impl Cx<'_> {
         }
         let args: Vec<&Expr> = cargs.iter().collect();
         // (an `FnOnce` closure called by name: the call takes it (E0382 when it is called again))
-        if matches!(t, Ty::Struct(_)) && self.bk.fnonce.contains(&t) && is_place_expr(func) && self.peek(func) == Some(t) {
+        let consume = !matches!(raw_callee.1, Ty::Ref(..)) && self.consumes_closure(func, t);
+        if consume && is_place_expr(func) && self.peek(func) == Some(raw_callee.1) {
             self.bk_acc(func, borrowck::Acc::Move);
         }
         // (an `FnMut` closure called by name: a `&mut` of it (E0596 when it is not `mut`); through a reference, a `&mut`
         // of what it points to (E0596 behind a `&`))
-        if matches!(t, Ty::Struct(_)) && self.bk.fnmut.contains(&t) && !self.bk.fnonce.contains(&t) && is_place_expr(func) {
+        if matches!(t, Ty::Struct(_)) && self.bk.fnmut.contains(&t) && !consume && is_place_expr(func) {
             // (through every reference to it: `&&mut c` is behind a `&`, `&mut &mut c` is not)
             let mut ft = self.peek(func);
             let mut x: &Expr = func;
@@ -5354,7 +5399,6 @@ impl Cx<'_> {
                     }
                     return err(SP, format!("expected a function, found `{}`", self.prog.tn(t)));
                 };
-                let recv = (v, Ty::Ptr(true, intern(t)));
                 // (a closure made where nothing was expected, a parameter of it a reference: its signature's regions
                 // are one for all its calls (rustc's inference variables), not each call's own)
                 let base = self.prog.base_of(sid);
@@ -5364,7 +5408,27 @@ impl Cx<'_> {
                     }
                     self.rg.shared_clo = Some((base, self.clo_ret_param.iter().find(|x| x.0 == base).map(|x| x.1)));
                 }
+                // Move a place into a temporary before evaluating the arguments. An argument can return
+                // from the enclosing function or assign the original place a new closure.
+                let owner = if !consume || !self.needs_drop(raw_callee.1) {
+                    None
+                } else if temporary.is_some() {
+                    temporary
+                } else {
+                    if raw_callee.1.is_agg() {
+                        let tmp = self.temp(raw_callee.1);
+                        self.copy(tmp, raw_callee.0, raw_callee.1);
+                        v = tmp;
+                    }
+                    self.mark_moved(func);
+                    self.own_temp(if raw_callee.1.is_agg() { v } else { raw_callee.0 }, raw_callee.1);
+                    self.temps.last().copied()
+                };
+                let recv = (v, Ty::Ptr(true, intern(t)));
                 let r = self.call_fn(cid, Some(recv), &args, None, expected, SP);
+                if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
+                    self.emit_owned_drop(o);
+                }
                 self.rg.shared_clo = None;
                 self.rg_took_call(c);
                 // (those regions are in the closure's type, so they last while it is used: the closure holds what the

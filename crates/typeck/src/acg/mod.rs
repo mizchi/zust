@@ -3131,7 +3131,7 @@ impl Cx<'_> {
                         }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
-                    if self.prog.gen_tracked() {
+                    if self.prog.gen_tracked() || !self.gen_params.is_empty() {
                         let g = match ann_ty {
                             Some(t) => self.gen_ann(t),
                             None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
@@ -3376,7 +3376,11 @@ impl Cx<'_> {
                     self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
+                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
                     self.bind(name.clone(), ty, v);
+                    if opaque_once {
+                        if let Some((loc, _)) = self.lookup(&name) { self.bk.opaque_once.push(loc); }
+                    }
                     self.bk_def_named(&name, &srcs, init);
                     self.rg_let(&name, ann_ty.as_ref(), init, rg_init);
                     self.rg.let_sp = let_sp0;
@@ -4355,10 +4359,10 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// Param, for the method lookup of #144 (Cx::gen_params): only when the program has such impls, and not of a closure's
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
-    if !prog.gen_tracked() {
+    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
+    if !prog.gen_tracked() && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) {
         return vec![];
     }
-    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let mut out = vec![];
     // (a closure's body: its captures that are root's parameters (ClosureDef::param_caps), and its own parameters whose
     // types the closure's signature writes with root's type parameters alone (`|x: &T|`; one inferred, `|t|`, is its own

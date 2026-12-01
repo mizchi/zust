@@ -2478,8 +2478,10 @@ impl Cx<'_> {
         }
         // (`self` by value out of a capture held by value (`move || foo.unwrap()`): the value moves to a temporary
         // and the capture's slot becomes empty)
-        if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && self.needs_drop(st) && self.zeroable(st) {
-            if let Expr::Path(_, p) = strip_paren(recv) {
+        if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && !through_ref && !via_deref && self.needs_drop(st) && self.zeroable(st) {
+            let mut root = strip_paren(recv);
+            while let Expr::Field(base, ..) = root { root = strip_paren(base); }
+            if let Expr::Path(_, p) = root {
                 if ident_of(p).and_then(|id| self.lookup(id).map(|(l, _)| (id, l))).is_some_and(|(id, l)| self.is_value_cap(id, l)) {
                     let tmp = self.temp(st);
                     self.copy(tmp, recv_v, st);
@@ -6438,7 +6440,7 @@ impl Cx<'_> {
     /// probe's steps are the same either way (ref_impl_walk). None for any other expression, or where the program has
     /// no impls for references to dispatch to
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
-        if !self.prog.gen_tracked() || depth > 8 {
+        if depth > 8 || (self.gen_params.is_empty() && !self.prog.gen_tracked()) {
             return None;
         }
         match e {

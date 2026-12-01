@@ -3399,7 +3399,31 @@ fn fn_name_at(src: &str, it: &SrcItem) -> String {
     }
 }
 
+fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::Ty>) {
+    let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.opaque_binds.entry(id).or_insert_with(|| {
+        bs.iter().filter_map(|b| {
+            let crate::parse::Bound::Trait(false, path) = b else { return None };
+            let seg = path.segs.last()?;
+            let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
+            Some((seg.name.clone(), names))
+        }).collect()
+    });
+}
+
 fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
+    // A trailing closure's type is already resolved by the summary. Its caller still sees the
+    // declared call trait, even when the underlying closure could also be called by reference.
+    let parents: FxSet<_> = prog.closures.values().filter_map(|cl| {
+        let Ty::Struct(sid) = prog.sigs[cl.parent as usize].ret else { return None };
+        (prog.base_of(sid) == cl.sid).then_some(cl.parent)
+    }).collect();
+    for id in parents {
+        let Some(ii) = prog.item_of[id as usize] else { continue };
+        if let Some(f) = parse_fn(src, &items[ii as usize])? {
+            record_opaque_bounds(prog, id, &f.sig.ret);
+        }
+    }
     if prog.opaque.is_empty() {
         return Ok(());
     }
@@ -3415,19 +3439,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let Some(ii) = prog.item_of[id as usize] else { continue };
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
-            // (the traits its bounds name, with the associated types each binds (Program::opaque_binds))
-            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                if !prog.opaque_binds.contains_key(&id) {
-                    let mut v = vec![];
-                    for b in bs {
-                        let crate::parse::Bound::Trait(false, p) = b else { continue };
-                        let Some(seg) = p.segs.last() else { continue };
-                        let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
-                        v.push((seg.name.clone(), names));
-                    }
-                    prog.opaque_binds.insert(id, v);
-                }
-            }
+            record_opaque_bounds(prog, id, &f.sig.ret);
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
             if sig.is_generic() {
