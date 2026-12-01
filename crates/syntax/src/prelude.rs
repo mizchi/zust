@@ -472,6 +472,22 @@ fn open_range(src: &str) -> bool {
     })
 }
 
+/// Look for `..` with neither bound. Keep ambiguous contexts so selection never drops a needed type.
+fn full_range(src: &str) -> bool {
+    src.match_indices("..").any(|(i, _)| {
+        let before = src[..i].trim_end();
+        let after = src[i + 2..].trim_start();
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let upper = after.split(|c| !ident(c)).next().unwrap_or("");
+        if !upper.is_empty() && !matches!(upper, "else" | "as") || after.starts_with(['=', '.']) {
+            return false;
+        }
+        let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
+        lower.is_empty() || matches!(lower, "return" | "break" | "yield" | "in")
+            || before[..before.len() - lower.len()].ends_with('\'')
+    })
+}
+
 /// Whether a format string has an exponent spec such as `{:e}` / `{:.2E}`
 fn fmt_uses_exp(src: &str) -> bool {
     let b = src.as_bytes();
@@ -2566,7 +2582,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("RangeFrom");
     }
     // The expression `..` can be passed or bound without spelling its unit struct's name.
-    if sc.has("..") {
+    if sc.any_pre("range_full", &[".."], &full_range) {
         need.insert("RangeFull");
     }
     // `{:e}` / `{:.3E}`: exponent notation
