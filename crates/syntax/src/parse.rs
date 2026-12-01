@@ -3417,7 +3417,7 @@ impl Parser {
         }
         // (an associated type binding to an `impl Trait` in the result, `-> impl Tr<Assoc = impl Sized>` (or `= (impl
         // Sized)`), which the type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own
-        // (regionck's nested_opaque_binder_capture). Marked with the binding's name, `#ret_binding_impl:Assoc`)
+        // (regionck's nested_opaque_binder_capture). Marked with the trait's and the binding's names, `#ret_binding_impl:Tr:Assoc`)
         let mut quals = quals;
         if ret.is_some() {
             for k in ret_at + 1..self.i.saturating_sub(1) {
@@ -3430,7 +3430,23 @@ impl Parser {
                     j += 1;
                 }
                 if let (true, Some(n)) = (is(j, TokKind::Ident, "impl"), self.toks.get(k - 1).filter(|t| t.kind == TokKind::Ident)) {
-                    let q = format!("{RET_BINDING_IMPL}:{}", n.text);
+                    // (and the trait whose arguments it is in: the name before the `<` that opens them, as two bounds
+                    // may bind associated types of one name, `A<'a, X: Sized> + B<'b, X = impl Sized>`)
+                    let mut depth = 0i32;
+                    let mut tr = None;
+                    for b in (ret_at..k.saturating_sub(1)).rev() {
+                        let t = &self.toks[b];
+                        if t.kind != TokKind::Punct {
+                            continue;
+                        }
+                        depth += t.text.matches('>').count() as i32 - t.text.matches("->").count() as i32;
+                        depth -= t.text.matches('<').count() as i32;
+                        if depth < 0 {
+                            tr = b.checked_sub(1).and_then(|b| self.toks.get(b)).filter(|t| t.kind == TokKind::Ident).map(|t| t.text.clone());
+                            break;
+                        }
+                    }
+                    let q = format!("{RET_BINDING_IMPL}:{}:{}", tr.unwrap_or_default(), n.text);
                     if !quals.contains(&q) {
                         quals.push(q);
                     }

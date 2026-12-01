@@ -7612,6 +7612,7 @@ fn part85_nested_impl_trait_in_higher_ranked_bindings() {
     // (a parenthesized binding is one too; a bound beside a binding is not (review of #499))
     errors_at("trait Trait<'a> { type Assoc; }\nimpl<'a> Trait<'a> for () { type Assoc = &'a str; }\nfn test() -> impl for<'a> Trait<'a, Assoc = (impl Sized)> {}\nfn main() {}\n", &[(3, "(E0700)")], "a parenthesized binding");
     errors_at("trait Tr<'a> { type X; type Y; }\nimpl<'a> Tr<'a> for () { type X = &'a str; type Y = u8; }\nfn f() -> impl for<'a> Tr<'a, X: Sized, Y = impl Sized> {}\nfn main() {}\n", &[], "a bound beside a binding");
+    errors_at("trait A<'a> { type X; }\ntrait B<'a> { type X; }\nimpl<'a> A<'a> for () { type X = &'a str; }\nimpl<'a> B<'a> for () { type X = u8; }\nfn f() -> impl for<'a> A<'a, X: Sized> + for<'b> B<'b, X = impl Sized> { () }\nfn main() {}\n", &[], "a bound and a binding of one name in two traits");
 }
 
 #[test]

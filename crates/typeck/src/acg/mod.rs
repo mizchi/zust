@@ -2564,7 +2564,8 @@ impl Cx<'_> {
     fn nested_opaque_binder_capture(&self, f: &ItemFn, bs: &[crate::parse::Bound], hidden: Ty) -> Option<String> {
         let prog = self.prog;
         let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
-        // (the bindings written `= impl ..`: an associated type bound, `X: Sized`, is parsed into the same argument)
+        // (the bindings written `= impl ..`, by trait and name: an associated type bound, `X: Sized`, is parsed into the
+        // same argument)
         let opaque: Vec<&str> = f.sig.quals.iter().filter_map(|q| q.strip_prefix(crate::parse::RET_BINDING_IMPL)?.strip_prefix(':')).collect();
         for b in bs {
             let crate::parse::Bound::Trait(_, p) = b else { continue };
@@ -2576,7 +2577,7 @@ impl Cx<'_> {
             }
             for a in &seg.args {
                 let crate::parse::GArg::Bind(name, crate::parse::Ty::Impl(_)) = a else { continue };
-                if !opaque.contains(&name.as_str()) {
+                if !opaque.iter().any(|q| q.split_once(':').is_some_and(|(t, n)| t == seg.name && n == name)) {
                     continue;
                 }
                 let mut found = None;
