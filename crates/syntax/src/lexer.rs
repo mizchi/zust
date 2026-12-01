@@ -2118,7 +2118,10 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     };
     // (a `use path::E::*;`: its scope's `{`, the path up to the `*`, E, and its declaration for a module's glob)
     // (an explicit import of a shared variant, `use B::X;`, is one too, of that name only: hoisting moves it as well)
-    let mut globs: Vec<(usize, &[u8], &[u8], Option<usize>, Option<&[u8]>)> = vec![];
+    // (and, for whether a name is shared, the enum's declaration where it is known: a module glob's, or a block's
+    // `use self::E::*;` of the one E its module declares, `dense::BuildErrorKind` beside `onepass::BuildErrorKind`
+    // (regex-automata), whose variants share names though the enums share theirs too)
+    let mut globs: Vec<(usize, &[u8], &[u8], Option<usize>, Option<&[u8]>, Option<usize>)> = vec![];
     let mut unknown_glob_scopes = Vec::new();
     // (and a block's explicit imports, `use B::X;` / `use m::{X, Y as Z};`: (its `{`, the name), which shadow a glob's
     // name in that block and the blocks inside it)
@@ -2174,10 +2177,22 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             None
         };
         let Some(e) = direct else { continue };
+        let sdecl = decl.or_else(|| {
+            if !(start == k + 1 && is_id(start, b"self") && e == start + 3) {
+                return None;
+            }
+            let mut m = o;
+            while m != usize::MAX && !(m >= 2 && is_id(m - 2, b"mod")) {
+                m = brace_of[m];
+            }
+            let mut local = enum_decls.iter().copied().filter(|&d| brace_of[d] == m && tok(d + 1) == tok(e));
+            let d = local.next()?;
+            local.next().is_none().then_some(d)
+        });
         if is_sym(q, b'*') {
-            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None));
-        } else if toks[q].0 == 0 && shared(tok(q), tok(e), decl) {
-            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q))));
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None, sdecl));
+        } else if toks[q].0 == 0 && shared(tok(q), tok(e), sdecl) {
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q)), sdecl));
         }
     }
     if globs.is_empty() {
@@ -2251,7 +2266,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     // (outer blocks first: an inner block's glob of the name wins)
     globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
     let mut path_of: LMap<usize, &[u8]> = LMap::default();
-    for &(o, path, e, decl, only) in &globs {
+    for &(o, path, e, decl, only, sdecl) in &globs {
         if decl.is_some() && item_macro_scopes.contains(&o) {
             continue;
         }
@@ -2282,7 +2297,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             } else {
                 false
             };
-            if !unit_arm && !shared(tok(k), e, decl) {
+            if !unit_arm && !shared(tok(k), e, sdecl) {
                 continue;
             }
             // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
@@ -2313,7 +2328,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
                 path_of.remove(&k);
                 continue;
             }
-            if decl.is_some() && globs.iter().any(|&(scope, _, _, other, _)| {
+            if decl.is_some() && globs.iter().any(|&(scope, _, _, other, _, _)| {
                 scope == o && other != decl && other.is_some_and(|d| variants.iter().any(|&(_, v, at, _)| v == tok(k) && at == d))
             }) {
                 continue;
