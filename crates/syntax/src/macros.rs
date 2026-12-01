@@ -2342,15 +2342,27 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     }
     // (name -> the tokens of its definitions' names, in order; exported: any of them is `#[macro_export]`)
     let mut defs: HashMap<&[u8], (Vec<usize>, bool)> = HashMap::default();
+    let mut exported_stringify = Vec::new();
     for i in 0..toks.len().saturating_sub(3) {
         if toks[i].0 == 0 && !opaque[i] && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 {
             if tk(i + 2) == b"stringify" && deferred_stringify[i] {
                 continue;
             }
-            let exported = text[..toks[i].1].trim_end().ends_with(']') && {
-                let before = &text[..toks[i].1];
-                before.rfind("#[").is_some_and(|a| before[a..].contains("macro_export"))
-            };
+            let mut attr = i;
+            let mut exported = false;
+            while attr > 0 && sym(attr - 1, b']') {
+                let mut depth = 1usize;
+                let mut start = attr - 1;
+                while start > 0 && depth != 0 {
+                    start -= 1;
+                    if sym(start, b']') { depth += 1; }
+                    if sym(start, b'[') { depth -= 1; }
+                }
+                if start == 0 || !sym(start - 1, b'#') { break; }
+                exported |= tk(start + 1) == b"macro_export";
+                attr = start - 1;
+            }
+            if exported && tk(i + 2) == b"stringify" { exported_stringify.push(i + 2); }
             let e = defs.entry(tk(i + 2)).or_default();
             e.0.push(i + 2);
             e.1 |= exported;
@@ -2373,8 +2385,11 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
         i += 1;
     }
-    let mut dup: HashMap<&[u8], &Vec<usize>> =
-        defs.iter().filter(|(k, (v, ex))| (v.len() > 1 || **k == b"stringify") && !ex && !used.contains(k)).map(|(k, (v, _))| (*k, v)).collect();
+    let mut dup: HashMap<&[u8], Vec<usize>> = defs.into_iter().filter_map(|(name, (ds, exported))| {
+        let track = if name == b"stringify" { exported || !used.contains(&name) }
+            else { ds.len() > 1 && !exported && !used.contains(&name) };
+        track.then_some((name, ds))
+    }).collect();
     if dup.is_empty() {
         return None;
     }
@@ -2441,7 +2456,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         if *name == b"stringify" {
             // Dependency macros were imported into the root and can be called before their appended definitions.
             let dep = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
-            return ds.iter().all(|&d| !in_body[d] && toks[d].1 < dep);
+            ds.retain(|&d| !in_body[d] && toks[d].1 < dep);
+            return !ds.is_empty();
         }
         let mut scopes: Vec<usize> = ds.iter().map(|&d| encl[d]).collect();
         scopes.sort_unstable();
@@ -2458,7 +2474,12 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         for (n, &d) in ds.iter().enumerate() {
             let end = toks.get(ends[&d]).map_or(text.len(), |t| t.1);
             let mut name = format!("stringify__zm{}", first_binding + n);
-            while text.contains(&name) || original.is_some_and(|src| src.contains(&name)) { name.push('_'); }
+            if exported_stringify.contains(&d) {
+                // Path-based lookup keeps the exported name. Its bare uses still obey textual scope.
+                name = "stringify".to_string();
+            } else {
+                while text.contains(&name) || original.is_some_and(|src| src.contains(&name)) { name.push('_'); }
+            }
             origins.stringify_bindings.push((origins.edits.len(), toks[d].1, end, name));
         }
     }
@@ -2491,6 +2512,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
         let Some(ds) = dup.get(tk(k)) else { continue };
         // (a definition's name, or a call `name!`, not a path's last segment `a::name!`)
+        if exported_stringify.contains(&k) { continue; }
         let is_def = ds.contains(&k);
         let is_call = is_call(k);
         if !is_def && (!is_call || tk(k) == b"stringify") {
@@ -4175,6 +4197,17 @@ fn nested() {
                 "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
                 assert!(flat.contains(expected), "{expected}: {flat}");
             }
+        }
+    }
+
+    #[test]
+    fn generated_exported_stringify_has_both_scopes() {
+        let source = include_str!("../../../tests/probe/stringify_generated_export.rs");
+        for expand in [expand, expand_reference] {
+            let output = expand(source).unwrap().unwrap();
+            assert_eq!(output.matches("\"exported\"").count(), 2, "{output}");
+            assert_eq!(output.matches("\"written\"").count(), 1, "{output}");
+            assert!(output.contains("unexpanded!()"), "{output}");
         }
     }
 
