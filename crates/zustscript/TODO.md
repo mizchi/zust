@@ -98,7 +98,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - JSON の残り: `@wasm`、i64(文字列で持つか)、動的な値の型(`Json` の enum)、フィールド名の付け替え
      - 乱数(JS 層だけ)、`enumerate` 相当(`for (i, x) in ..` と一緒に)、数値の定数(`f64::PI` など)
      - 型つき配列(`F64Array` など)の新しいメソッド
-     - zustc の制限への回避: [#207](https://github.com/mizchi/zust/issues/207)(`Wire::get` が `Vec::get` を隠す: helper の名前を `decode` にした)、[#208](https://github.com/mizchi/zust/issues/208)(`vec![..]` の中のクロージャ: `includes` / `index_of` はクロージャなしの補助関数)、[#209](https://github.com/mizchi/zust/issues/209)(`parse::<f64>` が `strtod` を要る: `to_f64` はグルーの JS で読む)、[#214](https://github.com/mizchi/zust/issues/214)(`match` の結果を `[..]` で切ると型を見失う: 型を付けて束縛する)
+     - zustc の制限への回避: [#207](https://github.com/mizchi/zust/issues/207)(`Wire::get` が `Vec::get` を隠す: helper の名前を `decode` にした)、[#208](https://github.com/mizchi/zust/issues/208)(`vec![..]` の中のクロージャ: `includes` / `index_of` はクロージャなしの補助関数)、[#209](https://github.com/mizchi/zust/issues/209)(`parse::<f64>` が `strtod` を要る: `to_f64` はグルーの JS で読む)
 6. **済: パターン**(README の「パターン」)。or パターン(`A | B =>`、入れ子も)、ガード(`n if n > 1 =>`)、レコードのパターン(`Point { x, .. }`。`match` / `if let` / `let`)
    - 残り: バリアントの `..`(`Rect(..)`)、クロージャの引数と `for` の分解(`((a, b)) =>`、`for (i, x) in ..`)、`@wasm` での `let` の分解、`while let`
 7. **済: 例外**(README の「JS の値」)。`extern` の結果を `Result<T, String>`(メッセージ)か `Result<T, E>`(E は extern type: 投げた値)にすると、throw を `Err` で受ける。`Promise<Result<T, E>>` は reject も

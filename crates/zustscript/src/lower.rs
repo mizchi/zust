@@ -1904,13 +1904,12 @@ impl<'a> Lower<'a> {
                     Ok(if l.copy(t) { s } else { l.owned(s, &f, t) })
                 };
                 match (en.as_str(), m) {
-                    // (the receiver, then the default, both evaluated, as in JS; the result bound with its type: zustc
-                    // does not know the type of a generic enum's field bound by a `match` when it is sliced with `[..]`)
+                    // Evaluate the receiver and the default in order, including when the default is unused.
                     (en, "unwrap_or") => {
                         let d = arg(self, &targs[0])?;
                         let t = self.rty(&targs[0], pos, None)?;
                         let (some, none) = if en == "Option" { (format!("{opt}::Some(__zs_x)"), format!("{opt}::None")) } else { (format!("{res}::Ok(__zs_x)"), format!("{res}::Err(_)")) };
-                        val(format!("{{ let __zs_r = {o}; let __zs_d: {t} = {d}; let __zs_u: {t} = match __zs_r {{ {some} => __zs_x, {none} => __zs_d }}; __zs_u }}"))
+                        val(format!("{{ let __zs_r = {o}; let __zs_d: {t} = {d}; match __zs_r {{ {some} => __zs_x, {none} => __zs_d }} }}"))
                     }
                     (_, "ok") => {
                         let (_, oty) = self.option_type(&targs[0], pos)?;
