@@ -3306,7 +3306,7 @@ impl Cx<'_> {
             return;
         }
         let quiet = std::mem::take(&mut self.bk.no_loan_src);
-        let Some((p, _)) = self.bk_place(e) else { return };
+        let Some((p, t)) = self.bk_place(e) else { return };
         let ln = self.bk.loans.len() as u32;
         self.bk.loan_of.insert(e as *const Expr as usize, ln);
         self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: false, capture: false });
@@ -3317,12 +3317,15 @@ impl Cx<'_> {
             (Ty::Ref(_, u @ Ty::Ref(false, _)), Some(Proj::Deref(_) | Proj::Shr), Some(Proj::Deref(_) | Proj::Shr)) if self.bk.level >= 2 => Some(*u),
             _ => None,
         };
+        // A loan of an owned field with no references need not carry the root's other field loans.
+        let inherits = self.bk.locals[l as usize].refs
+            && (quiet || !self.bk_owned_field_without_references(&p, t));
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         if !quiet {
             self.bk.src(Src::Loan(ln));
         }
         // (reborrowing through a reference also carries the loans the reference holds)
-        if self.bk.locals[l as usize].refs {
+        if inherits {
             match through_shared {
                 Some(u) => {
                     let c = self.bk_copy_out_of(l, u);
@@ -3331,6 +3334,10 @@ impl Cx<'_> {
                 None => self.bk.src(Src::Local(l)),
             }
         }
+    }
+
+    pub(crate) fn bk_owned_field_without_references(&mut self, p: &BPlace, ty: Option<Ty>) -> bool {
+        matches!(p.proj.last(), Some(Proj::Field(_))) && p.owned_len() == p.proj.len() && ty.is_some_and(|t| !self.bk_ty(t).1)
     }
 
     /// A `&mut` local passed where a `&mut` is expected is reborrowed (`f(x)` is `f(&mut *x)`; where a `&` is, m false,

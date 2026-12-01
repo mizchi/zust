@@ -2965,7 +2965,18 @@ impl Cx<'_> {
                 },
                 _ => None,
             };
-            if shr_root.is_some() {
+            // Evaluating the address of an owned field reads that place, but the reference does not carry loans
+            // from other fields of its root if the target itself holds no references.
+            let read_src_to_skip = shr_root.or_else(|| {
+                if self.bk_on() && matches!(strip_paren(rexpr), Expr::Field(..)) {
+                    let (p, ty) = self.bk_place(rexpr)?;
+                    if self.bk.locals[p.local as usize].refs && self.bk_owned_field_without_references(&p, ty) {
+                        return Some(p.local);
+                    }
+                }
+                None
+            });
+            if read_src_to_skip.is_some() {
                 self.bk_frame();
             }
             let pm = std::mem::replace(&mut self.bk.place_mut, m);
@@ -2980,7 +2991,7 @@ impl Cx<'_> {
                 self.index_read = ir;
             }
             self.bk.place_mut = pm;
-            if let Some(l) = shr_root {
+            if let Some(l) = read_src_to_skip {
                 for s in self.bk.frames.pop().unwrap_or_default() {
                     if s != borrowck::Src::Local(l) {
                         self.bk.src(s);

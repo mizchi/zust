@@ -1910,6 +1910,7 @@ impl Cx<'_> {
         // (the hidden local that holds a temporary receiver's loans for its drop (bk_drop_temp): a `self` by value
         // takes it, so its loans end at the call, `D(&x).consume()`)
         let mut recv_holder: Option<u32> = None;
+        let mut recv_borrows = vec![];
         // (whether the receiver was reached through a reference: a `self` by value there moves out of it)
         let mut through_ref = false;
         // (a Box value that is not a place: `Box::new(s).m()`, for `self: Box<Self>`)
@@ -1931,6 +1932,8 @@ impl Cx<'_> {
             let r = r?;
             if !srcs.is_empty() && self.dropck(r.1, 0) {
                 recv_holder = Some(self.bk_drop_temp(r.1, srcs));
+            } else if matches!(r.1, Ty::Ref(false, _)) && matches!(tail_only(strip_paren(recv)), Expr::Ref(false, _)) {
+                recv_borrows = srcs.into_iter().filter(|s| matches!(s, borrowck::Src::Loan(_))).collect();
             }
             // 一時値の受け手は文の終わりまで所有する (値で受けるメソッドならムーブ)
             if let (Some(v), t) = r {
@@ -2312,13 +2315,15 @@ impl Cx<'_> {
                     let by_ref = self.ref_blanket_fn(rt, &name, Some(&tr)).or_else(|| self.prog.ref_impl_default(rt, &name).filter(|&d| self.prog.sigs[d as usize].trait_of.as_deref() == Some(tr.as_str())));
                     if let Some(rid) = by_ref {
                         self.check_unsafe_call(rid, msp.start)?;
-                        // (the reference held while the arguments are evaluated: `r.read({ drop(s); })` with `r = &s`
-                        // is E0505)
                         let t0 = self.bk.call_temps.len();
-                        if self.bk_on() {
-                            if let Some((p, _)) = self.bk_place(recv) {
-                                self.bk_call_temp_all(&[borrowck::Src::Local(p.local)]);
+                        if self.bk_on() && !margs.is_empty() {
+                            // The receiver's reference is copied before the arguments but used by the call.
+                            if let Some((place, _)) = self.bk_place(recv) {
+                                if self.bk.locals[place.local as usize].refs {
+                                    recv_borrows.push(borrowck::Src::Local(place.local));
+                                }
                             }
+                            self.bk_call_temp_all(&recv_borrows);
                         }
                         let r = self.call_fn(rid, Some((recv_v, rt)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
                         self.bk_call_temps_end(t0);
@@ -5168,6 +5173,17 @@ impl Cx<'_> {
         }
         // (each argument's expected type with a `dyn` type's parameters by their names, where it has them)
         let mut unmarked_exp: Vec<Option<Ty>> = vec![None; args.len()];
+        // An impl for `&T` can take the reference itself as `self`. Method probing lowers this to a call
+        // with the receiver as its first argument, which must stay live through the remaining arguments.
+        let hold_ref_self = self.bk_on()
+            && recv.is_none() && args.len() > 1 && sig0.has_self
+            && matches!(sig0.self_ty, Some(Ty::Ref(false, _)))
+            && sig0.self_ty == sig0.params.first().copied()
+            && match tail_only(strip_paren(args[0])) {
+                Expr::Ref(false, _) => true,
+                e @ Expr::Path(..) => self.bk_place(e).is_some_and(|(p, _)| p.proj.is_empty()),
+                _ => false,
+            };
         for (i, (a, &pt)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
             // (a `dyn` type's parameters not known yet: by their names, as written (`Box<dyn Fn(T) -> T>`))
             let given = self.prog.partial_subst(pt, &sol);
@@ -5357,12 +5373,15 @@ impl Cx<'_> {
                     }
                 }
             }
-            let top_ref = self.bk_on() && matches!(strip_paren(a), Expr::Ref(..));
+            let ref_self = hold_ref_self && i == 0;
+            let top_ref = self.bk_on() && {
+                let actual = strip_paren(a);
+                matches!(if ref_self { tail_only(actual) } else { actual }, Expr::Ref(..))
+            };
             // (an argument `&x` the result does not borrow from: its loan ends with the call)
             let flows = !(top_ref && matches!(pt, Ty::Ref(..)) && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
-            // (the call's `&mut self` is taken after its arguments: what one that holds references borrows is held
-            // until then)
-            let hold = self.bk_on() && self.bk.hold_args;
+            // (`&mut self` activation or a reference passed as `self` by value needs the original loans at the call)
+            let hold = self.bk_on() && (self.bk.hold_args || (ref_self && !top_ref));
             // (a call's result passed for a reference: the loans it holds live until the call too, as a `&x`
             // argument's: `f(x, id(&*x))` conflicts when the first argument's reborrow is taken)
             let ref_result = self.bk_on()
@@ -5441,7 +5460,7 @@ impl Cx<'_> {
                 if hold {
                     self.bk_call_temp_all(&srcs);
                 } else {
-                    self.bk_call_temp(&srcs, matches!(strip_paren(a), Expr::Ref(..)));
+                    self.bk_call_temp(&srcs, true);
                 }
             }
             let (v, mut t) = r?;
