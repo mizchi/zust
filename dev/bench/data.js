@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796141951802,
+  "lastUpdate": 1796141955779,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -210117,6 +210117,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/87f308032cb098d9d5056e35c5903085db689d94"
         },
         "date": 1796141421872,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1614,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "25a0876e952153d6b7fd74eeeb84ca87f6133a16",
+          "message": "Region check part 99: false borrow errors of real crates (raw pointers of temporaries, closures in generic structs, field captures, copies out of Deref) and borrows returned through Deref (higher-ranked bounds, 57) (#530)\n\nRegion check part 99: false borrow errors of real crates (raw pointers of temporaries, closures in generic structs, field captures, copies out of Deref) and borrows returned through Deref (higher-ranked bounds, 57)",
+          "timestamp": "2026-12-02T01:04:41+09:00",
+          "tree_id": "3ef1cad45d2f4a7eba509264fd62e88828f99047",
+          "url": "https://github.com/mizchi/zust/commit/25a0876e952153d6b7fd74eeeb84ca87f6133a16"
+        },
+        "date": 1796141955262,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
