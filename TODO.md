@@ -17,33 +17,33 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-01 13:19 UTC on `e7663f1`: 72 of 273 crates build (28.2% of their downloads); 777 errors in 156 packages.
+Survey of 2026-12-01 14:02 UTC on `3a19110`: 73 of 273 crates build (28.5% of their downloads); 740 errors in 154 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.0% | 4 |
 | 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.8% | 5 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.2% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.3% | 0 |
 | 4 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 3.0% | 1 |
 | 5 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 2.2% | 2 |
 | 6 | expected `…` or `…` (found …) | none yet | 1.9% | 4 |
 | 7 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 1.6% | 1 |
 | 8 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.4% | 0 |
 | 9 | the trait bound `…` is not satisfied (for `…`) | none yet | 1.4% | 1 |
-| 10 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 0 |
-| 11 | cannot capture `…` here | none yet | 1.2% | 1 |
-| 12 | conflicting implementations of trait `…` for type `…` | none yet | 1.2% | 2 |
+| 10 | conflicting implementations of trait `…` for type `…` | none yet | 1.4% | 3 |
+| 11 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 0 |
+| 12 | cannot capture `…` here | none yet | 1.2% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.7% | 36 | prelude: value `cast_mut` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.9% | 36 | prelude: value `cast_mut` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.0% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.8% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#261](https://github.com/mizchi/zust/issues/261) | 3.0% | 1 | false E0277: a bound zustc does not see |
-| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 1 | value paths zustc cannot resolve |
+| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 1 | value paths zustc cannot resolve |
 | T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.2% | 1 | parser: syntax zustc does not parse |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.7% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
