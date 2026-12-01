@@ -7859,3 +7859,11 @@ fn part95_gat_where_clauses_the_impl_must_repeat() {
     errors_at("pub trait S<'t> {\n    type I<'a> where 't: 'a;\n}\nimpl<'s> S<'s> for u8 {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "the trait's lifetime");
     errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl S for u8 {\n    type I<'a> = &'a u8;\n}\nimpl<'s> S for &'s u16 {\n    type I<'a> = &'a u16 where Self: 'a;\n}\nimpl<T: 'static> S for Vec<T> {\n    type I<'a> = u8;\n}\nimpl S for &'static str {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[], "outlives that hold");
 }
+
+#[test]
+fn part95_lifetimes_only_an_impl_trait_result_names() {
+    // (a lifetime that only the `impl Trait` result names (`use<'a>`, `+ 'a`) is early-bound, as rustc has it: a path
+    // may write it (rustc 1.97, impl-trait/member-constraints/incomplete-constraint.rs); an unused one is late-bound)
+    errors_at("fn new_defining_use<F: FnOnce(T) -> R, T, R>(_: F) {}\nfn rpit1<'a, 'b: 'b>(x: &'b ()) -> impl Sized + use<'a, 'b> {\n    new_defining_use(rpit1::<'a, 'b>);\n    x\n}\nfn r3<'a>(_x: ()) -> impl Sized + use<'a> {\n    let _ = r3::<'a>;\n}\nfn main() {}\n", &[], "use<..>");
+    errors_at("fn unused<'a, 'b: 'b>(x: &'b ()) -> &'b () {\n    let _ = unused::<'a, 'b>;\n    x\n}\nfn main() {}\n", &[(2, "E0794")], "an unused lifetime");
+}
