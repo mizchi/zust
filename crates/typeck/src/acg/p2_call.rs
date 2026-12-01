@@ -3276,12 +3276,26 @@ impl Cx<'_> {
             Some(Ty::Ref(true, _)) => return None,
             _ => {}
         }
+        let name = match strip_paren(recv) {
+            Expr::Path(None, p) => ident_of(p),
+            _ => None,
+        };
+        let declared = name
+            .filter(|&n| self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == n)) == Some(0))
+            .and_then(|n| self.generic_args.iter().find(|a| a.0 == n))
+            .map(|a| a.1.as_str());
+        let sig = &self.prog.sigs[self.root as usize];
+        let declared = declared.or_else(|| match self.gen_ty(recv, 0).map(|ty| self.strip_refs(ty)) {
+            Some(Ty::Param(i)) => sig.generics.get(i as usize).map(|g| g.0.as_str()),
+            _ => None,
+        });
         let (mut slice, mut itself) = (false, false);
-        for (pn, bs) in &self.prog.sigs[self.root as usize].generics {
-            let pt = self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
-            if !pt.is_some_and(|p| p == t || self.strip_refs(p) == base) {
-                continue;
-            }
+        for (pn, bs) in &sig.generics {
+            let matches_receiver = match declared {
+                Some(name) => name == pn,
+                None => self.env.params.iter().any(|(n, p)| n == pn && (*p == t || self.strip_refs(*p) == base)),
+            };
+            if !matches_receiver { continue; }
             for b in bs {
                 let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
                 if let Some(x) = b.strip_prefix("AsMut<") {
@@ -3608,6 +3622,15 @@ impl Cx<'_> {
             if vec && gargs.is_empty() && self.prog.method(vs, method).is_none() && self.prog.index.contains_key(&format!("__slice::__ref_{method}")) {
                 let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
                 return self.expr(&c, expected).map(Some);
+            }
+        }
+        // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
+        if matches!(t, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8)))) && gargs.is_empty() {
+            for tr in ["Read", "BufRead"] {
+                if self.explicit_trait.as_ref().is_some_and(|(m, named)| m == method && named != tr) { continue; }
+                if let Some(call) = self.slice_io_ufcs(tr, method, recv, margs) {
+                    return self.expr(&call, expected).map(Some);
+                }
             }
         }
         // `impl Tr for &[T]` のメソッド (`__slice::__ref_m`、self は &[T]): 受け手の型が &[T] のとき
@@ -7281,11 +7304,10 @@ impl Cx<'_> {
     }
 
     /// Call the std implementation for `&[u8]` with its original `&mut Self` argument.
-    fn slice_io_ufcs(&self, tr: &str, method: &str, args: &[Expr]) -> Option<Expr> {
+    fn slice_io_ufcs(&self, tr: &str, method: &str, first: &Expr, rest: &[Expr]) -> Option<Expr> {
         if !matches!(tr, "Read" | "BufRead") || self.prog.user_traits.contains(tr) {
             return None;
         }
-        let first = args.first()?;
         let is_receiver = |ty| matches!(ty, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8))));
         if !self.peek(first).is_some_and(is_receiver) {
             // `&mut *pin` in an AsyncRead shim is a reference to the pinned slice, not to the Pin's pointer field.
@@ -7307,7 +7329,26 @@ impl Cx<'_> {
         if self.prog.overloads.contains_key(&name) {
             self.keep_overload.set(Some(id));
         }
-        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args.to_vec()))
+        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), std::iter::once(first).chain(rest).cloned().collect()))
+    }
+
+    /// Whether a trait path call receives the object whose vtable supplies this method.
+    /// A further reference, as in `Tr::m(&d)` for `d: &dyn Tr`, can have its own blanket impl.
+    fn ufcs_vtable_receiver(&self, tr: &str, method: &str, first: &Expr) -> bool {
+        let (arg, object) = match self.peek(first) {
+            Some(t @ Ty::Ref(_, Ty::Dyn(obj))) | Some(t @ Ty::Box(Ty::Dyn(obj))) => (t, obj),
+            _ => return false,
+        };
+        let object = crate::types::dyn_autos(object).0.split('<').next().unwrap_or("").trim();
+        self.prog.dyn_methods(object).into_iter().any(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && self.prog.names[id as usize].rsplit_once("::") == Some((tr, method))
+                && match (sig.params.first(), arg) {
+                    (Some(Ty::Ref(mutable, _)), Ty::Ref(actual, _)) => !mutable || actual,
+                    (Some(Ty::Box(_)), Ty::Box(_)) => true,
+                    _ => false,
+                }
+        })
     }
 
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
@@ -7330,8 +7371,11 @@ impl Cx<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = q.segs[0].name.clone();
                 let ms = q.segs[1].name.clone();
-                if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
+                if let Some((first, rest)) = cargs.split_first() && let Some(call) = self.slice_io_ufcs(&tr, &ms, first, rest) {
                     return Some(call);
+                }
+                if self.prog.has_user_blanket_impl(&tr) && !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0]) {
+                    return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
                     let selfm = ds

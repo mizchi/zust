@@ -309,15 +309,19 @@ fn gated_impl(h: usize) -> Option<&'static str> {
     // (computed once per item, as is_iterator_trait)
     static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
     T.get_or_init(|| {
+        let mut ws = Vec::new();
         items()
             .iter()
             .map(|(it, _, _)| {
                 if !matches!(it.kind, ItemKind::ImplHeader) {
                     return None;
                 }
-                let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
+                ws.clear();
+                ws.extend(it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]));
                 match ws.as_slice() {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
+                    ["impl", param, bound, "Sized", tr, "for", "mut", target]
+                        if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
@@ -2679,6 +2683,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
+        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque"].iter().any(|n| need.contains(n)) {
+            need.insert("copied");
+        }
+        if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
     }
     // (with an adapter chain, the next of its source (Range and so on) is needed too)
     if chain {

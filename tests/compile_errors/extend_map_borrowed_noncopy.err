@@ -1,0 +1,1 @@
+4:5: the trait bound `HashMap<u8, String>: Extend<(& 'a u8, & 'a String)>` is not satisfied (for `E`)

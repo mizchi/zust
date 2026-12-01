@@ -176,6 +176,8 @@ type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
 
 thread_local! {
+    // Active only while recovering the source declaration of a failed scalar initializer.
+    static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -271,6 +273,16 @@ pub struct ConstDef {
     pub item: u32,
     /// For a static, Some(whether it is mut)
     pub stat: Option<bool>,
+}
+
+/// The types in a generic associated constant's declaration, over the impl's parameters.
+#[derive(Clone, Debug)]
+pub struct GenericConst {
+    pub self_ty: Ty,
+    pub params: Vec<String>,
+    pub value_ty: Option<Ty>,
+    /// The initializer itself names an impl parameter or `Self`.
+    pub init_uses_params: bool,
 }
 
 /// The impl block of an associated const of a group (Program::const_groups)
@@ -860,14 +872,14 @@ pub struct Program {
     /// The declared type (as written) of a constant whose type is not known yet during layout (`[u8; 1]`, `(u8,)`):
     /// what an element or field of it is before its type is resolved
     pub early_syn: FxMap<u32, crate::types::TySyn>,
-    /// The self type (over its parameters) and the type parameters of the impl of an associated constant whose
-    /// initializer names them or `Self`, for an impl with type parameters only: a use binds them to the instance it
-    /// names (`Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
-    pub const_generics: FxMap<u32, (Ty, Vec<String>)>,
+    /// Generic associated constants whose declared type or initializer uses the impl's parameters.
+    pub const_generics: FxMap<u32, GenericConst>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
+    /// Anonymous values are checked at their declarations and have no name for lookup.
+    pub anonymous_consts: Vec<ConstDef>,
     pub const_index: FxMap<String, u32>,
     /// Associated consts (`S::N`) by their last name (`N`) (for over-approximating references)
     pub const_by_last: FxMap<String, Vec<u32>>,
@@ -1894,6 +1906,7 @@ impl Program {
             impls: HashSet::default(),
             panic_handler: None,
             consts: vec![],
+            anonymous_consts: vec![],
             const_index: FxMap::default(),
             derived_peq: FxSet::default(),
             derived: FxMap::default(),
@@ -2486,9 +2499,14 @@ impl Program {
         }
         // The types of consts / statics
         let mut k = 0;
-        for (it, sm) in items.iter().zip(sums) {
+        for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
+                    if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
+                        if let Ok(ty) = p.resolve(t) {
+                            p.anonymous_consts.push(ConstDef { item: ii as u32, name: n.clone(), expr: e.clone(), ty, stat: None });
+                        }
+                    }
                     continue;
                 }
                 // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
@@ -2497,14 +2515,18 @@ impl Program {
                     Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
-                // (one of a generic impl whose initializer names its parameters or `Self`: see const_generics)
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
                     let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
                     let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
-                    if !gn.is_empty() && only_tys && gn.iter().chain(&["Self"]).any(|w| names_word(e, w)) {
-                        if let Some(st) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok()) {
-                            p.const_generics.insert(k as u32, (st, gn.iter().map(|g| g.to_string()).collect()));
+                    if !gn.is_empty() && only_tys {
+                        let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
+                        let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
+                        if (value_ty.is_some() || init_uses_params)
+                            && let Some(self_ty) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok())
+                        {
+                            let params = gn.iter().map(|g| g.to_string()).collect();
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, init_uses_params });
                         }
                     }
                 }
@@ -4390,17 +4412,29 @@ impl Program {
                         x2.push(c);
                     }
                 }
-                match self.structs[self.base_of(sid) as usize].name.as_str() {
-                    "Vec" => {
-                        if let Some(&e) = self.structs[sid as usize].args.first() {
-                            let en: String = self.tn(e).chars().filter(|c| !c.is_whitespace()).collect();
-                            if x2 == en || (x2 == format!("&{en}") && self.implements(e, "Copy")) {
-                                return true;
-                            }
+                let base = self.base_of(sid);
+                let name = self.structs[base as usize].name.as_str();
+                if self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+                    let args = self.structs[sid as usize].args.as_slice();
+                    let item_name = |t| self.tn(t).split_whitespace().collect::<String>();
+                    let valid_key = |key| match name {
+                        "HashSet" | "HashMap" => self.implements(key, "Eq") && self.implements(key, "Hash"),
+                        "BinaryHeap" | "BTreeSet" | "BTreeMap" => self.implements(key, "Ord"),
+                        _ => true,
+                    };
+                    match (name, args) {
+                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) if valid_key(e) => {
+                            let item = item_name(e);
+                            if x2 == item || (x2 == format!("&{item}") && self.implements(e, "Copy")) { return true; }
                         }
+                        ("HashMap" | "BTreeMap", &[k, v]) if valid_key(k) => {
+                            let (key, value) = (item_name(k), item_name(v));
+                            if x2 == format!("({key},{value})") || x2 == format!("(&{key},&{value})")
+                                && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
+                        }
+                        ("String", _) if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
+                        _ => {}
                     }
-                    "String" if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
-                    _ => {}
                 }
                 // (a program's own impls for the type: one whose argument is the bound's (`impl Extend<u8> for Bits`
                 // is no `Extend<bool>`), or one with the impl's parameters in it, which is taken to fit)
@@ -5476,6 +5510,12 @@ impl Program {
         }
     }
 
+    /// A path call to a user trait with a blanket impl must keep its receiver argument intact.
+    /// Rewriting it as a method call would let autoderef change the inferred `Self` (#370).
+    pub fn has_user_blanket_impl(&self, tr: &str) -> bool {
+        self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
+    }
+
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
     /// `self`: Some(None)); None when tr declares no method m taking self
     pub fn trait_recv_kind(&self, tr: &str, m: &str) -> Option<Option<bool>> {
@@ -6333,6 +6373,17 @@ impl Program {
         Ok(self.const_int_t(name, depth)?.0)
     }
 
+    /// Recover the declaration that produced E0080 while evaluating an initializer.
+    pub fn const_error_origin(&self, evaluate: impl FnOnce() -> Option<String>) -> Option<(String, Option<&ConstDef>)> {
+        CONST_ERROR_ROOT.with(|root| {
+            let previous = root.replace(Some(None));
+            let error = evaluate();
+            let index = root.replace(previous).flatten();
+            let error = error.filter(|e| e.ends_with("(E0080)"))?;
+            Some((error, index.map(|i| &self.consts[i as usize])))
+        })
+    }
+
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
     /// consts), and whether it is another constant's (parsed from that constant's text)
     fn const_part(&self, b: &crate::parse::Expr, depth: u32, pick: &dyn Fn(&crate::parse::Expr) -> Option<crate::parse::Expr>) -> R<(crate::parse::Expr, bool)> {
@@ -6654,7 +6705,14 @@ impl Program {
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
         // (its places are in its initializer's text, not the source's)
-        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(unplaced)?;
+        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
+            if e.ends_with("(E0080)") {
+                CONST_ERROR_ROOT.with(|root| {
+                    if root.get() == Some(None) { root.set(Some(Some(ci))); }
+                });
+            }
+            unplaced(e)
+        })?;
         Ok(match decl {
             Some(it) => (it.wrap(v), Some(it)),
             None => (v, t),
@@ -7559,6 +7617,39 @@ impl Program {
         Some(s)
     }
 
+    /// Whether the bounds of a placeholder's associated type (assoc_placeholder) are all that may make it implement a
+    /// trait: the bounds the trait puts on it, and the owning fn's where clauses on it as `T::Out: Bound`. So where
+    /// the owning fn is a free fn none of whose other where clauses names the associated type (`<T as Tr>::Out:
+    /// Copy`, `for<'a> <&'a T as Tr>::Out: Copy`), and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`)
+    pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
+        fn names(t: &TySyn, n: &str, depth: u32) -> bool {
+            if depth > 16 {
+                return true;
+            }
+            match t {
+                TySyn::Assoc(b, a) => crate::ast_types::split_trait_assoc(a).0.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == n || names(b, n, depth + 1),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, n, depth + 1),
+                TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| names(x, n, depth + 1)),
+                TySyn::Dyn(d) => d.contains(n),
+                _ => false,
+            }
+        }
+        let Some((base, _, name)) = self.assoc_placeholder_of(s) else { return false };
+        let Some((id, k)) = self.placeholder_owner(base) else { return false };
+        let Some(sg) = self.sigs.get(id as usize) else { return false };
+        if sg.self_ty.is_some() || sg.impl_of.is_some() || sg.trait_of.is_some() || self.closures.contains_key(&id) {
+            return false;
+        }
+        let word = |x: &str| x.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
+        if self.structs[base as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| word(b))) {
+            return false;
+        }
+        let Some(gname) = sg.generics.get(k as usize).map(|g| g.0.as_str()) else { return false };
+        self.fn_preds.get(&id).is_none_or(|ps| {
+            ps.iter().all(|(t, q, _)| !names(t, &name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
+        })
+    }
+
     /// t is a placeholder or has one in it (`&G#`, `Vec<T#>`)
     pub fn holds_placeholder(&self, t: Ty, depth: u32) -> bool {
         if depth > 16 {
@@ -8340,6 +8431,12 @@ impl Program {
 
     /// The first of fn `base`'s where clauses on other than a parameter that its instance for `args` does not meet
     /// (`where T::A: Bar`), as the instance's error: none when they hold or cannot be told
+    /// Whether an impl of the program's of trait tr is for a reference (`impl Tr for &S`, `impl<T> Tr for &W<T>`,
+    /// `impl<T: Tr> Tr for &T`)
+    pub fn ref_impls_trait(&self, tr: &str) -> bool {
+        self.ref_impls.iter().any(|(_, t)| t == tr) || self.ref_impl_pats.iter().any(|(_, t, _, _)| t == tr) || self.ref_impls_of.contains_key(tr)
+    }
+
     pub fn fn_pred_error(&self, base: u32, args: &[Ty]) -> Option<String> {
         // (the where clauses on other than a parameter, `where T::A: Bar`: the type each names for these arguments,
         // normalized by the trait that gives it, must meet the bound. Bounds of the program's traits only, as for the
@@ -8353,6 +8450,17 @@ impl Program {
             // trait object in it; as for the supertraits and item bounds of impls)
             if self.opaque_to_impls(st) {
                 continue;
+            }
+            // (`for<'b> &'b I: Iterator<Item = &'b ()>` with I a Map: no impl of std's makes a shared reference an
+            // iterator, nor one of the program's but one for a reference. Whatever the reference is to, a placeholder's
+            // closure too (`self.bar(collection)` in bar's own body, relate-bound-region-ice-144033); not in the
+            // instance that checks the fn's own body, nor of a placeholder itself, which a where clause may give)
+            if let Ty::Ref(false, inner) = st {
+                let own_body = args.iter().all(|&a| matches!(a, Ty::Struct(s) if self.is_placeholder(s)));
+                let iter = bounds.iter().any(|tr| tr.split('<').next().unwrap_or(tr).trim() == "Iterator");
+                if iter && !own_body && !matches!(*inner, Ty::Struct(s) if self.is_placeholder(s)) && !self.ref_impls_trait("Iterator") {
+                    return Some(format!("`{}` is not an iterator: the trait `Iterator` is not implemented for it {}", self.tn(st), crate::traits::SOLVED_NO));
+                }
             }
             // (nor one with a placeholder in it: the instance checks the generic fn's own body, where its where
             // clauses are what it may assume, not what it must prove (`where &'max G: Get`))

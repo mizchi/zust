@@ -443,7 +443,7 @@ impl Cx<'_> {
             Expr::Path(_, p) if self.const_of(e).is_some() && ident_of(p).is_none_or(|id| self.lookup(id).is_none()) => {
                 let ci = self.const_of(e).unwrap();
                 let ci = self.pick_const_expr(e, ci, None);
-                let (v, t) = self.const_value(e, ci)?;
+                let (v, t) = self.const_value(e, ci, None)?;
                 match v {
                     Some(a) if t.is_agg() => Ok(Place::Mem(a, 0, t)),
                     Some(v) => {
@@ -1497,8 +1497,7 @@ impl Cx<'_> {
                 let ci = self.const_of(e).unwrap();
                 // (`<&S>::C`: of consts of one name in more impls, the one of the impl it names)
                 let ci = self.pick_const_expr(e, ci, expected);
-                self.const_hint = expected;
-                self.const_value(e, ci)
+                self.const_value(e, ci, expected)
             }
             Expr::Path(..) if self.fn_item(e).is_some() => {
                 let id = self.fn_item(e).unwrap();

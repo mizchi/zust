@@ -40,20 +40,21 @@ impl Cx<'_> {
         };
         let Ty::Struct(sid) = rt else { return Ok(None) };
         let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
-        let is_vec = matches!(bname.as_str(), "Vec" | "BinaryHeap") && self.prog.method(sid, "__extend_ref").is_some();
+        let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
         // (other collections and String: make the argument an iterator, then go to the prelude's extend)
         let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque")
             && self.prog.method(sid, "extend").is_some();
-        if !is_vec && !other {
+        if !accepts_refs && !other {
             return Ok(None);
         }
-        let elem = if is_vec {
+        let elem = if accepts_refs {
             *self.prog.structs[sid as usize].args.first().ok_or("internal: bad Vec")?
         } else {
             Ty::Unit
         };
         let arg = &margs[0];
         let at = self.peek(arg);
+        let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
         let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
         let iter_e: Option<Expr> = match at {
             None => None,
@@ -66,7 +67,10 @@ impl Cx<'_> {
                 _ => Some(mcall(paren(arg), "iter", vec![])),
             },
             // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
-            Some(Ty::Array(e, _)) if self.needs_drop(*e) => Some(mcall(super::vec_from(paren(arg)), "into_iter", vec![])),
+            Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(paren(arg)), "into_iter", vec![])),
+            Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque") => {
+                Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
+            }
             Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),
             Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
         };
@@ -74,7 +78,7 @@ impl Cx<'_> {
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
         match (at, strip_paren(arg)) {
-            (Some(Ty::Array(e, _)), _) if !self.needs_drop(*e) => {
+            (Some(Ty::Array(..)), _) if !move_array => {
                 let (v, t) = self.expr(arg, None)?;
                 self.bind("__exr_arr".into(), t, v);
             }
@@ -110,15 +114,15 @@ impl Cx<'_> {
             t = t2;
         }
         let item = self.prog.assoc_of(t, "Item");
-        let by_ref = is_vec && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
+            if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
+                if self.prog.structs[sid as usize].args.as_slice() == [**k, **v]));
         self.bind("__exr_ext".into(), t, v);
         self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
         let r = Expr::Paren(receiver.clone());
-        let e: Expr = if by_ref {
-            mcall(r, "__extend_ref", vec![path_expr("__exr_ext")])
-        } else {
-            mcall(r, "extend", vec![path_expr("__exr_ext")])
-        };
+        let method = if by_ref { "__extend_ref" } else if pair_refs { "__extend_pair_refs" } else { "extend" };
+        let e = mcall(r, method, vec![path_expr("__exr_ext")]);
         let e = self.keep_expr(e);
         // (the argument was evaluated before: the receiver's `&mut` is taken while it is held (as an operator's, not
         // two-phase after it), so an iterator of the receiver (`v.extend(v.iter())`) conflicts with it (E0502))
@@ -970,7 +974,7 @@ impl Cx<'_> {
 
 impl Cx<'_> {
     /// A const embeds the expression itself
-    pub(crate) fn const_value(&mut self, p: &Expr, ci: u32) -> R<V> {
+    pub(crate) fn const_value(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
         // (E0391: a constant whose value needs its own (`const A: i32 = B; const B: i32 = A;`))
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -979,14 +983,14 @@ impl Cx<'_> {
             return err(SP, format!("cycle detected when const-evaluating `{}` (E0391)", self.prog.consts[ci as usize].name));
         }
         EVALUATING.with(|v| v.borrow_mut().push(ci));
-        let r = self.const_value_in(p, ci);
+        let r = self.const_value_in(p, ci, hint);
         EVALUATING.with(|v| {
             v.borrow_mut().pop();
         });
         r
     }
 
-    fn const_value_in(&mut self, p: &Expr, ci: u32) -> R<V> {
+    fn const_value_in(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
         if !self.prog.static_self_consts.is_empty() {
             self.rg_static_self_const(p, ci);
         }
@@ -1016,8 +1020,6 @@ impl Cx<'_> {
         let ce: Expr = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
         let ce = self.keep_expr(ce);
         // (no line numbers for now: Sp carries no location)
-        // (a type that names the impl's parameters is a hole: the expression takes the expected type at the use)
-        let hint = self.const_hint.take();
         // (an impl's const: `Self` in it is the impl's type, `const ALIGN: usize = Self::BYTES - 1;` of `S::ALIGN` /
         // `v128 as Vector::ALIGN`)
         let saved = (self.self_sid, self.env.self_ty);
@@ -1027,16 +1029,36 @@ impl Cx<'_> {
             Expr::Path(None, path) => prog.path_self(path, &this.env),
             _ => None,
         };
-        // (a generic impl's: its parameters are those of the instance the use names, and so is Self (const_generics),
-        // `Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
-        let inst = prog.const_generics.get(&ci).and_then(|(pat, names)| {
-            let ut = use_ty(self)?;
-            let mut sol = vec![None; names.len()];
-            crate::traits::mtch(prog, *pat, ut, &mut sol, false, 0).then(|| (ut, names.iter().zip(sol).filter_map(|(n, t)| Some((n.clone(), t?))).collect::<Vec<_>>()))
+        let mut t = t;
+        let inst = prog.const_generics.get(&ci).and_then(|decl| {
+            let written = use_ty(self);
+            let mut sol = vec![None; decl.params.len()];
+            let from_written = written.filter(|&ty| !prog.has_param(ty));
+            let self_ty = if let Some(ty) = from_written {
+                if !crate::traits::mtch(prog, decl.self_ty, ty, &mut sol, false, 0) {
+                    return None;
+                }
+                ty
+            } else {
+                let value_ty = decl.value_ty?;
+                let want = hint.filter(|&ty| !prog.has_param(ty))?;
+                if !prog.match_ty_exact(value_ty, want, &mut sol) {
+                    return None;
+                }
+                let ty = prog.partial_subst(decl.self_ty, &sol);
+                if prog.has_param(ty) || written.is_some_and(|w| w != ty && !prog.fits_holes(w, ty, 0)) {
+                    return None;
+                }
+                ty
+            };
+            let value_ty = decl.value_ty.map(|ty| prog.partial_subst(ty, &sol)).filter(|&ty| !prog.has_param(ty));
+            let bound = decl.params.iter().zip(sol).filter_map(|(name, ty)| Some((name.clone(), ty?))).collect::<Vec<_>>();
+            Some((self_ty, value_ty, bound))
         });
         let mut saved_params = None;
         let st = match inst {
-            Some((ut, mut bound)) => {
+            Some((ut, value_ty, mut bound)) => {
+                t = value_ty.unwrap_or(t);
                 bound.extend(self.env.params.iter().cloned());
                 saved_params = Some(std::mem::replace(&mut self.env.params, bound));
                 Some(ut)

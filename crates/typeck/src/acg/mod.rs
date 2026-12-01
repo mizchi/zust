@@ -516,7 +516,6 @@ impl<'p> Cx<'p> {
             user_code: true,
             int_as_float: 0,
             raw_ref: 0,
-            const_hint: None,
             unsafe_ok: 0,
             overflow_checks: prog.overflow_checks,
             traps: vec![],
@@ -1416,8 +1415,6 @@ pub struct Cx<'p> {
     pub unsafe_ok: u32,
     /// > 0 under `&raw const` / `&raw mut` / `addr_of!` (a raw reference to a `static mut` is safe)
     pub raw_ref: u32,
-    /// the expected type at a use of a const whose type names its impl's parameters (`impl<T> S<T> { const C: Option<T> = None; }`)
-    pub const_hint: Option<Ty>,
     pub overflow_checks: bool,
     pub traps: Vec<(u32, u32)>,
     pub origin: ItemOrigin,
@@ -1881,6 +1878,20 @@ impl Cx<'_> {
             }
             Err(self.at(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got))))
         }
+    }
+
+    /// Whether t is a type of closure trait objects higher-ranked in all their lifetimes (`dyn Fn(&i32) -> &i32`, its
+    /// text naming none) and want the same with lifetimes written: an instance of it, which t is a subtype of. Not the
+    /// other way (`dyn Fn(&'static i32)` is no `dyn Fn(&i32)`, rustc's "one type is more general than the other")
+    pub fn hr_dyn_subtype(&self, t: Ty, want: Ty) -> bool {
+        let x = self.prog.tn(t);
+        if x.contains('\'') || !x.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
+            return false;
+        }
+        x.match_indices("dyn ").all(|(i, _)| {
+            let r = &x[i + 4..];
+            ["Fn(", "FnMut(", "FnOnce("].iter().any(|p| r.starts_with(p))
+        })
     }
 
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
@@ -3415,6 +3426,11 @@ impl Cx<'_> {
                         if x == y {
                             t = ty;
                         }
+                    }
+                    // (a higher-ranked closure trait object where one of its instances is written: `&dyn Fn(&i32) ->
+                    // &i32` as a `&dyn Fn(&'static i32) -> &'static i32`, a subtype (codegen/sub-principals-in-codegen))
+                    if t != ty && self.hr_dyn_subtype(t, ty) {
+                        t = ty;
                     }
                     // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
                     self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
