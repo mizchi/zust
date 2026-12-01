@@ -5655,7 +5655,19 @@ impl Cx<'_> {
             rg.cap_regions.push(v);
             v
         };
+        // (a type parameter's placeholder the function bounds by 'static (`P: 'static`): its region is 'static here
+        // too, as the function knows it (`move || Box::new(W(p)) as Box<dyn Tr + 'static>`))
+        let static_ph = match t {
+            Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some() => prog.placeholder_owner(s).is_some_and(|(f, k)| {
+                let sig = &prog.sigs[f as usize];
+                sig.generics.get(k as usize).is_some_and(|(n, bs)| {
+                    bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC))
+                })
+            }),
+            _ => false,
+        };
         let tr = match codes {
+            _ if static_ph && count(prog, t, 0) == Some(1) => Some(vec![STATIC]),
             // (one of the function's universal regions: that; one of its locals' (not universal there): as above)
             Some(cs) if count(prog, t, 0) == Some(cs.len()) => Some(cs.iter().map(|&c| if c == R_ELIDED { cap(&mut self.rg) } else { self.rg.clo_reg(c) }).collect()),
             _ => self.rg.fresh(prog, t).map(|tr| tr.iter().map(|_| cap(&mut self.rg)).collect()),
