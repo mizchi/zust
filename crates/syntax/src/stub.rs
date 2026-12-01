@@ -381,8 +381,21 @@ pub fn prune(src: &str, its: &[StubItem], keep: &[bool]) -> String {
         if keep.get(k).copied().unwrap_or(true) || it.is_use || it.start < last {
             continue;
         }
-        out.push_str(&src[last..it.start]);
-        for &c in &b[it.start..it.end] {
+        // (with the item's outer doc comments right before it: left alone, one before the end of a module documents
+        // nothing (E0585), regex-syntax's `symbolic_name_normalize_bytes` in regex-automata's build)
+        let mut start = it.start;
+        loop {
+            let before = src[last..start].trim_end_matches([' ', '\t', '\r', '\n']);
+            let ls = before.rfind('\n').map_or(0, |i| i + 1);
+            let line = before[ls..].trim_start();
+            if line.starts_with("///") && !line.starts_with("////") && last + ls < start {
+                start = last + ls;
+            } else {
+                break;
+            }
+        }
+        out.push_str(&src[last..start]);
+        for &c in &b[start..it.end] {
             if c == b'\n' {
                 out.push('\n');
             }
@@ -399,6 +412,19 @@ mod tests {
 
     fn norm(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// A pruned item takes its outer doc comments with it: one left before the end of a module documents nothing
+    /// (E0585, regex-syntax's `symbolic_name_normalize_bytes` as a dependency of regex-automata); the lines stay
+    #[test]
+    fn prune_takes_the_items_doc_comments() {
+        let src = "mod m {\n    pub fn a() {}\n\n    /// Docs of b,\n    /// over two lines.\n    fn b() {}\n}\n";
+        let its = items(src);
+        let keep: Vec<bool> = its.iter().map(|it| !src[it.start..it.end].contains("fn b")).collect();
+        let out = prune(src, &its, &keep);
+        assert!(!out.contains("///"), "{out}");
+        assert!(out.contains("pub fn a() {}"), "{out}");
+        assert_eq!(out.lines().count(), src.lines().count());
     }
 
     /// `const unsafe fn` (also `const async fn`, `const extern "C" fn`) is a fn: it ends at its body and is named

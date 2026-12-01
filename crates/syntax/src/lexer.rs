@@ -4358,7 +4358,18 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
             if i1 == i0 {
                 return None;
             }
-            let init = text(i0, i1);
+            // (by its tokens, which leaves out its comments: the expansion is put on one line, where a `// ..`
+            // comment would take the rest of it (regex-automata's THREAD_ID, whose block has some))
+            let init = {
+                let mut out = String::new();
+                for k in i0..i1 {
+                    if k > i0 && toks[k - 1].2 != toks[k].1 {
+                        out.push(' ');
+                    }
+                    out.push_str(&String::from_utf8_lossy(&s[toks[k].1..toks[k].2]));
+                }
+                out
+            };
             // (std's LocalKey<Cell<T>> / LocalKey<RefCell<T>> helpers, on the slot once `with` has filled it)
             let tt = ty.trim();
             let slot = format!("{{ self.with(|_| ()); unsafe {{ (*__exr_tls_slot::<{ty}>(&{name}__tk)).as_ref().unwrap() }} }}");
