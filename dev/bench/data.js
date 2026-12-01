@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796164707683,
+  "lastUpdate": 1796164711962,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -135136,6 +135136,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 184.496,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee306d75cda571ab9c92b435bd1d6d962b3968d6",
+          "message": "Merge pull request #606 from mizchi/fix/constructor-partial-358\n\nPropagate partially known types into constructor arguments",
+          "timestamp": "2026-12-02T07:19:37+09:00",
+          "tree_id": "02c067e6e05292f01b00bc7d9a02fda8fed42944",
+          "url": "https://github.com/mizchi/zust/commit/ee306d75cda571ab9c92b435bd1d6d962b3968d6"
+        },
+        "date": 1796164711252,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.432,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.265,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.74,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 20.399,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.355,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.847,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.512,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 275.165,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 183.941,
             "unit": "MiB"
           }
         ]
