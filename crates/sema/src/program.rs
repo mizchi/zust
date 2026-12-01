@@ -2373,9 +2373,21 @@ impl Program {
         let mut state = vec![0u8; sdefs.len()]; // 0 not done, 1 in progress, 2 done
         // (what each generic struct holds by value, for all the layouts)
         let mut held = HeldMemo::default();
+        // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize`
+        // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
+        // holds such an enum, generic or not: tried again after the others, while that helps. The type, and each it was
+        // laying out on the way, is tried from scratch; what was settled stays)
+        let late = |e: &String| e.contains("unsupported path in constant");
+        let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
-                p.layout(id, &sdefs, items, &mut state, &mut held)?;
+                match p.layout(id, &sdefs, items, &mut state, &mut held) {
+                    Err(e) if late(&e) => {
+                        state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
+                        deferred.push((id, e));
+                    }
+                    r => r?,
+                }
             }
         }
         // (then the associated types whose definitions name a generic struct (`impl<R: D> A<R> for AT { type AS =
@@ -2408,15 +2420,11 @@ impl Program {
                 }
             }
         }
-        // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize`
-        // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
-        // holds such an enum: tried again after the others, while that helps)
-        let late = |e: &String| e.contains("unsupported path in constant");
-        let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
+            if deferred.iter().any(|d| d.0 == id) {
+                continue;
+            }
             match p.layout(id, &sdefs, items, &mut state, &mut held) {
-                // (the type, and each it was laying out on the way, an enum or a struct that holds it: tried again
-                // from scratch; what was settled stays)
                 Err(e) if late(&e) => {
                     state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
                     deferred.push((id, e));
@@ -11158,7 +11166,7 @@ pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u32> {
 
 /// e without the parentheses around it
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one
-fn is_bool_expr(e: &crate::parse::Expr) -> bool {
+pub(crate) fn is_bool_expr(e: &crate::parse::Expr) -> bool {
     use crate::parse::Expr;
     match strip_parens(e) {
         Expr::Path(None, p) => p.segs.len() == 1 && matches!(p.segs[0].name.as_str(), "true" | "false"),
