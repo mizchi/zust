@@ -5724,7 +5724,8 @@ impl Program {
                 continue;
             }
             let Some(it) = self.item_of.get(id).copied().flatten().and_then(|ii| items.get(ii as usize)) else { continue };
-            if it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize) == Some("clone")) {
+            // (the item's text, searched as bytes: cheaper than its identifiers one by one)
+            if src.get(it.start..it.end).is_some_and(|t| t.contains("clone")) {
                 out.insert(id as u32);
             }
         }
