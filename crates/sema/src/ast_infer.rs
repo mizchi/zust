@@ -1531,7 +1531,7 @@ impl Inf<'_> {
         let v = match frame {
             None => self.expr_inner(e),
             Some((label, is_block)) => {
-                let rv = match self.aggregate_type(e) { Some(t) => self.known(t), None => self.var() };
+                let rv = self.aggregate_var(e).unwrap_or_else(|| self.var());
                 self.brk.push((label, rv, is_block, false));
                 let v = self.expr_inner(e);
                 let (_, rv, _, broke) = self.brk.pop().unwrap();
@@ -2066,7 +2066,7 @@ impl Inf<'_> {
                 }
             }
             Expr::Match(x, arms) => {
-                let expected = self.aggregate_type(e);
+                let expected = self.aggregate_var(e);
                 let sv = self.expr(x);
                 let r = self.var();
                 for arm in arms {
@@ -2075,7 +2075,7 @@ impl Inf<'_> {
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }
-                    let t = self.expr_expected(&arm.body, expected);
+                    let t = self.expr_expected_var(&arm.body, expected);
                     self.unify(r, t);
                     self.scopes.pop();
                 }
@@ -2182,14 +2182,14 @@ impl Inf<'_> {
                 self.known(Ty::Unit)
             }
             Expr::If(c, t, els) => {
-                let expected = self.aggregate_type(e);
+                let expected = self.aggregate_var(e);
                 self.scopes.push(vec![]);
                 self.expr(c);
-                let t = self.block_expected(t, self.aggregate_var(e));
+                let t = self.block_expected(t, expected);
                 self.scopes.pop();
                 match els {
                     Some(x) => {
-                        let x = self.expr_expected(x, expected);
+                        let x = self.expr_expected_var(x, expected);
                         self.unify(t, x);
                         t
                     }
@@ -2221,8 +2221,8 @@ impl Inf<'_> {
                     Some(n) => f.0.as_deref() == Some(n.as_str()),
                     None => !f.2,
                 });
-                let hint = if self.ordered_arguments { fi.and_then(|i| { let v = self.brk[i].1; self.resolve(v) }) } else { None };
-                let v = x.as_ref().map(|x| self.expr_expected(x, hint));
+                let hint = fi.filter(|_| self.ordered_arguments).map(|i| self.brk[i].1);
+                let v = x.as_ref().map(|x| self.expr_expected_var(x, hint));
                 if let Some(fi) = fi {
                     self.brk[fi].3 = true;
                     let rv = self.brk[fi].1;

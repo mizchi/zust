@@ -19,6 +19,11 @@ fn first<T>(p: (u8, T)) -> u8 { p.0 }
 fn from_slice(p: &[(u8, u8)]) -> u8 { p[0].1 }
 fn from_array(p: &[(u8, u8); 2]) -> u8 { p[0].1 }
 fn main() {
+    let n = 1;
+    let m = 2;
+    let l = 3;
+    println!("{} {} {}", first(match true { true => (n, n.wrapping_add(1)), false => (0, 0) }),
+        first(if false { (0, 0) } else { (m, m.wrapping_add(1)) }), first(loop { break (l, l.wrapping_add(1)); }));
     let a = 3;
     let b = 7;
     let c = 9;
