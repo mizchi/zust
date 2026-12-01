@@ -3579,6 +3579,7 @@ compile-fail	illegal-sized-bound/regular.rs
 compile-fail	impl-header-lifetime-elision/assoc-type.rs
 run-pass	impl-header-lifetime-elision/bare_type.rs
 check-pass	impl-header-lifetime-elision/constant-used-as-arraylen.rs
+compile-fail	impl-header-lifetime-elision/dyn-trait.rs
 run-pass	impl-header-lifetime-elision/explicit-and-elided-same-header.rs
 compile-fail	impl-header-lifetime-elision/path-elided.rs
 run-pass	impl-header-lifetime-elision/path-underscore.rs
