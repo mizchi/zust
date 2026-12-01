@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796133744459,
+  "lastUpdate": 1796133749510,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -127384,6 +127384,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 179.488,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3a19110e8239735cbff813cf7b8dbb736624c499",
+          "message": "Region check part 97: false borrow errors of real crates (copies out of matched references, Copy captures, moves past shared borrows, two-phase reborrows) (higher-ranked bounds, 55) (#525)\n\nRegion check part 97: false borrow errors of real crates (copies out of matched references, Copy captures, moves past shared borrows, two-phase reborrows) (higher-ranked bounds, 55)",
+          "timestamp": "2026-12-01T22:51:46+09:00",
+          "tree_id": "fe5e5a6d87684ab77e36b5bc0b34ef4a8e69cce4",
+          "url": "https://github.com/mizchi/zust/commit/3a19110e8239735cbff813cf7b8dbb736624c499"
+        },
+        "date": 1796133748633,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.694,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.365,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.006,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.854,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.415,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.499,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 16.999,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 316.584,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 181.125,
             "unit": "MiB"
           }
         ]
