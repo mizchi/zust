@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796139610104,
+  "lastUpdate": 1796139615120,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -208633,6 +208633,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c72185324bb3201300199df87b51299c61a2b336"
         },
         "date": 1796139110315,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1614,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9df1bff94e9a12482b1cd45ae1ebd13f7fe1453f",
+          "message": "Merge pull request #524 from mizchi/docs/wasm-float-imports\n\nDocument the wasm host ABI for float parsing",
+          "timestamp": "2026-12-02T00:29:15+09:00",
+          "tree_id": "1ea78c80b0ffa00437a0788e6870abc60d985e52",
+          "url": "https://github.com/mizchi/zust/commit/9df1bff94e9a12482b1cd45ae1ebd13f7fe1453f"
+        },
+        "date": 1796139614354,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
