@@ -1273,6 +1273,17 @@ fn with_harness(src: &str, display: &str, cfg: &crate::cfg::CfgSet) -> String {
     out
 }
 
+/// The contents of the synthetic module added by workspace loading, at their original columns.
+fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
+    if spec.lib {
+        if let Some(body) = src.strip_prefix("pub mod ").and_then(|s| s.strip_prefix(spec.name.as_str()))
+            .and_then(|s| s.strip_prefix(" { ")).and_then(|s| s.trim_end().strip_suffix('}')) {
+            return body;
+        }
+    }
+    src
+}
+
 fn n_lines(s: &str) -> u32 {
     s.as_bytes().iter().filter(|&&c| c == b'\n').count() as u32
 }
@@ -1830,11 +1841,12 @@ impl Session {
                     continue;
                 }
                 let (text, map) = loaded[i].clone().unwrap();
+                let dependencies = all_deps(i);
                 let mut dd = String::new();
                 // (the proc-macro crates it reaches: directly, or through the libraries that re-export their macros)
                 let mut pms: Vec<crate::pm::Lib> = vec![];
                 let mut pm_err = None;
-                for j in all_deps(i) {
+                for &j in &dependencies {
                     // (a dependency's `$crate` is that crate, by its own name: `$crate::Local::new()` expanded here
                     // names `::outer::Local`, which the flattening of modules finds, not this crate's root, as `crate`
                     // would)
@@ -1866,7 +1878,7 @@ impl Session {
                     // (a library's path through a dependency under another name starts from the dependency: `pub use
                     // derive::Describe;` with `derive = { package = "pm" }` is pm's)
                     let through = |k: usize, root: &str| -> String { crates[k].aliases.iter().find(|x| x.0 == root).map_or(root, |x| x.1.as_str()).to_string() };
-                    for j in all_deps(i) {
+                    for &j in &dependencies {
                         if crates[j].proc_macro.is_none() {
                             let uses = pub_uses[j].get_or_insert_with(|| crate::pm::pub_uses(&own_v[j].as_ref().or(loaded[j].as_ref()).unwrap().0));
                             if crates[j].aliases.is_empty() {
@@ -1908,11 +1920,18 @@ impl Session {
                 kh.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
+                kh.add(&crates[i].deps);
+                if !defs[i].is_empty() || !dd.is_empty() || !pms.is_empty() {
+                    for &j in &dependencies {
+                        kh.add(&ifaces[j]);
+                        kh.add(&cfg_keys[j]);
+                    }
+                }
                 // (the expansion's cfg follows the target: `cfg(target_arch = "wasm32")` in a macro's output)
                 kh.add(&self.opts.backend_id());
                 add_crate_cfg(&mut kh, &crates[i]);
                 // (the proc macros' dylibs: also when one is rebuilt in place)
-                for j in all_deps(i) {
+                for &j in &dependencies {
                     if crates[j].proc_macro.is_some() {
                         add_crate_cfg(&mut kh, &crates[j]);
                     }
@@ -1953,12 +1972,38 @@ impl Session {
                     full.push_str(marker);
                     full.push_str(&dd);
                     let cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
-                    match crate::macros::expand_with(&full, Some(&cfg), &pms) {
-                        Ok(Some(t)) => match t.find(marker) {
-                            Some(k) => t[..k].to_string(),
-                            None => t,
-                        },
-                        Ok(None) => text.clone(),
+                    crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
+                    let expanded = crate::macros::expand_with(&full, Some(&cfg), &pms).and_then(|expanded| {
+                        let own = match expanded {
+                            Some(mut result) => {
+                                if let Some(k) = result.find(marker) {
+                                    result.truncate(k);
+                                }
+                                result
+                            }
+                            None => text.clone(),
+                        };
+                        if crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()) && own.contains("use") {
+                            // Libraries were wrapped in a module for the backend. Resolve their paths from
+                            // the actual crate root, just like the binary's, before flattening that wrapper.
+                            let interfaces: Vec<_> = dependencies.iter().filter_map(|&j| {
+                                let (stub, _) = dep_v[j].as_ref()?;
+                                Some((crates[j].name.as_bytes(), unwrap_workspace_lib(stub, &crates[j])))
+                            }).collect();
+                            let dep_name = |owner: &[u8], name: &[u8]| {
+                                let c = if owner.is_empty() { &crates[i] } else { crates.iter().find(|c| c.name.as_bytes() == owner)? };
+                                c.aliases.iter().find(|(alias, _)| alias.as_bytes() == name).map(|(_, d)| d.as_bytes())
+                                    .or_else(|| c.deps.iter().find(|d| d.as_bytes() == name && !c.aliases.iter().any(|(_, actual)| actual == *d)).map(|d| d.as_bytes()))
+                            };
+                            if let Some(err) = export_beside_std_reexport(unwrap_workspace_lib(&text, &crates[i]),
+                                unwrap_workspace_lib(&own, &crates[i]), self.opts.edition, &interfaces, &dep_name) {
+                                return Err(err);
+                            }
+                        }
+                        Ok(own)
+                    });
+                    match expanded {
+                        Ok(own) => own,
                         Err(e) if checking => {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;

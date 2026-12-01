@@ -3532,6 +3532,145 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn std_function_and_macro_reexports_in_check_and_build() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.rs");
+    let crates = [zustc::session::CrateSpec {
+        name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, exe: Some("app".into()),
+        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
+    }];
+    for (path, name, conflict) in [
+        ("std::fmt::write", "write", false),
+        ("std::fmt::format", "format", false),
+        ("std::fmt::write as w", "w", false),
+        ("std::write", "write", true),
+        ("::core::{write as w}", "w", true),
+        ("std::prelude::v1::write", "write", true),
+    ] {
+        let src = format!("pub use {path};\n#[macro_export]\nmacro_rules! {name} {{ () => {{}} }}\nfn main() {{}}\n");
+        std::fs::write(&source, &src).unwrap();
+        let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+        let expected = conflict.then(|| format!("the name `{name}` is defined multiple times (E0255)"));
+        session.keep_for_edits();
+        for text in [&src, &src.replace("fn main() {}", "fn main() { let _ = 0; }")] {
+            assert_eq!(session.check(text).first().map(|d| d.msg.clone()), expected, "check {path}");
+        }
+        let err = session.build_path(&source, "main.rs", &dir.join("app")).err();
+        assert_eq!(err, expected.as_ref().map(|msg| format!("3:1: {msg}")), "build {path}");
+        let workspace = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+        assert_eq!(workspace[0].errors, expected.iter().map(|s| format!("main.rs:3:1: {s}")).collect::<Vec<_>>(), "workspace {path}");
+    }
+}
+
+#[test]
+fn dependency_crate_import_can_shadow_the_std_crate() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_dep_import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = |name: &str, lib| zustc::session::CrateSpec {
+        name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib,
+        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
+    };
+    let helper = spec("helper", true);
+    std::fs::write(&helper.root, "pub fn write() {} pub mod platform { pub fn write() {} } pub use crate::platform as api;").unwrap();
+    for dep in ["helper", "renamed"] {
+        let mut app = spec("app", false);
+        app.deps.push("helper".into());
+        if dep != "helper" { app.aliases.push((dep.into(), "helper".into())); }
+        for (suffix, conflict) in [("", false), ("::platform", false), ("::api", false), ("::write", true)] {
+            // Module reexports exercise the namespace check alone. Direct module imports also
+            // exercise value lookup at the call.
+            let call = if suffix == "::api" { "" } else { "write();" };
+            let src = format!("use {dep}{suffix} as std; use std::write;
+#[macro_export] macro_rules! write {{ () => {{}} }}
+fn main() {{ {call} }}");
+            std::fs::write(&app.root, src).unwrap();
+            for lib in [false, true] {
+                app.lib = lib;
+                let mut s = Session::new(Options { no_cache: true, ..Options::default() });
+                let checks = s.check_workspace(&[helper.clone(), app.clone()], &dir.join(dep), vec![]).unwrap();
+                if !conflict { assert!(checks.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{dep}{suffix} lib={lib}: {checks:?}"); }
+                assert_eq!(checks.iter().any(|c| c.errors.iter().any(|e| e.contains("E0255"))), conflict, "{dep}{suffix}: {checks:?}");
+            }
+        }
+    }
+    // A successful preparation that imported a dependency module must be invalidated if the
+    // dependency replaces it with a function. The unchanged consumer then imports std's macro.
+    let mut app = spec("cached_app", false);
+    app.deps.push("helper".into());
+    std::fs::write(&app.root, "use helper::name as std; use std::write;
+#[macro_export] macro_rules! write { () => {} }
+fn main() {}").unwrap();
+    let target = dir.join(format!("cache-{}", std::process::id()));
+    let mut s = Session::new(Options::default());
+    for (item, conflict) in [("pub mod name { pub fn write() {} }", false), ("pub fn name() {}", true)] {
+        std::fs::write(&helper.root, item).unwrap();
+        let checks = s.check_workspace(&[helper.clone(), app.clone()], &target, vec![]).unwrap();
+        assert_eq!(checks.iter().any(|c| c.errors.iter().any(|e| e.contains("E0255"))), conflict, "{item}: {checks:?}");
+    }
+}
+
+#[test]
+fn macro_reexport_respects_local_root_modules() {
+    let mut session = Session::new(Options::default());
+    for (import, local, conflict) in [
+        ("std::write", "mod std { pub fn write() {} }", false),
+        ("{core::{write}}", "mod core { pub fn write() {} }", false),
+        ("alloc::format", "mod alloc { pub fn format() {} }", false),
+        ("std::write", "mod local { pub fn write() {} } use local as std;", false),
+        ("std::write", "use std::fmt::write as std;", true),
+        ("std::write", "mod local { pub fn f() {} } use local::f as std;", true),
+        ("std::write", "mod outer { pub mod local { pub fn write() {} } } use outer::local as std;", false),
+        ("std::write", "mod inner { pub mod implementation { pub fn write() {} } pub use implementation as renamed; } use inner::renamed as std;", false),
+        ("std::write", "mod inner { pub mod item { pub fn f() {} } pub use item::f as renamed; } use inner::renamed as std;", true),
+        ("std::write", "mod inner { pub use ::std as renamed; } use inner::renamed as std;", true),
+        ("self::std::write", "mod inner { pub mod local { pub mod std { pub fn write() {} } } pub use local::*; } use inner::*;", false),
+        ("std::write", "mod inner { pub mod std { pub fn write() {} } } use inner::*;", true),
+        ("inner::write", "mod inner { pub use ::std::*; }", true),
+        ("inner::write", "mod leaf { pub use ::std::write; } mod inner { pub use crate::leaf::*; }", true),
+        ("::std::fmt::write", "mod leaf { pub use ::std::write; } use leaf::*;", false),
+        ("std::write", "mod hidden { mod std { pub fn write() {} } } use hidden::*;", true),
+        ("std::write", "mod hidden { use ::std::fmt as std; } use hidden::*;", true),
+        ("outer::write", "mod outer { mod inner { pub(in crate::outer) use ::std::write; } pub use inner::*; }", false),
+        ("std::write", "use std;", true),
+        ("platform::write", "use std as platform;", true),
+        ("::std::{write}", "mod std { pub fn write() {} }", true),
+        ("{::core::write}", "mod core { pub fn write() {} }", true),
+    ] {
+        let name = if import.contains("format") { "format" } else { "write" };
+        let src = format!("use {import};\n{local}\n#[macro_export] macro_rules! {name} {{ () => {{}} }}\nfn main() {{}}");
+        let ds = session.check(&src);
+        assert_eq!(ds.iter().any(|d| d.msg.contains("E0255")), conflict, "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_generated_modules_and_uses_in_reexport_resolution() {
+    let wrapper = "macro_rules! emit { ($item:item) => { $item }; }";
+    let make = |item: &str, import: &str| format!("{wrapper}\nemit! {{ {item} }}\n{import}\n#[macro_export] macro_rules! write {{ () => {{}} }}\nfn main() {{}}");
+    let valid = make("mod local { pub fn write() {} }", "use local as std; use std::write;");
+    let invalid = make("pub use std::write;", "");
+    let mut session = Session::new(Options::default());
+    session.keep_for_edits();
+    for src in [&valid, &invalid, &valid] {
+        let ds = session.check(src);
+        assert_eq!(ds.iter().any(|d| d.msg.contains("E0255")), src == &invalid, "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_wrapper_reexport_collision() {
+    let mut session = Session::new(Options::default());
+    let wrap = "macro_rules! wrap { ($item:item) => { $item }; }";
+    let src = format!("pub use std::panic;\n{wrap}\nwrap![ #[macro_export] macro_rules! panic {{ () => {{}} }} ];\nfn main() {{}}");
+    let d = session.check(&src);
+    assert!(d.iter().any(|d| d.line == 3 && d.col == 24 && d.msg.contains("E0255")), "{d:?}");
+
+    let discard = src.replace("=> { $item }", "=> {}");
+    assert!(session.check(&discard).is_empty());
+}
+
+#[test]
 fn use_paths_with_a_lone_colon_or_a_bad_token_in_a_list() {
     // (rustc 1.100, at its line and column: `use std:fs::File;` is "expected `::`, found `:`" at the `:`, and
     // `use x::{A. B};` "expected one of `,`, `::`, `as`, or `}`, found `.`" at the `.`)
