@@ -66,6 +66,7 @@ The first that applies:
 
 | status | meaning |
 |---|---|
+| panic | zago or zustc panicked (exit 101) with no error reported: a compiler bug. The panic's message is the crate's error, counted in "Errors by kind" (mizchi/zust#345) |
 | graph-fail | zago cannot plan the graph (two versions of one crate, mizchi/zust#28, and others) |
 | errors | zustc reports errors in the crate's own code |
 | blocked | the crate's own code checks, or is not read, and a dependency's does not |

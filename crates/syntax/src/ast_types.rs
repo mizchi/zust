@@ -395,6 +395,17 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
             if tr.is_none() && matches!(&**q, PTy::Dyn(_)) {
                 return Err(format!("ambiguous associated type `{name}`: use fully-qualified syntax, `<dyn .. as Trait>::{name}` (E0223)"));
             }
+            // (and of a type that no type parameter is: a reference, a tuple, a slice, an array, a pointer, a fn
+            // pointer, or a generic type with its arguments (`<&'a S>::Item`, `<Vec<S>>::Item`), whose associated types
+            // only a trait gives, as in rustc. A plain name may be a type parameter's, whose bound gives it)
+            let concrete = match &**q {
+                PTy::Ref(..) | PTy::Tuple(_) | PTy::Slice(_) | PTy::Array(..) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
+                PTy::Path(None, qp) => qp.segs.last().is_some_and(|s| !s.args.is_empty() || s.fn_args.is_some()),
+                _ => false,
+            };
+            if tr.is_none() && concrete && p.segs.len() == 1 {
+                return Err(format!("ambiguous associated type `{name}`: use fully-qualified syntax, `<{} as Trait>::{name}` (E0223)", crate::parse::ty_text(q)));
+            }
             let std_tr = matches!(
                 tr,
                 Some("Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut")
@@ -519,6 +530,11 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             return Err("`vec::Drain` needs a type argument".to_string());
         };
         return Ok(TySyn::App("IntoIter".into(), vec![tysyn(a, self_ty)?]));
+    }
+    // `std::string::Drain<'a>` / `alloc::string::Drain<'a>`: what `String::drain` gives, the prelude's StrDrain. Not a
+    // `Drain` of the program's own `mod string`
+    if n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "string" && last.name == "Drain" {
+        return Ok(TySyn::Named("StrDrain".into()));
     }
     // `option::IntoIter<T>` / `option::Iter<'a, T>` (syn's `last: option::IntoIter<&'a T>`): what Option's `into_iter()`
     // / `iter()` give, the prelude's OptIter of T / of `&'a T`. Not a type of the program's own `mod option`

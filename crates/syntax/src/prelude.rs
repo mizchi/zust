@@ -617,7 +617,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
                         | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory"
-                        | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" => Some(w),
+                        | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
                         // (std::num's NonZero types: their impls only with them)
                         w if w.starts_with("NonZero") => Some(w),
                         // HashMap's iterators (HmIter and so on) only when HashMap is used
@@ -761,7 +761,10 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, cra
         // (or a module a `use` named from std: `fmt::Error` after `use std::fmt;`, vcpkg's `error::Error` beside its own
         // `enum Error`)
         let first = &src[toks[j].1..toks[j].2];
-        if j < k && (matches!(first, "std" | "core" | "alloc") || (!(j > 0 && toks[j - 1].0 == 1 && &src[toks[j - 1].1..toks[j - 1].2] == ":") && aliases.contains(&first))) {
+        // (a path from an alias, not one after a `::` (`x::io::Error`); a single `:` before it is a type ascription,
+        // `let e: io::Error`, `fn f(e: io::Error)`)
+        let after_path = j >= 2 && toks[j - 1].0 == 1 && toks[j - 2].0 == 1 && &src[toks[j - 2].1..toks[j - 1].2] == "::";
+        if j < k && (matches!(first, "std" | "core" | "alloc") || (!after_path && aliases.contains(&first))) {
             continue;
         }
         out.push_str(&src[at..t.1]);
@@ -1439,6 +1442,9 @@ struct PreludeScan<'a> {
     /// where each byte that is not white space is (built at the first `has` of a large source)
     /// (lowercase letters too: an all-lowercase pattern (`stdout`, `dyn`) would otherwise read the whole source)
     idx: Option<ByteIdx>,
+    /// Whether the source has a macro's expansion, whose paths are spaced (`std  ::  io  ::  Error`): asked once, at
+    /// the first `has` of a path that finds nothing
+    spaced: Option<bool>,
 }
 
 /// the positions of each indexed byte, in order (`start[b]..start[b + 1]` of `pos`)
@@ -1509,7 +1515,7 @@ impl<'a> PreludeScan<'a> {
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None }
     }
 
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
@@ -1556,6 +1562,18 @@ impl<'a> PreludeScan<'a> {
     /// (a large source is searched through its byte index: most patterns are not there, and each such search would
     /// read the whole source)
     fn has(&mut self, pat: &str) -> bool {
+        if self.has_text(pat) {
+            return true;
+        }
+        // (a path in a macro's expansion is spaced, `std  ::  io  ::  Error` for `std::io::Error` (getrandom's
+        // `cfg_if! { .. std::io::Error::from_raw_os_error(e) .. }`): looked for so too, where the source has one)
+        if pat.contains("::") && *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) {
+            return self.has_text(&pat.replace("::", "  ::  "));
+        }
+        false
+    }
+
+    fn has_text(&mut self, pat: &str) -> bool {
         if self.src.len() < 1 << 18 {
             return self.src.contains(pat);
         }
@@ -1937,6 +1955,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
     }
+    // (`string::Drain<'a>` as a type: the prelude's StrDrain, what `String::drain` gives)
+    if sc.has("string::") && sc.has("Drain") {
+        need.extend(["StrDrain", "String", "drain", "Iterator", "next"]);
+    }
     // (`s.get(a..b)` of a str: the prelude's `__exr_str_get_sub`, kept only for a `.get(` of a range)
     if sc.has(".get(") && get_of_range(sc.src) {
         need.extend(["__exr_str_get_sub", "__exr_str_is_char_boundary", "__exr_sub"]);
@@ -1959,6 +1981,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("Cow") {
         need.extend(["Cow", "__CowStr", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
+    }
+    // (`String::from_utf8_lossy(b)` is a `Cow<str>`, the prelude's __CowStr, with its deref to the text and its
+    // conversions, #303)
+    if sc.has("from_utf8_lossy") {
+        need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr"]
@@ -1997,9 +2024,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("HashMap") {
         need.extend(["__exr_hash", "__exr_hash_bytes"]);
+        // (a `Cow<str>` key hashes by its text)
+        if need.contains("__CowStr") {
+            need.insert("__cow_str_hash");
+        }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
+        // (a `Cow<str>` key orders by its text)
+        if need.contains("__CowStr") {
+            need.insert("__cow_str_cmp");
+        }
     }
     if need.contains("VecDeque") {
         need.extend(["next", "Drop", "index", "index_mut"]);
@@ -2191,8 +2226,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (what Vec::drain gives, the prelude's IntoIter, is iterated: `v.drain(..).next()`. `vec::Drain<'a, T>` is that
     // IntoIter, whose name does not appear)
+    // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
+    if need.contains("Vec") && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|m| need.contains(*m)) {
+        // (which clones each element: `__exr_clone` for a key that needs dropping)
+        need.extend(["__exr_slice_to_vec", "to_vec", "__exr_clone"]);
+    }
     if need.contains("drain") {
-        need.extend(["__drain", "IntoIter", "Iterator"]);
+        need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
     if cache.vec_drain {
@@ -2327,6 +2367,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
+        if sc.has("set_var") || sc.has("remove_var") {
+            // (and the formatting of their panics' messages, the key and the value by `{:?}`)
+            need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
+            need.extend(FMT_NAMES.iter().copied());
+        }
     }
     if sc.has("process::exit") {
         need.insert("process_exit");
@@ -2582,7 +2627,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
         op_impls.push("From");
     }
-    if need.contains("Cow") || need.contains("Mutex") || need.contains("RwLock") {
+    if need.contains("Cow") || need.contains("__CowStr") || need.contains("Mutex") || need.contains("RwLock") {
         op_impls.push("Deref");
     }
     // (the prelude's TryLockError impls From<PoisonError<T>>)
@@ -2590,7 +2635,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         op_impls.push("From");
     }
     // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`; NonNull's: `NonNull::from(&x)`)
-    if need.contains("Cow") || need.contains("NonNull") {
+    if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
     if need.contains("Mutex") {
@@ -2672,6 +2717,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains(m) {
             need.insert(f);
         }
+    }
+    // (its source is any range, `src.copy_within(a..=b, d)`)
+    if sc.has("copy_within") {
+        need.extend(["__exr_slice_copy_within", "RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     if iter_lib {
         need.insert("Iterator");
@@ -2778,8 +2827,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if !wrap_ops && (need.contains("Wrapping") || need.contains("Saturating")) {
             wrap_ops = true;
             changed = true;
-            op_impls.extend(["Add", "Sub", "Mul", "AddAssign", "SubAssign", "MulAssign"]);
-            need.extend(["add", "sub", "mul", "add_assign", "sub_assign", "mul_assign"]);
+            op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
+            need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
         }
         if !dur_ops && need.contains("Duration") {
             dur_ops = true;
@@ -2819,6 +2868,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
+                    // (and its `source`, std's default of None, where the program calls or defines one)
+                    && !(name.as_deref() == Some("source") && need.contains("Error") && need.contains("source"))
                 {
                     continue;
                 }
@@ -2857,6 +2908,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                             need.insert("__exr_clone");
                         }
                     }
+                }
+            }
+            // (methods of common names that std's types have and the prelude's own items name for another type (a
+            // Vec's `reserve`): only when the program writes the name, #256)
+            if let (ItemKind::ImplMember(h), Some(n)) = (it.kind, name.as_deref()) {
+                let user_only = match owner(h as usize) {
+                    Some("String") => matches!(n, "reserve" | "reserve_exact" | "shrink_to_fit"),
+                    Some("Vec") => matches!(n, "shrink_to_fit" | "shrink_to" | "set_len"),
+                    _ => false,
+                };
+                if user_only && !sc.has(n) {
+                    continue;
                 }
             }
             // (io::Error's `kind`, and with it ErrorKind: only when the program writes `kind`, not when another prelude

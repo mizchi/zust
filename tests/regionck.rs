@@ -7032,5 +7032,755 @@ fn part63_trait_where_clauses_on_associated_types() {
     errors_at("trait X<'a> where for<'b> <Self as X<'b>>::U: Clone { type U: ?Sized; }\nimpl X<'_> for i32 { type U = str; }\nimpl X<'_> for u8 { type U = u8; }\nfn main() {}\n", &[(2, "the trait bound `str: Clone` is not satisfied (E0277)")], "higher-ranked");
     // (one that holds, a supertrait's associated type (`Self::Item` of `Iterator`, not the trait's own: not taken),
     // a default method that uses the bound, and a trait object binding the type)
-    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");
+    errors_at("use std::fmt::Debug;\ntrait Sub: Iterator where Self::Item: Debug {}\nimpl Sub for std::vec::IntoIter<u8> {}\ntrait X where Self::U: Clone { type U; fn f(&self, x: &Self::U) -> Self::U { x.clone() } }\nimpl X for i32 { type U = u8; }\nfn g(_d: &dyn X<U = u8>) {}\nfn main() { let v = 1i32.f(&3); println!(\"{v}\"); }\n", &[], "holds");}
+
+#[test]
+fn part64_fn_pointer_binders_e0581_and_coherence() {
+    // (E0581: a lifetime a fn pointer type's binder declares that its result names but none of its parameters, in
+    // a signature or a field. Each checked with rustc 1.97)
+    errors_at("fn f(_x: for<'a> fn() -> &'a u32) {}\nfn main() {}\n", &[(1, "return type references lifetime `'a`, which is not constrained by the fn input types (E0581)")], "E0581 param");
+    errors_at("struct S {\n    a: for<'a> fn(&'a u32) -> &'a u32,\n    d: for<'a> fn() -> &'a u32,\n}\nfn main() {}\n", &[(3, "(E0581)")], "E0581 field");
+    errors_at("struct S {\n    a: for<'a> fn(&'a u32) -> &'a u32,\n    b: for<'a, 'b> fn(&'a u32, &'b u32) -> &'b u32,\n}\nfn main() {}\n", &[], "E0581 none");
+    // (impls of one trait for fn pointer types of one shape: E0119 where they are one type, and where the lint is
+    // denied, a conflict where they differ by what their types bind)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8, &u8) {}\nimpl Tr for for<'a, 'b> fn(&'a u8, &'b u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "one type");
+    errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a, 'b> fn(&'a u8, &'b u8) {}\nimpl Tr for for<'a> fn(&'a u8, &'a u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "binders differ");
+    errors_at("#![deny(coherence_leak_check)]\ntrait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nfn main() {}\n", &[(4, "(coherence_leak_check)")], "bound against 'static");
+    errors_at("trait Tr {}\nimpl Tr for for<'a> fn(&'a u8) {}\nimpl Tr for fn(&'static u8) {}\nimpl Tr for fn(&u16) {}\nfn main() {}\n", &[], "lint not denied");
+}
+
+#[test]
+fn part64_review_cases() {
+    // (from the review of #473, each checked with rustc 1.97: an elided result takes the inputs' one lifetime, so
+    // `fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`, nested fn pointer types binding their own)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> &'a u8 {}\nfn main() {}\n", &[(3, "(E0119)")], "elided result");
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> for<'b> fn(&'b u8) -> &'b u8 {}\nfn main() {}\n", &[(3, "(E0119)")], "nested");
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) -> &u8 {}\nimpl Tr for for<'a> fn(&'a u8) -> &'static u8 {}\nfn main() {}\n", &[], "a 'static result");
+    // (the trait's arguments: impls of other arguments are not one, lifetimes in them left out as coherence does)
+    errors_at("trait Tr<X> {}\nimpl Tr<u8> for fn(&u8) {}\nimpl Tr<u16> for fn(&u8) {}\nfn main() {}\n", &[], "trait args differ");
+    errors_at("trait Tr<X> {}\nimpl<'a> Tr<&'a u8> for fn(&u8) {}\nimpl<'b> Tr<&'b u8> for fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "trait args renamed");
+    errors_at("trait Tr<X> {}\nimpl<'a> Tr<&'a u8> for fn(&u8) {}\nimpl Tr<&'static u8> for fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "trait args overlap");
+    // (`unsafe` and the ABI are the type's: `extern` alone is `extern "C"`)
+    errors_at("trait Tr {}\nimpl Tr for fn(&u8) {}\nimpl Tr for unsafe fn(&u8) {}\nimpl Tr for extern \"C\" fn(&u8) {}\nunsafe trait U {}\nunsafe impl U for unsafe fn(&u8) {}\nunsafe impl U for fn(&u8) {}\nfn main() {}\n", &[], "qualifiers differ");
+    errors_at("trait Tr {}\nimpl Tr for extern fn(&u8) {}\nimpl Tr for extern \"C\" fn(&u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "extern is C");
+    errors_at("trait Tr {}\nimpl Tr for unsafe fn(&u8) {}\nimpl Tr for for<'a> unsafe fn(&'a u8) {}\nfn main() {}\n", &[(3, "(E0119)")], "unsafe alike");
+    // (E0581 in an item of a fn body, at its line)
+    errors_at("fn main() {\n    type Bad = for<'a> fn() -> &'a u8;\n}\n", &[(2, "(E0581)")], "local alias");
+}
+
+#[test]
+fn part65_hidden_adt_lifetimes_in_fn_elision() {
+    // (E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where an input writes a struct with a
+    // lifetime parameter without it: `&X` of `struct X<'a>` has two elided lifetimes. Each checked with rustc 1.97)
+    errors_at("struct X<'a>(&'a ());\nfn c(_f: fn(&X) -> &u8) {}\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "fn pointer");
+    errors_at("struct X<'a>(&'a ());\nstruct S<'a>(&'a dyn Fn(&X) -> &X);\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "Fn sugar in a field");
+    errors_at("struct X<'a>(&'a ());\nfn ok1(_f: fn(&X<'_>) -> &u8) {}\nfn main() {}\n", &[(2, "missing lifetime specifier (E0106)")], "written '_");
+    errors_at("struct X<'a>(&'a ());\nfn ok(_f: for<'b> fn(&'b X<'b>) -> &'b u8, _g: &dyn Fn(&u8) -> &u8) {}\nfn main() {}\n", &[], "named");
+    errors_at("struct Ref<'a>(&'a ());\nfn ok(_f: fn(Ref) -> &u8) {}\nfn main() {}\n", &[], "one hidden");
+}
+
+#[test]
+fn part65_adt_fn_pointer_items_and_ambiguous_qpaths() {
+    // (E0599 of an item named on a type of the program's with a fn pointer type among its arguments whose impls are
+    // for that type with other binders: a path's type is matched invariantly. Each checked with rustc 1.97)
+    let b = "struct B<T>(T);\nimpl B<fn(&'static ())> {\n    fn method(self) {}\n}\n";
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    B::<for<'a> fn(&'a ())>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "no associated function or constant named `method` found for struct")], "bound against 'static");
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    <B<for<'a> fn(&'a ())>>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "(E0599)")], "qualified");
+    errors_at(&format!("{b}fn foo(y: B<fn(&'static ())>) {{\n    B::<fn(&'static ())>::method(y);\n}}\nfn main() {{}}\n"), &[], "the impl's type");
+    let hb = "struct B<T>(T);\nimpl B<for<'a> fn(&'a ())> {\n    fn method(self) {}\n}\n";
+    errors_at(&format!("{hb}fn foo(y: B<fn(&())>) {{\n    B::<fn(&())>::method(y);\n}}\nfn main() {{}}\n"), &[], "bound alike");
+    errors_at(&format!("{hb}fn foo<'x>(y: B<fn(&'x ())>) {{\n    B::<fn(&'x ())>::method(y);\n}}\nfn main() {{}}\n"), &[(6, "(E0599)")], "the fn's lifetime against bound");
+    errors_at("struct B<T>(T);\nimpl<T> B<T> {\n    fn method(self) {}\n}\nimpl B<fn(&'static ())> {\n    fn other(self) {}\n}\nfn foo(y: B<fn(&())>) {\n    B::<fn(&())>::method(y);\n}\nfn main() {}\n", &[], "a generic impl's");
+    errors_at("struct B<T>(T);\ntrait Tr { fn m(self); }\nimpl Tr for B<fn(&'static ())> {\n    fn m(self) {}\n}\nfn foo(y: B<fn(&'static ())>) {\n    B::<for<'a> fn(&'a ())>::m(y);\n}\nfn main() {}\n", &[(7, "(E0599)")], "a trait's");
+    // (E0223: an associated type of a reference, a tuple or a generic type's named without a trait)
+    errors_at("pub struct Bar<S>(S);\npub trait Foo {}\nimpl<S> Foo for Bar<S> where for<'a> <&'a S>::Item: Foo {}\nfn main() {}\n", &[(3, "ambiguous associated type `Item`")], "a reference's in a where clause");
+    errors_at("pub struct Bar<S>(S);\npub trait Foo {}\nimpl<S> Foo for Bar<S> where <Vec<S>>::Item: Foo {}\nfn main() {}\n", &[(3, "(E0223)")], "a generic type's in a where clause");
+    errors_at("fn f<S>(_: <Vec<S>>::Item) {}\nfn main() {}\n", &[(1, "(E0223)")], "in a signature");
+    errors_at("pub trait Foo {}\nfn f<S: Iterator>(_: <S>::Item) where S::Item: Foo {}\nfn g<S>() where for<'a> &'a S: IntoIterator, for<'a> <&'a S as IntoIterator>::Item: Foo {}\nfn main() {}\n", &[], "a type parameter's, and with the trait");
+}
+
+#[test]
+fn part65_review_cases() {
+    // (from the review of #480, each checked with rustc 1.97)
+    let fr = "struct Frame<'a>(&'a ());\n";
+    // (a type parameter that takes a struct's name is the parameter's)
+    errors_at(&format!("{fr}fn f<Frame>(_: fn(&Frame) -> &u8) {{}}\nfn main() {{}}\n"), &[], "a type parameter of the struct's name");
+    // (fn types nested in an `Fn(..)`'s parameters, a `fn (..)` spaced, and the bounds of a fn's parameters)
+    errors_at(&format!("{fr}struct Holder<'a>(&'a dyn Fn(fn(&Frame) -> &u8));\nfn main() {{}}\n"), &[(2, "(E0106)")], "nested in Fn sugar");
+    errors_at(&format!("{fr}fn f(_: fn (&Frame) -> &u8) {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "spaced");
+    errors_at(&format!("{fr}fn f<F: Fn(&Frame) -> &u8>(_: F) {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "a parameter's bound");
+    errors_at(&format!("{fr}fn f<F>(_: F) where F: Fn(&Frame) -> &u8 {{}}\nfn main() {{}}\n"), &[(2, "(E0106)")], "a where clause's bound");
+    // (an impl with parameters that has the item may be the path's)
+    errors_at("struct B<T>(T);\ntrait Tr { fn method(self); }\nimpl<T> B<T> { fn method(self) {} }\nimpl Tr for B<fn(&'static ())> { fn method(self) {} }\nfn foo(y: B<fn(&())>) {\n    B::<fn(&())>::method(y);\n}\nfn main() {}\n", &[], "a generic inherent impl");
+    // (E0223 in a trait object's bound and in a where clause's bounds)
+    errors_at("struct S;\nfn f() where Box<dyn Fn(<&'static S>::Item)>: Sized {}\nfn main() {}\n", &[(2, "(E0223)")], "in a trait object");
+    errors_at("struct S;\ntrait Marker<X> {}\nfn f<T>() where T: Marker<<&'static S>::Item> {}\nfn main() {}\n", &[(3, "(E0223)")], "in a bound");
+    errors_at("struct S;\ntrait Marker<X> {}\ntrait Tr { type Item; }\nimpl Tr for S { type Item = u8; }\nfn f<T>() where T: Marker<<S as Tr>::Item> {}\nfn g<T: Marker<<S as Tr>::Item>>() {}\nfn main() {}\n", &[], "with the trait");
+}
+
+#[test]
+fn part66_impl_header_projections_and_trait_where_clauses() {
+    // (the trait a qualified projection in an impl's header needs, through the program's type aliases too. Each
+    // checked with rustc 1.97)
+    let tu = "trait ToUnit<'a> {\n    type Unit;\n}\ntrait Overlap<T> {}\n";
+    errors_at(&format!("{tu}type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;\nimpl<T> Overlap<T> for T {{}}\nimpl<T> Overlap<for<'a> fn(&'a (), Assoc<'a, T>)> for T {{}}\nfn main() {{}}\n"), &[(7, "the trait bound `T: ToUnit<'a>` is not satisfied (E0277)")], "through an alias");
+    errors_at(&format!("{tu}type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;\nimpl<T: for<'b> ToUnit<'b>> Overlap<for<'a> fn(&'a (), Assoc<'a, T>)> for T {{}}\nfn main() {{}}\n"), &[], "an alias with the bound");
+    errors_at(&format!("{tu}impl<T> Overlap<for<'a> fn(&'a (), <T as ToUnit<'a>>::Unit)> for T where T: for<'b> ToUnit<'b> {{}}\nfn main() {{}}\n"), &[], "the where clause's");
+    errors_at(&format!("{tu}impl<T> Overlap<<T as ToUnit<'static>>::Unit> for T {{}}\nfn main() {{}}\n"), &[(5, "(E0277)")], "a trait's argument");
+    errors_at("trait Sup { type Unit; }\ntrait Sub: Sup {}\ntrait Overlap<T> {}\nimpl<T: Sub> Overlap<<T as Sup>::Unit> for T {}\nfn main() {}\n", &[], "by a supertrait");
+    // (a trait's where clause on a type with `Self` in it other than `Self`: a bound of the trait must give it)
+    let foo = "trait Foo where for<'b> &'b Self: Bar {}\ntrait Bar {}\nimpl Bar for &() {}\nimpl Foo for () {}\n";
+    errors_at(&format!("{foo}fn foo<T: Foo>() {{}}\nfn main() {{}}\n"), &[(5, "the trait bound `for<'b> &'b T: Bar` is not satisfied (E0277)")], "a fn's bound");
+    errors_at(&format!("{foo}fn foo<T: Foo>() where for<'a> &'a T: Bar {{}}\nfn main() {{}}\n"), &[], "given");
+    errors_at(&format!("{foo}struct W<T>(T);\nimpl<T: Foo> W<T> {{}}\nfn main() {{}}\n"), &[(6, "(E0277)")], "an impl's bound");
+    errors_at("trait Foo where for<'b> &'b Self: Bar {}\ntrait Bar {}\nimpl<T> Bar for &T {}\nfn foo<T: Foo>() {}\nfn main() {}\n", &[], "a generic impl gives it");
+    errors_at("trait Foo: Sized where Vec<Self>: Bar {}\ntrait Bar {}\nimpl Bar for Vec<u8> {}\nfn foo<T>() where T: Foo {}\nfn bar<T>() where T: Foo, Vec<T>: Bar {}\nfn main() {}\n", &[(4, "the trait bound `Vec<T>: Bar` is not satisfied (E0277)")], "a generic type");
+    errors_at("trait Foo where Self: Bar {}\ntrait Bar {}\nfn foo<T: Foo>() {}\nfn main() {}\n", &[], "a supertrait");
+}
+
+#[test]
+fn part66_trait_where_clauses_on_associated_types_are_given() {
+    // (a trait's where clause on its own generic associated type is the bound's: associated-type-bounds/
+    // nested-gat-projection.rs, checked with rustc 1.97)
+    errors_at("trait Trait\nwhere\n    for<'a> Self::Gat<'a>: OtherTrait,\n{\n    type Gat<'a>;\n}\ntrait OtherTrait {}\nfn f<T: Trait>() {}\nfn main() {}\n", &[], "Self::Gat");
+}
+
+#[test]
+fn part66_bound_argument_types_are_well_formed() {
+    // (the types a fn's bounds write under no binder are well-formed at the fn, as rustc checks them; those under a
+    // binder (`for<'a>`, or an elided lifetime of `Fn(&X)`) are not. Each checked with rustc 1.97)
+    let nb = "trait Bound {}\nstruct NeedsBound<T: Bound>(T);\ntrait Tr<X> {}\n";
+    errors_at(&format!("{nb}fn c<T, F: FnOnce(NeedsBound<T>)>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[(4, "the trait bound `T: Bound` is not satisfied (E0277)")], "Fn sugar");
+    errors_at(&format!("{nb}fn c<T, F>(_: T, _: F) where F: Fn() -> NeedsBound<T> {{}}\nfn main() {{}}\n"), &[(4, "(E0277)")], "a where clause's result");
+    errors_at(&format!("{nb}fn c<T, F: Tr<NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[(4, "(E0277)")], "a trait's argument");
+    errors_at(&format!("{nb}fn c<T: Bound, F: Tr<NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[], "bounded");
+    errors_at(&format!("{nb}fn c<T, F: FnOnce(&NeedsBound<T>)>(_: T, _: F) {{}}\nfn d<T, F: for<'a> Tr<&'a NeedsBound<T>>>(_: T, _: F) {{}}\nfn main() {{}}\n"), &[], "under a binder");
+}
+
+#[test]
+fn part66_review_cases() {
+    // (from the review of #481, each checked with rustc 1.97)
+    // (a trait's where clause with the trait's parameters: the bound's arguments in their places; `Self` replaced
+    // before the spaces go; a `'static` or the item's own lifetime does not give a binder's)
+    errors_at("trait Bar {}\ntrait Foo<A>: Sized where (Self, A): Bar {}\nfn f<T: Foo<u8>>() where (T, u8): Bar {}\nfn main() {}\n", &[], "the trait's arguments");
+    errors_at("trait Bar {}\ntrait Foo<A>: Sized where (Self, A): Bar {}\nfn f<T: Foo<u8>>() {}\nfn main() {}\n", &[(3, "the trait bound `(T, u8): Bar` is not satisfied (E0277)")], "the trait's arguments missing");
+    errors_at("trait Bar {}\ntrait Foo where for<'a> &'a mut Self: Bar {}\nfn f<T: Foo>() where for<'b> &'b mut T: Bar {}\nfn main() {}\n", &[], "a mutable reference");
+    errors_at("trait Bar {}\ntrait Foo where for<'a> &'a Self: Bar {}\nfn f<T: Foo + 'static>() where &'static T: Bar {}\nfn main() {}\n", &[(3, "(E0277)")], "'static for a binder's");
+    errors_at("trait Bar {}\ntrait Foo where for<'a> &'a Self: Bar {}\nfn f<'x, T: Foo>() where &'x T: Bar {}\nfn main() {}\n", &[(3, "(E0277)")], "the fn's for a binder's");
+    // (`as` and `>::` across lines and tabs)
+    errors_at("trait ToUnit<'a> { type Unit; }\ntrait Overlap<T> {}\nimpl<T> Overlap<<T\tas ToUnit<'static>>\n::Unit> for T {}\nfn main() {}\n", &[(3, "(E0277)")], "a header over lines");
+    // (E0106: an array's `;` in a result, a where clause on another type than a parameter)
+    errors_at("struct Frame<'a>(&'a u8);\nfn f(_: fn() -> ([u8; 1], Frame)) {}\nfn main() {}\n", &[(2, "(E0106)")], "an array in the result");
+    errors_at("struct Frame<'a>(&'a u8);\nstruct Wrap<F>(F);\nfn f<F>() where Wrap<F>: Fn(&Frame) -> &Frame {}\nfn main() {}\n", &[(3, "(E0106)")], "a where clause on Wrap<F>");
+    // (a bound's binder defers only the types that name its lifetime: `NeedsBound<T>` is checked)
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\ntrait Tr<'a, X> {}\nfn c<T, F: for<'a> Tr<'a, NeedsBound<T>>>(_: T, _: F) {}\nfn main() {}\n", &[(4, "the trait bound `T: Bound` is not satisfied (E0277)")], "under a binder, not naming it");
+}
+
+#[test]
+fn part67_anonymous_lifetimes_through_projections() {
+    // (a fn type's elided result where the inputs' one elided lifetime is written only inside a qualified projection:
+    // E0582 of `Fn(..)` sugar, E0581 of a fn pointer type; more elided inputs with one in a projection: E0106. Each
+    // checked with rustc 1.97)
+    let h = "struct S {}\ntrait T<'a> {\n    type A;\n}\nimpl T<'_> for S {\n    type A = u32;\n}\n";
+    errors_at(&format!("{h}fn foo(x: impl Fn(<S as T<'_>>::A) -> <S as T<'_>>::A) {{}}\nfn main() {{}}\n"), &[(8, "binding for associated type `Output` references an anonymous lifetime, which does not appear in the trait input types (E0582)")], "impl Fn");
+    errors_at(&format!("{h}fn foo(x: fn(<S as T<'_>>::A) -> <S as T<'_>>::A) {{}}\nfn main() {{}}\n"), &[(8, "return type references an anonymous lifetime, which is not constrained by the fn input types (E0581)")], "fn pointer");
+    errors_at(&format!("{h}fn foo(x: impl Fn(<S as T<'_>>::A) -> &u8) {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "a reference's");
+    errors_at(&format!("{h}fn foo(x: Box<dyn Fn(<S as T<'_>>::A) -> <S as T<'_>>::A>) {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "dyn Fn");
+    errors_at(&format!("{h}fn foo<F>(x: F) where F: Fn(<S as T<'_>>::A) -> <S as T<'_>>::A {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "a where clause");
+    errors_at(&format!("{h}fn foo(x: impl Fn(<S as T<'_>>::A, &u8) -> &u8) {{}}\nfn main() {{}}\n"), &[(8, "missing lifetime specifier (E0106)")], "two inputs");
+    errors_at(&format!("{h}fn foo(x: impl Fn(&u8) -> <S as T<'_>>::A) {{}}\nfn bar(x: impl for<'a> Fn(<S as T<'a>>::A, &'a u8) -> &'a u8) {{}}\nfn main() {{}}\n"), &[], "constrained");
+}
+
+#[test]
+fn part67_gat_binding_lifetimes() {
+    // (E0261 of a lifetime in a generic associated type's binding's arguments that neither the item's generics nor a
+    // `for<..>` declares, the parser leaving the arguments out. Each checked with rustc 1.97)
+    let t = "trait X {\n    type Y<'x>;\n}\n";
+    errors_at(&format!("{t}fn f(_: Box<dyn for<'a> X<Y<'x> = &'a [u32]>>) {{}}\nfn main() {{}}\n"), &[(4, "use of undeclared lifetime name `'x` (E0261)")], "in a trait object");
+    errors_at(&format!("{t}fn f<T>() where T: for<'a> X<Y<'b> = &'a u8> {{}}\nfn main() {{}}\n"), &[(4, "(E0261)")], "in a where clause");
+    errors_at(&format!("{t}struct S<T>(T) where T: for<'a> X<Y<'c> = u8>;\nfn main() {{}}\n"), &[(4, "(E0261)")], "in a struct's where clause");
+    errors_at(&format!("{t}fn f<'b, T>() where T: for<'a> X<Y<'b> = &'b u8> {{}}\nfn g<T>() where T: for<'a> X<Y<'a> = &'a u8> {{}}\nstruct S<'b, T>(T, &'b u8) where T: for<'a> X<Y<'b> = &'b u8>;\nfn main() {{}}\n"), &[], "declared");
+    errors_at("fn f(a: u8, b: char) -> bool { let _g: Box<dyn for<'q> Fn(&'q u8)>; g(a, b < 'c', 1 >= 2) }\nfn g(_: u8, _: bool, _: bool) -> bool { true }\nfn main() {}\n", &[], "a body's comparisons");
+}
+
+#[test]
+fn part68_named_binder_lifetimes_through_projections() {
+    // (a binder's lifetime that the inputs name only inside a qualified projection is no input's: E0582 of `Fn(..)`
+    // sugar, E0581 of a fn pointer type. Each checked with rustc 1.97)
+    let h = "struct S {}\ntrait T<'a> {\n    type A;\n}\nimpl T<'_> for S {\n    type A = u32;\n}\n";
+    errors_at(&format!("{h}fn foo(x: impl for<'a> Fn(<S as T<'a>>::A) -> &'a u8) {{}}\nfn main() {{}}\n"), &[(8, "binding for associated type `Output` references lifetime `'a`, which does not appear in the trait input types (E0582)")], "impl Fn");
+    errors_at(&format!("{h}fn foo(x: for<'a> fn(<S as T<'a>>::A) -> &'a u8) {{}}\nfn main() {{}}\n"), &[(8, "return type references lifetime `'a`, which is not constrained by the fn input types (E0581)")], "fn pointer");
+    errors_at(&format!("{h}fn foo<F>(f: F) where F: for<'a> Fn(<S as T<'a>>::A) -> <S as T<'a>>::A {{}}\nfn main() {{}}\n"), &[(8, "(E0582)")], "a projection's result");
+    errors_at(&format!("{h}fn foo(x: impl for<'a> Fn(<S as T<'a>>::A, &'a u8) -> &'a u8) {{}}\nfn main() {{}}\n"), &[], "a reference constrains it");
+}
+
+#[test]
+fn part68_where_clauses_on_the_programs_types() {
+    // (a free fn's where clause on a type of the program's whose trait has no impl for it: a higher-ranked one at the
+    // first call, another at the fn. Each checked with rustc 1.97)
+    errors_at("struct Foo;\nfn f()\nwhere\n    for<'a> Foo: From<&'a String>,\n{\n}\nfn main() {\n    f();\n}\n", &[(8, "the trait bound `for<'a> Foo: From<&'a String>` is not satisfied (E0277)")], "From at the call");
+    errors_at("struct Foo;\ntrait Tr<X> {}\nfn f()\nwhere\n    for<'a> Foo: Tr<&'a u8>,\n{\n}\nfn g() { let _ = 1; }\nfn main() {\n    g();\n    f();\n}\n", &[(11, "(E0277)")], "a trait of the program's at the call");
+    errors_at("struct Foo;\ntrait Tr {}\nfn f() where Foo: Tr {}\nfn main() {}\n", &[(3, "the trait bound `Foo: Tr` is not satisfied (E0277)")], "at the fn");
+    errors_at("struct Foo;\ntrait Tr {}\nimpl<T> Tr for T {}\nfn f() where Foo: Tr {}\nfn main() { f(); }\n", &[], "a blanket impl");
+    errors_at("struct Foo;\nimpl From<&String> for Foo { fn from(_: &String) -> Foo { Foo } }\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { f(); }\n", &[], "an impl");
+    errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a Foo> {}\nfn main() {}\n", &[], "not called");
+    // (from the review of #483: an alias of the type is the type; a call is a call expression, not a string's text)
+    errors_at("struct Foo;\ntype Alias = Foo;\nfn f() where Foo: From<Alias> {}\nfn main() { f(); }\n", &[], "From of an alias of the type");
+    errors_at("struct Foo;\nfn f() where for<'a> Foo: From<&'a String> {}\nfn main() { let _ = \"f(\"; }\n", &[], "a string's text");
+}
+
+#[test]
+fn part69_concrete_where_clauses_of_traits_and_structs() {
+    // (a trait's or a struct's where clause on a concrete type that no impl can meet (the trait's impls each ask a
+    // trait no impl gives): at a bound of the trait, or an impl of the struct. Each checked with rustc 1.97)
+    let h = "trait BufferMut {}\nstruct Ctx<D>(D);\ntrait Buf<B> {}\nimpl<B: BufferMut, C> Buf<B> for C {}\n";
+    errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{}}\nfn f<C: Stack>() {{}}\nfn main() {{}}\n"), &[(6, "the trait bound `for<'a> Ctx<()>: Buf<&'a ()>` is not satisfied (E0277)")], "a fn's bound");
+    errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{\n    type D;\n}}\ntrait Timer {{}}\nimpl<C> Timer for C\nwhere\n    C: Stack,\n    // a comment\n{{\n}}\nfn main() {{}}\n"), &[(11, "(E0277)")], "a blanket impl's where clause");
+    errors_at(&format!("{h}struct W<C>(C) where Ctx<()>: for<'a> Buf<&'a ()>;\nimpl<C> W<C> {{}}\nfn main() {{}}\n"), &[(6, "(E0277)")], "an impl of the struct");
+    errors_at(&format!("{h}trait Stack where Ctx<()>: for<'a> Buf<&'a ()> {{}}\nfn main() {{}}\n"), &[], "not used");
+    errors_at("trait BufferMut {}\nimpl BufferMut for &() {}\nstruct Ctx<D>(D);\ntrait Buf<B> {}\nimpl<B: BufferMut, C> Buf<B> for C {}\ntrait Stack where Ctx<()>: for<'a> Buf<&'a ()> {}\nfn f<C: Stack>() {}\nfn main() {}\n", &[], "an impl gives it");
+}
+
+#[test]
+fn part70_fn_pointer_branches_without_a_common_type() {
+    // (a `match`'s arms or an `if`'s branches of fn pointer types that bind their lifetimes differently, the value
+    // of a `let` with no type: no least upper bound (E0308). Each checked with rustc 1.97)
+    let f = "fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n";
+    errors_at(&format!("{f}    let z = match 22 {{\n        0 => x,\n        _ => y,\n    }};\n}}\nfn main() {{}}\n"), &[(4, "`match` arms have incompatible types (E0308)")], "match");
+    errors_at(&format!("{f}    let z = if true {{ x }} else {{ y }};\n}}\nfn main() {{}}\n"), &[(2, "`if` and `else` have incompatible types (E0308)")], "if");
+    errors_at(&format!("{f}    let z: fn(&u8, &u8) = y;\n    let w: for<'a> fn(&'a u8, &'a u8) = x;\n}}\nfn main() {{}}\n"), &[], "subtypes both ways");
+    errors_at("fn foo(x: fn(&u8, &u8), y: for<'a, 'b> fn(&'a u8, &'b u8), w: for<'a> fn(&'a u8, &'a u8)) {\n    let z = match 22 {\n        0 => x,\n        _ => y,\n    };\n    let v = match 22 {\n        0 => x as for<'a> fn(&'a u8, &'a u8),\n        _ => w,\n    };\n    let u: fn(&u8, &u8) = if true { x } else { w };\n}\nfn main() {}\n", &[], "one pattern, a cast, a type");
+}
+
+#[test]
+fn part70_review_cases() {
+    // (#485's review: a fn pointer type's elided result is its one input's lifetime (`fn(&u8) -> &u8` is `for<'a>
+    // fn(&'a u8) -> &'a u8`); a parameter's name bound again in the body is not the parameter. Each checked with
+    // rustc 1.97)
+    errors_at("fn foo(x: fn(&u8) -> &u8, y: for<'a> fn(&'a u8) -> &'a u8) {\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[], "elided result");
+    errors_at("fn foo(x: fn(&u8, &u8) -> &'static u8, y: for<'a> fn(&'a u8, &'a u8) -> &'static u8) {\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[(2, "`if` and `else` have incompatible types (E0308)")], "two inputs");
+    errors_at("fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n    let x = y;\n    let z = if true { x } else { y };\n}\nfn main() {}\n", &[], "shadowed by a let");
+    errors_at("fn foo(x: fn(&u8, &u8), y: for<'a> fn(&'a u8, &'a u8)) {\n    let z = match 1 {\n        0 => { let x = y; x }\n        _ => y,\n    };\n    let v = match Some(y) { Some(x) => x, None => y };\n}\nfn main() {}\n", &[], "shadowed in a block and an arm");
+}
+
+#[test]
+fn part71_result_types_well_formed_at_the_caller() {
+    // (a callee's result type with a struct that bounds a type parameter by 'static: what it requires of the result's
+    // regions is the caller's to prove; a fn whose own result type gives the bound is accepted. Each checked with
+    // rustc 1.97)
+    let s = "struct S<T: 'static>(T);\nfn foo<'a, T>(x: &'a T) -> S<&'a T> { S(x) }\nfn bar<T>(x: T) -> S<T> { S(x) }\n";
+    errors_at(&format!("{s}fn main() {{\n    let s = String::new();\n    let _y = foo(&s);\n}}\n"), &[(6, "`s` does not live long enough")], "local");
+    errors_at(&format!("{s}fn main() {{\n    let s = String::new();\n    let _y = bar(&s);\n}}\n"), &[(6, "`s` does not live long enough")], "type parameter");
+    errors_at(&format!("{s}fn main() {{\n    let _y = foo(&\"hello\".to_string());\n}}\n"), &[(5, "temporary value dropped while borrowed")], "temporary");
+    errors_at(
+        &format!("{s}static X: u8 = 1;\nfn g1<T: 'static>(x: T) -> S<T> {{ bar(x) }}\nfn g2<T>(x: T) -> S<T> {{ bar(x) }}\nfn g3<'a, T>(x: &'a T) -> S<&'a T> {{ foo(x) }}\nfn main() {{\n    let _a = foo(&X);\n    let _b = foo(&5);\n    let _c = bar(3u8);\n    let _d = bar(\"str\");\n    let _e = g2(1u8);\n    let _f = g1(2u8);\n    let _g = g3(&X);\n}}\n"),
+        &[],
+        "static and implied",
+    );
+}
+
+#[test]
+fn part71_fn_pointer_binders_through_lets_and_written_type_arguments() {
+    // (a local with no type binds the regions its initializer's fn pointer types bind; the type arguments written on a
+    // path's type give the impl's parameters their binders. Each checked with rustc 1.97)
+    let h = "type One = for<'a> fn(&'a (), &'a ());\ntype Two = for<'a, 'b> fn(&'a (), &'b ());\nstruct Foo<T: 'static> { _p: std::marker::PhantomData<*mut T> }\nimpl<T: 'static> Foo<T> {\n    fn mk() -> Foo<T> { Foo { _p: std::marker::PhantomData } }\n}\n";
+    let e = "mismatched types: one type is more general than the other (E0308)";
+    errors_at(&format!("{h}fn a(p: Foo<One>) {{\n    let x = p;\n    let _y: Foo<Two> = x;\n}}\nfn main() {{}}\n"), &[(9, e)], "let");
+    errors_at(&format!("{h}fn b() {{\n    let x = Foo::<One>::mk();\n    let _y: Foo<Two> = x;\n}}\nfn main() {{}}\n"), &[(9, e)], "written type argument");
+    errors_at(
+        &format!("{h}fn a(p: Foo<One>, q: Foo<fn(&(), &())>) {{\n    let x = p;\n    let _y: Foo<for<'c> fn(&'c (), &'c ())> = x;\n    let w = q;\n    let _z: Foo<Two> = w;\n    let v = Foo::<Two>::mk();\n    let _u: Foo<fn(&(), &())> = v;\n    let f: One = |_, _| ();\n    let g = f;\n    let _h: Two = g;\n}}\nfn main() {{}}\n"),
+        &[],
+        "alike",
+    );
+}
+
+#[test]
+fn part71_dyn_any_downcasts_and_unit_for_trait_objects() {
+    // (`dyn Any`'s downcast_ref / downcast_mut, the result borrowing the receiver; a `()` where a type with a trait
+    // object is expected in a generic fn nothing calls. Each checked with rustc 1.97)
+    errors_at("use std::any::Any;\nfn f(a: &dyn Any) -> Option<&u8> { a.downcast_ref::<u8>() }\nfn g(a: &mut (dyn Any + Send)) -> Option<&mut u32> { a.downcast_mut::<u32>() }\nfn h(b: &Box<dyn Any + Send + Sync>) -> bool { b.downcast_ref::<String>().is_some() }\nfn main() {\n    let mut x: Box<dyn Any + Send> = Box::new(3u32);\n    if let Some(v) = g(&mut *x) { *v += 1; }\n    println!(\"{:?} {:?} {}\", f(&7u8), x.downcast_ref::<u32>(), h(&(Box::new(1u8) as Box<dyn Any + Send + Sync>)));\n}\n", &[], "downcasts");
+    errors_at("use std::any::Any;\nfn f(a: &dyn Any) -> Option<&'static u8> { a.downcast_ref::<u8>() }\nfn main() {}\n", &[(2, "lifetime may not live long enough")], "result borrows");
+    errors_at("use std::any::Any;\nfn main() {\n    let r;\n    {\n        let b: Box<dyn Any> = Box::new(1u8);\n        r = b.downcast_ref::<u8>();\n    }\n    println!(\"{:?}\", r);\n}\n", &[(6, "does not live long enough")], "box dropped");
+    errors_at("use std::rc::Rc;\nfn f<T>(x: &dyn Fn(&T)) -> Rc<&dyn Fn(&T)> {\n    let _r = Rc::new(x);\n}\nfn main() {}\n", &[(2, "mismatched types")], "unit for dyn");
+    errors_at("trait Empty<T> {}\nfn g<T>() -> Box<dyn Empty<T>> {\n}\nfn main() {}\n", &[(2, "mismatched types")], "unit for dyn trait");
+    errors_at("use std::rc::Rc;\nfn a<T>() -> Box<dyn Fn(T)> { Box::new(|_| ()) }\nfn b<T>() -> Box<dyn Fn(T)> { unimplemented!() }\nfn c<T>() -> Box<dyn Fn(T)> { loop {} }\nfn d<T>(x: bool) -> Box<dyn Fn(T)> { if x { return Box::new(|_| ()); } panic!() }\nfn e<T>(x: &dyn Fn(&T)) -> Rc<&dyn Fn(&T)> { Rc::new(x) }\nfn g<T: 'static>(x: Box<dyn Fn(T)>) -> Box<dyn Fn(T)> { let y = x; return y; }\nfn main() { let _ = (a::<u8>, b::<u8>, c::<u8>, d::<u8>, e::<u8>, g::<u8>); }\n", &[], "diverging and coerced");
+}
+
+#[test]
+fn part71_where_clauses_of_derived_traits_and_binders_of_impl_clauses() {
+    // (a fn's where clause of a std trait that the program's struct derives (`where for<'a> S<'a, T>: Clone`): the
+    // derived impl asks it of each type argument, surely unmet by a `&mut` or a type of the program's without it; an
+    // impl's where clause under a binder (`(): for<'a> Array<'a, Element = ()>`) is read by its body. Each checked
+    // with rustc 1.97)
+    errors_at("#[derive(Clone, Debug, PartialEq)]\nstruct S<'a, T>(&'a T);\nfn require<T>() where for<'a> S<'a, T>: Clone {}\nfn main() {\n    require::<&'static mut u8>();\n}\n", &[(5, "the trait bound `&mut u8: Clone` is not satisfied")], "derived under a binder");
+    errors_at("#[derive(Clone)]\nstruct C<T>(T);\nstruct NoClone;\nfn rc<T>() where C<T>: Clone {}\nfn main() {\n    rc::<NoClone>();\n}\n", &[(6, "the trait bound `NoClone: Clone` is not satisfied")], "a type of the program's");
+    errors_at("use std::rc::Rc;\nuse std::collections::HashMap;\n#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]\nstruct S<'a, T>(&'a T);\n#[derive(Clone, Copy, Debug)]\nstruct C<T>(T);\nfn rc<T>() where for<'a> S<'a, T>: Clone {}\nfn rd<T>() where for<'a> S<'a, T>: std::fmt::Debug {}\nfn re<T>() where for<'a> S<'a, T>: PartialEq + Eq + std::hash::Hash {}\nfn rcopy<T>() where C<T>: Copy {}\nfn ro<T>() where for<'a> S<'a, T>: Ord {}\nfn main() {\n    rc::<u8>(); rc::<String>(); rc::<Vec<u8>>(); rc::<&'static u8>(); rc::<(u8, String)>(); rc::<fn(u8)>(); rc::<[u8; 3]>();\n    rc::<Box<u8>>(); rc::<Rc<u8>>(); rc::<Option<String>>(); rc::<HashMap<u8, u8>>(); rc::<&'static str>(); rc::<()>(); rc::<char>();\n    rd::<u8>(); rd::<&'static str>(); rd::<Vec<String>>(); rd::<Option<Box<u8>>>(); rd::<fn(u8) -> u8>();\n    re::<u8>(); re::<String>(); re::<&'static [u8]>(); re::<(u8, bool)>();\n    rcopy::<u8>(); rcopy::<&'static String>(); rcopy::<(u8, char)>(); rcopy::<fn()>();\n    ro::<u8>(); ro::<String>(); ro::<Vec<u8>>();\n}\n", &[], "derived and met");
+    errors_at("trait Array<'a> { type Element: 'a; }\ntrait Visit { fn visit() {} }\nimpl<'a> Array<'a> for () { type Element = &'a (); }\nimpl Visit for () where (): for<'a> Array<'a, Element = ()> {}\nfn main() { <() as Visit>::visit(); }\n", &[(5, "is not satisfied")], "impl clause under a binder");
+    errors_at("trait Array<'a> { type Element: 'a; }\ntrait Visit { fn visit() {} }\nimpl<'a> Array<'a> for () { type Element = &'a (); }\nimpl Visit for () where (): for<'a> Array<'a, Element = &'a ()> {}\ntrait Tr<'a> {}\nimpl<'a> Tr<'a> for u8 {}\ntrait V2 { fn v() {} }\nimpl V2 for () where u8: for<'a> Tr<'a> {}\nstruct W<T>(T);\nimpl<T> V2 for W<T> where for<'b> &'b T: Clone {}\nfn main() { <() as Visit>::visit(); <() as V2>::v(); <W<u8> as V2>::v(); }\n", &[], "impl clauses under binders met");
+}
+
+#[test]
+fn part72_closure_and_fn_item_arguments_against_bounds() {
+    // (E0631: a closure's annotated parameter against what the prelude's bound gives (`map(|_: (u32, u32)| 45)` on a
+    // slice's iterator); two parameters for one type parameter of the bound written as two types; a fn item whose
+    // parameter is another kind of reference than the bound's, as the earlier arguments solved it. Each checked with
+    // rustc 1.97)
+    errors_at("fn main() {\n    let a = [(1u32, 2u32)];\n    a.iter().map(|_: (u32, u32)| 45);\n}\n", &[(3, "type mismatch in closure arguments")], "prelude map");
+    errors_at("fn main() {\n    let v = vec![\"a\"];\n    let _n = v.iter().filter(|a: &&str| true).count();\n    let _m = v.into_iter().filter(|a: &str| true).count();\n}\n", &[(3, "type mismatch in closure arguments")], "prelude filter");
+    errors_at("fn with_closure<F, A>(_: F) where F: FnOnce(A, A) {}\nfn main() {\n    with_closure(|x: u32, y| {});\n    with_closure(|x, y: i32| {});\n    with_closure(|x: u32, y: i32| {});\n}\n", &[(5, "type mismatch in closure arguments")], "one type parameter twice");
+    errors_at("fn takes_imm(x: &isize) {}\nfn takes_mut(x: &mut isize) {}\nfn apply<T, F>(t: T, f: F) where F: FnOnce(T) { f(t) }\nfn main() {\n    apply(&3, takes_imm);\n    apply(&mut 3, takes_mut);\n    apply(&3, takes_mut);\n}\n", &[(7, "type mismatch in function arguments")], "fn item reference");
+    errors_at("fn takes_val(x: isize) {}\nfn takes_str(x: &str) {}\nfn takes_imm(x: &isize) {}\nfn apply<T, F>(t: T, f: F) where F: FnOnce(T) { f(t) }\nfn main() {\n    apply(3, takes_val);\n    apply(\"x\", takes_str);\n    apply(&3, takes_imm);\n    let v = [(1u32, 2u32)];\n    let _: Vec<u32> = v.iter().map(|&(a, _): &(u32, u32)| a).collect();\n    let _ = v.iter().map(|x: &(u32, u32)| x.0).count();\n    let mut w = vec![3, 1];\n    w.sort_by(|a: &i32, b: &i32| a.cmp(b));\n    let _ = Some(2u8).map(|x: u8| x + 1);\n}\n", &[], "met");
+    // (a closure made before and passed by name, its parameter annotated with another type than the bound gives)
+    errors_at("struct W;\nimpl W {\n    fn set(&mut self, f: impl Fn(&mut W) + 'static) { let _ = f; }\n}\nfn main() {\n    let c = |w: W| { let _ = w; };\n    let mut w = W;\n    w.set(c);\n}\n", &[(8, "type mismatch in closure arguments")], "closure by name");
+    errors_at("fn call<F: Fn(u8) -> u8>(f: F) -> u8 { f(1) }\nfn callr<F: Fn(&u8) -> u8>(f: F) -> u8 { f(&1) }\nfn callg<T, F: Fn(T) -> T>(t: T, f: F) -> T { f(t) }\nstruct W;\nimpl W { fn set(&mut self, f: impl Fn(&mut W) + 'static) { let _ = f; } }\nfn main() {\n    let c = |x: u8| x + 1; call(c);\n    let d = |x| x + 1; call(d);\n    let e = |x: &u8| *x; callr(e);\n    let g = |x: &u8| *x; let _ = [1u8].iter().map(g).count();\n    let h = |x: u8| x; let _ = Some(3u8).map(h);\n    let k = |x: &u8| *x; let _ = vec![1u8].iter().map(&k).count();\n    let m = |x: String| x; let _ = callg(String::new(), m);\n    let n = |w: &mut W| { let _ = w; }; let mut ww = W; ww.set(n);\n    let p = |a: &u8, b: &u8| a.cmp(b); let mut v = vec![2u8, 1]; v.sort_by(p);\n}\n", &[], "closures by name met");
+    // (#487's review: a closure by name with two annotated parameters for one type parameter of the bound)
+    errors_at("fn accept<A, F: FnOnce(A, A)>(_: F) {}\nfn main() {\n    let c = |_: u32, _: i32| {};\n    accept(c);\n}\n", &[(4, "type mismatch in closure arguments")], "closure by name, one type parameter twice");
+    errors_at("fn accept<A, F: FnOnce(A, A)>(_: F) {}\nfn main() {\n    let c = |_: u32, _| {};\n    accept(c);\n    let d = |_: u8, _: u8| {};\n    accept(d);\n}\n", &[], "closure by name, one type parameter once or alike");
+}
+
+#[test]
+fn part73_array_receivers_of_slice_methods_and_two_fn_bounds() {
+    // (an array's receiver of a slice method (`iter`, `first`, a prelude slice fn) is borrowed by the autoref, and a
+    // result that borrows from self holds the loan (E0506, E0597; before 2024 an `impl Trait` of a parameter's array's
+    // iterator is E0700); two closure-trait bounds of one parameter with other kinds of references (E0631). Each
+    // checked with rustc 1.97 (edition 2015 for E0700))
+    errors_at("fn main() {\n    let mut a = [1u32, 2, 3];\n    let it = a.iter();\n    a[0] = 5;\n    let _ = it.count();\n}\n", &[(4, "because it is borrowed")], "iter then assign");
+    errors_at("fn main() {\n    let mut a = [1u32, 2, 3];\n    let r = a.first();\n    a[0] = 5;\n    println!(\"{:?}\", r);\n}\n", &[(4, "because it is borrowed")], "first then assign");
+    errors_at("fn main() {\n    let r;\n    {\n        let a = [1u32, 2, 3];\n        r = a.first();\n    }\n    println!(\"{:?}\", r);\n}\n", &[(5, "`a` does not live long enough")], "first out of its block");
+    errors_at("struct A {\n    x: [u32; 3],\n}\nimpl A {\n    fn values(&self) -> impl Iterator<Item = u32> {\n        self.x.iter().map(|a| *a)\n    }\n}\nfn main() {}\n", &[(6, "captures lifetime that does not appear in bounds (E0700)")], "field's array iterator");
+    errors_at("fn head(a: &[u32; 3]) -> impl Iterator<Item = u32> {\n    a.iter().copied()\n}\nfn main() {}\n", &[(2, "captures lifetime that does not appear in bounds (E0700)")], "parameter's array iterator");
+    errors_at("fn foo<F: Fn(&char) -> bool + Fn(char) -> bool>(f: F) {}\nfn main() {\n    let v = true;\n    foo(move |x| v);\n}\n", &[(4, "type mismatch in closure arguments")], "two fn bounds");
+    errors_at("fn foo<F: Fn(&char) -> bool + FnMut(&char) -> bool>(f: F) -> bool { f(&'a') }\nfn main() {\n    let mut a = [1u32, 2, 3];\n    let n = a.iter().count();\n    a[0] = n as u32;\n    for x in a.iter() { let _ = x; }\n    a[1] = 2;\n    let s: u32 = a.iter().sum();\n    let f = a.first().copied();\n    a[2] = s;\n    let _ = (f, foo(|_| true));\n}\n", &[], "met");
+    errors_at("fn main() {\n    let mut lst: [([i32; 10], bool); 10] = [([0; 10], false); 10];\n    lst.sort_by_key(|&(v, _)| v.iter().sum::<i32>());\n    let a = [1u32, 2, 3];\n    let s: u32 = a.iter().sum();\n    let m = a.iter().max().copied();\n    let f = |x: [u8; 2]| x.iter().map(|b| *b as u32).sum::<u32>();\n    let g = |x: [u8; 2]| x.first().copied();\n    println!(\"{:?} {} {:?} {} {:?}\", lst, s, m, f([1, 2]), g([3, 4]));\n}\n", &[], "arrays in closures");
+}
+
+#[test]
+fn part74_projection_self_types_and_receivers_of_impls_for_primitives() {
+    // (a parameter's projection whose trait's impls all bound their self type by 'static (`<&'a u8 as Tr>::Ty` with
+    // `impl<T: 'static> Tr for T`) asks 'a: 'static of each call (E0597); a `&self` / `&mut self` method of an impl
+    // for a primitive, a tuple or `()` returns a borrow of its receiver, called as a method or through the trait's
+    // path. Each checked with rustc 1.97)
+    errors_at("trait Tr { type Ty; }\nimpl<T: 'static> Tr for T { type Ty = &'static T; }\nfn test<'a>(x: &'a u8, _wf: <&'a u8 as Tr>::Ty) -> &'static u8 { x }\nfn main() {\n    let x: u8 = 3;\n    let _: &'static u8 = test(&x, &&3);\n}\n", &[(6, "`x` does not live long enough")], "projection asks 'static of its self type");
+    errors_at("trait Tr { type Ty; }\nimpl<T: 'static> Tr for T { type Ty = &'static T; }\nfn test<'a>(x: &'a u8, _wf: <&'a u8 as Tr>::Ty) -> &'static u8 { x }\nstatic Y: &u8 = &3;\nfn main() {\n    let x: u8 = 3;\n    let _: &'static u8 = test(&x, &Y);\n}\n", &[(7, "`x` does not live long enough")], "projection with a static's reference");
+    errors_at("trait Tr { type Ty; }\nimpl<T: 'static> Tr for T { type Ty = &'static T; }\nfn test<'a>(x: &'a u8, _wf: <&'a u8 as Tr>::Ty) -> &'static u8 { x }\nfn main() { let _: &'static u8 = test(&3, &&3); }\n", &[], "promoted arguments");
+    errors_at("trait Tr { type Ty; }\nimpl<T> Tr for T { type Ty = u8; }\ntrait Tr2 { type Ty; }\nimpl Tr2 for &u16 { type Ty = u8; }\ntrait Tr3 { type Ty; }\nimpl<T: Clone> Tr3 for T { type Ty = u8; }\nfn t1<'a>(x: &'a u8, _wf: <&'a u8 as Tr>::Ty) -> u8 { *x }\nfn t2<'a>(x: &'a u16, _wf: <&'a u16 as Tr2>::Ty) -> u16 { *x }\nfn t3<'a>(x: &'a u8, _wf: <&'a u8 as Tr3>::Ty) -> u8 { *x }\nfn main() {\n    let x: u8 = 3;\n    let y: u16 = 4;\n    let _ = t1(&x, 0);\n    let _ = t2(&y, 0);\n    let _ = t3(&x, 0);\n}\n", &[], "impls that ask no 'static");
+    errors_at("pub trait X {\n    type Y<'a> where Self: 'a;\n    fn m(&self) -> Self::Y<'_>;\n}\nimpl X for () {\n    type Y<'a> = &'a ();\n    fn m(&self) -> Self::Y<'_> {\n        self\n    }\n}\nfn h(x: &()) -> &'static () {\n    x.m()\n}\nfn main() {}\n", &[(12, "lifetime may not live long enough")], "GAT result of an impl for ()");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nimpl X for (u8, u8) { fn m(&self) -> &u8 { &self.0 } }\nfn h(x: &u8) -> &'static u8 { x.m() }\nfn k(x: &(u8, u8)) -> &'static u8 { x.m() }\nfn main() {}\n", &[(4, "lifetime may not live long enough"), (5, "lifetime may not live long enough")], "impls for u8 and a tuple");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn a() -> &'static u8 { let v = 1u8; v.m() }\nfn b(x: &&u8) -> &'static u8 { x.m() }\nfn c<'a>(x: &'a &'static u8) -> &'static u8 { x.m() }\nfn d(x: &'static u8) -> &'static u8 { x.m() }\nfn e(x: &mut u8) -> &'static u8 { x.m() }\nfn f<'a>(x: &'a &'static mut u8) -> &'a u8 { x.m() }\nfn main() {}\n", &[(3, "cannot return value referencing local variable `v`"), (4, "lifetime may not live long enough"), (7, "lifetime may not live long enough")], "receivers of an impl for u8");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nimpl X for (u8, u8) { fn m(&self) -> &u8 { &self.0 } }\nfn h(x: &u8) -> &'static u8 { X::m(x) }\nfn h2(x: &u8) -> &'static u8 { let y = x.m(); y }\nfn main() {}\n", &[(4, "lifetime may not live long enough"), (5, "lifetime may not live long enough")], "the trait's path and a let");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn h(x: &u8) -> &'static u8 { X::m(x) }\nfn h3(x: &u8) -> &'static u8 { <u8 as X>::m(x) }\nfn main() {}\n", &[(3, "lifetime may not live long enough"), (4, "lifetime may not live long enough")], "the trait's path and a qualified path");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } }\nfn h(x: &mut u8) -> &'static mut u8 { x.m() }\nfn k() -> &'static mut u8 { let mut v = 1u8; v.m() }\nfn main() {}\n", &[(3, "lifetime may not live long enough"), (4, "cannot return value referencing local variable `v`")], "&mut self of an impl for u8");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn a<'a>(x: &'a u8) -> &'a u8 { x.m() }\nfn b(x: &u8) -> &u8 { x.m() }\nfn d() -> u8 { let v = 1u8; *v.m() }\nfn e(v: Vec<u8>) -> u8 { *v[0].m() }\nfn main() { let s = String::new(); let _ = s.len(); }\n", &[], "borrows that live long enough");
+}
+
+#[test]
+fn part74_review_cases() {
+    // (each accepted by rustc 1.97)
+    errors_at("type Erased<'a> = ();\ntrait Tr { type Ty; }\nimpl<T: 'static> Tr for T { type Ty = (); }\nfn take<'a>(_: &'a u8, _: <Erased<'a> as Tr>::Ty) {}\nfn main() { let x = 1u8; take(&x, ()); }\n", &[], "an alias that erases the lifetime");
+    errors_at("trait Tr<X> { type Ty; }\nimpl<T: 'static> Tr<u8> for T { type Ty = (); }\nimpl<'a> Tr<u16> for &'a u8 { type Ty = (); }\nfn take<'a>(_: &'a u8, _: <&'a u8 as Tr<u16>>::Ty) {}\nfn main() { let x = 1u8; take(&x, ()); }\n", &[], "an impl for a reference too");
+    errors_at("trait X { fn m(&self) -> &'static u8; }\nimpl X for u8 {\n    fn m(&self) -> &'static u8 { &3 }\n}\nfn id(x: &u8) -> &u8 { x }\nfn h(x: &u8) -> &'static u8 { id(x).m() }\nfn main() {}\n", &[], "a 'static result of a method of an impl for u8 on a call's value");
+    errors_at("trait X { fn m(self) -> &'static u8; }\nimpl X for &u8 { fn m(self) -> &'static u8 { &3 } }\nfn id(x: &u8) -> &u8 { x }\nfn h(x: &u8) -> &'static u8 { id(x).m() }\nfn main() {}\n", &[], "a 'static result of a method of an impl for &u8 on a call's value");
+}
+
+#[test]
+fn part75_unsized_elements_under_binders_mut_self_loans_and_fn_pointer_projections() {
+    // (an unsized element of a slice or an array inside a fn pointer type or a trait object's `Fn(..)` sugar, which
+    // rustc checks where it names no region of the binder (E0277); the loan of the `&mut self` receiver of a method of
+    // an impl for a primitive, reached through `&mut` references (E0499); a qualified path's fn pointer self type that
+    // the program's impls give the trait only with other binders. Each checked with rustc 1.97)
+    errors_at("fn f(_: for<'a> fn(&'a [str])) {}\nfn main() {}\n", &[(1, "the size for values of type `str` cannot be known at compilation time (E0277)")], "str under a binder");
+    errors_at("fn f(_: Box<dyn Fn(&[[u8]])>) {}\nfn main() {}\n", &[(1, "cannot be known at compilation time (E0277)")], "a slice of slices in Fn sugar");
+    errors_at("fn g(_: &dyn Fn([u8; 2]) -> [str; 1]) {}\nfn main() {}\n", &[(1, "the size for values of type `str` cannot be known at compilation time (E0277)")], "an array of str in Fn sugar's result");
+    errors_at("fn g(_: fn(&[dyn Send])) {}\nfn h(_: Box<fn(&[[&u8]])>) {}\nfn k(_: fn(&mut [&dyn Send])) {}\nfn i(_: impl Fn(&[str])) {}\ntype A = fn(&[str]);\nfn main() {}\n", &[], "elements that name the binder's region, an impl Trait's bound, an alias");
+    errors_at("trait X { fn static_mut(&'static mut self) -> &'static mut u8; }\nimpl X for u8 { fn static_mut(&'static mut self) -> &'static mut u8 { self } }\nfn repeat(x: &'static mut u8) {\n    x.static_mut();\n    x.static_mut();\n}\nfn main() {}\n", &[(5, "cannot use `*x` because it was mutably borrowed")], "&'static mut self twice");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn f(x: &mut u8) { let p = x.m(); x.n(1); *p = 2; }\nfn main() {}\n", &[(3, "cannot use `*x` because it was mutably borrowed")], "through a &mut");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn g(x: &mut &mut u8) { let p = x.m(); x.n(1); *p = 2; }\nfn main() {}\n", &[(3, "cannot use `**x` because it was mutably borrowed")], "through two &mut");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nstruct W<'a>(&'a mut u8);\nfn w(s: &mut W) { let p = s.0.m(); s.0.n(2); *p = 1; }\nfn main() {}\n", &[(4, "cannot use `*s.0` because it was mutably borrowed")], "through a field");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn d2<'a>(x: &mut &'a mut u8) -> &'a mut u8 { x.m() }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "through a shorter &mut");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn a(x: &mut u8) { let p = x.m(); *p = 1; let q = x.m(); *q = 2; }\nfn b(x: &mut u8) { x.n(*x); }\nfn c(x: &mut &mut u8) { let p = x.m(); *p = 1; x.n(3); }\nfn e(mut v: u8) { v.n(v); }\nfn h<'a>(x: &'a mut &'a mut u8) -> &'a mut u8 { x.m() }\nfn k(x: &mut u8) -> &mut u8 { let p = x.m(); p }\nfn l(x: &mut u8) { for _ in 0..3 { x.n(1); } let r = &mut *x; r.n(2); x.n(3); }\nstruct W<'a>(&'a mut u8);\nfn w(s: &mut W) { let p = s.0.m(); *p = 1; s.0.n(2); }\nfn main() {}\n", &[], "loans that end in time");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn h(x: &&mut u8) -> &'static u8 { x.m() }\nfn k(x: &mut &mut u8) -> &'static u8 { x.m() }\nfn main() {}\n", &[(3, "lifetime may not live long enough"), (4, "lifetime may not live long enough")], "&self through references to &mut");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn a(x: &mut u8) { let p = x.m(); *x = 1; let _ = p; }\nfn main() {}\n", &[(3, "cannot assign to `*x` because it is borrowed")], "&self of a &mut, then a write");
+    errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn a(x: &mut u8) { let p = x.m(); let q = x.m(); let _ = (p, q); *x = 1; }\nfn c<'a>(x: &'a mut &mut u8) -> &'a u8 { x.m() }\nfn d(x: &&mut u8) -> u8 { let p = x.m(); *p }\nfn main() {}\n", &[], "&self loans that end in time");
+    errors_at("trait Trait { type Assoc; }\nimpl Trait for fn(&()) { type Assoc = (); }\nfn g<'a>(_: <fn(&'a ()) as Trait>::Assoc) {}\nfn main() {}\n", &[(3, "implementation of `Trait` is not general enough")], "a fn's lifetime");
+    errors_at("trait Trait { type Assoc; }\nimpl Trait for fn(&()) { type Assoc = (); }\nfn f(_: for<'a> fn(<fn(&'a ()) as Trait>::Assoc)) {}\nfn main() {}\n", &[(3, "implementation of `Trait` is not general enough")], "an enclosing binder's lifetime");
+    errors_at("trait Trait { type Assoc; }\nimpl Trait for fn(&'static u8) { type Assoc = (); }\nfn b(_: <fn(&u8) as Trait>::Assoc) {}\nfn main() {}\n", &[(3, "implementation of `Trait` is not general enough")], "an impl for 'static");
+    errors_at("trait Trait { type Assoc; }\nimpl<'x> Trait for fn(&'x u16, &'x u16) { type Assoc = (); }\nfn c(_: <fn(&u16, &u16) as Trait>::Assoc) {}\nfn main() {}\n", &[(3, "implementation of `Trait` is not general enough")], "an impl's parameter");
+    errors_at("trait Trait { type Assoc; }\nimpl Trait for fn(&()) { type Assoc = (); }\nimpl Trait for fn(&'static u8) { type Assoc = (); }\nimpl<'x> Trait for fn(&'x u16, &'x u16) { type Assoc = (); }\nfn a(_: <fn(&()) as Trait>::Assoc) {}\nfn b(_: <fn(&'static u8) as Trait>::Assoc) {}\nfn c<'q>(_: <fn(&'q u16, &'q u16) as Trait>::Assoc) {}\nfn d(_: for<'q> fn(<fn(&'q u16, &'q u16) as Trait>::Assoc)) {}\nfn main() {}\n", &[], "impls that bind as the types do");
+}
+
+#[test]
+fn part75_review_cases() {
+    // (each checked with rustc 1.97)
+    errors_at("trait Tr<X> { type A; }\nimpl Tr<u8> for fn(&()) { type A = (); }\nimpl<T> Tr<u16> for T { type A = (); }\nfn take<'a>(_: <fn(&'a ()) as Tr<u16>>::A) {}\nfn main() {}\n", &[], "a blanket impl for the projection's trait arguments");
+    errors_at("trait Tr<X> { type A; }\nimpl Tr<u8> for fn(&()) { type A = (); }\nimpl<'x> Tr<u16> for fn(&'x ()) { type A = (); }\nfn take<'a>(_: <fn(&'a ()) as Tr<u16>>::A) {}\nfn take2<'a>(_: <fn(&'a ()) as Tr<u8>>::A) {}\nfn main() {}\n", &[(5, "implementation of `Tr` is not general enough")], "impls told apart by their trait arguments");
+    errors_at("struct W<T: ?Sized>(T);\nfn take(_: fn(&[W<str>])) {}\nfn main() {}\n", &[(2, "cannot be known at compilation time (E0277)")], "a generic struct of str under a binder");
+    errors_at("fn take(_: &dyn Iterator<Item = fn(&[str])>) {}\nfn main() {}\n", &[(1, "the size for values of type `str` cannot be known at compilation time (E0277)")], "an associated type binding of a trait object");
+}
+
+#[test]
+fn part76_implied_bounds_of_normalized_impl_headers() {
+    // (an impl's implied bounds come from its header with each projection normalized: `<&'a &'b () as GoodBye>::Forget`
+    // with `type Forget = ();` implies nothing, so `type Assoc = &'a &'b ();` is E0491. Each checked with rustc 1.97)
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> {\n    type Assoc = &'a &'b ();\n}\nfn main() {}\n", &[(6, "reference has a longer lifetime than the data it references (E0491)")], "a projection in the self type");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = &'b &'a (); }\nfn main() {}\n", &[(5, "reference has a longer lifetime than the data it references (E0491)")], "the other way");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsT<'a, 'b, X> { type Assoc; }\nimpl<'a, 'b> NeedsT<'a, 'b, <&'a &'b () as GoodBye>::Forget> for Foo<()> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[(5, "reference has a longer lifetime than the data it references (E0491)")], "a projection in the trait's arguments");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<(<&'a &'b () as GoodBye>::Forget, &'a &'b ())> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[], "implied by another type of the header");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = (&'a (), &'b ()); }\nstruct Bar<'a, 'b>(&'a &'b ());\nimpl<'a, 'b> NeedsWf<'a, 'b> for Bar<'a, 'b> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[], "no reference to a reference, or a header without projections");
+}
+
+#[test]
+fn part76_review_cases() {
+    // (each checked with rustc 1.97)
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye> :: Forget> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[(5, "reference has a longer lifetime than the data it references (E0491)")], "a projection written with spaces");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc where 'b: 'a; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = &'a &'b () where 'b: 'a; }\nfn main() {}\n", &[], "an associated type's own where clause");
+}
+
+#[test]
+fn part77_dyn_coercions_of_placeholders_and_static_captures() {
+    // (a generic fn whose type parameters have only the bounds written on them: `Box::new(Wrapper(p))` as a `Box<dyn
+    // Wrap>` needs `P: Process` of the impl's where clause (E0277); a closure's capture of a type parameter the fn
+    // bounds by 'static is 'static there too. Each checked with rustc 1.97)
+    errors_at("trait Wrap { fn foo(&self); }\nstruct Wrapper<P>(P);\nimpl<P> Wrap for Wrapper<P> where P: Process { fn foo(&self) {} }\npub trait Process { fn bar(&self); }\nimpl Process for u8 { fn bar(&self) {} }\nfn f<P>(p: P) { let _: Box<dyn Wrap> = Box::new(Wrapper(p)); }\nfn main() {}\n", &[(6, "the trait bound `Wrapper<P>: Wrap` is not satisfied (E0277)")], "an unbounded parameter");
+    errors_at("trait Wrap { fn foo(&self); }\nstruct Wrapper<P>(P);\nimpl<P> Wrap for Wrapper<P> where P: Process { fn foo(&self) {} }\npub trait Process { fn bar(&self); }\nimpl Process for u8 { fn bar(&self) {} }\ntrait Sub: Process {}\nfn a<P: Process + 'static>(p: P) { let _: Box<dyn Wrap + 'static> = Box::new(Wrapper(p)); }\nfn b<P: Sub + 'static>(p: P) { let _: Box<dyn Wrap + 'static> = Box::new(Wrapper(p)); }\nfn c<P: 'static>(p: P) where P: Process { let _: Box<dyn Wrap + 'static> = Box::new(Wrapper(p)); }\nstruct S<P>(P);\nimpl<P: Process + 'static> S<P> { fn g(p: P) -> Box<dyn Wrap + 'static> { Box::new(Wrapper(p)) } }\nimpl<P: 'static> S<P> where P: Process { fn h(p: P) -> Box<dyn Wrap + 'static> { Box::new(Wrapper(p)) } }\nfn main() {}\n", &[], "bounds that give it");
+    errors_at("trait Wrap {}\nstruct Wrapper<P>(P);\nimpl<P> Wrap for Wrapper<P> {}\nfn e<P: 'static>(p: P) -> Box<dyn Wrap + 'static> { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'static>; f() }\nfn e2<P>(p: P) -> Box<dyn Wrap + 'static> where P: 'static { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'static>; f() }\nfn g<'a, P: 'a>(p: P) -> Box<dyn Wrap + 'a> { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'a>; f() }\nfn main() {}\n", &[], "captures of 'static parameters");
+    errors_at("trait Wrap {}\nstruct Wrapper<P>(P);\nimpl<P> Wrap for Wrapper<P> {}\nfn e<P>(p: P) -> Box<dyn Wrap + 'static> { let f = move || Box::new(Wrapper(p)) as Box<dyn Wrap + 'static>; f() }\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a capture of a parameter with no bound");
+}
+
+#[test]
+fn part78_holes_of_fn_pointer_annotations() {
+    // (a `let`'s fn pointer type with holes, `fn(u32) -> _`: its parameters and result are what the uses give, as a
+    // `let`'s `Option<_>` is. Each checked with rustc 1.97)
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n    let y: u8 = x(22);\n    let _ = y;\n}\n", &[], "the result from a use");
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(&u32) -> _ = make();\n    let y: &'static u32 = x(&22);\n    let _ = y;\n}\n", &[], "a reference result");
+    errors_at("fn make<T>() -> T { panic!() }\nfn take<T>(x: T) {}\nfn main() {\n    let x: for<'a> fn(&'a u32) -> _ = make();\n    let y: &'static u32 = x(&22);\n    take::<for<'b> fn(&'b u32) -> &'b u32>(x);\n}\n", &[], "higher-ranked/subtype/return-static.rs");
+    errors_at("fn id(v: u32) -> u8 { v as u8 }\nfn main() {\n    let x: fn(_) -> _ = id;\n    let y: u8 = x(22);\n    let g: fn(_, _) -> _ = |a: u8, b: u8| a + b;\n    let _ = (y, g(1, 2));\n}\n", &[], "a fn item and a closure");
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n    let y: u8 = x(22);\n    let z: u16 = x(1);\n    let _ = (y, z);\n}\n", &[(5, "mismatched types")], "two uses that disagree");
+    errors_at("fn make<T>() -> T { panic!() }\nfn main() {\n    let x: fn(u32) -> _ = make();\n}\n", &[(3, "cannot infer type parameter `T`")], "no use");
+}
+
+#[test]
+fn part79_integer_literals_through_reference_where_clauses_and_deep_reference_receivers() {
+    // (an integer literal passed where a where clause bounds a reference to the parameter, and receivers under more
+    // references than an impl for `&X` takes. Each checked with rustc 1.97)
+    errors_at("trait Bar<'a> { fn bar(&self); }\nimpl<'a, 'b> Bar<'b> for &'a u32 { fn bar(&self) {} }\nfn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b> { x.bar() }\nfn main() {\n    let x = 42;\n    foo1(&x);\n}\n", &[], "self/where-for-self.rs: the one integer type whose reference has the impl");
+    errors_at("trait Bar<'a> { fn bar(&self); }\nimpl<'a, 'b> Bar<'b> for &'a u32 { fn bar(&self) {} }\nimpl<'a, 'b> Bar<'b> for &'a u64 { fn bar(&self) {} }\nfn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b> { x.bar() }\nfn main() {\n    let x = 42;\n    foo1(&x);\n}\n", &[(7, "the trait bound")], "two integer types: the i32 default, which has none");
+    errors_at("trait Bar<'a> { fn bar(&self); }\nimpl<'a, 'b> Bar<'b> for &'a mut u8 { fn bar(&self) {} }\nfn foo1<T>(x: &mut T) where for<'a, 'b> &'a mut T: Bar<'b> {}\nfn main() {\n    let mut x = 42;\n    foo1(&mut x);\n    let y: u8 = x;\n    let _ = y;\n}\n", &[], "a `&mut` where clause");
+    errors_at("trait T { fn f(&self) -> u32; }\nimpl<'a> T for &'a u32 { fn f(&self) -> u32 { **self } }\nfn main() {\n    let v = 42u32;\n    let x: &u32 = &v;\n    let y = &x;\n    let _ = ((&x).f(), y.f(), (&y).f());\n}\n", &[], "`&&u32` and `&&&u32` receivers of `impl T for &u32`");
+    errors_at("struct S;\ntrait T { fn g(self) -> u32; }\nimpl<'a> T for &'a S { fn g(self) -> u32 { 3 } }\nfn main() {\n    let v = S;\n    let x = &v;\n    let _ = ((&x).g(), (&&x).g());\n}\n", &[], "a `self` method of `impl T for &S` at `&&S`");
+    errors_at("struct S;\ntrait T { fn g(self) -> u32; }\nimpl<'a> T for &'a mut S { fn g(self) -> u32 { 3 } }\nfn main() {\n    let mut v = S;\n    let x = &mut v;\n    let _ = (&x).g();\n}\n", &[(7, "cannot borrow data in a `&` reference as mutable")], "a `self` method of `impl T for &mut S` at `&&mut S`: its reborrow through a shared reference (E0596)");
+    // (a closure whose result holds no reference: what it captures by reference reaches only the values that may hold
+    // the closure, not a `Vec<&str>` collected from the chain)
+    let names = "struct Item { name: String }\nfn names(v: &[Item], prefix: String) -> Vec<&str> {\n    v.iter().filter(|i| i.name.starts_with(&prefix)).map(|i| i.name.as_str()).collect()\n}\nfn main() {}\n";
+    errors_at(names, &[], "a filter's capture, the chain collected and returned");
+    errors_at("fn h(v: &[String]) -> Vec<&String> {\n    let local = String::from(\"x\");\n    let r: Vec<&String> = v.iter().filter(|s| s.len() > local.len()).collect();\n    drop(local);\n    r\n}\nfn main() {}\n", &[], "collected into a local, the capture dropped before it is returned");
+    errors_at("fn g<'a>(v: &'a [u32], k: u32) -> impl Iterator<Item = &'a u32> + 'a {\n    v.iter().filter(|x| **x == k)\n}\nfn main() {}\n", &[(2, "closure may outlive the current function")], "the adapter itself returned: it holds the closure (E0373)");
+    errors_at("fn h(v: &[String]) -> Vec<String> {\n    let local = String::from(\"x\");\n    let it = v.iter().filter(|s| s.len() > local.len());\n    drop(local);\n    it.cloned().collect()\n}\nfn main() {}\n", &[(4, "cannot move out of `local` because it is borrowed")], "the adapter used after the capture moved (E0505)");
+    // (a closure whose results are literals: a `&'static str` borrows nothing it captures)
+    errors_at("fn label(v: Option<u32>, threshold: u32) -> Option<&'static str> {\n    v.map(|x| if x > threshold { \"big\" } else { \"small\" })\n}\nfn labels(v: &[u32], threshold: u32) -> Vec<&'static str> {\n    v.iter().map(|&x| if x > threshold { \"big\" } else { \"small\" }).collect()\n}\nfn main() {}\n", &[], "literal results of closures that capture a parameter");
+    errors_at("fn keep<'a>(v: Option<u32>, s: String) -> Option<&'a String> {\n    v.map(|_| &s)\n}\nfn keep2<'a>(v: Option<u32>, s: &'a String, t: String) -> Option<&'a str> {\n    v.map(|x| if x > 0 { s.as_str() } else { \"none\" }).filter(|r| r.len() < t.len())\n}\nfn main() {}\n", &[(2, "closure may outlive the current function")], "a result that is the capture itself (E0373), beside a filter's capture");
+}
+
+#[test]
+fn part80_static_from_supertraits_and_trait_object_arguments() {
+    // (a type argument the callee needs 'static of: by its `T: 'static`, or by a bound whose trait asks 'static of its
+    // `Self` (`trait Animal<X>: 'static`), and the lifetimes a trait object written as the argument names in its
+    // trait's arguments. Each checked with rustc 1.97)
+    errors_at("trait Animal<X>: 'static {}\nfn baz<T: 'static + ?Sized>() {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn b1<'a>(_arg: &'a i32) {\n    baz::<&'a i32>();\n}\nfn b2<'a>(_arg: &'a i32) {\n    baz::<dyn Animal<&'a i32>>();\n}\nfn b3<'a>(_arg: &'a i32) {\n    foo::<dyn Animal<&'a i32>, &'a i32>();\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough"), (8, "lifetime may not live long enough"), (11, "lifetime may not live long enough")], "traits/object/issue-44454-1.rs and its parts");
+    errors_at("trait Animal<X>: 'static {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn g<'a>(x: &'a u8) { foo::<dyn Animal<&'a u8>, &'a u8>(); let _ = x; }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "a `'static` supertrait at a call of a function's lifetime");
+    errors_at("use std::any::Any;\ntrait Animal<X>: 'static {}\ntrait Pet<X>: Animal<X> {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn pet<Y: Pet<X> + ?Sized, X>() {}\nfn g1<T: Animal<u8> + ?Sized>() { foo::<T, u8>() }\nfn g2<T>() where T: Animal<u8> + ?Sized { foo::<T, u8>() }\nfn g3<'a, T: Animal<&'a u8> + ?Sized>() { foo::<T, &'a u8>() }\nfn g4<T: Pet<u8> + ?Sized>() { pet::<T, u8>(); foo::<T, u8>() }\nstruct S;\nimpl Animal<u8> for S {}\nfn g5() { foo::<S, u8>(); foo::<dyn Animal<u8>, u8>(); foo::<dyn Animal<&'static u8>, &'static u8>() }\nfn h<T: Any>(_t: T) {}\nfn g6<'a>(x: &'a u8) { h(5u8); let _ = x; }\nfn main() {}\n", &[], "type parameters with such a bound, 'static arguments, a std bound");
+}
+
+#[test]
+fn part80_projections_in_fields_of_blanket_impls_that_ask_outlives() {
+    // (a field whose type is a projection of a type parameter, through a trait whose one impl is a blanket impl that
+    // asks `T: 'a` (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs): E0309 / E0310 unless the definition bounds T
+    // by 'a or by the trait, or names 'a elsewhere. Each checked with rustc 1.97)
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct S2<'a, T>(<T as Dummy<'a>>::Out);\nfn main() {}\n", &[(4, "E0309")], "w1");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nenum E2<'a, T> { A, V(isize, RequireOutlives<'a, T>) }\nfn main() {}\n", &[(4, "E0309")], "w2");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nenum D<'a, 'b, T> { V(&'a RequireOutlives<'b, T>) }\nfn main() {}\n", &[(4, "E0309")], "w3");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K1<'a, T: 'a>(<T as Dummy<'a>>::Out);\nfn main() {}\n", &[], "w4");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K2<'a, T>(<T as Dummy<'a>>::Out) where T: Dummy<'a>;\nfn main() {}\n", &[], "w5");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K3<'a, T>(&'a T, <T as Dummy<'a>>::Out);\nfn main() {}\n", &[], "w6");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K4<'a, T>(RequireOutlives<'a, T>) where T: 'a;\nfn main() {}\n", &[], "w7");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K5<T>(<T as Dummy<'static>>::Out);\nfn main() {}\n", &[(4, "E0310")], "w8");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nstruct K6<T: 'static>(<T as Dummy<'static>>::Out);\nfn main() {}\n", &[], "w9");
+}
+
+#[test]
+fn part80_review_cases() {
+    // (review of #495, each checked with rustc 1.97: a trait object of a 'static-bounded trait behind a reference, a
+    // bound through another lifetime, an alias that drops its lifetime, a fn pointer in a trait object's arguments, an
+    // alias written after the definition that uses it, an alias of an array)
+    errors_at("trait Animal: 'static {}\nfn take<T: Animal + ?Sized>(_: &T) {}\nfn g<'a>(x: &'a dyn Animal) { take(x); }\nfn main() {}\n", &[], "`take(x)` of `x: &'a dyn Animal`, the object 'static");
+    errors_at("trait Dummy<'a> { type Out; }\nimpl<'a, T: 'a> Dummy<'a> for T { type Out = (); }\nstruct S<'a, 'b: 'a, T: 'b>(<T as Dummy<'a>>::Out, &'b ());\nfn main() {}\n", &[], "`T: 'b` with `'b: 'a`");
+    errors_at("trait Animal<X>: 'static {}\ntype Erased<'a> = u8;\nfn baz<T: 'static + ?Sized>() {}\nfn g<'a>(x: &'a u8) { baz::<dyn Animal<Erased<'a>>>(); let _ = x; }\nfn h<'a>(x: &'a u8) { baz::<dyn Animal<fn(&'a i32)>>(); let _ = x; }\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "`dyn Animal<Erased<'a>>` (an alias to u8), `dyn Animal<fn(&'a i32)>`");
+    errors_at("trait Dummy<'a> { type Out; }\nenum E<'a, T> { V(RequireOutlives<'a, T>) }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype A<'x, X> = [<X as Dummy<'x>>::Out; 1];\nstruct S<'a, T>(A<'a, T>);\nfn main() {}\n", &[(2, "may not live long enough")], "an alias after the enum");
+    errors_at("trait Dummy<'a> { type Out; }\ntype RequireOutlives<'a, T> = <T as Dummy<'a>>::Out;\nimpl<'a, T> Dummy<'a> for T where T: 'a { type Out = (); }\ntype A<'x, X> = [<X as Dummy<'x>>::Out; 1];\nstruct S<'a, T>(A<'a, T>);\nfn main() {}\n", &[(5, "may not live long enough")], "an alias of an array");
+}
+
+#[test]
+fn part81_default_object_lifetimes_of_impl_headers() {
+    // (an impl for `Box<dyn L>`, whose object lifetime is 'static: a goal's `Box<dyn L + 'a>` must be one, so 'a must
+    // outlive 'static (impl-header-lifetime-elision/dyn-trait.rs). Each checked with rustc 1.97)
+    errors_at("trait L {}\nimpl L for u8 {}\ntrait B {}\nimpl B for Box<dyn L> {}\nfn fb<T: B>(_: T) {}\nfn gb<'a>(y: Box<dyn L + 'a>) { fb(y) }\nfn main() {}\n", &[(6, "lifetime may not live long enough")], "a function's lifetime");
+    errors_at("trait L {}\nimpl L for u8 {}\ntrait B {}\nimpl B for Box<dyn L> {}\ntrait N {}\nimpl N for Box<dyn L + '_> {}\nfn fb<T: B>(_: T) {}\nfn fnn<T: N>(_: T) {}\nfn hb() { let x = 42u8; let y: Box<dyn L + '_> = Box::new(x); fb(y); }\nfn hs(y: Box<dyn L>) { fb(y) }\nfn gn<'a>(y: Box<dyn L + 'a>) { fnn(y) }\ntrait S { fn s(&self) {} }\nimpl S for dyn L {}\nfn f<T: S + ?Sized>(_: &T) {}\nfn h() { let x = 42u8; let y: &dyn L = &x; f(y); }\nfn main() {}\n", &[], "an inferred object lifetime, 'static, `+ '_`, an impl for the object itself");
+}
+
+#[test]
+fn part81_default_methods_of_impls_for_boxes() {
+    // (a default method of `impl B for Box<dyn L>` / `Box<u8>` / `Box<Box<u8>>`, called on the Box: the impl's, with
+    // Self the Box, not one of what the Box holds (E0599 / E0277 before). Its `Box<dyn L + 'a>` receiver must then be
+    // 'static. Each checked with rustc 1.97)
+    errors_at("trait L {}\ntrait B { fn b(&self) {} }\nimpl B for Box<dyn L> {}\nfn g<'a>(y: Box<dyn L + 'a>) { y.b() }\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a receiver of a shorter object lifetime");
+    errors_at("trait L {}\ntrait B { fn b(&self) {} fn c(&mut self) {} }\nimpl B for Box<dyn L> {}\ntrait C { fn k(&self) -> u8 { 9 } }\nimpl C for Box<u8> {}\nimpl C for u8 { fn k(&self) -> u8 { 2 } }\ntrait D { fn d(&self) {} }\nimpl D for Box<Box<u8>> {}\nfn g(y: &Box<dyn L>) { y.b(); B::b(y); }\nfn h(mut y: Box<dyn L>, z: Box<u8>, w: Box<Box<u8>>) { y.b(); y.c(); let _ = z.k() + (*z).k(); w.d(); }\nfn main() {}\n", &[], "Box<dyn L>, Box<u8>, Box<Box<u8>>");
+}
+
+#[test]
+fn part81_written_object_lifetimes_of_type_arguments() {
+    // (a trait object type argument's own lifetime where it is written, `take::<dyn Animal + 'a>()` with `trait Animal:
+    // 'static`: 'a must outlive 'static; not where it is the default or 'static. Each checked with rustc 1.97)
+    errors_at("trait Animal: 'static {}\nfn take<T: Animal + ?Sized>() {}\nfn g<'a>(x: &'a u8) { take::<dyn Animal + 'a>(); let _ = x; }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "`dyn Animal + 'a`");
+    errors_at("trait Animal: 'static {}\nfn take<T: Animal + ?Sized>(_: &T) {}\nfn takeb<T: Animal + ?Sized>() {}\nfn g<'a>(x: &'a (dyn Animal + 'static)) { take(x); takeb::<dyn Animal + 'static>(); takeb::<dyn Animal>(); }\nfn h<'a>(x: &'a dyn Animal) { take::<dyn Animal>(x); }\nfn main() {}\n", &[], "'static and default object lifetimes");
+}
+
+#[test]
+fn part82_hidden_types_of_impl_trait_results_capture_lifetimes_of_their_bounds() {
+    // (before edition 2024, each region of an `impl Trait` result's hidden type is one of the lifetimes its bounds name,
+    // or 'static: E0700 where none is outlived by all that flows into it and outlives all it flows into
+    // (impl-trait/region-escape-via-bound.rs, impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs, -unrelated.rs).
+    // (and the least of those that fit: none of two unrelated ones (impl-trait/member-constraints/
+    // min-choice-reject-ambiguous.rs); a nested `impl Trait`, whose hidden type's regions have choices of their own, is
+    // not read (nested-impl-trait-pass.rs))
+    errors_at("trait Cap<'a> {}\nimpl<T> Cap<'_> for T {}\nfn amb<'a, 'b, 'c>(s: &'a u8) -> impl Cap<'b> + Cap<'c> where 'a: 'b, 'a: 'c {\n    s\n}\nfn one<'a, 'b, 'c>(s: &'a u8) -> impl Cap<'b> + Cap<'c> where 'a: 'b, 'b: 'c {\n    s\n}\nfn main() {}\n", &[(4, "(E0700)")], "two unrelated lifetimes that fit, one least of two");
+    // (a trait with a lifetime parameter written without it, `impl Tr + Cap<'b>`: it elides one, which rustc takes from
+    // the signature (review of #497): not read)
+    errors_at("use std::cell::Cell;\ntrait Tr<'r> {}\nimpl<'r, T> Tr<'r> for T {}\ntrait Cap<'r> {}\nimpl<'r, T> Cap<'r> for T {}\nfn f<'a, 'b>(x: Cell<&'a u8>) -> impl Tr + Cap<'b> {\n    x\n}\nfn main() {}\n", &[], "a trait's elided lifetime");
+    errors_at("trait Cap<'a> {}\nimpl<T> Cap<'_> for T {}\nfn pass<'s, 'a, 'b>(a: &'s u8) -> impl IntoIterator<Item = impl Cap<'a>> + Cap<'b> where 's: 'a, 's: 'b, 'a: 'b {\n    [a]\n}\nfn main() {}\n", &[], "a nested impl Trait");
+    // Each checked with rustc 1.97)
+    errors_at("use std::cell::Cell;\ntrait Trait<'a> {}\nimpl<'a, 'b> Trait<'b> for Cell<&'a u32> {}\nfn foo<'x, 'y>(x: Cell<&'x u32>) -> impl Trait<'y> where 'x: 'y {\n    x\n}\nfn main() {}\n", &[(5, "(E0700)")], "an invariant region not among the bounds'");
+    errors_at("trait Trait<'a, 'b> {}\nimpl<T> Trait<'_, '_> for T {}\nstruct Ordinary<'a>(&'a u8);\nfn upper<'a, 'b>(a: Ordinary<'a>, b: Ordinary<'b>) -> impl Trait<'a, 'b> {\n    if c() { a } else { b }\n}\nfn c() -> bool { true }\nfn main() {}\n", &[(5, "(E0700)")], "two lifetimes, neither outlived by both");
+    errors_at("trait Trait<'a, 'b> {}\nimpl<T> Trait<'_, '_> for T {}\nstruct Ordinary<'a>(&'a u8);\nfn upper<'a, 'b, 'd, 'e>(a: Ordinary<'a>, b: Ordinary<'b>) -> impl Trait<'d, 'e> where 'a: 'e, 'b: 'd {\n    if c() { a } else { b }\n}\nfn c() -> bool { true }\nfn main() {}\n", &[(5, "(E0700)")], "each outlives another of the bounds'");
+    errors_at("use std::cell::Cell;\ntrait Trait<'a> {}\nimpl<'a, T> Trait<'a> for T {}\nstruct S<'a> { v: &'a [u8], c: Cell<&'a u8> }\nimpl<'a> S<'a> {\n    fn it(&self) -> impl Iterator<Item = &'a u8> + 'a { self.v.iter() }\n    fn cell(self) -> impl Trait<'a> { self.c }\n    fn first(&self) -> impl Sized + 'a { self.v.first() }\n}\nfn a<'a>(x: &'a [u8]) -> impl Iterator<Item = &'a u8> { x.iter() }\n\nfn c<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Trait<'a> + 'a where 'b: 'a { if *x > 0 { x } else { y } }\nfn d<'x, 'y>(x: &'x u32) -> impl Trait<'y> where 'x: 'y { x }\nfn e<'a>(x: &'a u8) -> impl Sized + 'a { (x, 5u8, \"lit\") }\nfn f<'a>(x: &'a str) -> impl Iterator<Item = &'a str> + 'a { x.split(' ').map(|s| s.trim()) }\nfn g<'a>(x: Cell<&'a u8>) -> impl Trait<'a> { x }\nfn h<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Sized + 'a + 'b where 'a: 'b, 'b: 'a { (x, y) }\nfn i<'a>(x: &'a [u8]) -> impl Iterator<Item = u8> + 'a { x.iter().copied().filter(|v| *v > 1) }\nfn j<'a>(x: &'static u8, _y: &'a u8) -> impl Sized + 'a { x }\nfn main() {\n    let v = vec![1u8, 2];\n    let s = S { v: &v, c: Cell::new(&v[0]) };\n    println!(\"{}\", s.it().count() + a(&v).count());\n    let _ = (s.first(), e(&v[0]), j(&3, &v[0]));\n}\n", &[], "covariant regions shortened to a bound's, 'static, two equal lifetimes, an impl's lifetime");
+}
+
+#[test]
+fn part83_default_object_lifetimes_of_impl_headers_trait_arguments() {
+    // (an impl whose trait's type argument is a trait object of the default lifetime (`impl W<dyn DC> for Foo`): the
+    // object is 'static, and a call of the trait's default method takes the trait's type parameter as the impl's head
+    // gives it, so what it passes must be 'static too (nll/issue-54779-anon-static-lifetime.rs). Each checked with rustc
+    // 1.97)
+    errors_at("use std::fmt::Debug;\ntrait DC {}\ntrait W<Cx: ?Sized> {\n    fn w<'me>(&'me self, cx: &'me Cx) {}\n    fn own(&self, cx: Box<Cx>) {}\n}\nstruct Foo;\nimpl W<dyn DC> for Foo {}\nimpl W<Box<dyn DC>> for u8 {}\ntrait Conv<T: ?Sized> { fn conv(&self, t: &T) {} }\nimpl Conv<dyn Debug> for u8 {}\nfn e1(x: &Foo, cx: &dyn DC) { x.w(cx) }\nfn main() {}\n", &[(12, "lifetime may not live long enough")], "a reference's object");
+    errors_at("use std::fmt::Debug;\ntrait DC {}\ntrait W<Cx: ?Sized> {\n    fn w<'me>(&'me self, cx: &'me Cx) {}\n    fn own(&self, cx: Box<Cx>) {}\n}\nstruct Foo;\nimpl W<dyn DC> for Foo {}\nimpl W<Box<dyn DC>> for u8 {}\ntrait Conv<T: ?Sized> { fn conv(&self, t: &T) {} }\nimpl Conv<dyn Debug> for u8 {}\nfn e2<'a>(x: &Foo, b: Box<dyn DC + 'a>) { x.own(b) }\nfn main() {}\n", &[(12, "lifetime may not live long enough")], "a Box's object");
+    errors_at("use std::fmt::Debug;\ntrait DC {}\ntrait W<Cx: ?Sized> {\n    fn w<'me>(&'me self, cx: &'me Cx) {}\n    fn own(&self, cx: Box<Cx>) {}\n}\nstruct Foo;\nimpl W<dyn DC> for Foo {}\nimpl W<Box<dyn DC>> for u8 {}\ntrait Conv<T: ?Sized> { fn conv(&self, t: &T) {} }\nimpl Conv<dyn Debug> for u8 {}\nfn e3<'a>(d: &'a dyn Debug) { 1u8.conv(d) }\nfn main() {}\n", &[(12, "lifetime may not live long enough")], "another trait's object");
+    errors_at("use std::fmt::Debug;\ntrait DC {}\ntrait W<Cx: ?Sized> {\n    fn w<'me>(&'me self, cx: &'me Cx) {}\n    fn own(&self, cx: Box<Cx>) {}\n}\nstruct Foo;\nimpl W<dyn DC> for Foo {}\nimpl W<Box<dyn DC>> for u8 {}\ntrait Conv<T: ?Sized> { fn conv(&self, t: &T) {} }\nimpl Conv<dyn Debug> for u8 {}\nfn e4<'a>(b: Box<dyn DC + 'a>) { 1u8.w(&b) }\nfn main() {}\n", &[(12, "lifetime may not live long enough")], "a Box in the trait's argument");
+    errors_at("use std::fmt::Debug;\ntrait DC {}\ntrait W<Cx: ?Sized> {\n    fn w<'me>(&'me self, cx: &'me Cx) {}\n    fn own(&self, cx: Box<Cx>) {}\n}\nstruct Foo;\nimpl W<dyn DC> for Foo {}\nimpl W<Box<dyn DC>> for u8 {}\ntrait Conv<T: ?Sized> { fn conv(&self, t: &T) {} }\nimpl Conv<dyn Debug> for u8 {}\nfn e5(x: &Foo, cx: &dyn DC) { W::w(x, cx) }\nfn main() {}\n", &[(12, "lifetime may not live long enough")], "a path call");
+    errors_at("use std::fmt::Debug;\ntrait DC { fn n(&self) -> u8 { 1 } }\nimpl DC for u8 {}\ntrait W<Cx: ?Sized> {\n    fn w<'me>(&'me self, cx: &'me Cx) -> u8 { 0 }\n    fn own(&self, cx: Box<Cx>) -> u8 { 0 }\n}\nstruct Foo;\nimpl W<dyn DC> for Foo {}\nstruct Bar;\nimpl<'a> W<dyn DC + 'a> for Bar {}\nfn ok1(x: &Foo, cx: &'static dyn DC) -> u8 { x.w(cx) }\nfn ok2(x: &Bar, cx: &dyn DC) -> u8 { x.w(cx) }\nfn ok3(x: &Foo) -> u8 { x.own(Box::new(5u8)) }\nfn ok4(x: &Foo, y: u8) -> u8 { let b: Box<dyn DC> = Box::new(y); x.own(b) }\ntrait Conv<T: ?Sized> { fn conv(&self, t: &T) -> usize { 0 } }\nimpl Conv<dyn Debug> for u8 {}\nimpl Conv<[u8]> for u8 {}\nfn ok5(v: &[u8], d: &'static dyn Debug) -> usize { 1u8.conv(v) + 1u8.conv(d) }\nfn main() {\n    let f = Foo;\n    println!(\"{} {} {} {} {}\", ok1(&f, &3u8), ok2(&Bar, &4u8), ok3(&f), ok4(&f, 2), ok5(&[1], &2));\n}\n", &[], "'static objects, `+ 'a` in the header, a Box of a value, a slice argument");
+}
+
+#[test]
+fn part83_associated_type_values_well_formed_by_their_impl_headers() {
+    // (an impl's associated type's value is well formed by what the impl's header implies and declares: a type whose
+    // fields need one lifetime to outlive another, which the header does not give, is E0478
+    // (regions/lifetime-not-long-enough-suggestion-regression-test-124563.rs). Each checked with rustc 1.97)
+    errors_at("use std::marker::PhantomData;\npub trait Foo { type Bar; }\npub struct FooImpl<'a, 'b>(PhantomData<&'a &'b ()>);\npub struct BarImpl<'a, 'b>(&'b mut FooImpl<'a, 'b>);\nimpl<'a, 'b> Foo for FooImpl<'a, 'b> {\n    type Bar = BarImpl<'a, 'b>;\n}\npub struct Baz<'a, 'b>(&'b &'a ());\nimpl<'a, 'b> Foo for (&'a (), &'b ()) {\n    type Bar = Baz<'a, 'b>;\n}\nfn main() {}\n", &[(6, "(E0478)")], "a field of a reference to a type that needs it");
+    errors_at("pub trait Foo { type Bar; }\npub struct Baz<'a, 'b>(&'b &'a ());\nimpl<'a, 'b> Foo for (&'a (), &'b ()) {\n    type Bar = Baz<'a, 'b>;\n}\nfn main() {}\n", &[(4, "(E0478)")], "a field of a reference");
+    errors_at("use std::marker::PhantomData;\npub trait Trait {}\npub trait Foo { type Bar; }\npub struct FooImpl<'a, 'b, A: Trait>(PhantomData<&'a &'b A>);\npub struct BarImpl<'a, 'b, T: Trait>(&'b mut FooImpl<'a, 'b, T>);\nimpl<'a, 'b, T> Foo for FooImpl<'a, 'b, T> where T: Trait {\n    type Bar = BarImpl<'a, 'b, T>;\n}\nfn main() {}\n", &[(7, "(E0478)")], "with type parameters");
+    errors_at("use std::marker::PhantomData;\npub trait Foo { type Bar; }\npub struct Baz<'a, 'b>(&'b &'a ());\npub struct X<'a, 'b>(PhantomData<(&'a (), &'b ())>);\nimpl<'a, 'b: 'a> Foo for X<'a, 'b> { type Bar = Baz<'b, 'a>; }\npub struct Y<'a, 'b>(&'a &'b ());\nimpl<'a, 'b> Foo for Y<'a, 'b> { type Bar = Baz<'b, 'a>; }\nimpl<'a, 'b> Foo for (&'a &'b (), u8) { type Bar = Baz<'b, 'a>; }\npub struct Pair<'a, 'b, T>(&'a T, &'b T);\nimpl<'a, 'b, T> Foo for Pair<'a, 'b, T> { type Bar = Pair<'b, 'a, T>; }\nimpl<'a> Foo for &'a u8 { type Bar = Baz<'static, 'a>; }\nimpl<'a, 'b> Foo for (Y<'a, 'b>, u16) where 'b: 'a { type Bar = Option<Baz<'b, 'a>>; }\nstruct It<'a, 'b> { v: &'a [&'b u8] }\nimpl<'a, 'b> Iterator for It<'a, 'b> { type Item = &'a &'b u8; fn next(&mut self) -> Option<Self::Item> { None } }\nfn main() {}\n", &[], "declared, implied by the self type, the header's where clause, 'static, an Iterator's reference");
+}
+
+#[test]
+fn part84_projections_of_higher_ranked_bounds_told_apart_by_their_lifetimes() {
+    // (a projection of a placeholder's bound that binds the trait's lifetime (`T: for<'z> Trait<'z>`) is invariant in
+    // the lifetime its path gives the trait: `<T as Trait<'a>>::Type` is no `<T as Trait<'b>>::Type` unless 'a and 'b
+    // are one (associated-types/associated-types-subtyping-1.rs, -project-from-hrtb-in-fn-body.rs). Each checked with
+    // rustc 1.97)
+    errors_at("fn make_any<T>() -> T { loop {} }\ntrait Trait<'a> { type Type; }\nfn m<'a, 'b, T>(x: &'a T, y: &'b T) where T: for<'z> Trait<'z>, 'a: 'b {\n    let a: <T as Trait<'a>>::Type = make_any();\n    let _c: <T as Trait<'b>>::Type = a;\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a let of another lifetime");
+    errors_at("pub trait Foo<T> { type A; }\nfn bar<'a, 'b, I: for<'x> Foo<&'x isize>>(x: <I as Foo<&'a isize>>::A, y: <I as Foo<&'b isize>>::A, cond: bool) {\n    let z: I::A = if cond { x } else { y };\n}\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "parameters of two lifetimes into the shorthand");
+    errors_at("fn make_any<T>() -> T { loop {} }\ntrait Trait<'a> { type Type; }\npub trait Foo<T> { type A; }\nfn m1<'a, 'b, T>(x: &'a T, y: &'b T) where T: for<'z> Trait<'z>, 'a: 'b {\n    let a: <T as Trait<'a>>::Type = make_any();\n    let b: <T as Trait<'b>>::Type = make_any();\n    let _c: <T as Trait<'a>>::Type = a;\n    let _d: <T as Trait<'b>>::Type = b;\n}\nfn m2<'a, T>(x: &'a T) where T: for<'z> Trait<'z> {\n    let a: <T as Trait<'static>>::Type = make_any();\n    let _c: <T as Trait<'static>>::Type = a;\n}\nfn foo<'a, I: for<'x> Foo<&'x isize>>(x: <I as Foo<&'a isize>>::A) {\n    let y: I::A = x;\n}\nfn m3<'a, 'b, T: Trait<'a>>(x: &'b T) {\n    let a: <T as Trait<'a>>::Type = make_any();\n    let _c: <T as Trait<'a>>::Type = a;\n}\nfn main() {}\n", &[], "the same lifetime, 'static, the shorthand, a bound that names the function's lifetime");
+}
+
+#[test]
+fn part85_nested_impl_trait_in_higher_ranked_bindings() {
+    // (a nested `impl Trait` in a higher-ranked bound's associated type binding (`-> impl for<'a> Trait<'a, Assoc =
+    // impl Sized>`): its hidden type, the associated type's value in the impl the result's hidden type selects, may
+    // not name the binder's lifetime (E0700, impl-trait/nested-rpit-hrtb-2.rs). Each checked with rustc 1.97)
+    errors_at("trait Trait<'a> { type Assoc; }\nimpl<'a> Trait<'a> for () { type Assoc = &'a str; }\nfn test() -> impl for<'a> Trait<'a, Assoc = impl Sized> {}\nfn main() {}\n", &[(3, "(E0700)")], "a value that names the binder's lifetime");
+    // (an associated type bound, `Assoc: Sized`, is no nested `impl Trait`, though the type is written alike
+    // (associated-type-bounds/higher-ranked.rs, a check-pass test))
+    errors_at("trait A<'a> { type Assoc: ?Sized; }\nimpl<'a> A<'a> for () { type Assoc = &'a (); }\nfn hello() -> impl for<'a> A<'a, Assoc: Sized> {\n    ()\n}\nfn main() {}\n", &[], "an associated type bound");
+    errors_at("trait Trait<'a> { type Assoc; }\nstruct S;\nimpl<'a> Trait<'a> for S { type Assoc = u8; }\nfn t1() -> impl for<'a> Trait<'a, Assoc = impl Sized> { S }\nfn t3() -> impl for<'a> Trait<'a, Assoc = impl Sized + 'static> { S }\nfn main() {}\n", &[], "values that name none");
+    // (a parenthesized binding is one too; a bound beside a binding is not (review of #499))
+    errors_at("trait Trait<'a> { type Assoc; }\nimpl<'a> Trait<'a> for () { type Assoc = &'a str; }\nfn test() -> impl for<'a> Trait<'a, Assoc = (impl Sized)> {}\nfn main() {}\n", &[(3, "(E0700)")], "a parenthesized binding");
+    errors_at("trait Tr<'a> { type X; type Y; }\nimpl<'a> Tr<'a> for () { type X = &'a str; type Y = u8; }\nfn f() -> impl for<'a> Tr<'a, X: Sized, Y = impl Sized> {}\nfn main() {}\n", &[], "a bound beside a binding");
+    errors_at("trait A<'a> { type X; }\ntrait B<'a> { type X; }\nimpl<'a> A<'a> for () { type X = &'a str; }\nimpl<'a> B<'a> for () { type X = u8; }\nfn f() -> impl for<'a> A<'a, X: Sized> + for<'b> B<'b, X = impl Sized> { () }\nfn main() {}\n", &[], "a bound and a binding of one name in two traits");
+}
+
+#[test]
+fn part86_where_clauses_of_impls_under_binders_of_their_own() {
+    // (an impl's where clause on what is not a parameter, read from the header's text, with its subject's regions as
+    // written and its own binder's lifetimes placeholders (`impl<T> RefFoo for T where for<'a> &'a T: Foo<'static>`):
+    // an impl of Foo for `&'s u32` that needs `'s: 'static` is not general enough for it (nll/issue-54302-cases.rs). Each
+    // checked with rustc 1.97)
+    errors_at("trait Foo<'x> { fn foo(self) -> u8; }\ntrait Foo2<'x> {}\nimpl<'s, 'x> Foo<'x> for &'s u32 where &'s u32: Foo2<'x> { fn foo(self) -> u8 { 0 } }\nimpl<'x> Foo2<'x> for &'x u32 {}\ntrait RefFoo { fn ref_foo(&self) -> u8; }\nimpl<T> RefFoo for T where for<'a> &'a T: Foo<'static> { fn ref_foo(&self) -> u8 { 0 } }\nfn f(a: &u32) -> u8 { <u32 as RefFoo>::ref_foo(a) }\nfn main() {}\n", &[(7, "implementation of `Foo` is not general enough")], "a nested where clause that needs 'static");
+    errors_at("trait Foo<'x> { fn foo(self) -> u8; }\ntrait Foo2<'x> {}\nimpl<'s, 'x> Foo<'x> for &'s u32 where &'s u32: Foo2<'x> { fn foo(self) -> u8 { 0 } }\nimpl<'s, 'x> Foo2<'x> for &'s u32 {}\nimpl<'s, 'x> Foo<'x> for &'s i32 { fn foo(self) -> u8 { 1 } }\ntrait RefFoo { fn ref_foo(&self) -> u8; }\nimpl<T> RefFoo for T where for<'a> &'a T: Foo<'static> { fn ref_foo(&self) -> u8 { 2 } }\nfn f(a: &u32) -> u8 { <u32 as RefFoo>::ref_foo(a) }\nfn g(a: &i32) -> u8 { <i32 as RefFoo>::ref_foo(a) + a.ref_foo() }\ntrait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait UsesAny { fn u(&self) {} }\nimpl<T> UsesAny for T where for<'a> &'a T: Any2<'a> {}\nfn h(x: &u8) { <u8 as UsesAny>::u(x); x.u(); }\nfn main() { println!(\"{} {}\", f(&1), g(&2)); h(&3); }\n", &[], "impls general enough, a blanket impl under a binder");
+    // (`Self` in the subject stands for the head's self type; a qualified path's trait arguments are related to the
+    // impl's head (review of #499))
+    errors_at("trait Need {}\nimpl<U> Need for (&'static (), U) {}\ntrait Outer { fn go(self) -> u8; }\nimpl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need { fn go(self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { <&u8 as Outer>::go(x) }\nfn main() {}\n", &[(5, "implementation of `Need` is not general enough")], "Self in the subject");
+    errors_at("trait Tr<T> { fn f() {} }\nimpl<T> Tr<&'static T> for u8 {}\nfn g<'s>(_: &'s u8) { <u8 as Tr<&'s u8>>::f() }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "a trait argument that must be 'static");
+    errors_at("trait Tr<T> { fn f() {} }\nimpl<'x, T> Tr<&'x T> for u8 {}\nfn g<'s>(_: &'s u8) { <u8 as Tr<&'s u8>>::f() }\nfn main() {}\n", &[], "a trait argument of any lifetime");
+}
+
+#[test]
+fn part87_higher_ranked_bounds_of_impl_trait_results() {
+    // (an `impl Trait` result's bound that binds a lifetime of its own (`-> impl for<'a> MyTrait<&'a str>`): its hidden
+    // type's impl must hold for every such lifetime, reported at the value returned. Each checked with rustc 1.97)
+    errors_at("trait MyTrait<T> {}\nstruct Foo;\nimpl MyTrait<&'static str> for Foo {}\nfn foo() -> impl for<'a> MyTrait<&'a str> {\n    Foo\n}\nfn main() {}\n", &[(5, "implementation of `MyTrait` is not general enough")], "an impl for 'static of a type argument");
+    errors_at("trait MyTrait<'x> {}\nstruct Foo;\nimpl MyTrait<'static> for Foo {}\nfn foo() -> impl for<'a> MyTrait<'a> {\n    Foo\n}\nfn main() {}\n", &[(5, "implementation of `MyTrait` is not general enough")], "an impl for 'static of a lifetime argument");
+    errors_at("trait Tr<'x> {}\nimpl<'c> Tr<'c> for &'c u8 {}\nfn e<'b>(x: &'b u8) -> impl for<'a> Tr<'a> + 'b { x }\nfn main() {}\n", &[(3, "implementation of `Tr` is not general enough")], "a hidden type whose impl needs its own lifetime");
+    errors_at("trait Tr<'x> {}\ntrait MyTrait<T> {}\ntrait Tb<'x> { type Assoc; }\nstruct Foo;\nimpl<'x> Tr<'x> for Foo {}\nimpl<T> MyTrait<T> for Foo {}\nimpl<'x> Tb<'x> for Foo { type Assoc = (); }\nimpl<'a, 'c> Tr<'a> for &'c u8 {}\nstruct S;\nfn o1() -> impl for<'a> Tr<'a> { Foo }\nfn o2() -> impl for<'a> MyTrait<&'a str> { Foo }\nfn o3<'b>(x: &'b u8) -> impl for<'a> Tr<'a> + 'b { x }\nfn o4() -> impl for<'a> Tb<'a, Assoc = ()> { Foo }\nimpl S { fn m(&self) -> impl for<'a> Tr<'a> + '_ { Foo } }\nfn o5(b: bool) -> impl for<'a> Tr<'a> { if b { return Foo; } Foo }\nfn main() { let _ = (o1(), o2(), o3(&1), o4(), S.m(), o5(true)); }\n", &[], "impls general enough");
+}
+
+#[test]
+fn part87_nested_impl_trait_through_another_fns_result() {
+    // (a result whose value is another fn's `impl Trait` that does not bind the associated type: the nested `impl
+    // Sized` is the projection, of the binder's lifetime (E0700 at the value, rfcs/impl-trait/higher-ranked-regions-diag.rs);
+    // one that binds it is not)
+    errors_at("trait Trait<E> { type Assoc; }\nstruct Foo;\nimpl<'a> Trait<&'a ()> for Foo { type Assoc = (); }\nfn foo() -> impl for<'a> Trait<&'a ()> { Foo }\nfn bar() -> impl for<'a> Trait<&'a (), Assoc = impl Sized> { foo() }\nfn main() {}\n", &[(5, "(E0700)")], "a projection of the binder's lifetime");
+    errors_at("trait Trait<E> { type Assoc; }\nstruct Foo;\nimpl<'a> Trait<&'a ()> for Foo { type Assoc = (); }\nfn foo() -> impl for<'a> Trait<&'a (), Assoc = ()> { Foo }\nfn bar() -> impl for<'a> Trait<&'a (), Assoc = impl Sized> { foo() }\nfn foo2() -> impl for<'a> Trait<&'a ()> { Foo }\nfn baz() -> impl for<'a> Trait<&'a ()> { foo2() }\nfn main() {}\n", &[], "a bound that binds the associated type");
+}
+
+#[test]
+fn part87_where_clauses_of_fns_under_binders_of_their_own() {
+    // (a fn's where clause on a type under a binder of its own (`fn need<T>() where for<'a> &'a T: Foo2<'static>`): an
+    // obligation of each call, the binder's lifetimes placeholders. Each checked with rustc 1.97)
+    errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<T>() where for<'a> &'a T: Foo2<'static> {}\nfn f() { need::<u32>(); }\nfn main() {}\n", &[(4, "implementation of `Foo2` is not general enough")], "an impl for one lifetime");
+    errors_at("trait Foo<'x> {}\ntrait Foo2<'x> {}\nimpl<'s, 'x> Foo<'x> for &'s u32 where &'s u32: Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<T>() where for<'a> &'a T: Foo<'static> {}\nfn f() { need::<u32>(); }\nfn main() {}\n", &[(6, "implementation of `Foo` is not general enough")], "through an impl's where clause");
+    errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<'b, T>(_: &'b T) where for<'a> &'a T: Foo2<'b> {}\nfn f(x: &u32) { need(x); }\nfn main() {}\n", &[(4, "not general enough")], "a lifetime of the callee's");
+    errors_at("trait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\ntrait Foo3<'x> {}\nimpl<'s, 'x> Foo3<'x> for &'s u32 {}\nfn need1<T>() where for<'a> &'a T: Any2<'a> {}\nfn need2<T>() where for<'a> &'a T: Foo2<'a> {}\nfn need3<T>() where for<'a> &'a T: Foo3<'static> {}\nfn need4<'b, T>(_: &'b T) where for<'a> &'a T: Foo2<'a> {}\nfn f() { need1::<u32>(); need2::<u32>(); need3::<u32>(); need4(&1u32); }\nfn main() { f() }\n", &[], "impls general enough");
+}
+
+#[test]
+fn part87_unsafe_fns_are_no_closures() {
+    // (an `unsafe fn` passed where a closure trait bounds the parameter, by value or behind a reference: E0277, as
+    // unboxed-closures/unboxed-closures-unsafe-extern-fn.rs; safe fns and calls of the unsafe one are fine. Checked with
+    // rustc 1.97)
+    errors_at("unsafe fn square(x: &isize) -> isize { *x * *x }\nfn safe(x: &isize) -> isize { *x }\nfn call_it<F: Fn(&isize) -> isize>(_: &F, _: isize) -> isize { 0 }\nfn call_it_once<F: FnOnce(&isize) -> isize>(_: F, _: isize) -> isize { 0 }\nfn a() { let _x = call_it(&safe, 22); let _y = call_it_once(safe, 1); let _z = unsafe { square(&2) }; }\nfn b() { let _x = call_it_once(square, 22); }\nfn main() { a() }\n", &[(6, "found `unsafe fn` `square` (E0277)")], "an unsafe fn as FnOnce");
+}
+
+#[test]
+fn part88_gat_where_clauses_under_binders_ask_static() {
+    // (a fn's where clause on a projection of its parameter's GAT under a binder (`for<'a> I::Item<'a>: Sized`), where
+    // the GAT asks `Self: 'a`: for every 'a, so the parameter must outlive 'static, as rustc takes it
+    // (generic-associated-types/bugs/hrtb-implied-3.rs). A GAT that asks nothing of Self, and 'static arguments, are fine.
+    // Each checked with rustc 1.97)
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn trivial_bound<I>(_: I) where I: LendingIterator, for<'a> I::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    trivial_bound(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "the shorthand projection");
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn qualified<I>(_: I) where I: LendingIterator, for<'a> <I as LendingIterator>::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    qualified(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a qualified projection");
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\ntrait Plain { type Item<'a>; }\nimpl Plain for &str { type Item<'a> = (); }\nfn plain_bound<I>(_: I) where I: Plain, for<'a> I::Item<'a>: Sized {}\nfn trivial_bound<I>(_: I) where I: LendingIterator, for<'a> I::Item<'a>: Sized {}\nfn qualified<I>(_: I) where I: LendingIterator, for<'a> <I as LendingIterator>::Item<'a>: Sized {}\nfn ok(iter: &str) { plain_bound(iter); trivial_bound(\"lit\"); qualified(\"lit\"); }\nfn main() { ok(\"x\") }\n", &[], "a GAT without the clause, 'static arguments");
+    // (a binder written `for <'a>`; a method whose body writes a declaration's text (review of #501))
+    errors_at("trait LendingIterator { type Item<'a> where Self: 'a; }\nimpl LendingIterator for &str { type Item<'a> = () where Self: 'a; }\nfn trivial_bound<I>(_: I) where I: LendingIterator, for <'a> I::Item<'a>: Sized {}\nfn fails(iter: &str) {\n    trivial_bound(iter);\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a spaced binder");
+    errors_at("trait Plain {\n    type Item<'a>;\n    fn d(&self) -> &'static str { \"type Item<'a> where Self: 'a;\" }\n}\nimpl Plain for &str { type Item<'a> = (); }\nfn plain_bound<I>(_: I) where I: Plain, for<'a> I::Item<'a>: Sized {}\nfn ok(iter: &str) { plain_bound(iter); }\nfn main() {}\n", &[], "a declaration's text in a string");
+}
+
+#[test]
+fn part89_where_clauses_of_methods_under_binders_of_their_own() {
+    // (a method's where clause on a type under a binder of its own, of an impl or a trait (`fn need<T>(&self) where
+    // for<'a> &'a T: Foo2<'static>`): an obligation of each call, by method call or path, the binder's lifetimes
+    // placeholders. Each checked with rustc 1.97)
+    errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nstruct S;\nimpl S {\n    fn need<T>(&self) where for<'a> &'a T: Foo2<'static> {}\n}\ntrait Tr { fn need2<T>(&self) where for<'a> &'a T: Foo2<'static> {} }\nimpl Tr for S {}\nfn f(s: &S) { s.need::<u32>(); }\nfn g(s: &S) { s.need2::<u32>(); }\nfn h(s: &S) { S::need::<u32>(s); }\nfn main() {}\n", &[(9, "implementation of `Foo2` is not general enough"), (10, "not general enough"), (11, "not general enough")], "methods of an impl and a trait");
+    errors_at("trait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nstruct W<T>(T);\nimpl<T> W<T> {\n    fn m<U>(&self) where for<'a> &'a U: Any2<'a> {}\n    fn n<U>(&self) where for<'a> &'a U: Foo2<'a> {}\n}\ntrait Tr { fn t<U>(&self) where for<'a> &'a U: Any2<'a> {} }\nimpl<T> Tr for W<T> {}\nfn f(w: &W<u8>) { w.m::<u32>(); w.n::<u32>(); w.t::<u32>(); W::<u8>::m::<u8>(w); }\nfn main() { f(&W(1)) }\n", &[], "impls general enough, generic impls");
+}
+
+#[test]
+fn part89_gat_where_clauses_under_fn_pointer_binders() {
+    // (a fn pointer type's binder lifetime as a GAT's argument where the GAT asks `T: 'a` of it (`let _: for<'a>
+    // fn(<() as Foo<T>>::Type<'a>, &'a T)` with `type Type<'a> where T: 'a`): T outlives every lifetime, so 'static
+    // (generic-associated-types/issue-91139.rs). A 'static parameter, a concrete argument, a lifetime of the fn's are
+    // fine. Each checked with rustc 1.97)
+    errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\nfn foo<T>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn main() {}\n", &[(4, "`T` does not live long enough")], "a type parameter under the binder");
+    errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\ntrait Lend { type Item<'a> where Self: 'a; }\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok3<'b, T>() where T: 'b {\n    let _: fn(<() as Foo<T>>::Type<'b>) = |_| ();\n}\nfn ok4<T>() where T: 'static {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>) = |_| ();\n}\nfn main() {}\n", &[], "'static parameters, concrete arguments, the fn's lifetimes");
+}
+
+#[test]
+fn part89_gat_bindings_under_binders_at_closures() {
+    // (a where clause that binds a GAT under a binder, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
+    // 'a`: rustc proves it again at each closure of the body, for every 'a, so T must be 'static there
+    // (generic-associated-types/collectivity-regression.rs). No closure, a 'static T, a GAT without the clause are fine.
+    // Each checked with rustc 1.97)
+    errors_at("pub trait Get { type Value<'a> where Self: 'a; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn b<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn c<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let f = || 1; f(); }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn e<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || 1; }\nfn main() {}\n", &[(3, "`T` does not live long enough")], "a closure in the body");
+    errors_at("pub trait Get { type Value<'a> where Self: 'a; }\npub trait Plain { type Value<'a>; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn p<T>(x: T) where for<'a> T: Plain<Value<'a> = ()> { || { let _x = x; }; }\nfn main() {}\n", &[], "no closure, a 'static T, a GAT without the clause");
+}
+
+#[test]
+fn part90_method_calls_of_impls_with_where_clauses_under_binders() {
+    // (a method call of an impl whose where clause is under a binder of its own (`x.go()` with `impl<'s, T> Outer for
+    // &'s T where for<'a> (&'a (), Self): Need`): the impl's obligation of the receiver's type, as the qualified path's
+    // (part 86). Checked with rustc 1.97, which reports E0599 there)
+    errors_at("trait Need {}\nimpl<U> Need for (&'static (), U) {}\ntrait Outer { fn go(self) -> u8; }\nimpl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need { fn go(self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { x.go() }\nfn main() {}\n", &[(5, "implementation of `Need` is not general enough")], "a method call on a reference");
+}
+
+#[test]
+fn part90_trait_objects_with_binders_of_their_own() {
+    // (`dyn for<'a> Tr<..>`: the trait past the object's binder, for E0038 (a GAT) and E0191 (an associated type left
+    // without a value, shown with the binder and reported from its `for`, as rustc 1.97))
+    errors_at("trait StreamingIterator {\n    type Item<'a> where Self: 'a;\n    fn size_hint(&self) -> (usize, Option<usize>);\n}\n\nfn min_size(x: &mut dyn for<'a> StreamingIterator<Item<'a> = &'a i32>) -> usize {\n    x.size_hint().0\n}\n\nfn main() {}\n", &[(6, "the trait `StreamingIterator` is not dyn compatible (E0038)")], "a GAT under the object's binder");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\n\nfn f(x: &dyn for<'a> Tr<'a>) -> u8 {\n    x.get()\n}\n\nfn main() {}\n", &[(6, "the value of the associated type `Out` in `for<'a> Tr<'a>` must be specified (E0191)")], "an associated type left out");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\nstruct S;\nimpl<'a> Tr<'a> for S {\n    type Out = u8;\n    fn get(&self) -> u8 { 1 }\n}\ntrait Plain<'a> {\n    fn get(&self) -> u8;\n}\nimpl<'a> Plain<'a> for S {\n    fn get(&self) -> u8 { 2 }\n}\nfn f(x: &dyn for<'a> Tr<'a, Out = u8>) -> u8 {\n    x.get()\n}\nfn g(x: &dyn for<'a> Plain<'a>) -> u8 {\n    x.get()\n}\nfn h(x: &dyn for<'a> Fn(&'a u8) -> &'a u8) -> u8 {\n    *x(&3)\n}\nfn k(x: Box<dyn for<'a> Plain<'a> + Send>) -> u8 {\n    x.get()\n}\nfn main() {\n    let s = S;\n    println!(\"{} {} {} {}\", f(&s), g(&s), h(&|x| x), k(Box::new(S)));\n}\n", &[], "binders of objects whose types are given");
+}
+
+#[test]
+fn part90_associated_type_values_of_impls_are_well_formed() {
+    // (an impl's associated type value names a struct of the program's whose parameter's bound does not hold: at the
+    // struct's name in the value, as rustc 1.97 (wf/wf-impl-associated-type-trait.rs, wf/wf-complex-assoc-type.rs))
+    errors_at("pub trait MyHash { }\npub struct MySet<T: MyHash> {\n    data: Vec<T>\n}\npub trait Foo {\n    type Bar;\n}\nimpl<T> Foo for T {\n    type Bar = MySet<T>;\n}\nfn main() { }\n", &[(9, "the trait bound `T: MyHash` is not satisfied (E0277)")], "a parameter of a blanket impl");
+    errors_at("trait MyTrait {}\nstruct AssertMyTrait<T: MyTrait>(T);\ntrait HelperTrait {\n    type MyItem;\n}\nimpl HelperTrait for () {\n    type MyItem = Option<((AssertMyTrait<bool>, u8))>;\n}\nfn main() {}\n", &[(7, "the trait bound `bool: MyTrait` is not satisfied (E0277)")], "a concrete type in a tuple");
+    errors_at("pub trait MyHash { }\nimpl MyHash for u8 {}\n\npub struct MySet<T: MyHash> {\n    data: Vec<T>\n}\n\npub trait Foo {\n    type Bar;\n}\n\nimpl<T: MyHash> Foo for T {\n    type Bar = MySet<T>;\n}\n\npub trait Foo2 {\n    type Bar;\n}\n\nimpl<T> Foo2 for Vec<T> where T: MyHash {\n    type Bar = Option<(MySet<T>, u8)>;\n}\n\npub trait Foo3 {\n    type Bar;\n}\n\nimpl Foo3 for () {\n    type Bar = (MySet<u8>, Vec<MySet<u8>>);\n}\n\npub trait Lend {\n    type Item<'a> where Self: 'a;\n}\n\nimpl<T> Lend for Option<T> {\n    type Item<'a> = &'a T where Self: 'a;\n}\n\nfn main() { }\n", &[], "bounds that hold, by the impl's parameters, where clauses or impls; a GAT's own");
+}
+
+#[test]
+fn part90_closure_parameters_and_lets_are_well_formed() {
+    // (a closure's parameter whose type, as the callee's higher-ranked bound gives it, names a struct of the
+    // program's whose parameter's bound does not hold: rustc checks it at the closure, the binder keeping it from the
+    // callee's signature (wf/closure-wf.rs); written on the parameter, or on a `let`, the same (rustc 1.97))
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[(7, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a parameter the bound gives");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _: NeedsBound<u32>| ());\n}\n", &[(7, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a parameter written");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn main() {\n    let f = |_: NeedsBound<u32>| ();\n}\n", &[(5, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a closure's own parameter");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn main() {\n    let x: Option<NeedsBound<u32>> = None;\n}\n", &[(5, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a let's type");
+    errors_at("trait Bound {}\nimpl Bound for u32 {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[], "a bound that holds");
+    errors_at("trait Bound {}\nimpl Bound for u8 {}\nimpl<'a> Bound for &'a u16 {}\ntrait Blanket {}\nimpl<T: Copy> Blanket for T {}\ntrait Wide {}\nimpl<T> Wide for Vec<T> {}\nstruct NeedsBound<T: Bound>(T);\nstruct NeedsBlanket<T: Blanket>(T);\nstruct NeedsWide<T: Wide>(T);\nstruct NeedsClone<T: Clone>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn generic<T: Bound>(x: T) -> NeedsBound<T> {\n    let y: NeedsBound<T> = NeedsBound(x);\n    y\n}\n\nfn main() {\n    constrain_inner(1u8, |&(), _| ());\n    let a: NeedsBound<u8> = NeedsBound(1);\n    let b: Option<NeedsBound<&u16>> = None;\n    let c: NeedsBlanket<u32> = NeedsBlanket(3);\n    let d: NeedsWide<Vec<String>> = NeedsWide(vec![]);\n    let e: NeedsClone<String> = NeedsClone(String::new());\n    let f = |x: NeedsBound<u8>, y: &NeedsBlanket<char>| x.0 as u32 + y.0 as u32;\n    let g: Box<NeedsBound<u8>> = Box::new(generic(2u8));\n    println!(\"{} {} {} {} {} {}\", a.0, b.is_none(), c.0, d.0.len(), e.0, f(NeedsBound(1), &NeedsBlanket('a')) + g.0 as u32);\n}\n", &[], "bounds that hold, by impls, blanket impls, the fn's parameters; std's traits not read");
+}
+
+#[test]
+fn part90_gat_shorthands_of_higher_ranked_bounds() {
+    // (`T::Ty<dyn Inner>` of `T: for<'r> Outer<'r>`, a generic associated type applied to type arguments: the trait's
+    // lifetime is the binder's, which nothing infers there (E0212, object-lifetime/object-lifetime-default-type-relative-
+    // gat.rs, rustc 1.97))
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
+}
+
+#[test]
+fn part91_references_to_fn_items_are_no_references_to_fn_pointers() {
+    // (`&my_fn as _` where a `&for<'a, 'b> fn(&'a Event<'b>)` is expected: no coercion makes a reference to a fn item
+    // one to a fn pointer (E0605, cast/func-pointer-issue-140491.rs), in a constant used or not, and in a body (rustc
+    // 1.97))
+    errors_at("fn my_fn(event: &Event<'_>) {}\n\nstruct Event<'a>(&'a ());\n\nfn main() {\n    const ptr: &fn(&Event<'_>) = &my_fn as _;\n}\n", &[(6, "non-primitive cast")], "a constant's value");
+    errors_at("fn f(_: u8) {}\nfn main() {\n    let p = &f as &fn(u8);\n    let q: &fn(u8) = &f as _;\n}\n", &[(3, "non-primitive cast")], "a cast in a body");
+    errors_at("fn f(_: u8) {}\nconst P: fn(u8) = f as fn(u8);\nconst Q: &fn(u8) = &(f as fn(u8));\nfn main() {\n    let g: fn(u8) = f;\n    let r = &g as &fn(u8);\n    let p = f as fn(u8);\n    let q = &f as *const _ as usize;\n    r(1);\n    p(2);\n    P(3);\n    Q(4);\n    let _ = q;\n}\n", &[], "fn items cast to fn pointers first, and fn pointers' references");
+}
+
+#[test]
+fn part91_ambiguous_projections_at_their_place() {
+    // (E0223 of `<&'iter I>::Item` in a where clause under a binder: at the projection, not the impl (typeck/issue-110052.rs,
+    // rustc 1.97 at 5:30 here))
+    errors_at("pub trait Validator<T> {}\n\nimpl<I> Validator<I> for ()\nwhere\n    for<'iter> dyn Validator<<&'iter I>::Item>:,\n{}\n\nfn main() {}\n", &[(5, "ambiguous associated type `Item`")], "a projection in a where clause");
+}
+
+#[test]
+fn part91_gat_bounds_under_binders_of_their_own() {
+    // (`type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>` and `type Gat<'a> = &'a str;` with only `impl<'a> Lengthen<&'a str>
+    // for &'a str`: `&'a str: Lengthen<&'b str>` for every 'a and 'b, which the impl gives where they are one: "not
+    // general enough" at the value (generic-associated-types/gat-bounds-not-checked-with-right-substitutions.rs, rustc
+    // 1.97))
+    errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\n\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\n\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\n\nimpl Gat for () {\n    type Gat<'a> = &'a str;\n}\n\nfn main() {}\n", &[(14, "implementation of `Lengthen` is not general enough")], "an impl for one lifetime");
+    errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\nimpl<'a, 'b> Lengthen<&'b u8> for &'a u8 {\n    fn lengthen(self) -> &'b u8 { &0 }\n}\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\nimpl Gat for () {\n    type Gat<'a> = &'a u8;\n}\ntrait Plain {\n    type Gat<'a>: Lengthen<Self::Gat<'a>>;\n}\nimpl Plain for () {\n    type Gat<'a> = &'a str;\n}\nfn main() {}\n", &[], "an impl for two lifetimes, and a bound under no binder");
 }

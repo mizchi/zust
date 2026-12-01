@@ -40,6 +40,34 @@ impl Cx<'_> {
         }
     }
 
+    /// `b.try_into()` of a `Box<[T]>` into a `Box<[T; N]>` (miniz_oxide's `vec![0; N].into_boxed_slice().try_into()`),
+    /// rs the Result: the same allocation, Ok when the length is N, else Err with the box back
+    pub(crate) fn box_slice_try_into(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+        let (v, vt) = self.expr(recv, None)?;
+        let Some(v) = v else { return Ok((None, Ty::Never)) };
+        let vs = &self.prog.structs[rs as usize].variants;
+        let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
+        let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
+        let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
+        let p = self.b.ins().load(PTR, mf(), v, 0);
+        let len = self.b.ins().load(types::I64, mf(), v, 8);
+        let out = self.temp(Ty::Struct(rs));
+        let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
+        let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(c, yes, &[], no, &[]);
+        self.b.switch_to_block(yes);
+        self.store_tag(out, rs, okv);
+        self.b.ins().store(mf(), p, out, ok_off as i32);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(no);
+        self.store_tag(out, rs, errv);
+        let dst = self.addr_plus(out, err_off as i32);
+        self.copy(dst, v, vt);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok((Some(out), Ty::Struct(rs)))
+    }
+
     pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
@@ -80,6 +108,7 @@ impl Cx<'_> {
             "reverse" => Some(("__exr_slice_reverse", true)),
             "fill" => Some(("__exr_slice_fill", true)),
             "rotate_left" => Some(("__exr_slice_rotate_left", true)),
+            "copy_within" => Some(("__exr_slice_copy_within", true)),
             "rotate_right" => Some(("__exr_slice_rotate_right", true)),
             // (a slice's: not a str's, which has its own (a receiver known to be no text))
             "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),
@@ -140,18 +169,35 @@ impl Cx<'_> {
         // `v.drain(a..b)` / `v.drain(..)`: Vec::__drain(lo, hi)
         if name == "drain" && mc_args.len() == 1 {
             if let (Expr::Range(rg_start, rg_end, rg_closed), Some(Ty::Struct(sid))) = (strip_paren(&mc_args[0]), self.peek(&*mc_recv).map(|t| self.strip_refs(t))) {
-                if self.vec_fields(sid).is_some() && self.prog.method(sid, "__drain").is_some() {
+                // (a String's too: `s.drain(..5)`, its chars)
+                let is_string = self.prog.structs[self.prog.base_of(sid) as usize].name == "String";
+                if (self.vec_fields(sid).is_some() || is_string) && self.prog.method(sid, "__drain").is_some() {
                     let r = &*mc_recv;
                     let lo: Expr = match rg_start {
                         Some(e) => (**e).clone(),
                         None => Expr::Lit("0usize".to_string(), crate::parse::Pos::default()),
                     };
-                    let hi: Expr = match (rg_end, *rg_closed) {
-                        (Some(e), true) => Expr::Binary("+".to_string(), Box::new(Expr::Paren(e.clone())), Box::new(Expr::Lit("1".to_string(), crate::parse::Pos::default())), crate::parse::Span::default()),
-                        (Some(e), _) => (**e).clone(),
-                        (None, _) => mcall(Expr::Paren(Box::new(r.clone())), "len", vec![]),
+                    // (a receiver other than a local is evaluated once: bound first, its `len()` and `__drain` then of
+                    // the binding. A value, `make(&mut n).drain(..)`, by value; a place, `v[next(&mut i)].drain(..)`,
+                    // borrowed mutably)
+                    let local = matches!(strip_paren(r), Expr::Path(None, p) if p.segs.len() == 1);
+                    let place = matches!(strip_paren(r), Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Unary(..));
+                    let recv: Expr = if local { Expr::Paren(Box::new(r.clone())) } else { path_expr("__exr_drain_recv") };
+                    // (`..=e`: the inclusive end as it is, `__drain_incl` checks it against usize::MAX before the + 1)
+                    let (m, hi): (&str, Expr) = match (rg_end, *rg_closed) {
+                        (Some(e), true) => ("__drain_incl", (**e).clone()),
+                        (Some(e), _) => ("__drain", (**e).clone()),
+                        (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
-                    let e: Expr = mcall(Expr::Paren(Box::new(r.clone())), "__drain", vec![lo, hi]);
+                    let call: Expr = mcall(recv, m, vec![lo, hi]);
+                    let e: Expr = if local {
+                        call
+                    } else {
+                        let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
+                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default())];
+                        stmts.push(Stmt::Expr(call, false));
+                        Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
+                    };
                     return self.expr(&e, None).map(Some);
                 }
             }
@@ -246,6 +292,12 @@ impl Cx<'_> {
                 if m && is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {
                     self.bk_mut_use(&*mc_recv);
                 }
+                // (an array's receiver is borrowed (autoref), and a result that borrows from self holds the loan:
+                // `let it = a.first(); a[0] = 5;` is E0506, as for any `&self` method)
+                if matches!(rt, Ty::Array(..)) {
+                    let flows = self.bk_on() && self.bk_ret_from(id, 0);
+                    self.bk_array_recv(mc, mc_recv, m, flows);
+                }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
                 let args: Vec<&Expr> = mc_args.iter().collect();
@@ -290,8 +342,13 @@ impl Cx<'_> {
         match name.as_str() {
             // `xs.iter()` / `xs.iter_mut()` as a value: the prelude's Iter / IterMut
             "iter" | "iter_mut" if self.prog.index.contains_key("__exr_slice_iter") || name == "iter_mut" => {
-                let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let m = name == "iter_mut";
+                // (an array's receiver is borrowed, and the iterator holds the loan: `let it = a.iter(); a[0] = 5;` is
+                // E0506, an iterator of a parameter's array returned as `impl Iterator` before 2024 E0700)
+                if matches!(rt, Ty::Array(..)) {
+                    self.bk_array_recv(mc, mc_recv, m, true);
+                }
+                let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let fat = self.make_fat_v(base, len);
                 let f = if m { "__exr_slice_iter_mut" } else { "__exr_slice_iter" };
                 self.call_named(f, vec![elem], &[(fat, Ty::Ref(m, intern(Ty::Slice(intern(elem)))))], SP)
@@ -371,6 +428,9 @@ impl Cx<'_> {
                 if name == "get_mut" && matches!(self.peek(&*mc_recv), Some(Ty::Ref(false, _))) {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
+                if matches!(rt, Ty::Array(..)) {
+                    self.bk_array_recv(mc, mc_recv, name == "get_mut", true);
+                }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
                 // (`..=usize::MAX`: its end + 1 wraps to 0; None, as the str's get)
@@ -419,6 +479,10 @@ impl Cx<'_> {
                     if is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {
                         self.bk_mut_use(&*mc_recv);
                     }
+                }
+                // (an array's element borrowed through it: `let r = a.first(); a[0] = 5;` is E0506)
+                if matches!(rt, Ty::Array(..)) {
+                    self.bk_array_recv(mc, mc_recv, name.ends_with("_mut"), true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let i = match name.as_str() {
@@ -958,26 +1022,35 @@ impl Cx<'_> {
     /// Built-in integer methods (wrapping_* / checked_* / saturating_* / min / max / abs / pow /
     /// count_ones / leading_zeros / trailing_zeros / is_power_of_two / rotate_* / swap_bytes / signum)
     /// a.div_euclid(b) / a.rem_euclid(b) (rem), b a divisor the division does not trap on
-    fn euclid(&mut self, a: Value, b: Value, signed: bool, rem: bool, ct: Type) -> Value {
+    /// (128-bit ones by the prelude's division, as `/` does: the wasm32 backend has no 128-bit division op)
+    fn euclid(&mut self, a: Value, b: Value, signed: bool, rem: bool, ct: Type) -> R<Value> {
+        let wide = ct == types::I128;
+        let t128 = if signed { Ty::I128 } else { Ty::U128 };
         if !signed {
-            return if rem { self.b.ins().urem(a, b) } else { self.b.ins().udiv(a, b) };
+            if wide {
+                return self.div128(a, b, t128, rem, SP);
+            }
+            return Ok(if rem { self.b.ins().urem(a, b) } else { self.b.ins().udiv(a, b) });
         }
         // r = a % b; r + |b| if r < 0, and the quotient is q - sign(b)
-        let rr = self.b.ins().srem(a, b);
-        let q = self.b.ins().sdiv(a, b);
+        let (rr, q) = if wide {
+            (self.div128(a, b, t128, true, SP)?, self.div128(a, b, t128, false, SP)?)
+        } else {
+            (self.b.ins().srem(a, b), self.b.ins().sdiv(a, b))
+        };
         let z = self.iconst_t(ct, 0);
         let neg = self.b.ins().icmp(IntCC::SignedLessThan, rr, z);
         if rem {
             let ab = self.b.ins().iabs(b);
             let fixed = self.b.ins().iadd(rr, ab);
-            return self.b.ins().select(neg, fixed, rr);
+            return Ok(self.b.ins().select(neg, fixed, rr));
         }
         let bpos = self.b.ins().icmp(IntCC::SignedGreaterThan, b, z);
         let one = self.iconst_t(ct, 1);
         let qm = self.b.ins().isub(q, one);
         let qp = self.b.ins().iadd(q, one);
         let adj = self.b.ins().select(bpos, qm, qp);
-        self.b.ins().select(neg, adj, q)
+        Ok(self.b.ins().select(neg, adj, q))
     }
 
     pub(crate) fn int_method(&mut self, mc: &Expr, t: Ty) -> R<Option<V>> {
@@ -1005,7 +1078,7 @@ impl Cx<'_> {
             && t.bits() == 128
             && matches!(
                 name.as_str(),
-                "checked_div_euclid" | "checked_rem_euclid" | "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
+                "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
         if matches!((name.as_str(), t.signed()), ("saturating_abs" | "saturating_neg", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
@@ -1493,11 +1566,11 @@ impl Cx<'_> {
             }
             "rem_euclid" | "div_euclid" => {
                 let b = arg(self, 0, t)?;
-                (Some(self.euclid(a, b, s, name == "rem_euclid", ct)), t)
+                (Some(self.euclid(a, b, s, name == "rem_euclid", ct)?), t)
             }
             // (None when b is 0, or for a signed MIN / -1, as checked_div; the euclidean quotient or remainder with a safe
             // divisor)
-            "checked_div_euclid" | "checked_rem_euclid" if t.bits() < 128 => {
+            "checked_div_euclid" | "checked_rem_euclid" => {
                 let b = arg(self, 0, t)?;
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 let bad = if s {
@@ -1511,7 +1584,7 @@ impl Cx<'_> {
                 };
                 let one = self.iconst_t(ct, 1);
                 let safe = self.b.ins().select(bad, one, b);
-                let v = self.euclid(a, safe, s, name == "checked_rem_euclid", ct);
+                let v = self.euclid(a, safe, s, name == "checked_rem_euclid", ct)?;
                 self.option_if(v, t, bad)?
             }
             // (a panic when b is 0; a signed MIN / -1 wraps: MIN, and 0 for the remainder, which a divisor of 1 gives)
@@ -1531,7 +1604,7 @@ impl Cx<'_> {
                 };
                 let one = self.iconst_t(ct, 1);
                 let sb = self.b.ins().select(of, one, b);
-                let v = self.euclid(a, sb, s, rem, ct);
+                let v = self.euclid(a, sb, s, rem, ct)?;
                 if name.starts_with("wrapping") {
                     (Some(v), t)
                 } else {
@@ -1768,3 +1841,20 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "saturating_mul", "wrapping_div_euclid", "wrapping_rem_euclid", "overflowing_div_euclid",
     "overflowing_rem_euclid",
 ];
+
+impl Cx<'_> {
+    /// An array's receiver of a method of slices (`a.iter()`, `a.first()`, `a.sort()`): borrowed by the autoref, as
+    /// a `&self` / `&mut self` method's receiver is, and the call's value holds the loan when `flows` (it borrows from
+    /// self: `let it = a.iter(); a[0] = 5;` is E0506, an iterator of a parameter's array returned as `impl Iterator`
+    /// before 2024 E0700). The lowering takes the array's address itself, with no borrow of its own
+    fn bk_array_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+        if !self.bk_on() {
+            return;
+        }
+        let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+        if let (true, Some(super::borrowck::Ev::Acc(_, super::borrowck::Acc::Borrow(ln), _))) = (flows, &ev) {
+            self.bk.loan_of.insert(mc as *const Expr as usize, *ln);
+        }
+        self.bk_push(ev);
+    }
+}

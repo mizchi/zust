@@ -812,6 +812,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             });
         }
     }
+    // (and a slice's unsized element inside a fn pointer type or a qualified path's arguments, also in a trait's
+    // declaration or an extern fn)
+    if let Some(u) = sig.params.iter().map(|(_, t)| t).chain(sig.ret.as_ref()).find_map(|t| unsized_elem_hidden(t, false, false, 0)) {
+        return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
+    }
     let mut lifted_params: Vec<(usize, PTy)> = vec![];
     for (k, (_, t)) in sig.params.iter().enumerate() {
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
@@ -1225,6 +1230,60 @@ fn ty_text(t: &PTy) -> String {
     match t {
         PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => p.segs[0].name.clone(),
         _ => "..".to_string(),
+    }
+}
+
+/// E0277 in a signature where the check of the lowered types (session's sized_wf_error) does not look: a slice's or an
+/// array's unsized element inside a fn pointer type or `Fn(..)` sugar (`for<'a> fn(&'a [str])`), or in a qualified
+/// path's arguments (`<T as Tr>::Gat<&[str]>`). Under a fn pointer's binder only an element that names no lifetime is
+/// checked (`[str]`, `[[u8]]`): rustc leaves the obligations that name the binder's regions (`fn(&[dyn Send])` is
+/// accepted). hidden: t is inside such a type
+fn unsized_elem_hidden(t: &PTy, binder: bool, hidden: bool, depth: u32) -> Option<String> {
+    fn plain(t: &PTy) -> bool {
+        match t {
+            PTy::Path(None, p) => p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && (crate::types::Ty::prim(&p.segs[0].name).is_some() || p.segs[0].name == "str"),
+            PTy::Slice(e) | PTy::Array(e, _) => plain(e),
+            PTy::Tuple(xs) => xs.iter().all(plain),
+            _ => false,
+        }
+    }
+    if depth > 12 {
+        return None;
+    }
+    let go = |t: &PTy, b: bool, h: bool| unsized_elem_hidden(t, b, h, depth + 1);
+    match t {
+        PTy::Slice(e) | PTy::Array(e, _) => {
+            let unsized_e = matches!(&**e, PTy::Slice(_) | PTy::Dyn(_)) || matches!(&**e, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "str" && p.segs[0].args.is_empty());
+            if hidden && unsized_e && (!binder || plain(e)) {
+                return Some(match &**e {
+                    PTy::Slice(_) => "[..]".to_string(),
+                    PTy::Dyn(_) => "dyn ..".to_string(),
+                    _ => "str".to_string(),
+                });
+            }
+            go(e, binder, hidden)
+        }
+        PTy::Ref(_, _, e) | PTy::Ptr(_, e) => go(e, binder, hidden),
+        PTy::Tuple(xs) => xs.iter().find_map(|x| go(x, binder, hidden)),
+        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(|x| go(x, true, true)),
+        // (a trait object's `Fn(..)` sugar, `Box<dyn Fn(&[[u8]])>`: an `impl Fn(&[str])` parameter is a type parameter's
+        // bound, which rustc accepts)
+        PTy::Dyn(bs) => bs.iter().find_map(|b| match b {
+            crate::parse::Bound::Trait(_, p) => go(&PTy::Path(None, p.clone()), binder, hidden),
+            _ => None,
+        }),
+        PTy::Path(q, p) => {
+            let in_q = q.is_some() || hidden;
+            q.as_deref().and_then(|q| go(q, binder, true)).or_else(|| {
+                p.segs.iter().find_map(|s| {
+                    s.args.iter().find_map(|a| match a {
+                        crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => go(t, binder, in_q),
+                        _ => None,
+                    }).or_else(|| s.fn_args.as_ref().and_then(|(ps, r)| ps.iter().chain(r.as_deref()).find_map(|x| go(x, true, true))))
+                })
+            })
+        }
+        _ => None,
     }
 }
 
@@ -3219,10 +3278,72 @@ fn tail_borrows_own_local(b: &Block) -> Option<(u32, String, bool)> {
     Some((p.pos.line, seg.name.clone(), init.is_some()))
 }
 
+/// E0223 of a where clause's type that names an associated type of a type no type parameter is, without a trait
+/// (`where for<'a> <&'a S>::Item: Foo`, `where <Vec<S>>::Item: Foo`): only a trait gives a reference's, a tuple's or
+/// a generic type's associated types, as in rustc (suggestions/suggest-trait-in-ufcs-in-hrtb.rs). A signature's types
+/// are tysyn's
+fn where_qpath_err(item: &Item) -> Option<String> {
+    fn walk(t: &PTy) -> Option<String> {
+        match t {
+            PTy::Path(q, p) => {
+                if let (Some(q), [seg]) = (q, p.segs.as_slice()) {
+                    let concrete = match &**q {
+                        PTy::Ref(..) | PTy::Tuple(_) | PTy::Slice(_) | PTy::Array(..) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
+                        PTy::Path(None, qp) => qp.segs.last().is_some_and(|s| !s.args.is_empty() || s.fn_args.is_some()),
+                        _ => false,
+                    };
+                    if concrete {
+                        return Some(format!("ambiguous associated type `{}`: use fully-qualified syntax, `<{} as Trait>::{}` (E0223)", seg.name, crate::parse::ty_text(q), seg.name));
+                    }
+                }
+                if let Some(q) = q {
+                    if let Some(m) = walk(q) {
+                        return Some(m);
+                    }
+                }
+                path_walk(p)
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i),
+            PTy::Tuple(ts) => ts.iter().find_map(walk),
+            PTy::Fn(ps, r) => ps.iter().find_map(walk).or_else(|| walk(r)),
+            PTy::Dyn(bs) | PTy::Impl(bs) => bounds_walk(bs),
+            _ => None,
+        }
+    }
+    // (a path's arguments, its `Fn(..) -> R` sugar's too)
+    fn path_walk(p: &Path) -> Option<String> {
+        p.segs.iter().find_map(|sg| {
+            sg.args
+                .iter()
+                .find_map(|a| match a {
+                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => walk(t),
+                    _ => None,
+                })
+                .or_else(|| sg.fn_args.as_ref().and_then(|(ps, r)| ps.iter().find_map(walk).or_else(|| r.as_deref().and_then(walk))))
+        })
+    }
+    fn bounds_walk(bs: &[Bound]) -> Option<String> {
+        bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { path_walk(p) } else { None })
+    }
+    let g = match &item.kind {
+        ItemKind::Fn(fs, _) => &fs.generics,
+        ItemKind::Struct(_, g, _) | ItemKind::Enum(_, g, _) | ItemKind::Union(_, g, _) | ItemKind::Impl(g, ..) | ItemKind::Trait(_, g, ..) | ItemKind::Type(_, g, _, _) => g,
+        _ => return None,
+    };
+    // (the where clauses' types and bounds, and the parameters' bounds: `T: Marker<<&'static S>::Item>`)
+    g.preds
+        .iter()
+        .find_map(|(t, bs)| walk(t).or_else(|| bounds_walk(bs)))
+        .or_else(|| g.params.iter().find_map(|p| if let GParam::Ty(_, bs, _) = p { bounds_walk(bs) } else { None }))
+}
+
 /// The summary of one item (front.rs's summarize)
 pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     if item_elision_err(item) {
         return err("missing lifetime specifier (E0106)");
+    }
+    if let Some(m) = where_qpath_err(item) {
+        return err(&m);
     }
     let mut sm = Summary::default();
     // (`type Assoc<T = u32>;` in a trait or an impl: an associated type's parameters take no defaults)
@@ -3821,12 +3942,22 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     if tp.segs.len() != 1 {
         // (`impl foo::Point` / `impl Tr for std::result::Result<O, E>`: the type the path names, as in a
         // signature)
-        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn else {
+        let (TySyn::Named(n) | TySyn::App(n, _)) = self_syn.clone() else {
             return err("unsupported impl self type");
         };
+        // (`std::borrow::Cow<'a, str>`: __CowStr's, as above)
+        let n = if n == "Cow" && matches!(&self_syn, TySyn::App(_, a) if matches!(a.as_slice(), [TySyn::Str])) { "__CowStr".to_string() } else { n };
         sm.impl_self = Some(n);
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         sm.impl_self_path = true;
+        return Ok(());
+    }
+    // (`impl From<Enc> for Cow<'a, str>`: the methods of the prelude's __CowStr, the type `Cow<str>` is, not of
+    // `Cow<[T]>`'s Cow, which an `impl From<Dec> for Cow<'a, [u8]>` beside it has (#303))
+    let cow_str = |n: &str| n == "Cow" && matches!(self_syn, TySyn::App(_, a) if matches!(a.as_slice(), [TySyn::Str]));
+    if cow_str(&tp.segs[0].name) {
+        sm.impl_self = Some("__CowStr".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
     sm.impl_self = Some(tp.segs[0].name.clone());
@@ -4234,6 +4365,9 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
             // `const K: i32 = 3;` (with a default, a const named `Trait::K`)
             ItemKind::Const(n, t, e) => {
                 let mut sm = Summary::default();
+                if matches!(t, Some(crate::parse::Ty::Path(None, tp)) if tp.segs.len() == 1 && tp.segs[0].name == "Self" && tp.segs[0].args.is_empty()) {
+                    sm.self_consts.push(format!("{}::{}", ow.base, n));
+                }
                 if let (Some(t), Some(_)) = (t, e) {
                     sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
                 }

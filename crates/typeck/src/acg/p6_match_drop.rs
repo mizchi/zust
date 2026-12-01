@@ -1133,8 +1133,12 @@ impl Cx<'_> {
         let prelude = self.prog.struct_item.get(base as usize).is_none_or(|&ii| ii >= self.prog.prelude_from);
         // (a lowercase enum's variants the `use`s bring are known one by one (use_lower): `use color::red as renamed;`
         // brings no `red`, so a `red` arm is still a binding)
-        let lower = name.starts_with(|c: char| c.is_ascii_lowercase());
-        if !sd.is_enum || prelude || (!lower && self.prog.use_prefixes.iter().any(|u| u == name)) {
+        // (by the enum's own name, not a crate's flattened prefix: `cc__boundary__Boundary` is no lowercase enum)
+        let lower = name.rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
+        // (a crate's enum under its flattened name, `cc__boundary__Boundary`, which a `use Boundary::*;` in a fn body
+        // names by its own: convert_case's `Boundary::matches`)
+        let named = |u: &String| u == name || name.strip_suffix(u.as_str()).is_some_and(|h| h.ends_with("__"));
+        if !sd.is_enum || prelude || (!lower && self.prog.use_prefixes.iter().any(named)) {
             return None;
         }
         for arm in arms {

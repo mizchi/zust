@@ -177,6 +177,33 @@ pub fn mentions_lt(t: &PTy, l: &str) -> bool {
     }
 }
 
+/// mentions_lt, but a qualified projection (`<S as T<'a>>::A`) does not constrain the lifetimes it names: a binder's
+/// lifetime that only projections among the inputs name is no input's (E0581, E0582 as rustc)
+pub fn constrains_lt(t: &PTy, l: &str) -> bool {
+    let in_path = |p: &crate::parse::Path| {
+        p.segs.iter().any(|s| {
+            s.args.iter().any(|a| match a {
+                GArg::Ty(t) | GArg::Bind(_, t) => constrains_lt(t, l),
+                GArg::Lifetime(x) => x == l,
+                _ => false,
+            }) || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().any(|t| constrains_lt(t, l)) || r.as_deref().is_some_and(|t| constrains_lt(t, l)))
+        })
+    };
+    match t {
+        PTy::Ref(x, _, i) => x.as_deref() == Some(l) || constrains_lt(i, l),
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => constrains_lt(i, l),
+        PTy::Tuple(ts) => ts.iter().any(|t| constrains_lt(t, l)),
+        PTy::Path(Some(_), _) => false,
+        PTy::Path(None, p) => in_path(p),
+        PTy::Fn(ps, r) => ps.iter().any(|t| constrains_lt(t, l)) || constrains_lt(r, l),
+        PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| match b {
+            Bound::Lifetime(x) => x == l,
+            Bound::Trait(_, p) => in_path(p),
+        }),
+        PTy::Never | PTy::Infer | PTy::Macro(_) => false,
+    }
+}
+
 /// A `let` of e whose annotation writes `'static` (`let p: &'static mut usize = &mut self.food;`), not in a closure
 /// in e (checked on its own)
 pub fn annotates_static(e: &crate::parse::Expr) -> bool {
@@ -232,6 +259,89 @@ pub fn writes_lifetime(e: &crate::parse::Expr) -> bool {
 
 /// The bounds of an `impl Trait` result capture no lifetime (before edition 2024): none named or elided in them, no
 /// reference, no `dyn`, and a `use<..>` that lists none. Conservative: a bound it cannot read says it may capture one
+/// The lifetimes an `impl Trait` result's bounds name, which its hidden type may capture before edition 2024 (`impl
+/// Trait<'y>`: 'y; `impl Iterator<Item = &'a u8> + 'b`: 'a and 'b). None where a bound elides one or may bind its own
+/// (`+ '_`, `&u8`, `impl Fn(&u8)`, a trait object in it, a path whose type `elides` says has lifetimes not written),
+/// writes `use<..>`, or has an `impl Trait` in it, whose hidden type's regions have choices of their own
+/// (impl-trait/member-constraints/nested-impl-trait-pass.rs): what it captures is then not all read
+pub fn opaque_captures(bs: &[Bound], elides: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    fn ty(t: &PTy, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        match t {
+            PTy::Ref(Some(l), _, i) if l != "'_" => {
+                out.push(l.clone());
+                ty(i, elides, out, depth + 1)
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty(i, elides, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().try_for_each(|t| ty(t, elides, out, depth + 1)),
+            PTy::Path(None, p) => path(p, elides, out, depth),
+            PTy::Never | PTy::Infer => Some(()),
+            _ => None,
+        }
+    }
+    fn path(p: &crate::parse::Path, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        let last = p.segs.last()?;
+        if !last.args.iter().any(|a| matches!(a, GArg::Lifetime(_))) && elides(&last.name) {
+            return None;
+        }
+        for s in &p.segs {
+            if s.fn_args.is_some() {
+                return None;
+            }
+            for a in &s.args {
+                match a {
+                    GArg::Lifetime(l) if l != "'_" => out.push(l.clone()),
+                    GArg::Lifetime(_) => return None,
+                    GArg::Ty(t) | GArg::Bind(_, t) => ty(t, elides, out, depth + 1)?,
+                    GArg::Const(_) => {}
+                }
+            }
+        }
+        Some(())
+    }
+    fn bound(b: &Bound, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        match b {
+            Bound::Lifetime(l) if l != "'_" => {
+                out.push(l.clone());
+                Some(())
+            }
+            Bound::Lifetime(_) => None,
+            Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => None,
+            Bound::Trait(_, p) => path(p, elides, out, depth),
+        }
+    }
+    let mut out = vec![];
+    for b in bs {
+        bound(b, elides, &mut out, 0)?;
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+/// A where clause's subject as an impl's header writes it (`for<'a> &'a T`, `&'s T`): the text with its binder taken
+/// off, the region codes of the type against `lts` (an impl head's lifetimes) and then the binder's lifetimes, and those
+/// lifetimes' names (`tparams`: the impl's type parameters; `self_slots`: the codes of the head's self type, which
+/// `Self` in the subject stands for, `for<'a> (&'a (), Self)`). None where the type does not parse
+pub fn where_subject_codes(subj: &str, lts: &[String], tparams: &[&str], self_slots: &[u8]) -> Option<(String, Vec<u8>, Vec<String>)> {
+    let mut binder = vec![];
+    let mut rest = subj.trim();
+    if let Some(r) = rest.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')) {
+        let close = r.find('>')?;
+        binder = r[1..close].split(',').map(|l| l.trim().to_string()).filter(|l| l.starts_with('\'')).collect();
+        rest = r[close + 1..].trim_start();
+    }
+    let f = crate::parse::parse_file(&format!("type __W = {rest};")).ok()?;
+    let crate::parse::ItemKind::Type(_, _, _, Some(t)) = &f.items.first()?.kind else { return None };
+    let all: Vec<String> = lts.iter().cloned().chain(binder.iter().cloned()).collect();
+    let mut s = Slots { lts: all, tparams: tparams.to_vec(), self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+    let mut codes = vec![];
+    s.slots(t, false, &mut codes);
+    Some((rest.to_string(), codes, binder))
+}
+
 pub fn captures_no_lifetime(bs: &[Bound]) -> bool {
     fn ty_ok(t: &PTy, depth: u32) -> bool {
         depth < 16
@@ -355,7 +465,7 @@ fn wf_outlives(t: &PTy, out: &mut Vec<(String, String)>, depth: u32) {
 }
 
 /// The lifetimes named in t
-pub(crate) fn lifetimes_in(t: &PTy, out: &mut Vec<String>) {
+pub fn lifetimes_in(t: &PTy, out: &mut Vec<String>) {
     match t {
         PTy::Ref(l, _, i) => {
             if let Some(l) = l {
@@ -894,6 +1004,48 @@ fn ty_parts(t: &PTy, paths: &str, tps: &[&str], lts: &mut Vec<(String, String)>,
     }
 }
 
+/// The lifetimes a type names (`&'a u8`, `S<'a, &'b T>`), but 'static and elided ones, each with the paths it is
+/// inside, as ty_parts writes them (`S`, `Vec,S`): what an alias erases (`type Erased<'a> = ()`) is left out by them
+fn named_lts(t: &PTy, paths: &str, out: &mut Vec<(String, String)>, depth: u32) {
+    if depth > 12 {
+        return;
+    }
+    let mut push = |ps: &str, l: &String| {
+        if l != "'_" && l != "'static" && !out.iter().any(|(p, x)| p == ps && x == l) {
+            out.push((ps.to_string(), l.clone()));
+        }
+    };
+    match t {
+        PTy::Ref(l, _, i) => {
+            if let Some(l) = l {
+                push(paths, l);
+            }
+            named_lts(i, paths, out, depth + 1);
+        }
+        PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => named_lts(i, paths, out, depth + 1),
+        PTy::Tuple(ts) => ts.iter().for_each(|t| named_lts(t, paths, out, depth + 1)),
+        PTy::Path(None, p) => {
+            let Some(last) = p.segs.last() else { return };
+            let inner = if paths.is_empty() { last.name.clone() } else { format!("{paths},{}", last.name) };
+            for sg in &p.segs {
+                for a in &sg.args {
+                    match a {
+                        GArg::Lifetime(l) => {
+                            let l = l.clone();
+                            if l != "'_" && l != "'static" && !out.iter().any(|(p, x)| *p == inner && *x == l) {
+                                out.push((inner.clone(), l));
+                            }
+                        }
+                        GArg::Ty(t) => named_lts(t, &inner, out, depth + 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The regions of a fn signature (None when it names no lifetime: then every region in it is elided)
 /// impl_lts: the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to
 /// (`impl Debug + 'static`: (`__implN`, `'static`)), which a caller must meet (E0310)
@@ -925,11 +1077,28 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
         let c = s.code(Some(l));
         ty_outlives.push((g.clone(), c));
     }
-    let (derived, derived_ty) = s.derived.take().unwrap_or_default();
+    let (mut derived, derived_ty) = s.derived.take().unwrap_or_default();
     // (a parameter's type that is a projection (`<&'a &'b () as Tr>::Type`) is normalized away, and with it what its
     // well-formedness implies ('b: 'a): kept as declared bounds)
     for (_, t) in &sig.params {
         s.qself_implied(t, &mut outlives);
+        // (and what the trait's impls may ask of the self type, `&'a u8: Tr` with `impl<T: 'static> Tr for T`: each
+        // lifetime the self type names, to outlive 'static where the program finds every impl asks it (Program),
+        // marked with the trait (`#proj:Tr`))
+        // (`#proj:Tr#paths`, with the paths each lifetime is inside, which Program leaves out where one is an alias)
+        if let PTy::Path(Some(q), p) = t {
+            if let Some(tr) = p.segs.len().checked_sub(2).map(|i| p.segs[i].name.clone()) {
+                let mut ls = vec![];
+                named_lts(q, "", &mut ls, 0);
+                for (paths, l) in ls {
+                    let c = s.code(Some(&l));
+                    let key = format!("#proj:{tr}#{paths}");
+                    if c < R_STATIC && !derived.iter().any(|d| d.0 == key && d.1 == c) {
+                        derived.push((key, c, R_STATIC));
+                    }
+                }
+            }
+        }
     }
     // (or a self type that writes 'static: `impl A<&'static u8>`)
     let self_static = outer.is_some_and(|o| o.self_slots.contains(&R_STATIC));
@@ -995,6 +1164,23 @@ fn static_dyn(t: &mut PTy, behind: bool) {
     }
 }
 
+/// Whether t has a trait object of the default lifetime that no reference is around, as a type argument (`Box<dyn
+/// Debug>`): 'static there, in an impl's header. Not an impl for the trait object itself (`impl S for dyn L`), which a
+/// goal reaches through a reference, whose object lifetime in a body is inferred apart from the reference's in rustc,
+/// and zustc's is the reference's
+fn dyn_default_owned(t: &PTy, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match t {
+        PTy::Dyn(bs) => depth > 0 && !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))),
+        PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if dyn_default_owned(x, depth + 1))),
+        PTy::Tuple(v) => v.iter().any(|x| dyn_default_owned(x, depth + 1)),
+        PTy::Slice(i) | PTy::Array(i, _) => dyn_default_owned(i, depth + 1),
+        _ => false,
+    }
+}
+
 /// The regions of a trait impl's head (RHeadSyn): None where it names no lifetime, binds none in a fn pointer type and
 /// declares no outlives, so that its regions are all its own
 pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::types::RHeadSyn>> {
@@ -1004,7 +1190,13 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
     let fn_ref = |t: &PTy| fn_ptr_ref(t, false, 0) || fn_ptr_param(t, false, &tps, 0);
     let targs = || tr.segs.last().into_iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(t) if fn_ref(t)));
-    if !generics_name_lt(g) && !names_lt(self_ty) && !path_names_lt(tr) && !fn_ref(self_ty) && !targs() {
+    // (or a trait object of the default lifetime outside a reference, `impl StaticTrait for Box<dyn Debug>`: 'static,
+    // which a goal's object must be too)
+    // (a trait's type argument too, `impl DebugWith<dyn DebugContext> for Foo`: the trait's parameter has no lifetime
+    // bound, so its object is 'static, which a call of the trait's method with the impl's argument asks of what it
+    // passes (nll/issue-54779-anon-static-lifetime.rs))
+    let dyn_static = dyn_default_owned(self_ty, 0) || tr.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if dyn_default_owned(t, 1))));
+    if !generics_name_lt(g) && !names_lt(self_ty) && !path_names_lt(tr) && !fn_ref(self_ty) && !targs() && !dyn_static {
         return None;
     }
     // (`impl Tr for S<'_>`: each `'_` of the self type is a lifetime parameter of the impl of its own)
@@ -1041,7 +1233,7 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     s.bounds(g, &mut outlives, &mut ty_outlives);
     let bound = self_slots.iter().chain(trait_args.iter().flatten()).any(|&c| is_bound_code(c));
     let fn_param = fn_ptr_param(self_ty, false, &tps, 0) || last.args.iter().any(|a| matches!(a, GArg::Ty(t) if fn_ptr_param(t, false, &tps, 0)));
-    if !s.any && !bound && !fn_param && outlives.is_empty() {
+    if !s.any && !bound && !fn_param && outlives.is_empty() && !dyn_static {
         return None;
     }
     // (`T: 'this` of a type parameter: a trait obligation's regions of T outlive what 'this is there (`impl<'this, T>

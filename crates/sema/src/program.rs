@@ -597,10 +597,20 @@ pub struct Program {
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
+    /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
+    /// the solver reads those of a call only then (Solver::int_lit_by_preds)
+    pub ref_preds: std::sync::OnceLock<bool>,
+    /// Whether some trait asks 'static of its `Self` (`trait Animal<X>: 'static`, trait_self_outlives), made once: a
+    /// call's region check reads its bounds' traits for it only then
+    pub self_static_any: std::sync::OnceLock<bool>,
     /// normalize's answers so far, by (type, trait, associated type)
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
     pub fn_preds: FxMap<u32, Vec<(crate::types::TySyn, String, Vec<String>)>>,
+    /// The program's traits with a blanket impl, and whether all their impls are blanket impls that bound their
+    /// parameter by 'static (`impl<T: 'static> Tr for T`): a projection `<&'a u8 as Tr>::Ty` asks 'a: 'static of its
+    /// uses then (regionck's rg_call)
+    pub static_blankets: FxMap<String, bool>,
     /// SigSyn::hr_outlives, by the fn's item: where clauses no call proves (but those marked `?`), nor a closure of
     /// the fn's
     pub hr_outlives: FxMap<u32, Vec<String>>,
@@ -633,6 +643,9 @@ pub struct Program {
     pub struct_defaults: FxMap<u32, Vec<Option<TySyn>>>,
     /// A struct / enum / union of the program's: the places of its type parameters bounded by Copy (`union U<T: Copy>`)
     pub copy_params: FxMap<u32, Vec<usize>>,
+    /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
+    /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
+    pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
     /// A struct's type parameters declared `?Sized` (base ids: the places), which its last field may make unsized
     pub unsized_params: FxMap<u32, Vec<usize>>,
     /// A fn's own type parameters, by their index in its generics: those that must be sized (a call's type for one is
@@ -705,6 +718,9 @@ pub struct Program {
     /// `#![deny(late_bound_lifetime_arguments)]`: a method call's lifetime arguments of a method with late-bound
     /// lifetimes (`S.late::<'static>(&0)`) are an error, not only a warning
     pub deny_late_bound_args: bool,
+    /// `#![deny(deprecated_safe_2024)]`: before edition 2024, a safe call of `env::set_var` / `env::remove_var` is the
+    /// lint's error
+    pub deny_deprecated_safe: bool,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -723,6 +739,13 @@ pub struct Program {
     /// By method name, the methods of `impl<T> Tr for &T` / `&mut T` that a call on a reference dispatches to (#144,
     /// RefImplFn): empty in most programs (the prelude's such impl only forwards), so the method lookup asks only then
     pub ref_dispatch: FxMap<String, Vec<RefImplFn>>,
+    /// The methods of the program's trait impls for a number whose names a number has too (`impl Helper for u8 { fn
+    /// checked_mul(&self, ..) }`, rustls-pki-types'): on a value of a type parameter, the bound's, not the number's own
+    /// (#306). With ref_dispatch, what turns on the generic types of a body's values (gen_tracked)
+    pub num_trait_methods: FxSet<String>,
+    /// The associated consts a program trait declares of type Self, as `Trait::NAME` (`trait H { const ZERO: Self; }`):
+    /// `T::ZERO` of a `T: H` is a value of T (gen_ty), not a `const N: u32`'s
+    pub self_consts: FxSet<String>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -929,6 +952,15 @@ pub struct Program {
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
     pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool, Option<crate::parse::Ty>)>>,
+    /// fns of the program returning `impl Trait`: the traits of its bounds (the path's last segment) with the
+    /// associated types each binds (`-> impl for<'a> Trait<&'a (), Assoc = ()>`: ("Trait", ["Assoc"])). A projection of
+    /// such a value through a trait it names but does not bind is opaque to other fns
+    pub opaque_binds: HashMap<u32, Vec<(String, Vec<String>)>>,
+    /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
+    /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
+    /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
+    /// the binder's lifetimes placeholders (regionck's rg_obligations)
+    pub fn_where_hr: HashMap<u32, Vec<crate::traits::Pred>>,
     /// Comparison impls' eq for a right-hand type (`Vec::<PartialEq<[T;N]>>::eq`): tried when `a == b`'s types differ
     pub peq: Vec<u32>,
     /// Type aliases: name → (type parameters, body)
@@ -1793,8 +1825,11 @@ impl Program {
             prelude_from: u32::MAX,
             std_items_from: user as u32,
             fn_preds: FxMap::default(),
+            static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
+            ref_preds: std::sync::OnceLock::new(),
+            self_static_any: std::sync::OnceLock::new(),
             normalized: Default::default(),
             overflow_checks: false,
             trait_supers: FxMap::default(),
@@ -1841,6 +1876,7 @@ impl Program {
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
             deny_late_bound_args: false,
+            deny_deprecated_safe: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             opt: false,
@@ -1849,6 +1885,8 @@ impl Program {
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),
             ref_dispatch: FxMap::default(),
+            num_trait_methods: FxSet::default(),
+            self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             prim_picks: Default::default(),
@@ -1879,6 +1917,7 @@ impl Program {
             struct_defaults: FxMap::default(),
             alias_defaults: FxMap::default(),
             copy_params: FxMap::default(),
+            adt_trait_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
@@ -1918,6 +1957,8 @@ impl Program {
             assocs: vec![],
             assoc_bounds: Default::default(),
             opaque_generic: Default::default(),
+            opaque_binds: Default::default(),
+            fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
             pord: vec![],
@@ -2201,6 +2242,7 @@ impl Program {
         }
         // 1. Register the struct / enum names
         p.trait_decls = sums.iter().filter_map(|sm| sm.trait_decl.clone()).collect();
+        p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let adts = sm
@@ -2225,6 +2267,13 @@ impl Program {
                     }
                     if let (true, Some(k)) = (bs.iter().any(|b| b == "Copy" || b.ends_with("::Copy")), sm.adt_generics.iter().position(|g| g == pn)) {
                         p.copy_params.entry(sdefs.len() as u32).or_default().push(k);
+                    }
+                    if ii < user {
+                        if let Some(k) = sm.adt_generics.iter().position(|g| g == pn) {
+                            for b in bs.iter().filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')) {
+                                p.adt_trait_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
+                            }
+                        }
                     }
                 }
                 for pn in &sm.adt_unsized {
@@ -2800,11 +2849,21 @@ impl Program {
                             // (a path names only types with lifetime arguments, so never a type parameter, even one
                             // that shadows a type alias's name)
                             let alias = |paths: &str| paths.split(',').any(|n| p.aliases.contains_key(n));
+                            // (what a projection's trait may ask of its self type, `#proj:Tr`: kept, for the calls
+                            // to decide by the trait's impls (regionck's rg_call))
+                            let mut proj = vec![];
                             for (paths, a, c) in std::mem::take(&mut r.derived) {
-                                if !alias(&paths) && !r.outlives.contains(&(a, c)) {
+                                if let Some(rest) = paths.strip_prefix("#proj:") {
+                                    // (but where the lifetime is inside an alias, which may erase it: `<Erased<'a> as
+                                    // Tr>::Ty` with `type Erased<'a> = ()`)
+                                    if !rest.split_once('#').is_some_and(|(_, ps)| alias(ps)) {
+                                        proj.push((paths, a, c));
+                                    }
+                                } else if !alias(&paths) && !r.outlives.contains(&(a, c)) {
                                     r.outlives.push((a, c));
                                 }
                             }
+                            r.derived = proj;
                             for (paths, t, c) in std::mem::take(&mut r.derived_ty) {
                                 if !alias(&paths) && !r.ty_outlives.contains(&(t.clone(), c)) {
                                     r.ty_outlives.push((t, c));
@@ -3189,6 +3248,19 @@ impl Program {
                 blanket_bounds.entry(tr.clone()).or_default().push(if sm.where_types.is_empty() { bs } else { vec![] });
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
+                // (whether every impl of the trait is a blanket impl that bounds its parameter by 'static, which its
+                // header's regions say: an impl for a reference, a primitive or a fn pointer asks no such thing)
+                if !p.static_blankets.contains_key(tr) {
+                    let static_blanket = |o: &Summary| {
+                        o.impl_self.as_ref().is_some_and(|on| {
+                            o.impl_generics.iter().any(|g| g.0 == *on)
+                                && matches!(&o.impl_self_ty, Some(TySyn::Named(n)) if n == on)
+                                && o.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == on && *c == crate::types::R_STATIC))
+                        })
+                    };
+                    let all = sums.iter().filter(|o| o.impl_trait.as_deref() == Some(tr.as_str())).all(static_blanket);
+                    p.static_blankets.insert(tr.clone(), all);
+                }
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
                 let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
                 p.blanket_bounds.entry(tr.clone()).or_default().push(bs);
@@ -3255,6 +3327,7 @@ impl Program {
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
         }
+
         // (an unbounded blanket impl and any other impl of its trait in the program)
         for (tr, bl) in &unbounded_blankets {
             if let Some(line) = other_impls.iter().filter(|(t, l)| t == tr && l != bl).map(|(_, l)| *l).min() {
@@ -5438,6 +5511,87 @@ impl Program {
     /// Whether name is a method std's `[T]` or `str` has of its own, which a receiver `&[T]` / `&str` (t, through
     /// references) takes before a trait's method of the name: inherent methods come first in rustc's probe, and a
     /// trait impl for `[T]` may call it (`impl It for [T] { fn iter(&self) -> .. { self.iter() } }`)
+    /// num_trait_methods, once prelude_from tells the program's own items from the prelude's (the prelude's impls for
+    /// numbers are of std's traits)
+    pub fn note_num_trait_methods(&mut self) {
+        let mut out = FxSet::default();
+        for (i, sig) in self.sigs.iter().enumerate() {
+            let own = self.item_of.get(i).copied().flatten().is_some_and(|it| it < self.prelude_from);
+            if let (Some(t), Some(_), true, true) = (sig.self_ty, sig.impl_trait.as_ref(), sig.has_self, own) {
+                if t.is_int() || t.is_float() {
+                    // (a later overload's name has a `#N` suffix, `u8::checked_mul#1`: the method's name without it)
+                    let n = self.names[i].rsplit("::").next().unwrap_or("");
+                    let n = n.split('#').next().unwrap_or(n);
+                    if crate::ast_infer::is_builtin_scalar_method(n) {
+                        out.insert(n.to_string());
+                    }
+                }
+            }
+        }
+        self.num_trait_methods = out;
+    }
+
+    /// Whether the generic types of a body's values are followed (the code generator's gen_ty, inference's gen_vars):
+    /// for impls for references (ref_dispatch) and number-named trait methods (num_trait_methods)
+    pub fn gen_tracked(&self) -> bool {
+        !self.ref_dispatch.is_empty() || !self.num_trait_methods.is_empty()
+    }
+
+    /// Whether a trait among `bounds` (a type parameter's, with their supertraits) declares `const n: Self`, as
+    /// `trait H { const ZERO: Self; }` does: `T::ZERO` of a `T: H` is then a value of T. Not a `const N: u32`, nor
+    /// another trait's `const N: Self` that the bounds do not name
+    pub fn bound_const_is_self(&self, bounds: &[String], n: &str) -> bool {
+        let mut trs: Vec<String> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim().to_string()).collect();
+        let mut k = 0;
+        while k < trs.len() && trs.len() < 32 {
+            for sup in self.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                if !trs.contains(&sup) {
+                    trs.push(sup);
+                }
+            }
+            k += 1;
+        }
+        trs.iter().any(|tr| self.self_consts.contains(&format!("{tr}::{n}")))
+    }
+
+    /// The const a module path names (`ffi::MZ_NO_FLUSH`, `crate::ffi::MZ_NO_FLUSH`): its flattened name in
+    /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
+    /// module of the same file). None unless the modules are lowercase names, as a type's path is not
+    pub fn module_const(&self, p: &crate::parse::Path) -> Option<String> {
+        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).skip_while(|s| matches!(*s, "crate" | "self" | "super")).collect();
+        if segs.len() < 2 || !segs[..segs.len() - 1].iter().all(|s| s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) {
+            return None;
+        }
+        // (not a primitive type's constant, `usize::BITS` beside the program's `const BITS`, nor std's
+        // (`core::u32::MAX`): those are theirs, not a module's)
+        if segs[..segs.len() - 1].iter().any(|s| matches!(*s, "std" | "core" | "alloc") || Ty::prim(s).is_some()) {
+            return None;
+        }
+        let flat = segs.join("__");
+        if self.const_index.contains_key(&flat) {
+            return Some(flat);
+        }
+        let tail = format!("__{flat}");
+        let mut hits = self.const_index.keys().filter(|k| k.ends_with(&tail));
+        if let (Some(k), None) = (hits.next(), hits.next()) {
+            return Some(k.clone());
+        }
+        // (a module of the same file keeps its consts' own names, the modules flattened away: `ffi::C` is `C`)
+        let last = segs[segs.len() - 1];
+        if self.const_index.contains_key(last) {
+            return Some(last.to_string());
+        }
+        // (or one the module re-exports from a module of its own, `pub use self::miniz_oxide::*` in flate2's ffi: the
+        // one const of that name)
+        let tail = format!("__{last}");
+        let mut hits = self.const_index.keys().filter(|k| k.ends_with(&tail));
+        match (hits.next(), hits.next()) {
+            (Some(k), None) => Some(k.clone()),
+            _ => None,
+        }
+    }
+
     pub fn std_inherent(t: Ty, name: &str) -> bool {
         let mut t = t;
         while let Ty::Ref(_, i) = t {
@@ -6735,9 +6889,19 @@ impl Program {
                         None => (d, None),
                     });
                 }
+                // (a module's const, `ffi::MZ_NO_FLUSH` in an enum's discriminant (flate2, #265): the item by its
+                // flattened name)
+                if let Some(k) = self.module_const(p) {
+                    return self.const_int_t(&k, depth);
+                }
                 // (through an alias of a primitive: `type Mask = u16;` and `Mask::BITS`)
                 let t = Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))).ok_or("unsupported path in constant")?;
                 self.prim_const_t(t, &p.segs[1].name)
+            }
+            // (`crate::ffi::MZ_NO_FLUSH`, `super::m::C`: a module's const by its flattened name)
+            Expr::Path(None, p) if p.segs.len() > 2 && self.module_const(p).is_some() => {
+                let k = self.module_const(p).unwrap();
+                self.const_int_t(&k, depth)
             }
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, _, args, sp) => {
@@ -6937,6 +7101,28 @@ impl Program {
 
     /// sized_wf with may_unsized saying which types may be unsized (a definition's `?Sized` parameters too)
     pub fn sized_wf_with(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, depth: u32) -> Option<Ty> {
+        self.sized_wf_in(t, may_unsized, false, depth)
+    }
+
+    /// [`Program::sized_wf_with`], binder: t is inside a fn pointer type. There rustc leaves the obligations that name
+    /// the binder's regions (`fn(&[dyn Send])`, `fn(&[[&u8]])` are accepted): only an unsized type that can name no
+    /// region is one (`fn(&[str])`, `fn([[u8]])`, `fn(&[Tail])` with `struct Tail(str)`, `fn(&[W<str>])`)
+    fn sized_wf_in(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, binder: bool, depth: u32) -> Option<Ty> {
+        // (a type that names no region: of the program's structs, one with no lifetime parameter whose arguments name
+        // none)
+        fn plain(p: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Str | Ty::Bool | Ty::Char | Ty::Unit => true,
+                    Ty::Slice(e) | Ty::Array(e, _) => plain(p, *e, depth + 1),
+                    Ty::Struct(sid) => {
+                        let b = p.base_of(sid);
+                        p.adt_regions.get(&b).is_none_or(|r| r.lts.is_empty()) && p.structs[sid as usize].args.iter().all(|&a| plain(p, a, depth + 1))
+                    }
+                    t => t.is_int() || t.is_float(),
+                }
+        }
+        let bad = |a: Ty| may_unsized(a) && (!binder || plain(self, a, 0));
         if depth > 16 {
             return None;
         }
@@ -6956,23 +7142,23 @@ impl Program {
                     } else {
                         !std_sized
                     };
-                    if !may && may_unsized(a) {
+                    if !may && bad(a) {
                         return Some(a);
                     }
-                    if let Some(x) = self.sized_wf_with(a, may_unsized, depth + 1) {
+                    if let Some(x) = self.sized_wf_in(a, may_unsized, binder, depth + 1) {
                         return Some(x);
                     }
                 }
                 None
             }
             Ty::Slice(e) | Ty::Array(e, _) => {
-                if may_unsized(*e) {
+                if bad(*e) {
                     return Some(*e);
                 }
-                self.sized_wf_with(*e, may_unsized, depth + 1)
+                self.sized_wf_in(*e, may_unsized, binder, depth + 1)
             }
-            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) => self.sized_wf_with(*i, may_unsized, depth + 1),
-            Ty::Fn(f) => f.params.iter().chain([&f.ret]).find_map(|&x| self.sized_wf_with(x, may_unsized, depth + 1)),
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) => self.sized_wf_in(*i, may_unsized, binder, depth + 1),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).find_map(|&x| self.sized_wf_in(x, may_unsized, true, depth + 1)),
             _ => None,
         }
     }
@@ -7942,6 +8128,12 @@ impl Program {
                 }
                 let tname = tr.split('<').next().unwrap_or(tr).trim();
                 if !self.user_traits.contains(tname) {
+                    // (a std trait the program's struct or enum derives (`where for<'a> S<'a, T>: Clone` with
+                    // `#[derive(Clone)] struct S<'a, T>(&'a T)`): the derived impl asks it of each type argument, as
+                    // rustc's derive does (derives/imperfect-derive-higher-ranked.rs))
+                    if let Some(e) = self.derived_pred_error(st, tname) {
+                        return Some(e);
+                    }
                     continue;
                 }
                 match self.evaluate(st, tr) {
@@ -7954,6 +8146,25 @@ impl Program {
             }
         }
         None
+    }
+
+    /// fn_pred_error of a std trait `tr` that the program's struct or enum `t` is of derives: the first of its type
+    /// arguments that surely does not implement it, as the derived impl's bounds ask. Surely: a `&mut` for Clone and
+    /// Copy, or a struct or enum of the program's, whose impls are all known (the trait solver does not know all of
+    /// std's for std's types: `fn(u8) -> u8: Debug`)
+    fn derived_pred_error(&self, t: Ty, tr: &str) -> Option<String> {
+        if !matches!(tr, "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+            return None;
+        }
+        let Ty::Struct(s) = t else { return None };
+        let b = self.base_of(s);
+        if !self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from) || !self.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr)) {
+            return None;
+        }
+        let own = |a: Ty| matches!(a, Ty::Struct(x) if !self.is_placeholder(x) && !self.is_tuple(x) && self.struct_item.get(self.base_of(x) as usize).is_some_and(|&i| i < self.prelude_from));
+        let fails = |a: Ty| (matches!(a, Ty::Ref(true, _)) && matches!(tr, "Clone" | "Copy")) || (own(a) && matches!(self.evaluate(a, tr), Certainty::No));
+        let a = self.structs[s as usize].args.iter().copied().find(|&a| fails(a))?;
+        Some(format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.tn(a)))
     }
 
     /// The type a where clause on other than a parameter names for the arguments `args` of a fn's parameters
@@ -8433,7 +8644,9 @@ impl Program {
             Ty::Ref(m, i) => Ty::Ref(m, intern(self.subst(*i, args))),
             Ty::Ptr(m, i) => Ty::Ptr(m, intern(self.subst(*i, args))),
             Ty::Array(i, n) => {
-                let n = match n.checked_sub(CONST_LEN_BASE).map(|k| args[k as usize]) {
+                // (a const parameter with no argument stays, as a type parameter does above: block-buffer's
+                // `[u8; N]` substituted with fewer arguments panicked here)
+                let n = match n.checked_sub(CONST_LEN_BASE).and_then(|k| args.get(k as usize).copied()) {
                     Some(Ty::Array(_, m)) => m,
                     _ => n,
                 };
@@ -9839,7 +10052,7 @@ impl Program {
         stack.extend(self.index.get("__core_process_exit").copied());
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
-            "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var",
+            "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
             "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_path_new", "__exr_ptr_eq",
             "__core_ptr_swap",
         ] {
@@ -10698,6 +10911,16 @@ impl Program {
         out
     }
 
+    /// Whether `ty::from(x)` of a number type is std's `From::from` though the program has a `from` for ty: none of the
+    /// program's `ty::from` is a `From` impl's (num-traits' `impl NumCast for u32 { fn from(n: T) }`). rustc reports
+    /// E0034 for `u32::from(..)` wherever such a trait is in scope, beside the prelude's From, so a path that compiles
+    /// is From's (#318)
+    pub fn prim_from_is_std(&self, ty: &str) -> bool {
+        let key = format!("{ty}::from");
+        let of_from = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == "From");
+        !(self.index.get(key.as_str()).is_some_and(|&i| of_from(i)) || self.overloads.get(key.as_str()).is_some_and(|cs| cs.iter().any(|&c| of_from(c))))
+    }
+
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         if let Some(r) = self.fn_by_p_inner(p, self_sid) {
             return Some(r);
@@ -10767,6 +10990,8 @@ impl Program {
                 ("fs", "write") => Some("__exr_fs_write"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
+                ("env", "set_var") => Some("__exr_env_set_var"),
+                ("env", "remove_var") => Some("__exr_env_remove_var"),
                 ("env", "var_os") => Some("__exr_env_var_os"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
@@ -11070,3 +11295,20 @@ const BUILTIN_SLICE: &[&str] = &[
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
 ];
+
+#[cfg(test)]
+mod subst_tests {
+    use super::*;
+
+    /// `[u8; N]` substituted with no argument for N keeps its length, as a type parameter with none keeps itself
+    /// (block-buffer and the crates that use it panicked here, index out of bounds)
+    #[test]
+    fn const_len_without_its_argument_stays() {
+        let p = Program::build_with(&[], &mut [], false, 0).unwrap();
+        let t = Ty::Array(intern(Ty::U8), CONST_LEN_BASE);
+        assert_eq!(p.subst(t, &[]), t);
+        let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
+        assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
+        assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+}

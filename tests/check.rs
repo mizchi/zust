@@ -1191,6 +1191,22 @@ fn review106_attribute_scans() {
 }
 
 #[test]
+fn review478_deprecated_safe_scans() {
+    // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
+    let check = |edition: u16, src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let call = "fn main() {\n    std::env::set_var(\"ZK\", \"1\");\n}\n";
+    // (an attribute in a comment denies nothing)
+    assert_eq!(check(2021, &format!("/* #![deny(deprecated_safe_2024)] */\n// #![forbid(rust_2024_compatibility)]\n{call}")), None, "comments");
+    // (warn under `deny(warnings)` is denied; warn alone is not)
+    let msg = "call to deprecated safe function `set_var` is unsafe and requires unsafe block";
+    assert_eq!(check(2021, &format!("#![deny(warnings)]\n#![warn(deprecated_safe_2024)]\n{call}")).map(|d| d.1), Some(msg.to_string()), "warn_denied");
+    assert_eq!(check(2021, &format!("#![warn(deprecated_safe_2024)]\n{call}")), None, "warn");
+}
+
+#[test]
 fn review106_second_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {
@@ -4042,12 +4058,22 @@ fn or_pattern_missing_bindings() {
 /// method zustc does not have, not a crash (CodeRabbit on #224)
 #[test]
 fn euclidean_division_of_a_128_bit_integer_is_a_diagnostic() {
-    for m in ["checked_div_euclid", "checked_rem_euclid", "wrapping_div_euclid", "wrapping_rem_euclid", "overflowing_div_euclid", "overflowing_rem_euclid"] {
+    // (the wrapping and overflowing forms; checked_div_euclid / checked_rem_euclid of a 128-bit integer are lowered, as
+    // its rem_euclid is (num-traits' CheckedEuclid))
+    for m in ["wrapping_div_euclid", "wrapping_rem_euclid", "overflowing_div_euclid", "overflowing_rem_euclid"] {
         for t in ["u128", "i128"] {
             let src = format!("fn main() {{\n    let a: {t} = 7;\n    let _ = a.{m}(2);\n}}\n");
             let mut s = Session::new(Options { jobs: 1, ..Options::default() });
             let d = s.check(&src);
             assert!(d.first().is_some_and(|d| d.msg.contains(m)), "{t}::{m}: {:?}", d.first().map(|d| &d.msg));
+        }
+    }
+    for m in ["checked_div_euclid", "checked_rem_euclid"] {
+        for t in ["u128", "i128"] {
+            let src = format!("fn main() {{\n    let a: {t} = 7;\n    let _ = a.{m}(2);\n}}\n");
+            let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+            let d = s.check(&src);
+            assert!(d.is_empty(), "{t}::{m}: {:?}", d.first().map(|d| &d.msg));
         }
     }
 }

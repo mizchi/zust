@@ -293,6 +293,9 @@ struct Inf<'p> {
     /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
     /// `iter::once(token.into())` with `U: Into<TokenTree>`)
     into_of: Vec<(u32, Ty)>,
+    /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
+    /// decide it (finish_box_try_into)
+    box_try_into: Vec<(u32, u32)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -396,7 +399,11 @@ pub fn infer_ctx_margs(
     }
     // (#144: the bindings whose types the generic body writes with root's type parameters, the code generator's
     // gen_params_of)
-    let gen_root = root.filter(|_| !gen_params.is_empty()).map(|r| r.0);
+    // (or, for the program's number-named trait methods (#306), a generic fn's lets of its type parameters, `let r =
+    // T::ZERO;`, with no parameter of them)
+    let gen_root = root
+        .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
+        .map(|r| r.0);
     let mut s = Inf {
         s: Solver::new(prog, env),
         pending: vec![],
@@ -410,6 +417,7 @@ pub fn infer_ctx_margs(
         asref,
         asmut,
         into_of: vec![],
+        box_try_into: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -482,6 +490,7 @@ pub fn infer_ctx_margs(
     let tail = s.block(body);
     let ret = s.ret;
     s.unify(tail, ret);
+    s.finish_box_try_into();
     s.finish_unsize();
     s.finish_late_bounds();
     s.finish_bound_hints();
@@ -713,6 +722,7 @@ impl Inf<'_> {
         // makes the elements u8, as apply_recv does)
         let prog = self.prog;
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        self.int_lit_by_preds(id, &pv);
         self.known_g(ret, &mut pv)
     }
 
@@ -764,6 +774,7 @@ impl Inf<'_> {
         }
         let prog = self.prog;
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        self.int_lit_by_preds(id, &pv);
         self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
         let r = self.known_g(ret, &mut pv);
         if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
@@ -845,6 +856,27 @@ impl Inf<'_> {
                         return self.with(Shape::Bx(i));
                     }
                 }
+            }
+        }
+        // (a fn pointer type with holes, `fn(u32) -> _`: its parameters and result variables, which later uses decide
+        // (`let y: u8 = x(22)`))
+        if let PTy::Fn(ps, r) = t {
+            fn infers(t: &PTy, depth: u32) -> bool {
+                depth < 12
+                    && match t {
+                        PTy::Infer => true,
+                        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => infers(i, depth + 1),
+                        PTy::Tuple(v) => v.iter().any(|x| infers(x, depth + 1)),
+                        PTy::Fn(ps, r) => ps.iter().any(|x| infers(x, depth + 1)) || infers(r, depth + 1),
+                        PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if infers(x, depth + 1))),
+                        _ => false,
+                    }
+            }
+            if ps.iter().chain(std::iter::once(&**r)).any(|x| infers(x, 0)) {
+                let vs: Vec<u32> = ps.iter().chain(std::iter::once(&**r)).map(|x| self.ty_var(x)).collect();
+                let st = self.adt_args.len() as u32;
+                self.adt_args.extend(vs);
+                return self.with(Shape::Fnp(st, ps.len() as u32));
             }
         }
         if let Some(k) = self.parse_ty(t) {
@@ -945,6 +977,16 @@ impl Inf<'_> {
         self.unify(b, rv);
         self.ret = saved;
         self.scopes.pop();
+    }
+
+    /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
+    fn finish_box_try_into(&mut self) {
+        for (t, el) in std::mem::take(&mut self.box_try_into) {
+            if let Some(Ty::Box(Ty::Array(e, _))) = self.resolve(t) {
+                let k = self.known(**e);
+                self.unify(el, k);
+            }
+        }
     }
 
     fn finish_closures(&mut self, mark: usize) {
@@ -1197,6 +1239,16 @@ impl Inf<'_> {
                     let v = match init {
                         Some(init) => self.expr(init),
                         None => self.var(),
+                    };
+                    // (a fn pointer type with holes, `let x: fn(u32) -> _ = make();`: its parameters and result
+                    // variables, which the uses decide (`let y: u8 = x(22)`))
+                    let fn_holes = matches!(ann_ty, Some(PTy::Fn(..))) && ann.is_some_and(|t| self.prog.has_param(t));
+                    let ann = if fn_holes {
+                        let av = self.ty_var(ann_ty.as_ref().unwrap());
+                        self.unify(v, av);
+                        None
+                    } else {
+                        ann
                     };
                     // (注釈が完全な型なら変数はその型: `let s: &[T] = &v;` の強制変換で初期値の型と違ってよい)
                     let v = match ann {
@@ -1615,7 +1667,7 @@ impl Inf<'_> {
         if t == Ty::Char || t == Ty::Bool {
             return None;
         }
-        if m == "from" && args.len() == 1 && self.fn_by(p).is_none() {
+        if m == "from" && args.len() == 1 && (self.fn_by(p).is_none() || self.prog.prim_from_is_std(ty)) {
             return Some(Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(args[0].clone()))), Box::new(PTy::Path(None, path1(ty)))))));
         }
         if m.starts_with("from") || m.starts_with("try_from") || m == "default" || m == "new" {
@@ -1747,6 +1799,15 @@ impl Inf<'_> {
                     && self.variant_by(p).is_none() =>
             {
                 let cs = &self.prog.const_by_last[&p.segs[1].name];
+                // (the instance's own: `T::ZERO` with T = u8, of `impl Helper for u8 { const ZERO: Self = 0; }`, beside
+                // the other impls' (#306))
+                let inst = if p.segs[0].name == "Self" { self.env.self_ty } else { self.env.params.iter().find(|(g, _)| *g == p.segs[0].name).map(|g| g.1) };
+                if let Some(&ci) = inst.filter(|t| !self.prog.has_param(*t)).and_then(|it| self.prog.const_index.get(format!("{}::{}", self.prog.tn(it), p.segs[1].name).as_str())) {
+                    let t = self.prog.consts[ci as usize].ty;
+                    if !self.prog.has_param(t) {
+                        return self.known(t);
+                    }
+                }
                 let t = self.prog.consts[cs[0] as usize].ty;
                 if t.is_int() && cs.iter().all(|&c| self.prog.consts[c as usize].ty == t) {
                     self.known(t)
@@ -1775,6 +1836,12 @@ impl Inf<'_> {
                         }
                         match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
                             Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
+                            // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
+                            Some(Ty::Char) if segs.len() == 2 && segs[1] == "UNICODE_VERSION" => {
+                                let base = self.prog.tuple_base(3);
+                                let u = self.known(Ty::U8);
+                                self.adt_ctor(base, None, (0..3).map(|i| (i.to_string(), u)).collect())
+                            }
                             Some(t) if segs.len() == 2 => self.known(t),
                             // (`f32::consts::PI`: the float)
                             None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
@@ -2309,6 +2376,33 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+        // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
+        // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
+        // x's own type)
+        if let (Expr::Path(None, p), [x]) = (f, args) {
+            let n = p.segs.len();
+            if n >= 2
+                && p.segs.iter().all(|s| s.args.is_empty())
+                && p.segs[n - 2].name == "From"
+                && p.segs[n - 1].name == "from"
+                && (n == 2 || matches!(p.segs[0].name.as_str(), "std" | "core"))
+                && !self.prog.user_traits.contains("From")
+            {
+                let xv = self.expr(x);
+                // (an unsuffixed number's, `From::from(1.0)` with `let _: f32 = r` later: its own type, which the use
+                // decides for both, as the identity From of a number)
+                let unsuffixed = |t: &str| t.starts_with(|c: char| c.is_ascii_digit()) && !t.starts_with("0x") && !t.contains(['i', 'u', 'f']);
+                let num_lit = |e: &Expr| match e {
+                    Expr::Lit(l, _) => unsuffixed(l),
+                    Expr::Unary(op, y, _) => op == "-" && matches!(&**y, Expr::Lit(l, _) if unsuffixed(l)),
+                    _ => false,
+                };
+                if num_lit(x) {
+                    return xv;
+                }
+                return self.var();
+            }
+        }
         // (`(u64::pow)(x, n)`: the call of the path, as the acg reads it)
         if let Expr::Paren(_) = f {
             let mut inner: &Expr = f;
@@ -2469,9 +2563,14 @@ impl Inf<'_> {
             if q.is_none() {
                 let segs = &p.segs;
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
-                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int()) {
+                    if let Some(t) = Ty::prim(&segs[0].name).filter(|t| t.is_int() || t.is_float()) {
                         let a = self.expr(&args[0]);
-                        let k = self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+                        let n = match t {
+                            Ty::F32 => 4,
+                            Ty::F64 => 8,
+                            _ => t.bits() / 8,
+                        };
+                        let k = self.known(Ty::Array(intern(Ty::U8), n));
                         self.unify(a, k);
                         return self.known(t);
                     }
@@ -3123,6 +3222,14 @@ impl Inf<'_> {
         }
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
+            // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the code generator's gen_ty)
+            Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                let gens = &self.prog.sigs.get(self.gen_root? as usize)?.generics;
+                let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
+                // (only a constant a trait of T's bounds declares of Self's type, `const ZERO: Self`; not `const N:
+                // u32`, nor another trait's)
+                self.prog.bound_const_is_self(&gens[i].1, &p.segs[1].name).then_some(Ty::Param(i as u8))
+            }
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let v = self.lookup(&p.segs[0].name)?;
                 self.gen_vars.iter().rev().find(|g| g.0 == v).map(|g| g.1)
@@ -3304,6 +3411,27 @@ impl Inf<'_> {
             let rr = self.with(Shape::Ref(n == "get_mut", sl));
             return self.option_of(rr);
         }
+        // (`copy_within(a..=b, d)` of a slice, an array or a Vec: a range of usize and a usize, the range as written)
+        if n == "copy_within" && args.len() == 2 && {
+            let r = self.expr(recv);
+            self.elem_of(r).is_some()
+        } {
+            let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
+            let mut a0 = &args[0];
+            while let Expr::Paren(i) = a0 {
+                a0 = i;
+            }
+            if let Expr::Range(lo, hi, _) = a0 {
+                for x in lo.iter().chain(hi.iter()) {
+                    let v = self.expr(x);
+                    let k = self.known(Ty::Usize);
+                    self.unify(v, k);
+                }
+            }
+            let k = self.known(Ty::Usize);
+            self.unify(avs[1], k);
+            return self.known(Ty::Unit);
+        }
         if self.expr_peek_elem(recv).is_some() {
             return self.seq_method(recv, n, args);
         }
@@ -3348,7 +3476,27 @@ impl Inf<'_> {
             Some(Shape::Known(Ty::Char)) => !n.contains("ascii"),
             _ => false,
         };
-        if is_builtin_scalar_method(n) && !not_scalar {
+        // (a value of a type parameter whose bound's trait has the method (`r.checked_mul(radix)` of `T: Helper`, #306):
+        // the trait's, as the code generator's bound_method_call, not the number's own)
+        let bound_trait = || {
+            if !self.prog.num_trait_methods.contains(n) || self.clo_depth != 0 {
+                return false;
+            }
+            let mut g = self.gen_ty(recv, 0);
+            while let Some(Ty::Ref(_, i)) = g {
+                g = Some(*i);
+            }
+            let Some(Ty::Param(i)) = g else { return false };
+            let Some(gens) = self.gen_root.and_then(|r| self.prog.sigs.get(r as usize)).map(|s| &s.generics) else { return false };
+            gens.get(i as usize).is_some_and(|(_, bs)| {
+                bs.iter().any(|b| {
+                    let tr = b.split('<').next().unwrap_or(b).trim();
+                    // (its supertraits' too: `T: Child` with `trait Child: Base` and Base's `checked_mul`)
+                    self.prog.dyn_methods(tr).iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n))
+                })
+            })
+        };
+        if is_builtin_scalar_method(n) && !not_scalar && !bound_trait() {
             let mut avs = vec![];
             for a in args {
                 avs.push(self.expr(a));
@@ -3912,6 +4060,19 @@ impl Inf<'_> {
                 }
                 self.known(Ty::Unit)
             }
+            // (a `Box<[T]>`'s, into a `Box<[T; N]>`: `Result<Box<[T; N]>, Box<[T]>>`, its T the uses' (miniz_oxide's
+            // `vec![0; N].into_boxed_slice().try_into().unwrap()` as a `Box<[u8; N]>` field))
+            "try_into" if self.prog.struct_index.contains_key("Result") && {
+                let root = self.find(r);
+                matches!(self.shape[root as usize], Some(Shape::Bx(_)) | Some(Shape::Known(Ty::Box(Ty::Slice(_)))))
+            } => {
+                let rb = self.prog.struct_index["Result"];
+                let t = self.var();
+                self.box_try_into.push((t, el));
+                let sl = self.with(Shape::Slc(el));
+                let bx = self.with(Shape::Bx(sl));
+                self.adt(rb, vec![t, bx])
+            }
             "try_into" if self.prog.struct_index.contains_key("TryFromSliceError") => {
                 let rb = self.prog.struct_index["Result"];
                 let eb = self.prog.struct_index["TryFromSliceError"];
@@ -3976,7 +4137,15 @@ impl Inf<'_> {
                 let sl = self.with(Shape::Slc(el));
                 self.with(Shape::Ref(n == "as_mut", sl))
             }
-            _ => self.var(),
+            // (a trait's method the program implements for the array or slice type, `[1u8, 2, 3].hash()` of
+            // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
+            _ => {
+                let d = self.deref_expr(r);
+                match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
+                    Some(id) => self.apply_recv(Some(id), avs, d),
+                    None => self.var(),
+                }
+            }
         }
     }
 
@@ -4068,6 +4237,15 @@ impl Inf<'_> {
             return match name {
                 "is_nan" | "is_finite" | "is_infinite" | "is_sign_negative" | "is_sign_positive" | "is_normal" | "is_subnormal" => self.known(Ty::Bool),
                 "to_bits" => self.known(if t == Ty::F32 { Ty::U32 } else { Ty::U64 }),
+                "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" => self.known(Ty::Array(intern(Ty::U8), if t == Ty::F32 { 4 } else { 8 })),
+                // (`x.to_int_unchecked::<i32>()`: the turbofish's integer, else what the use asks)
+                "to_int_unchecked" => match tf.first() {
+                    Some(GArg::Ty(pt)) => match self.parse_ty(pt) {
+                        Some(it) => self.known(it),
+                        None => self.var(),
+                    },
+                    _ => self.var(),
+                },
                 "total_cmp" => match self.prog.struct_index.get("Ordering") {
                     Some(&o) => self.known(Ty::Struct(o)),
                     None => self.var(),
@@ -4270,6 +4448,8 @@ impl Inf<'_> {
             "abs_diff" => self.var(),
             // (受け手の型がまだ分からない `c.len()` (chunks の要素など) も usize)
             "len" => self.known(Ty::Usize),
+            // (a number's `into()`: the type its uses ask for, `let s = x.into(); .. (s, n)` as an i32 (miniz_oxide))
+            "into" if args.is_empty() => self.var(),
             _ => self.known(Ty::Bool),
         }
     }

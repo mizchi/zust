@@ -344,6 +344,10 @@ pub struct Bk {
     pub masks: Vec<Vec<bool>>,
     /// The loans of each closure's captures by reference, by the closure's address
     pub cap_loans: HashMap<usize, Vec<u32>>,
+    /// The capture loans of closures whose result holds no reference, by the loan: the closure's type (its instance).
+    /// What such a closure borrows reaches no value but the closure and what holds it: a call's result of a type that
+    /// cannot hold it does not hold them (`v.iter().filter(|i| i.starts_with(&prefix)).collect::<Vec<&str>>()`)
+    pub confined: HashMap<u32, u32>,
     /// The use in a closure's body of the place a capture loan borrows itself (the first, not a part's: `p` of
     /// `println!("{:?}", p)` where `p.x += 5` makes the loan mutable), by the loan: where rustc reports its E0597
     pub cap_path_at: HashMap<u32, Sp>,
@@ -846,6 +850,95 @@ const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "BtIter", "BtIterMut", "DqIter", "Split", "SplitStr", "MatchIndices", "RSplitStr", "CharIndices", "Bytes", "SplitFn",
 ];
+
+/// Whether a closure's body ends only with values that borrow nothing: a literal (`"big"`, `&5`, a number) at each
+/// end of its `if`s, `match`es and blocks, or one that diverges (`panic!()`), and no `return` or `?` (Bk::confined:
+/// `v.map(|x| if x > threshold { "big" } else { "small" })` holds no loan of threshold, though its result is a `&str`)
+pub fn static_results(body: &Expr) -> bool {
+    static_tail(body, 0) && !may_exit(body, 0)
+}
+
+fn static_tail(e: &Expr, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let block = |b: &crate::parse::Block| match b.stmts.last() {
+        Some(crate::parse::Stmt::Expr(t, false)) => static_tail(t, depth + 1),
+        Some(crate::parse::Stmt::Let(..) | crate::parse::Stmt::Expr(_, true) | crate::parse::Stmt::Item(_)) | None => true,
+    };
+    match e {
+        Expr::Paren(x) => static_tail(x, depth + 1),
+        Expr::Lit(..) => true,
+        Expr::Ref(false, x) => matches!(strip_paren(x), Expr::Lit(..)),
+        Expr::If(_, b, els) => block(b) && els.as_deref().is_none_or(|x| static_tail(x, depth + 1)),
+        Expr::Match(_, arms) => arms.iter().all(|a| static_tail(&a.body, depth + 1)),
+        Expr::Block(_, _, b) => block(b),
+        Expr::Macro(p, ..) => p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "panic" | "unreachable" | "todo" | "unimplemented")),
+        _ => false,
+    }
+}
+
+/// Whether e may leave the closure it is in other than by its value: a `return` or a `?` (not one of a closure inside
+/// it, which leaves that one), or a macro whose tokens may write them
+fn may_exit(e: &Expr, depth: u32) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    let d = depth + 1;
+    let block = |b: &crate::parse::Block| {
+        b.stmts.iter().any(|st| match st {
+            crate::parse::Stmt::Expr(x, _) => may_exit(x, d),
+            crate::parse::Stmt::Let(_, _, init, els, _) => init.as_ref().is_some_and(|x| may_exit(x, d)) || els.is_some(),
+            crate::parse::Stmt::Item(_) => false,
+        })
+    };
+    match e {
+        Expr::Return(..) | Expr::Try(_) => true,
+        Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) => false,
+        Expr::Macro(_, toks, _) => toks.contains("return") || toks.contains('?'),
+        Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => may_exit(x, d),
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => may_exit(a, d) || may_exit(b, d),
+        Expr::Call(f, args) => may_exit(f, d) || args.iter().any(|a| may_exit(a, d)),
+        Expr::MethodCall(r, _, _, args, _) => may_exit(r, d) || args.iter().any(|a| may_exit(a, d)),
+        Expr::Tuple(es) | Expr::Array(es) => es.iter().any(|a| may_exit(a, d)),
+        Expr::Struct(_, fs, base) => fs.iter().any(|f| may_exit(&f.1, d)) || base.as_deref().is_some_and(|b| may_exit(b, d)),
+        Expr::Range(a, b, _) => a.as_deref().is_some_and(|x| may_exit(x, d)) || b.as_deref().is_some_and(|x| may_exit(x, d)),
+        Expr::If(c, b, els) => may_exit(c, d) || block(b) || els.as_deref().is_some_and(|x| may_exit(x, d)),
+        Expr::Match(x, arms) => may_exit(x, d) || arms.iter().any(|a| a.guard.as_ref().is_some_and(|g| may_exit(g, d)) || may_exit(&a.body, d)),
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b),
+        Expr::While(_, c, b) | Expr::For(_, _, c, b) => may_exit(c, d) || block(b),
+        Expr::Break(_, v, _) => v.as_deref().is_some_and(|x| may_exit(x, d)),
+    }
+}
+
+/// Whether a value of type t cannot hold a closure (Bk::confined): numbers, strs, references, slices, arrays, tuples and
+/// boxes of such types, the prelude's collections, `Option` and `Result` of them, and the program's structs that have
+/// no type or lifetime parameter. A closure's type, a trait object, a type parameter, a fn pointer or an iterator
+/// adapter may
+pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match t {
+        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) => holds_no_closure(prog, *i, depth + 1),
+        Ty::Struct(sid) => {
+            let st = &prog.structs[sid as usize];
+            let base = prog.base_of(sid);
+            let bs = &prog.structs[base as usize];
+            let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
+            let name = bs.name.strip_prefix("__p_").unwrap_or(&bs.name);
+            let container = name.starts_with("#tuple")
+                || (prelude && matches!(name, "Vec" | "VecDeque" | "Option" | "Result" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"));
+            if container {
+                return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));
+            }
+            // (the program's own, with no parameter that a closure or a borrow could be put in)
+            !prelude && bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()) && prog.closure_of_struct.get(&base).is_none()
+        }
+        Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
+        t => t.is_int(),
+    }
+}
 
 pub fn is_view(prog: &Program, sid: u32) -> bool {
     let b = prog.base_of(sid);
@@ -4795,7 +4888,15 @@ impl Cx<'_> {
                 self.bk.locals[l as usize].refs = true;
             }
             if self.bk.locals[l as usize].refs {
-                self.bk_ev(Ev::Def(l, srcs.to_vec()));
+                // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
+                // not what the closures whose results hold no reference borrow (Bk::confined))
+                let ty = self.bk.locals[l as usize].ty;
+                if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty, 0) {
+                    let kept: Vec<Src> = srcs.iter().copied().filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    self.bk_ev(Ev::Def(l, kept));
+                } else {
+                    self.bk_ev(Ev::Def(l, srcs.to_vec()));
+                }
                 let mut direct = vec![];
                 self.bk_direct(init, &mut direct);
                 if !direct.is_empty() {
@@ -5095,6 +5196,12 @@ impl Cx<'_> {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         out.extend(ls.iter().map(|&l| Src::Loan(l)));
                     }
+                }
+                // (a result that cannot hold a closure (`collect()`'s `Vec<&str>`): not what the closures of the chain
+                // whose results hold no reference borrow (Bk::confined))
+                if out.len() > n0 && !self.bk.confined.is_empty() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t, 0)) {
+                    let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    out.extend(tail);
                 }
             }
             Expr::Path(..) => {

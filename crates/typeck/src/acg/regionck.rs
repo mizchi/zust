@@ -61,6 +61,9 @@ impl Var {
 #[derive(Default)]
 pub struct Rg {
     pub on: bool,
+    /// Whether a bound's trait asks 'static of its `Self`, through its supertraits (`trait Animal<X>: 'static`), by
+    /// the trait's name (bound_self_static)
+    pub self_static: HashMap<String, bool>,
     /// The function may be checked (its own body, not a closure's), though the gate may have left it out
     pub eligible: bool,
     /// The `let` being lowered: where an error is reported for what has no position of its own (a block)
@@ -79,6 +82,13 @@ pub struct Rg {
     pub force: bool,
     /// The result is `impl Trait + 'static`: its hidden type's regions are 'static whatever the parameters are
     pub static_opaque: bool,
+    /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
+    /// hidden type must be one of them or 'static (rustc's member constraints, E0700)
+    pub member_lts: Option<Vec<String>>,
+    /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
+    /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
+    /// lifetime (rg_opaque_obligations)
+    pub opaque_hr: Vec<String>,
     pub began_late: bool,
     pub rerun: bool,
     /// Nesting of call_fn (this and what follows: where lowering is, written whether the check is on or not)
@@ -86,6 +96,13 @@ pub struct Rg {
     /// The lifetimes a path call writes on its type (`A::<'a>::new(..)`, `<A<'a> as Tr>::f(..)`): (the call's depth
     /// in call_fn, the callee, the lifetimes in the type's order). rg_call gives them to the impl's lifetimes
     pub call_self: Option<(u32, u32, Vec<String>)>,
+    /// The expression whose call's tree was taken last (rg_took_call), and the depth it was taken at: a method call
+    /// lowered as another expression (`x.m()` of an `x: &()` through `(&*x).m()`) gives the original that tree too
+    pub last_took: Option<(usize, u32)>,
+    /// The type arguments such a path writes on its type, when one of them has a fn pointer type (`Foo::<One>::new(..)`
+    /// with `type One = for<'a> fn(&'a (), &'a ())`): rg_call gives the impl's type parameters their trees, with what
+    /// the fn pointer types bind
+    pub call_self_tys: Option<(u32, u32, Vec<PTy>)>,
     /// The lifetimes a path call writes for the fn's own (`lt::<'a>()`, of a fn with no late-bound lifetime), the same
     /// way: rg_call gives them to the callee's own lifetimes, in order
     pub call_fn_lts: Option<(u32, u32, Vec<String>)>,
@@ -228,6 +245,10 @@ pub struct RgSt {
     /// Trait obligations whose impl is not general enough as their types show (a fn pointer type's binder against
     /// a region of the impl's that is not bound there): where, and the message
     pub hr_errs: Vec<(Sp, String)>,
+    /// The regions of an `impl Trait` result's hidden type (Rg::member_lts), and the regions each must be one of: the
+    /// lifetimes its bounds name, and 'static
+    pub members: Vec<u32>,
+    pub member_choices: Vec<u32>,
     /// How deep rel is in fn pointer types (rel_fn)
     pub fn_depth: u32,
     /// The pairs of regions (the value's, the place's, the variance) rel_fn relates within the outermost fn pointer
@@ -690,7 +711,7 @@ pub(crate) fn bound_trait(b: &str) -> &str {
 }
 
 /// The lifetimes a bound names, in order, but `'static`, `'_` and those a type within it binds (`for<'b> fn(&'b u32)`)
-fn bound_names(b: &str) -> Vec<String> {
+pub(crate) fn bound_names(b: &str) -> Vec<String> {
     let nested = nested_binder_lts(b);
     let mut lts: Vec<String> = vec![];
     let cs: Vec<char> = b.chars().collect();
@@ -741,7 +762,13 @@ fn refs_placeholder(prog: &Program, t: Ty, under: bool, depth: u32) -> bool {
     }
 }
 
-fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
+/// Every impl of the program's trait `tr` asks 'static of its self type: blanket impls only, each bounding its
+/// parameter by 'static (`impl<T: 'static> Tr for T`; Program::static_blankets)
+fn proj_needs_static(prog: &Program, tr: &str) -> bool {
+    prog.static_blankets.get(tr).copied().unwrap_or(false)
+}
+
+pub(crate) fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
     if depth > 16 {
         return false;
     }
@@ -753,6 +780,70 @@ fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// t has a type of two lifetimes or more in it (`BarImpl<'a, 'b>`), whose definition may require one to outlive the
+/// other (assoc_value_wf)
+fn has_lts_adt(prog: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match t {
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => has_lts_adt(prog, *i, depth + 1),
+        Ty::Struct(s) => prog.adt_regions.get(&prog.base_of(s)).is_some_and(|r| r.lts.len() >= 2) || prog.structs[s as usize].args.iter().any(|&a| has_lts_adt(prog, a, depth + 1)),
+        _ => false,
+    }
+}
+
+/// An impl's associated type's value is well formed by what the impl's header implies and declares: `type Bar =
+/// BarImpl<'a, 'b>` with `struct BarImpl<'a, 'b>(&'b mut FooImpl<'a, 'b>)`, whose field needs 'a: 'b, in `impl<'a,
+/// 'b> Foo for FooImpl<'a, 'b>` with `struct FooImpl<'a, 'b>(PhantomData<&'a &'b ()>)`, which implies 'b: 'a only,
+/// is not (E0478, regions/lifetime-not-long-enough-suggestion-regression-test-124563.rs). The item of the first value
+/// of the program's that is not, with the message. Only a value with a type of two lifetimes or more in it (a
+/// reference's own is wf.rs's, E0491). The impl's type parameters stand for `()`, a type with no regions: what they
+/// must outlive is not checked here. Not an impl whose trait's type arguments have regions, which imply bounds too
+pub fn assoc_value_wf(prog: &Program) -> Option<(u32, String)> {
+    let mut keys: Vec<u32> = prog.assoc_regions.keys().copied().collect();
+    keys.sort_unstable();
+    for ai in keys {
+        let Some(&ii) = prog.assoc_items.get(ai as usize) else { continue };
+        let a = &prog.assocs[ai as usize];
+        if ii >= prog.prelude_from || a.ngat != 0 || !has_lts_adt(prog, a.value, 0) {
+            continue;
+        }
+        if a.trait_args.as_ref().is_some_and(|ts| ts.iter().any(|&t| count(prog, t, 0) != Some(0))) {
+            continue;
+        }
+        let (codes, self_slots, outlives, trait_lts) = &prog.assoc_regions[&ai];
+        let n = codes.iter().chain(self_slots).chain(trait_lts).chain(outlives.iter().flat_map(|(x, y)| [x, y])).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
+        let mut rg = RgSt::default();
+        let lts: Vec<u32> = (0..n)
+            .map(|i| {
+                let v = rg.var();
+                rg.univ.push((v, format!("'{i}")));
+                v
+            })
+            .collect();
+        // (the impl's type parameters as `()`: a type with no regions, in the definitions' fields too)
+        let unit = vec![Ty::Unit; a.ngen];
+        let (self_ty, value) = (prog.subst(a.self_ty, &unit), prog.subst(a.value, &unit));
+        let targs: Vec<Option<RT>> = vec![];
+        // (what the self type implies; without its tree, what the value needs is not known to fail)
+        let Some(st) = rg.instantiate(prog, self_ty, Some(self_slots), &lts, &targs, &mut |me| me.var()) else { continue };
+        rg.implied(prog, self_ty, &st, 0);
+        for &(x, y) in outlives {
+            let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
+            if let (Some(x), Some(y)) = (m(x), m(y)) {
+                rg.known.push((x, y));
+            }
+        }
+        let Some(vt) = rg.instantiate(prog, value, Some(codes), &lts, &targs, &mut |me| me.var()) else { continue };
+        rg.wf(prog, value, &vt, Sp::default());
+        if rg.check().is_some() {
+            return Some((ii, "lifetime bound not satisfied (E0478)".to_string()));
+        }
+    }
+    None
 }
 
 /// A placeholder instance (zustc check of a generic fn nothing calls) in a program one of whose own structs or enums
@@ -794,6 +885,122 @@ fn bind_params(prog: &Program, g: Ty, c: Ty, sol: &mut [Option<Ty>], depth: u32)
 }
 
 /// The lifetimes a bound written as a string passes its trait (`GetRef<'a, isize>`: `'a`), in order
+/// Whether bound b's trait asks 'static of its `Self`, itself or through a supertrait (`trait Animal<X>: 'static`;
+/// Program::trait_self_outlives), remembered by the trait's name
+fn bound_self_static(prog: &Program, memo: &mut HashMap<String, bool>, b: &str) -> bool {
+    let tr = b.split('<').next().unwrap_or(b).trim();
+    if let Some(&k) = memo.get(tr) {
+        return k;
+    }
+    let mut todo: Vec<String> = vec![tr.to_string()];
+    let mut seen: Vec<String> = vec![];
+    let mut hit = false;
+    while let Some(t) = todo.pop() {
+        if seen.len() > 16 || seen.contains(&t) {
+            continue;
+        }
+        let short = t.rsplit("::").next().unwrap_or(&t).to_string();
+        let find = |m: &HashMap<String, Vec<String>>| m.get(&t).or_else(|| m.get(&short)).cloned();
+        if find(&prog.trait_self_outlives).unwrap_or_default().iter().any(|c| c == "static") {
+            hit = true;
+            break;
+        }
+        for sup in find(&prog.trait_supers).unwrap_or_default() {
+            todo.push(sup.split('<').next().unwrap_or(&sup).trim().to_string());
+        }
+        seen.push(t);
+    }
+    memo.insert(tr.to_string(), hit);
+    hit
+}
+
+/// The lifetimes the trait objects in t name in their traits' arguments (`dyn Animal<&'a i32>`: 'a, `dyn Animal<fn(&'a
+/// i32)>` too), which a trait object's region tree (its own lifetime only) does not hold, and their own lifetimes where
+/// written (`dyn Animal + 'a`), which the tree may have as a reference's around them. Not those a type alias's
+/// arguments name, which its body may not use (`type Erased<'a> = u8`); a fn pointer's binder lifetimes are no
+/// function's lifetimes, which the caller looks the names up among
+fn dyn_arg_lts(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::TySyn)>, out: &mut Vec<String>, depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    // (every lifetime t names, in a trait object's arguments)
+    fn named(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::TySyn)>, out: &mut Vec<String>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        match t {
+            PTy::Ref(l, _, i) => {
+                out.extend(l.iter().cloned());
+                named(i, aliases, out, depth + 1);
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => named(i, aliases, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().for_each(|x| named(x, aliases, out, depth + 1)),
+            PTy::Fn(ps, r) => {
+                ps.iter().for_each(|x| named(x, aliases, out, depth + 1));
+                named(r, aliases, out, depth + 1);
+            }
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    named(q, aliases, out, depth + 1);
+                }
+                if p.segs.len() == 1 && aliases.contains_key(&p.segs[0].name) {
+                    return;
+                }
+                for s in &p.segs {
+                    for a in &s.args {
+                        match a {
+                            GArg::Ty(x) | GArg::Bind(_, x) => named(x, aliases, out, depth + 1),
+                            GArg::Lifetime(l) => out.push(l.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    match b {
+                        crate::parse::Bound::Lifetime(l) => out.push(l.clone()),
+                        crate::parse::Bound::Trait(_, p) => named(&PTy::Path(None, p.clone()), aliases, out, depth + 1),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let args = |p: &crate::parse::Path, out: &mut Vec<String>, inside: bool| {
+        for s in &p.segs {
+            for a in &s.args {
+                match a {
+                    GArg::Ty(x) | GArg::Bind(_, x) => {
+                        if inside {
+                            named(x, aliases, out, depth + 1);
+                        }
+                        dyn_arg_lts(x, aliases, out, depth + 1);
+                    }
+                    GArg::Lifetime(l) if inside => out.push(l.clone()),
+                    _ => {}
+                }
+            }
+        }
+    };
+    match t {
+        PTy::Dyn(bs) => {
+            for b in bs {
+                match b {
+                    crate::parse::Bound::Trait(_, p) => args(p, out, true),
+                    // (and the object's own lifetime where it is written, `take::<dyn Animal + 'a>()`: not the default,
+                    // which the tree has as the reference's around it)
+                    crate::parse::Bound::Lifetime(l) => out.push(l.clone()),
+                }
+            }
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => dyn_arg_lts(i, aliases, out, depth + 1),
+        PTy::Tuple(ts) => ts.iter().for_each(|x| dyn_arg_lts(x, aliases, out, depth + 1)),
+        PTy::Path(_, p) if !(p.segs.len() == 1 && aliases.contains_key(&p.segs[0].name)) => args(p, out, false),
+        _ => {}
+    }
+}
+
 fn bound_lts(b: &str) -> Vec<String> {
     let (Some(i), Some(j)) = (b.find('<'), b.rfind('>')) else { return vec![] };
     let Some(inner) = b.get(i + 1..j) else { return vec![] };
@@ -1275,9 +1482,12 @@ impl RgSt {
         let sd = &prog.structs[base as usize];
         let nl = lts_of(prog, base);
         let ng = sd.generics.len();
-        // (a placeholder: covariant in its one region)
+        // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
+        // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
+        // (rg_hr_proj_ann), in which a projection is invariant)
         if sd.placeholder.is_some() {
-            let v: std::sync::Arc<[Var]> = vec![Var::Co; nl + ng].into();
+            let inv = !self.ph.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
+            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
             self.variance.insert(base, v.clone());
             return v;
         }
@@ -2390,6 +2600,60 @@ impl RgSt {
                 _ => {}
             }
         }
+        // (an `impl Trait` result's hidden type, before edition 2024: each of its regions is one of the lifetimes the
+        // bounds name, or 'static, the least that every universal region flowing into it outlives and that outlives
+        // every one it flows into (rustc's member constraints): with none, it captures a lifetime that does not appear
+        // in the bounds (E0700). `if c { a } else { b }` of `Ordinary<'a>` and `Ordinary<'b>` as `impl Trait<'a,
+        // 'b>`: neither 'a nor 'b is outlived by both)
+        if !self.members.is_empty() {
+            let mut radj: Vec<Vec<(u32, Sp)>> = vec![vec![]; n];
+            for &(a, b, sp) in &self.edges {
+                if (a as usize) < n && (b as usize) < n {
+                    radj[b as usize].push((a, sp));
+                }
+            }
+            // (the universal regions (and 'static) first met from r along g, with the edge that meets each)
+            let first_univ = |r: u32, g: &[Vec<(u32, Sp)>]| -> Vec<(usize, Sp)> {
+                let mut seen = vec![false; n];
+                seen[r as usize] = true;
+                let (mut st, mut out) = (vec![r], vec![]);
+                while let Some(x) = st.pop() {
+                    for &(y, sp) in &g[x as usize] {
+                        if seen[y as usize] {
+                            continue;
+                        }
+                        seen[y as usize] = true;
+                        match ix(y) {
+                            Some(j) => out.push((j, sp)),
+                            None => st.push(y),
+                        }
+                    }
+                }
+                out
+            };
+            let choices: Vec<usize> = self.member_choices.iter().filter_map(|&c| ix(c)).collect();
+            for &r in &self.members {
+                if (r as usize) >= n || ix(r).is_some() {
+                    continue;
+                }
+                // (only 'static flowing into it, or nothing: any of them may be the one)
+                let lower = first_univ(r, &radj);
+                if lower.iter().all(|&(l, _)| l == 0) {
+                    continue;
+                }
+                let upper = first_univ(r, &adj);
+                let fits = |c: usize| lower.iter().all(|&(l, _)| k[l][c]) && upper.iter().all(|&(u, _)| k[c][u]);
+                // (the one is the least of those that fit, which all the others outlive: with two unrelated ones (`s:
+                // &'a u8` as `impl Cap<'b> + Cap<'c>` with 'a: 'b and 'a: 'c), there is none, as in rustc
+                // (impl-trait/member-constraints/min-choice-reject-ambiguous.rs))
+                let fit: Vec<usize> = choices.iter().copied().filter(|&c| fits(c)).collect();
+                if !fit.iter().any(|&c| fit.iter().all(|&o| k[o][c])) {
+                    if let Some(&(_, sp)) = lower.iter().max_by_key(|x| (x.1.line, x.1.col)) {
+                        errs.push((sp, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
+                    }
+                }
+            }
+        }
         // (a trait obligation's placeholder: it is none of the regions of the outer universe, made before the
         // obligation (rustc's universes: `want_hrtb::<&u32>()` with `impl<'a> Foo<&'a isize> for &'a u32`), and it
         // outlives no region but those it is (it contains no point of the body: rustc's check_bound_universal_region,
@@ -2643,7 +2907,7 @@ impl Cx<'_> {
         // (or one whose fn pointer type names a lifetime it binds more than once: `x: for<'a> fn(Inv<&'a u8>, Inv<&'a
         // u8>)`, whose binder a flow may not split (rel_fn_binders))
         let names_bound_twice = |r: &RSigSyn| r.slots.iter().any(|cs| cs.iter().enumerate().any(|(i, &c)| c >= R_BOUND_N && cs[i + 1..].contains(&c)));
-        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice);
+        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {
@@ -2668,6 +2932,20 @@ impl Cx<'_> {
                     let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
                     if let (Some(x), Some(y)) = (m(a), m(b)) {
                         rg.known.push((x, y));
+                    }
+                }
+            }
+            // (an `impl Trait` result whose bounds name lifetimes, before edition 2024: its hidden type's regions, fresh,
+            // each to be one of those lifetimes or 'static (`impl Trait<'y>` of a `Cell<&'x u32>`: 'x must be 'y,
+            // impl-trait/region-escape-via-bound.rs). Not of a closure, whose tree is of its captures)
+            if let Some(names) = rg.member_lts.take().filter(|_| rg.ret.is_none() && !holds_closure(prog, ret_t, 0)) {
+                let choices: Option<Vec<u32>> = names.iter().map(|l| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect();
+                if let Some(mut choices) = choices {
+                    if let Some(tr) = rg.fresh(prog, ret_t).filter(|t| !t.is_empty()) {
+                        choices.push(STATIC);
+                        rg.members = tr.clone();
+                        rg.member_choices = choices;
+                        rg.ret = Some(tr);
                     }
                 }
             }
@@ -3051,6 +3329,7 @@ impl Cx<'_> {
     pub(crate) fn callee_needs_static(r: &RSigSyn) -> bool {
         let n = r.slots.len().saturating_sub(1);
         r.slots[..n].iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
+            || r.derived.iter().any(|d| d.2 == R_STATIC && d.0.starts_with("#proj:"))
     }
 
     pub(crate) fn needs_static(r: &RSigSyn) -> bool {
@@ -3188,7 +3467,7 @@ impl Cx<'_> {
                 // they write: `fn(_, &'a T) -> &'static T`)
                 let sp = crate::wf::pos_of(a).filter(|s| s.line != 0).unwrap_or(self.rg.let_sp);
                 self.rg_proj_wf(a, sp);
-                tr.or_else(|| self.rg_proj_ann(a, t)).or_else(|| if crate::ast_summary::has_infer(a) { self.rg_alias_ann(a, t).or_else(|| self.rg_fn_ann_holes(a, t)).or_else(|| self.rg.fresh(prog, t)) } else { None })
+                tr.or_else(|| self.rg_proj_ann(a, t)).or_else(|| self.rg_hr_proj_ann(a, t)).or_else(|| if crate::ast_summary::has_infer(a) { self.rg_alias_ann(a, t).or_else(|| self.rg_fn_ann_holes(a, t)).or_else(|| self.rg.fresh(prog, t)) } else { None })
             }
             // (a fn item with no type written (`let g = id;`): the local is of the item's type, whose own regions a
             // call through it takes afresh, its type arguments' are fixed (`let f = id::<&'static u32>;`))
@@ -3196,7 +3475,33 @@ impl Cx<'_> {
                 Some((it, itr)) if *it == t => Some(itr.clone()),
                 _ => self.rg.fresh(prog, t),
             },
-            None => self.rg.fresh(prog, t),
+            // (a value whose fn pointer types bind regions: the local's type binds them alike, with regions of its own
+            // in the same places, as an annotation of that type would (`let x = p;` of `p: Foo<for<'a> fn(&'a (), &'a
+            // ())>` is no `Foo<for<'a, 'b> fn(&'a (), &'b ())>` after, higher-ranked/higher-ranked-lifetime-equality.rs))
+            None => match &init_tree {
+                Some((it, itr)) if *it == t && !self.rg.late_bound.is_empty() && itr.iter().any(|v| self.rg.late_bound.contains(v)) => {
+                    let mut map: Vec<(u32, u32)> = vec![];
+                    let mut out = Vec::with_capacity(itr.len());
+                    for &v in itr {
+                        if !self.rg.late_bound.contains(&v) {
+                            out.push(self.rg.var());
+                            continue;
+                        }
+                        let n = match map.iter().find(|m| m.0 == v) {
+                            Some(m) => m.1,
+                            None => {
+                                let n = self.rg.var();
+                                self.rg.late_bound.push(n);
+                                map.push((v, n));
+                                n
+                            }
+                        };
+                        out.push(n);
+                    }
+                    Some(out)
+                }
+                _ => self.rg.fresh(prog, t),
+            },
         };
         let Some(tree) = tree else { return };
         if let Some(a) = ann {
@@ -3337,6 +3642,60 @@ impl Cx<'_> {
         let value = prog.assocs[ai as usize].value;
         let tr = self.rg.instantiate(prog, value, Some(&codes), &lts, &targs, &mut |me| me.var())?;
         (count(prog, t, 0) == Some(tr.len())).then_some(tr)
+    }
+
+    /// The tree of a projection of a placeholder's bound that binds the trait's lifetime, as a `let` or a parameter
+    /// writes it (`<T as Trait<'a>>::Type` with `T: for<'z> Trait<'z>`, `<I as Foo<&'a isize>>::A` with `I: for<'x>
+    /// Foo<&'x isize>`): its one region is the one region the path gives the trait, in which it is invariant
+    /// (variance), so that `<T as Trait<'a>>::Type` is no `<T as Trait<'b>>::Type` unless 'a and 'b are one
+    /// (associated-types/associated-types-subtyping-1.rs, -project-from-hrtb-in-fn-body.rs). Written as the shorthand
+    /// (`I::A`), a fresh one. Only a trait path whose arguments name one lifetime of the function's, or 'static
+    pub(crate) fn rg_hr_proj_ann(&mut self, ann: &PTy, t: Ty) -> Option<RT> {
+        let (PTy::Path(q, path), Ty::Struct(asid)) = (ann, t) else { return None };
+        let prog = self.prog;
+        prog.assoc_placeholder_of(asid)?;
+        if self.rg.ph.iter().any(|x| x.0 == asid) || count(prog, t, 0) != Some(1) {
+            return None;
+        }
+        if q.is_none() {
+            return (path.segs.len() == 2 && path.segs.iter().all(|s| s.args.is_empty())).then(|| vec![self.rg.var()]);
+        }
+        let tseg = path.segs.len().checked_sub(2).and_then(|k| path.segs.get(k))?;
+        // (the lifetimes the trait's arguments name: one, and nothing elided)
+        fn lts<'t>(t: &'t PTy, out: &mut Vec<&'t str>, depth: u32) -> Option<()> {
+            if depth > 8 {
+                return None;
+            }
+            match t {
+                PTy::Ref(Some(l), _, i) => {
+                    out.push(l);
+                    lts(i, out, depth + 1)
+                }
+                PTy::Ref(None, ..) | PTy::Fn(..) | PTy::Dyn(_) | PTy::Impl(_) | PTy::Macro(_) | PTy::Path(Some(_), _) => None,
+                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => lts(i, out, depth + 1),
+                PTy::Tuple(ts) => ts.iter().try_for_each(|x| lts(x, out, depth + 1)),
+                PTy::Path(None, p) => p.segs.iter().flat_map(|s| &s.args).try_for_each(|a| match a {
+                    GArg::Lifetime(l) => {
+                        out.push(l);
+                        Some(())
+                    }
+                    GArg::Ty(x) => lts(x, out, depth + 1),
+                    _ => None,
+                }),
+                PTy::Never | PTy::Infer => Some(()),
+            }
+        }
+        let mut named = vec![];
+        for a in &tseg.args {
+            match a {
+                GArg::Lifetime(l) => named.push(l.as_str()),
+                GArg::Ty(x) => lts(x, &mut named, 0)?,
+                _ => return None,
+            }
+        }
+        let [l] = named.as_slice() else { return None };
+        let r = if *l == "'static" { STATIC } else { self.rg.lt_names.iter().position(|x| x == l).and_then(|p| self.rg.lts.get(p).copied())? };
+        Some(vec![r])
     }
 
     /// The impl a projection written in the function selects (`<&'a () as Visitor<'d>>::Value`), where one impl's
@@ -3960,7 +4319,8 @@ impl Cx<'_> {
             return;
         }
         let sig0 = &prog.sigs[id as usize];
-        if !sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.tdb.lt_traits.contains(bound_trait(b)))) {
+        let fw = prog.fn_where_hr.get(&id);
+        if fw.is_none() && !sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.tdb.lt_traits.contains(bound_trait(b)))) {
             return;
         }
         let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
@@ -3993,6 +4353,32 @@ impl Cx<'_> {
                 }
                 self.rg_obligation(t, tree, b, pr.args.as_deref(), conc.as_deref(), &gn, targs, &scope, sp, 0);
             }
+        }
+        // (its where clauses on what is not a parameter under a binder of their own (Program::fn_where_hr): their
+        // subjects' regions as written, of the callee's lifetimes at the call, the binder's a placeholder each)
+        let (Some(ws), Some(all)) = (fw, all.as_ref()) else { return };
+        for w in ws {
+            let Some((codes, binder)) = w.hr.as_deref() else { continue };
+            let wt = prog.subst(w.ty, all);
+            if prog.has_param(wt) || prog.holds_placeholder(wt, 0) {
+                continue;
+            }
+            let v0 = self.rg.n;
+            let mut lv = lts.to_vec();
+            let mut wscope = scope.clone();
+            for l in binder {
+                let v = self.rg.var();
+                self.rg.univ.push((v, format!("{l}{HR_MARK}{}", w.tr)));
+                self.rg.hr.push((v, v0, sp, w.tr.clone()));
+                lv.push(v);
+                wscope.push((l.clone(), v));
+            }
+            let Some(wtree) = self.rg.instantiate(prog, w.ty, Some(codes), &lv, targs, &mut |me| me.var()) else { continue };
+            let conc: Option<Vec<Ty>> = w.args.as_ref().map(|a| a.iter().map(|&x| prog.subst(x, all)).collect());
+            if conc.as_ref().is_some_and(|a| a.iter().any(|&x| prog.holds_placeholder(x, 0))) {
+                continue;
+            }
+            self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &gn, targs, &wscope, sp, 0);
         }
     }
 
@@ -4124,9 +4510,65 @@ impl Cx<'_> {
             }
             let Some(all) = isol_all.as_ref() else { continue };
             let wt = prog.subst(w.ty, all);
-            let Some(wtree) = self.rg.instantiate(prog, w.ty, None, &[], &ptrees, &mut |me| me.var()) else { continue };
+            // (one on what is not a parameter, read from the header (Pred::hr): its subject's regions as written, of the
+            // head's lifetimes, and its own binder's a placeholder each (`where for<'a> &'a T: Foo<'static, T>`), as a
+            // bound's binder is (nll/issue-54302-cases.rs))
+            let (wtree, wscope) = match w.hr.as_deref() {
+                Some((codes, binder)) => {
+                    let v0 = self.rg.n;
+                    let mut lts = hl.clone();
+                    let mut scope = hscope.clone();
+                    for l in binder {
+                        let v = self.rg.var();
+                        self.rg.univ.push((v, format!("{l}{HR_MARK}{}", w.tr)));
+                        self.rg.hr.push((v, v0, sp, w.tr.clone()));
+                        lts.push(v);
+                        scope.push((l.clone(), v));
+                    }
+                    (self.rg.instantiate(prog, w.ty, Some(codes), &lts, &ptrees, &mut |me| me.var()), scope)
+                }
+                None => (self.rg.instantiate(prog, w.ty, None, &[], &ptrees, &mut |me| me.var()), hscope.clone()),
+            };
+            let Some(wtree) = wtree else { continue };
             let conc: Option<Vec<Ty>> = w.args.as_ref().map(|a| a.iter().map(|&x| prog.subst(x, all)).collect());
-            self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &[], &ptrees, &hscope, sp, depth + 1);
+            self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &[], &ptrees, &wscope, sp, depth + 1);
+        }
+    }
+
+    /// The bounds of an `impl Trait` result that bind lifetimes of their own (Rg::opaque_hr): obligations of its hidden
+    /// type t (rg_obligation), each of those lifetimes a placeholder, as a call's bound makes them. An impl of t's that
+    /// holds for some of them only (`impl MyTrait<&'static str> for Foo` of `-> impl for<'a> MyTrait<&'a str> { Foo }`)
+    /// is "implementation of `MyTrait` is not general enough", reported at the value returned (sp)
+    pub(crate) fn rg_opaque_obligations(&mut self, t: Ty, sp: Sp) {
+        let prog = self.prog;
+        let bs = std::mem::take(&mut self.rg.opaque_hr);
+        if prog.has_param(t) || prog.holds_placeholder(t, 0) || holds_closure(prog, t, 0) {
+            return;
+        }
+        // (a result whose tree the signature does not give (`-> impl for<'a> Tr<'a> + 'b`): one of its own, which the
+        // values returned flow to (rg_ret))
+        let tree = match self.rg.ret.clone() {
+            Some(tr) => tr,
+            None if count(prog, t, 0) == Some(0) => vec![],
+            None => match self.rg.fresh(prog, t) {
+                Some(tr) => {
+                    self.rg.ret = Some(tr.clone());
+                    tr
+                }
+                None => return,
+            },
+        };
+        let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+        for b in &bs {
+            let Some(mut pr) = crate::traits::preds_of(prog, t, &[b.as_str()], &[]).pop() else { continue };
+            // (arguments with a tuple in them, which pred_of leaves for `Fn(..)` sugar)
+            if pr.args.is_none() && b.find('<').is_some_and(|i| b.find('(').is_some_and(|j| j > i)) {
+                pr.args = crate::ast_summary::bound_args(b).and_then(|(_, a)| a.iter().map(|x| prog.resolve_g(x, &[]).ok()).collect());
+            }
+            if pr.args.as_ref().is_some_and(|a| a.iter().any(|&x| prog.has_param(x) || prog.holds_placeholder(x, 0))) {
+                continue;
+            }
+            self.rg_obligation(t, &tree, b, pr.args.as_deref(), pr.args.as_deref(), &[], &[], &scope, sp, 0);
         }
     }
 
@@ -4141,8 +4583,22 @@ impl Cx<'_> {
             return;
         }
         let tseg = &p.segs[p.segs.len() - 2];
-        if !tseg.args.is_empty() || !prog.tdb.lt_traits.contains(&tseg.name) || !(crate::regions::fn_ptr_ref(q, false, 0) || crate::regions::names_lt(q)) {
+        // (or one whose impls have a where clause under a binder of its own (`impl<T> RefFoo<T> for T where for<'a> &'a
+        // T: Foo<'static, T>`): its regions are the binder's, whatever the type writes. Its type arguments then choose
+        // the impl)
+        let hr_body = || prog.tdb.clauses.get(&tseg.name).is_some_and(|cs| cs.iter().any(|c| c.body.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()))));
+        let writes = crate::regions::fn_ptr_ref(q, false, 0) || crate::regions::names_lt(q);
+        // (or trait arguments that name lifetimes (`<u8 as Tr<&'s u8>>::f()` with `impl<T> Tr<&'static T> for u8`):
+        // they are related to the head's, which may need 's to be 'static)
+        let args_write = tseg.args.iter().any(|a| matches!(a, GArg::Lifetime(l) if l != "'_") || matches!(a, GArg::Ty(t) if crate::regions::names_lt(t)));
+        if !prog.tdb.lt_traits.contains(&tseg.name) || !(tseg.args.is_empty() && writes || hr_body() || args_write) {
             return;
+        }
+        let mut targs = vec![];
+        for a in &tseg.args {
+            let GArg::Ty(x) = a else { return };
+            let Ok(x) = self.parse_ty(x) else { return };
+            targs.push(x);
         }
         let Ok(t) = self.parse_ty(q) else { return };
         if prog.has_param(t) || prog.holds_placeholder(t, 0) {
@@ -4157,7 +4613,39 @@ impl Cx<'_> {
         let Some(tree) = self.rg_ann_tree(q, t) else { return };
         let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
         let sp = super::borrowck::pos(e);
-        self.rg_obligation(t, &tree, &tseg.name, None, Some(&[]), &[], &[], &scope, sp, 0);
+        // (the trait path as written, whose arguments' regions are related to the impl head's)
+        let (b, ga): (&str, Option<&[Ty]>) = if tseg.args.is_empty() || tseg.text.is_empty() { (&tseg.name, None) } else { (&tseg.text, Some(&targs)) };
+        self.rg_obligation(t, &tree, b, ga, Some(&targs), &[], &[], &scope, sp, 0);
+    }
+
+    /// A method call of an impl of trait tr whose where clauses are under binders of their own (Pred::hr): the impl's
+    /// obligation of the receiver's type (or what it points to, for `&self`), as a qualified path's makes it
+    /// (rg_qpath_obligation): `x.go()` with `impl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need` and only
+    /// `impl<U> Need for (&'static (), U)` is not general enough
+    pub(crate) fn rg_method_impl_obligation(&mut self, recv: &Expr, tr: &str, sp: Sp) {
+        let prog = self.prog;
+        if !self.rg_on() || !self.rg.inst_args.is_empty() {
+            return;
+        }
+        let Some((mut t, mut tree)) = self.rt_expr(recv) else { return };
+        // (the self type the impl selects: the receiver's, or through its references)
+        for _ in 0..3 {
+            if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+                return;
+            }
+            if prog.tdb.select(prog, t, tr, None).is_some() {
+                break;
+            }
+            match t {
+                Ty::Ref(_, i) if !tree.is_empty() => {
+                    t = *i;
+                    tree = tree[1..].to_vec();
+                }
+                _ => return,
+            }
+        }
+        let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+        self.rg_obligation(t, &tree, tr, None, None, &[], &[], &scope, sp, 0);
     }
 
     /// The region codes of a `let`'s annotation against the function's lifetimes, with those of an alias of a fn
@@ -4198,7 +4686,7 @@ impl Cx<'_> {
                 self.rg.dyn_infer = true;
                 let tree = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
                 self.rg.dyn_infer = false;
-                tree.or_else(|| self.rg_proj_ann(ann, t))
+                tree.or_else(|| self.rg_proj_ann(ann, t)).or_else(|| self.rg_hr_proj_ann(ann, t))
             }
         }
     }
@@ -4532,6 +5020,32 @@ impl Cx<'_> {
             sol
         };
         let mut targs: Vec<Option<RT>> = sol.iter().map(|t| t.and_then(|t| rg.fresh(prog, t))).collect();
+        // (a default method of a trait, called on a type whose impl's head gives the trait's type arguments regions
+        // (`impl DebugWith<dyn DebugContext> for Foo`: the object's default lifetime, 'static): the trait's type
+        // parameters' trees are the head's, which the arguments must meet (nll/issue-54779-anon-static-lifetime.rs))
+        if !ph_self && sig0.impl_of.is_none() {
+            if let (Some(tr), Some(&Some(st))) = (sig0.trait_of.as_deref(), sol.first()) {
+                if prog.tdb.lt_traits.contains(tr) && !prog.holds_placeholder(st, 0) {
+                    let n = prog.trait_ngen.get(tr).copied().unwrap_or(1).saturating_sub(1);
+                    let args: Option<Vec<Ty>> = (1..1 + n).map(|i| sol.get(i).copied().flatten()).collect();
+                    if let Some((c, isol)) = args.as_deref().and_then(|a| prog.tdb.select(prog, st, tr, Some(a))) {
+                        if let (Some(h), Some(ha)) = (c.head.as_deref(), c.args.as_deref()) {
+                            if ha.len() == n && h.trait_args.len() == n {
+                                let hl: Vec<u32> = h.lts.iter().map(|_| rg.var()).collect();
+                                let ptrees: Vec<Option<RT>> = isol.iter().map(|x| x.and_then(|t| rg.fresh(prog, t))).collect();
+                                for (i, (&hx, hc)) in ha.iter().zip(&h.trait_args).enumerate() {
+                                    let Some(Some(t)) = sol.get(1 + i).copied() else { continue };
+                                    let tr = rg.instantiate(prog, hx, Some(hc), &hl, &ptrees, &mut |me| me.var());
+                                    if let (Some(tr), Some(slot)) = (tr.filter(|tr| count(prog, t, 0) == Some(tr.len())), targs.get_mut(1 + i)) {
+                                        *slot = Some(tr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (a method of a placeholder's bound's trait: the trait's type arguments as the bound writes them, with their
         // regions (`F: FnLike<&'a isize, &'a isize>`: the function's 'a, both). A lifetime the function does not name is
         // the bound's own (`for<'a> FnLike<..>`): one fresh region for the call, which its arguments share)
@@ -4581,6 +5095,23 @@ impl Cx<'_> {
                 rg.dyn_infer = false;
                 if let Some(tr) = tr {
                     targs[first + i] = Some(tr);
+                }
+            }
+        }
+        // (the type arguments written on the impl's self type (`Foo::<One>::new(..)`): the impl's type parameters they
+        // fill have their trees, with the regions their fn pointer types bind (an alias's too): the result is a
+        // `Foo<One>`, not `Foo<Two>` (higher-ranked/higher-ranked-lifetime-equality.rs))
+        let wt = if self.rg.call_self_tys.as_ref().is_some_and(|x| x.0 == self.rg.depth && x.1 == id) { self.rg.call_self_tys.take() } else { None };
+        if let (Some((_, _, ts)), Some(Ty::Struct(ss))) = (wt, sig0.self_ty) {
+            let sargs = prog.structs[ss as usize].args.clone();
+            for (j, pt) in ts.iter().enumerate() {
+                let Some(&Ty::Param(g)) = sargs.get(j) else { continue };
+                let Some(Some(t)) = sol.get(g as usize).copied() else { continue };
+                let codes = self.rg_ann_codes(pt);
+                let flts = self.rg.lts.clone();
+                let tr = self.rg.instantiate(prog, t, Some(&codes), &flts, &[], &mut |me| me.var());
+                if let (Some(tr), Some(slot)) = (tr.filter(|tr| count(prog, t, 0) == Some(tr.len())), targs.get_mut(g as usize)) {
+                    *slot = Some(tr);
                 }
             }
         }
@@ -4742,11 +5273,64 @@ impl Cx<'_> {
                     rg.edge(x, y, sp);
                 }
             }
+            // (a parameter's projection whose trait's impls all ask 'static of their self type (`<&'a u8 as Tr>::Ty`
+            // with `impl<T: 'static> Tr for T`): the call proves its self type's regions outlive it, as rustc proves
+            // the projection well formed (implied-bounds/assoc-ty-wf-used-to-get-assoc-ty.rs))
+            for (paths, a, b) in &r.derived {
+                let Some(tr) = paths.strip_prefix("#proj:").map(|r| r.split('#').next().unwrap_or(r)) else { continue };
+                if proj_needs_static(prog, tr) {
+                    if let (Some(x), Some(y)) = (m(*a), m(*b)) {
+                        rg.edge(x, y, sp);
+                    }
+                }
+            }
             for (tp, b) in &r.ty_outlives {
                 let (Some(g), Some(y)) = (sig0.generics.iter().position(|x| x.0 == *tp), m(*b)) else { continue };
                 if let Some(Some(at)) = targs.get(g) {
                     for &x in at {
                         rg.edge(x, y, sp);
+                    }
+                }
+            }
+        }
+        // (a type parameter the callee bounds by 'static, or by a trait that asks 'static of its `Self` (`Y:
+        // Animal<X>` with `trait Animal<X>: 'static`): the type argument outlives 'static. Its tree's regions, and
+        // the lifetimes a trait object written as the argument names in its trait's arguments, which the tree does
+        // not hold (`foo::<dyn Animal<&'a i32>, &'a i32>()`, traits/object/issue-44454-1.rs))
+        let self_static_any = || *prog.self_static_any.get_or_init(|| prog.trait_self_outlives.values().any(|v| v.iter().any(|c| c == "static")));
+        if !through_trait && !prelude && (turbofish.is_some() || self_static_any()) {
+            let static_ty = |p: &str| rs.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(tp, c)| tp == p && *c == R_STATIC));
+            let mut stat: Vec<bool> = Vec::with_capacity(sig0.generics.len());
+            for (name, bs) in &sig0.generics {
+                let mut st = static_ty(name);
+                if !st && self_static_any() {
+                    st = bs.iter().any(|b| bound_self_static(prog, &mut rg.self_static, b));
+                    // (not of a trait object's own lifetime: an object of such a trait defaults to 'static in rustc,
+                    // where zustc's tree has the reference's around it (`take(x)` of `x: &'a dyn Animal`))
+                    let object = matches!(sol.get(stat.len()), Some(Some(Ty::Dyn(_))));
+                    if st && !object {
+                        if let Some(Some(at)) = targs.get(stat.len()) {
+                            for &x in at {
+                                rg.edge(x, STATIC, sp);
+                            }
+                        }
+                    }
+                }
+                stat.push(st);
+            }
+            if let Some(tf) = turbofish.filter(|_| stat.iter().any(|&x| x)) {
+                let first = sig0.trait_of.is_some() as usize;
+                for (i, a) in tf.iter().enumerate() {
+                    let GArg::Ty(pt) = a else { continue };
+                    if !stat.get(first + i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let mut ls = vec![];
+                    dyn_arg_lts(pt, &prog.aliases, &mut ls, 0);
+                    for l in ls.iter().filter(|l| *l != "'static") {
+                        if let Some(g) = rg.lt_names.iter().position(|n| n == l).and_then(|p| rg.lts.get(p).copied()) {
+                            rg.edge(g, STATIC, sp);
+                        }
                     }
                 }
             }
@@ -4821,6 +5405,8 @@ impl Cx<'_> {
         // through `impl Ext for dyn Tr {}`)
         let self_ref = sig0.has_self
             && (matches!((sig0.params.first(), sig0.impl_of), (Some(Ty::Ref(_, Ty::Struct(s))), Some(i)) if prog.base_of(*s) == prog.base_of(i))
+                // (of an impl for a primitive or `()`: `impl X for u8 { fn m(&self) -> &u8 }`)
+                || matches!((sig0.params.first(), sig0.self_ty), (Some(Ty::Ref(_, i)), Some(st)) if **i == st && !matches!(st, Ty::Struct(_) | Ty::Param(_) | Ty::Dyn(_)))
                 || matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Dyn(_)))) && prog.names[id as usize].starts_with("__dyn_")
                 || sig0.trait_of.is_some() && sig0.impl_of.is_none() && matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) && sig0.generics.first().is_some_and(|g| g.0 == "Self"));
         let self_r = if self_ref { ptrees.first().and_then(|t| t.as_ref()).and_then(|t| t.first().copied()).filter(|v| !substituted.contains(v)) } else { None };
@@ -4837,6 +5423,12 @@ impl Cx<'_> {
         });
         if let Some(rtr) = rtr {
             if count(prog, ret, 0) == Some(rtr.len()) {
+                // (the result's type is well formed, which the callee assumes of it: the caller proves what a struct
+                // or an enum in it that bounds a type parameter by 'static requires (`-> S<&'a T>` with `struct
+                // S<T: 'static>`: 'a: 'static of the call, nll/issue-57265-return-type-wf-check.rs))
+                if !prelude && has_static_bound_adt(prog, ret, 0) {
+                    rg.wf(prog, ret, &rtr, sp);
+                }
                 rg.last_call = Some((rg.depth, ret, rtr));
             }
         }
@@ -4844,6 +5436,25 @@ impl Cx<'_> {
 
     /// The tree of a method call's receiver as passed: recv's place, through `derefs` references, then borrowed again
     /// when the method takes `&self` / `&mut self` (passed as recv_ty)
+    /// The tree of the `&self` / `&mut self` receiver of a method of an impl for a primitive or another non-ADT type,
+    /// as passed (rg.recv): a reborrow of x below its `n` outer shared references (`x.m()` of `x: &&u8`), or of `&x`
+    /// for a place. The reborrow's region is a fresh one that x's outlives, as rg_recv's
+    pub(crate) fn rg_prim_recv(&mut self, x: &Expr, recv: &Expr, n: usize) {
+        self.rg.recv = None;
+        if !self.rg_on() {
+            return;
+        }
+        let Some((_, tr)) = self.rt_expr(x) else { return };
+        if tr.len() > n {
+            let sp = super::borrowck::pos(recv);
+            let r = self.rg.var();
+            self.rg.edge(tr[n], r, sp);
+            let mut tree = vec![r];
+            tree.extend_from_slice(&tr[n + 1..]);
+            self.rg.recv = Some((tree, sp));
+        }
+    }
+
     pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>) {
         self.rg.recv = None;
         if !self.rg_on() {
@@ -5560,7 +6171,19 @@ impl Cx<'_> {
             rg.cap_regions.push(v);
             v
         };
+        // (a type parameter's placeholder the function bounds by 'static (`P: 'static`): its region is 'static here
+        // too, as the function knows it (`move || Box::new(W(p)) as Box<dyn Tr + 'static>`))
+        let static_ph = match t {
+            Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some() => prog.placeholder_owner(s).is_some_and(|(f, k)| {
+                let sig = &prog.sigs[f as usize];
+                sig.generics.get(k as usize).is_some_and(|(n, bs)| {
+                    bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC))
+                })
+            }),
+            _ => false,
+        };
         let tr = match codes {
+            _ if static_ph && count(prog, t, 0) == Some(1) => Some(vec![STATIC]),
             // (one of the function's universal regions: that; one of its locals' (not universal there): as above)
             Some(cs) if count(prog, t, 0) == Some(cs.len()) => Some(cs.iter().map(|&c| if c == R_ELIDED { cap(&mut self.rg) } else { self.rg.clo_reg(c) }).collect()),
             _ => self.rg.fresh(prog, t).map(|tr| tr.iter().map(|_| cap(&mut self.rg)).collect()),
@@ -5907,6 +6530,35 @@ impl Cx<'_> {
         self.rg.calls.insert(key, (t, w));
     }
 
+    /// After `e` was lowered as another expression (`(&*x).m()`, `<u8 as X>::m(x)`), evaluated at this depth: the
+    /// tree of the call that was taken last, of the type of e's value, is e's too, where that call is an expression
+    /// the lowering made (kept since kept0), not one that e holds (a receiver `id(x)`). took0: rg.last_took before e
+    /// (taken)
+    pub(crate) fn rg_alias_lowered(&mut self, e: &Expr, took0: Option<(usize, u32)>, kept0: usize, ty: Option<Ty>) {
+        let ek = e as *const Expr as usize;
+        match self.rg.last_took {
+            Some((k, d)) if k != ek && d == self.rg.depth && self.rg.on => {
+                let lowered = self.keep.get(kept0..).is_some_and(|ks| ks.iter().any(|b| &**b as *const Expr as usize == k));
+                if let Some(x) = self.rg.calls.get(&k).cloned().filter(|x| lowered && ty == Some(x.0)) {
+                    self.rg.calls.entry(ek).or_insert(x);
+                    self.rg.last_took = Some((ek, d));
+                }
+            }
+            None => self.rg.last_took = took0,
+            _ => {}
+        }
+    }
+
+    /// The tree of the call `from` is also `to`'s, an expression lowered as it (rt_expr reads either)
+    pub(crate) fn rg_alias_call(&mut self, from: &Expr, to: &Expr) {
+        if !self.rg.on {
+            return;
+        }
+        if let Some(x) = self.rg.calls.get(&(from as *const Expr as usize)).cloned() {
+            self.rg.calls.entry(to as *const Expr as usize).or_insert(x);
+        }
+    }
+
     pub(crate) fn rg_took_call(&mut self, e: &Expr) {
         // (only the call made by this expression's own call_fn: one level below)
         // (read first: taking it would make the state of a check that wrote none)
@@ -5916,6 +6568,7 @@ impl Cx<'_> {
         if let Some((d, t, tr)) = self.rg.last_call.take() {
             if d == self.rg.depth + 1 {
                 self.rg.calls.insert(e as *const Expr as usize, (t, tr));
+                self.rg.last_took = Some((e as *const Expr as usize, self.rg.depth));
             }
         }
     }
@@ -6116,7 +6769,7 @@ fn dyn_arg_tokens(s: &str) -> Vec<(String, bool)> {
     out
 }
 
-fn has_fn_ty(t: Ty, depth: u32) -> bool {
+pub(crate) fn has_fn_ty(t: Ty, depth: u32) -> bool {
     if depth > 8 {
         return false;
     }

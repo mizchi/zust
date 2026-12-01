@@ -28,6 +28,9 @@ pub enum Shape {
     Clo(u32, u32),
     /// `Box<T>`
     Bx(u32),
+    /// A fn pointer type with variables in it (`fn(u32) -> _` written in a `let`): adt_args[start..start+n] are its
+    /// parameters, the one after its result
+    Fnp(u32, u32),
 }
 
 /// What an impl's type parameter is bound to while fits matches its self type: a type variable, or a known type
@@ -321,7 +324,7 @@ impl Solver<'_> {
             match self.shape[ti] {
                 Some(Shape::Ref(_, i) | Shape::Arr(i, _) | Shape::Slc(i) | Shape::Ptr(_, i) | Shape::Bx(i)) => stack.push(i),
                 Some(Shape::Adt(_, st, n)) => stack.extend_from_slice(&self.adt_args[st as usize..(st + n) as usize]),
-                Some(Shape::Clo(st, n)) => stack.extend_from_slice(&self.adt_args[st as usize..(st + n + 1) as usize]),
+                Some(Shape::Clo(st, n) | Shape::Fnp(st, n)) => stack.extend_from_slice(&self.adt_args[st as usize..(st + n + 1) as usize]),
                 _ => {}
             }
         }
@@ -583,6 +586,30 @@ impl Solver<'_> {
             // `&[T; N]` を `&[T]` に渡す (強制変換): 要素の型だけ単一化する
             (Some(Shape::Slc(x)), Some(Shape::Arr(y, _)))
             | (Some(Shape::Arr(y, _)), Some(Shape::Slc(x))) => self.unify(x, y),
+            // (a fn pointer type with holes: one type with another such type or a fn pointer type of its arity, its
+            // parameters and result each the other's; a closure coerced to it gives them too)
+            (Some(Shape::Fnp(s1, n1)), Some(Shape::Fnp(s2, n2))) if n1 == n2 => {
+                self.link(a, b);
+                for i in 0..=n1 {
+                    let (p, q) = (self.adt_args[(s1 + i) as usize], self.adt_args[(s2 + i) as usize]);
+                    self.unify(p, q);
+                }
+            }
+            (Some(Shape::Fnp(st, n)), Some(Shape::Known(Ty::Fn(f)))) | (Some(Shape::Known(Ty::Fn(f))), Some(Shape::Fnp(st, n))) if f.params.len() == n as usize => {
+                let (fr, kr) = if matches!(self.shape[a as usize], Some(Shape::Fnp(..))) { (a, b) } else { (b, a) };
+                self.link(fr, kr);
+                for (i, &t) in f.params.iter().chain([&f.ret]).enumerate() {
+                    let k = self.known(t);
+                    let p = self.adt_args[st as usize + i];
+                    self.unify(p, k);
+                }
+            }
+            (Some(Shape::Fnp(s1, n1)), Some(Shape::Clo(s2, n2))) | (Some(Shape::Clo(s2, n2)), Some(Shape::Fnp(s1, n1))) if n1 == n2 => {
+                for i in 0..=n1 {
+                    let (p, q) = (self.adt_args[(s1 + i) as usize], self.adt_args[(s2 + i) as usize]);
+                    self.unify(p, q);
+                }
+            }
             (Some(Shape::Clo(s1, n1)), Some(Shape::Clo(s2, n2))) if n1 == n2 => {
                 self.link(a, b);
                 for i in 0..=n1 {
@@ -653,7 +680,7 @@ impl Solver<'_> {
             let r = self.find(f);
             match self.shape[r as usize] {
                 Some(Shape::Ref(_, i)) | Some(Shape::Bx(i)) => f = i,
-                Some(Shape::Clo(st, k)) if k as usize == n => {
+                Some(Shape::Clo(st, k) | Shape::Fnp(st, k)) if k as usize == n => {
                     let vs = self.adt_args[st as usize..=(st + k) as usize].to_vec();
                     return Some((vs[..n].to_vec(), vs[n]));
                 }
@@ -888,6 +915,59 @@ impl Solver<'_> {
         }
     }
 
+    /// An integer literal's variable passed as a type parameter that a where clause of the fn's bounds through a
+    /// reference to it (`fn foo1<T>(x: &T) where for<'a, 'b> &'a T: Bar<'b>` and `impl<'a, 'b> Bar<'b> for &'a u32`
+    /// only, called as `foo1(&42)`): the one integer type whose reference implements those traits, as rustc selects
+    /// `&{integer}: Bar<'b>`, not the i32 default
+    #[inline]
+    pub fn int_lit_by_preds(&mut self, id: u32, pv: &[Option<u32>]) {
+        let prog = self.prog;
+        let any = *prog.ref_preds.get_or_init(|| prog.fn_preds.values().flatten().any(|p| matches!(p.0, crate::types::TySyn::Ref(..))));
+        if any {
+            self.int_lit_by_ref_preds(id, pv);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn int_lit_by_ref_preds(&mut self, id: u32, pv: &[Option<u32>]) {
+        let prog = self.prog;
+        let Some(preds) = prog.fn_preds.get(&id) else { return };
+        let generics = &prog.sigs[id as usize].generics;
+        for (t, q, bounds) in preds {
+            let crate::types::TySyn::Ref(m, inner) = t else { continue };
+            let crate::types::TySyn::Named(n) = &**inner else { continue };
+            if !q.is_empty() || bounds.is_empty() {
+                continue;
+            }
+            let Some(v) = generics.iter().position(|g| &g.0 == n).and_then(|g| pv.get(g).copied().flatten()) else { continue };
+            let root = self.find(v);
+            if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let user = |tr: &str| prog.traits.get(tr).is_some_and(|ds| ds.iter().all(|&d| prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < prog.prelude_from)));
+            let trs: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).collect();
+            if !trs.iter().all(|tr| user(tr)) {
+                continue;
+            }
+            let mut hit = None;
+            for it in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
+                let rt = Ty::Ref(*m, crate::types::intern(it));
+                if trs.iter().all(|tr| prog.implements(rt, tr)) {
+                    if hit.is_some() {
+                        hit = None;
+                        break;
+                    }
+                    hit = Some(it);
+                }
+            }
+            if let Some(it) = hit {
+                let k = self.known(it);
+                self.unify(v, k);
+            }
+        }
+    }
+
     /// An integer literal's variable passed as a type parameter bounded by traits of the program's (`foo2(42)` with
     /// `fn foo2<I: Foo>` and `impl Foo for isize` only): the one integer type that implements them, as rustc selects
     /// `{integer}: Foo`, not the i32 default
@@ -1003,6 +1083,14 @@ impl Solver<'_> {
                     args.push(self.resolve(v)?);
                 }
                 self.prog.instantiate(b, args).ok().map(Ty::Struct)
+            }
+            Some(Shape::Fnp(st, n)) => {
+                let mut ps = vec![];
+                for i in 0..n {
+                    ps.push(self.resolve(self.adt_args[(st + i) as usize])?);
+                }
+                let ret = self.resolve(self.adt_args[(st + n) as usize])?;
+                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: ps, ret })))
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値
@@ -1316,6 +1404,7 @@ impl Solver<'_> {
                 }
                 let prog = self.prog;
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+                self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
                 // (a generic fn returning `impl Trait`, with its arguments known: the type of its body for them)
                 if let Some(body) = prog.opaque_generic.get(&id).cloned().filter(|_| OPAQUE_DEPTH.with(|d| d.get() < 4)) {
@@ -1709,7 +1798,7 @@ impl Solver<'_> {
                 }
             }
             (FitBind::Ty(t), FitBind::Var(x)) | (FitBind::Var(x), FitBind::Ty(t)) => match (sh(self, x), t) {
-                (None, _) | (Some(Shape::Clo(..)), _) => true,
+                (None, _) | (Some(Shape::Clo(..) | Shape::Fnp(..)), _) => true,
                 (Some(Shape::Known(u)), t) => self.fit_compat(FitBind::Ty(u), FitBind::Ty(t), depth),
                 (Some(Shape::Adt(bs, st, l)), Ty::Struct(sid)) => {
                     if prog.base_of(sid) != bs {
@@ -1731,7 +1820,7 @@ impl Solver<'_> {
                     return true;
                 }
                 match (sh(self, x), sh(self, y)) {
-                    (None, _) | (_, None) | (Some(Shape::Clo(..)), _) | (_, Some(Shape::Clo(..))) => true,
+                    (None, _) | (_, None) | (Some(Shape::Clo(..) | Shape::Fnp(..)), _) | (_, Some(Shape::Clo(..) | Shape::Fnp(..))) => true,
                     (Some(Shape::Known(t)), _) => self.fit_compat(FitBind::Ty(t), FitBind::Var(y), depth),
                     (_, Some(Shape::Known(t))) => self.fit_compat(FitBind::Var(x), FitBind::Ty(t), depth),
                     (Some(Shape::Adt(b1, s1, l1)), Some(Shape::Adt(b2, s2, l2))) => {
@@ -1979,6 +2068,7 @@ pub fn shape_tag(s: &Option<Shape>) -> u8 {
         Some(Shape::Ptr(..)) => 6,
         Some(Shape::Clo(..)) => 7,
         Some(Shape::Bx(_)) => 8,
+        Some(Shape::Fnp(..)) => 9,
     }
 }
 

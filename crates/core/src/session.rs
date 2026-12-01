@@ -1386,6 +1386,8 @@ impl Session {
                             let e = match (e.strip_prefix('\u{2}'), it.kind) {
                                 // (`\u{2}msg`: an impl member's error that is at its impl's header)
                                 (Some(m), ItemKind::ImplMember(h)) => format!("{}:1: {m}", items[h as usize].line),
+                                // (E0223 of `<&'iter I>::Item`: at the projection as the item writes it)
+                                _ if e.starts_with("ambiguous associated type `") => ambiguous_assoc_at(&e, it, &src).unwrap_or_else(|| relocate(e, it, &src)),
                                 _ => relocate(e.trim_start_matches('\u{2}').to_string(), it, &src),
                             };
                             let e = ret_type_line(e, &src, it);
@@ -2328,6 +2330,7 @@ impl Session {
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
+        prog.note_num_trait_methods();
         if !prog.variant_shadowed.is_empty() {
             imported_prelude_variants(&mut prog, &src, &items[..user]);
         }
@@ -2355,6 +2358,10 @@ impl Session {
         if let Some(e) = (self.checking && has_dyn).then(|| dyn_in_signature(&prog, &src, &items)).flatten() {
             // (the program's own `dyn` scan, when it found one: at the `dyn`, naming the trait rustc names)
             return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
+        }
+        // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
+        if let Some(e) = fn_ref_cast_const(&prog, src0) {
+            return Err(e);
         }
         // (E0080: a const's or a static's value that reads an extern static, `static X: u32 = symbol;`, which constant
         // evaluation cannot; rustc's E0133 is on the same line)
@@ -2446,6 +2453,23 @@ impl Session {
         });
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
+        // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
+        // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
+        // comment, which the blanked copy keeps the positions of)
+        // (the copy only for a source that names one: this runs on every check)
+        let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
+        let named = lints.iter().any(|l| src.contains(l));
+        let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
+        prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
+            code.match_indices(lint).any(|(i, _)| {
+                let Some(open) = code[..i].rfind('(') else { return false };
+                if code[open..i].contains(')') {
+                    return false;
+                }
+                let head = code[code[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open].trim();
+                (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
+            })
+        });
         // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
@@ -2553,10 +2577,35 @@ impl Session {
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
-        if deny_coherence_leak {
-            if let Some(e) = coherence_leak_error(&sums, &items, user) {
-                return Err(e);
-            }
+        if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = adt_proj_wf_error(&src, &items, user.min(sums.len())) {
+            return Err(e);
+        }
+        if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = proj_elision_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = global_pred_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = global_clause_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = fnptr_lub_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
+            return Err(e);
         }
         if let Some(e) = deferred_unused {
             return Err(e);
@@ -2583,23 +2632,53 @@ impl Session {
             let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
             let mut all = true;
             let mut extra = vec![];
+            // (the regions of the head, which a subject's codes are of)
+            let head_lts: Vec<String> = sm.impl_head.as_ref().map(|h| h.lts.clone()).unwrap_or_default();
+            let head_self: &[u8] = sm.impl_head.as_ref().map(|h| h.self_slots.as_slice()).unwrap_or(&[]);
             for (subj, bounds) in &preds {
                 if subj.starts_with('\'') || gn.contains(&subj.as_str()) {
                     continue;
                 }
-                let ty = if subj.starts_with("for") && subj[3..].trim_start().starts_with('<') {
-                    None
-                } else {
-                    crate::ast_summary::ty_of_text(subj, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok())
+                // (a subject under a binder of its own, `for<'a> &'a T: Foo<'static, T>`: its type, with the binder's
+                // lifetimes in its codes, which the region check makes placeholders of)
+                let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn, head_self);
+                let ty = match &hr {
+                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok()),
+                    None => None,
                 };
                 let Some(ty) = ty else {
                     all = false;
                     continue;
                 };
-                let bs: Vec<&str> = bounds.iter().map(|b| b.as_str()).filter(|b| !b.starts_with('\'')).collect();
-                let ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
+                // (a bound under a binder, `(): for<'a> Array<'a, Element = ()>`: its body, the trait solver leaving
+                // lifetimes out (associated-types/assoc-type-element-mismatch-in-hrtb.rs))
+                let unbind = |b: &str| -> String {
+                    let Some(r) = b.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')) else { return b.to_string() };
+                    let mut depth = 0;
+                    for (i, c) in r.char_indices() {
+                        match c {
+                            '<' => depth += 1,
+                            '>' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return r[i + 1..].trim_start().to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    b.to_string()
+                };
+                let owned: Vec<String> = bounds.iter().filter(|b| !b.starts_with('\'')).map(|b| unbind(b)).collect();
+                let bs: Vec<&str> = owned.iter().map(|b| b.as_str()).collect();
+                let mut ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
                 if ps.len() != bs.iter().filter(|b| !b.starts_with('?')).count() {
                     all = false;
+                }
+                if let Some((_, codes, binder)) = hr {
+                    for p in &mut ps {
+                        p.hr = Some(Box::new((codes.clone(), binder.clone())));
+                    }
                 }
                 extra.extend(ps);
             }
@@ -2610,6 +2689,131 @@ impl Session {
             where_all.insert(ii, all);
         }
         let read_all = |ii: usize| -> bool { where_all.get(&ii).copied().unwrap_or(true) };
+        // (a fn's where clauses on what is not a parameter under a binder of their own, `fn need<T>() where for<'a> &'a
+        // T: Foo<'static>`, from its header's text: obligations of its calls, the binder's lifetimes placeholders
+        // (Program::fn_where_hr))
+        if !prog.tdb.lt_traits.is_empty() {
+            for id in 0..prog.sigs.len() {
+                let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
+                let sig = &prog.sigs[id];
+                // (a free fn, or a method of an impl or a trait: an item of its own, `ImplMember` / `TraitMember`)
+                if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) || (matches!(items[ii].kind, ItemKind::Normal) && (sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()))) {
+                    continue;
+                }
+                // (a generic fn's header that writes a binder in a where clause; the comments are blanked only then)
+                let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+                let rh = raw.split('{').next().unwrap_or("");
+                if sig.generics.is_empty() || !writes_binder(rh) || !rh.contains("where") {
+                    continue;
+                }
+                let text = blank_comments(raw);
+                let head = text.split('{').next().unwrap_or("");
+                let Some(preds) = where_preds(head) else { continue };
+                let gn: Vec<String> = sig.generics.iter().map(|g| g.0.clone()).collect();
+                let gn: Vec<&str> = gn.iter().map(|g| g.as_str()).collect();
+                let lts: Vec<String> = sig.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+                let mut out = vec![];
+                for (subj, bounds) in &preds {
+                    // (`Self` in a method's subject: not read)
+                    if !subj.trim_start().starts_with("for") || subj.contains("Self") {
+                        continue;
+                    }
+                    let Some((body, codes, binder)) = crate::regions::where_subject_codes(subj, &lts, &gn, &[]) else { continue };
+                    if binder.is_empty() || gn.contains(&body.trim()) {
+                        continue;
+                    }
+                    let Some(ty) = crate::ast_summary::ty_of_text(&body, None).and_then(|t| prog.resolve_g(&t, &gn).ok()) else { continue };
+                    let bs: Vec<&str> = bounds.iter().map(|b| b.trim()).filter(|b| !b.starts_with('\'') && !b.starts_with('?') && !b.starts_with("for")).collect();
+                    for mut p in crate::traits::preds_of(&prog, ty, &bs, &gn) {
+                        if prog.tdb.lt_traits.contains(&p.tr) {
+                            p.hr = Some(Box::new((codes.clone(), binder.clone())));
+                            out.push(p);
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    prog.fn_where_hr.insert(id as u32, out);
+                }
+            }
+        }
+        // (a fn's where clause on a projection of its type parameter's GAT under a binder (`for<'a> I::Item<'a>: Sized`),
+        // where the GAT asks `Self: 'a` of that lifetime: it must hold for every 'a, so the parameter outlives 'static,
+        // as rustc takes it ("due to a current limitation of the type system", generic-associated-types/bugs/
+        // hrtb-implied-3.rs): its signature gets `I: 'static`)
+        // (the fns first: a generic free fn whose header writes such a clause; the traits' members are read only then)
+        let mut cands: Vec<(usize, usize, Vec<(String, Vec<String>)>)> = vec![];
+        for id in 0..prog.sigs.len() {
+            let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
+            let sig = &prog.sigs[id];
+            if sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() {
+                continue;
+            }
+            let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+            let rh = raw.split('{').next().unwrap_or("");
+            if !writes_binder(rh) || !rh.contains("where") || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
+                continue;
+            }
+            let text = blank_comments(raw);
+            let Some(preds) = where_preds(text.split('{').next().unwrap_or("")) else { continue };
+            if preds.iter().any(|(subj, _)| gat_projection_under_binder(subj).is_some()) {
+                cands.push((id, ii, preds));
+            }
+        }
+        let mut gat_self: Vec<(String, String, usize)> = vec![];
+        // (a trait's members are items of their own, `TraitMember(header)`)
+        for ii in 0..if cands.is_empty() { 0 } else { user.min(items.len()) } {
+            let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+            let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+            let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+            if raw.contains("Self") && raw.contains("where") && raw.contains("type") {
+                // (a member that is an associated type's declaration, not a method whose body writes one's text)
+                let text = blank_comments(raw);
+                let Some(decl) = assoc_type_decl(&text) else { continue };
+                for (g, k) in gat_self_outlives(decl) {
+                    gat_self.push((tr.rsplit("::").next().unwrap_or(tr).to_string(), g, k));
+                }
+            }
+        }
+        if !gat_self.is_empty() {
+            for (id, ii, preds) in cands {
+                let sig = &prog.sigs[id];
+                let bounded = |p: &str, tr: &str| sig.generics.iter().any(|(g, bs)| g == p && bs.iter().any(|b| bound_text_trait(b) == tr)) || preds.iter().any(|(s, bs)| s.trim() == p && bs.iter().any(|b| bound_text_trait(b) == tr));
+                let mut statics: Vec<String> = vec![];
+                for (subj, _) in &preds {
+                    let Some((binder, p, tr, g, lts)) = gat_projection_under_binder(subj) else { continue };
+                    if !sig.generics.iter().any(|x| x.0 == p) || statics.contains(&p) {
+                        continue;
+                    }
+                    let hit = gat_self.iter().any(|(t, n, k)| *n == g && tr.as_deref().map_or_else(|| bounded(&p, t), |q| q == t) && lts.get(*k).is_some_and(|l| binder.contains(l)));
+                    if hit {
+                        statics.push(p);
+                    }
+                }
+                if statics.is_empty() {
+                    continue;
+                }
+                let sig = &mut prog.sigs[id];
+                match sig.regions.as_mut() {
+                    Some(r) => {
+                        let r = std::sync::Arc::make_mut(r);
+                        for p in statics {
+                            r.ty_outlives.push((p, crate::types::R_STATIC));
+                        }
+                    }
+                    None => {
+                        let Some(mut f) = parse_fn(&src, &items[ii])? else { continue };
+                        for gp in f.sig.generics.params.iter_mut() {
+                            if let crate::parse::GParam::Ty(n, bs, _) = gp {
+                                if statics.contains(n) {
+                                    bs.push(crate::parse::Bound::Lifetime("'static".to_string()));
+                                }
+                            }
+                        }
+                        sig.regions = crate::regions::sig_regions(&f.sig, None, &[], &[]).map(|b| std::sync::Arc::new(*b));
+                    }
+                }
+            }
+        }
         // (the auto traits among the program's traits' supertraits, which the summaries leave out: `trait Foo: Send`,
         // `trait Foo where Self: Sync`, from the header's text)
         if !prog.tdb.user.is_empty() {
@@ -2646,6 +2850,13 @@ impl Session {
         }
         // (E0277: a static is reachable from every thread, so its type must be Sync. After the auto traits of the
         // program's traits' supertraits are known: a `&dyn Stage` of `trait Stage: Sync` is Sync)
+        // (E0478: an impl's associated type's value well formed by what the impl's header implies)
+        if !prog.assoc_regions.is_empty() {
+            if let Some((ii, m)) = crate::acg::regionck::assoc_value_wf(&prog) {
+                let line = items.get(ii as usize).map_or(0, |it| it.line);
+                return Err(format!("{line}:1: {m}"));
+            }
+        }
         if let Some((ci, tn)) = crate::acg::static_not_sync(&prog) {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
             return Err(format!("{line}:1: `{tn}` cannot be shared between threads safely: the type of a `static` must be Sync (E0277)"));
@@ -2811,6 +3022,19 @@ impl Session {
         }
         // (E0277 / E0271: a non-generic fn's `-> impl Tr` return: the type its body gives holds Tr, by the trait solver
         // (`fn test() -> impl Test { () }` with no `impl Test for ()`))
+        // (a fn pointer type's binder lifetime as a GAT's argument where the GAT asks `T: 'a` of it: T outlives every
+        // lifetime, so 'static (generic-associated-types/issue-91139.rs))
+        if let Some(e) = gat_binder_outlives_error(&sums, &src, &items, user)? {
+            return Err(e);
+        }
+        // (a GAT bound under a binder in a where clause, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
+        // 'a`: a closure in the fn's body asks it of T for every 'a (generic-associated-types/collectivity-regression.rs))
+        if let Some(e) = gat_hr_bound_value_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
+            return Err(e);
+        }
         if let Some(e) = opaque_bound_error(&prog, &src, &items[..user.min(items.len())])? {
             return Err(e);
         }
@@ -3018,6 +3242,19 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let Some(ii) = prog.item_of[id as usize] else { continue };
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
+            // (the traits its bounds name, with the associated types each binds (Program::opaque_binds))
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                if !prog.opaque_binds.contains_key(&id) {
+                    let mut v = vec![];
+                    for b in bs {
+                        let crate::parse::Bound::Trait(false, p) = b else { continue };
+                        let Some(seg) = p.segs.last() else { continue };
+                        let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
+                        v.push((seg.name.clone(), names));
+                    }
+                    prog.opaque_binds.insert(id, v);
+                }
+            }
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
             if sig.is_generic() {
@@ -3409,6 +3646,27 @@ fn ret_type_line(e: String, src: &str, it: &SrcItem) -> String {
         return ret_type_err(e, src, it);
     }
     e
+}
+
+/// E0223 of a summary (`ambiguous associated type `Item`: use fully-qualified syntax, `<&'iter I as Trait>::Item``),
+/// which has no place: at the projection the item writes, `<&'iter I>::Item` (its tokens, whitespace aside), as rustc
+fn ambiguous_assoc_at(e: &str, it: &SrcItem, src: &str) -> Option<String> {
+    let rest = e.split("use fully-qualified syntax, `<").nth(1)?;
+    let (q, tail) = rest.split_once(" as Trait>::")?;
+    let name = tail.split('`').next()?;
+    let pat: String = format!("<{q}>::{name}").chars().filter(|c| !c.is_whitespace()).collect();
+    let text = src.get(it.start..it.end)?;
+    // (the item's text without whitespace, and where each of its characters is)
+    let (mut compact, mut at) = (String::new(), vec![]);
+    for (i, c) in text.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        compact.push(c);
+        at.push(i);
+    }
+    let k = compact.find(&pat)?;
+    let off = it.start + at[compact[..k].chars().count()];
+    let line = src[..off].matches('\n').count() + 1;
+    let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
+    Some(format!("{line}:{col}: {e}"))
 }
 
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
@@ -4600,7 +4858,8 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         let it = &items[i];
         // (`dyn Handler` of a trait with no associated types and no supertraits, `dyn Any` of a trait this does not
         // know: settled by the name after `dyn`, when it is the whole path, without reading tokens)
-        if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n)) {
+        // (`dyn for<'a> Tr<'a>`: the trait is past the binder, read from the tokens)
+        if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n) && *n != "for") {
             let simple = match traits.get(n) {
                 Some(Some((a, sups, (req, _), _))) => a.is_empty() && sups.is_empty() && *req == 0,
                 Some(None) => true,
@@ -4758,6 +5017,10 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
             if !known || missing.is_empty() {
                 continue;
             }
+            // (a binder of the object's own, `dyn for<'a> Tr<'a>`: rustc shows the trait with it and reports from its
+            // `for`)
+            let binder = (1..q).rev().find(|&p| w(p) == "for" && sym(p + 1, b'<')).filter(|&p| angle_parts(&t, b, p + 1).is_some_and(|(_, c)| c + 1 == q));
+            let of_principal: Vec<bool> = missing.iter().map(|m| order.first().is_some_and(|o| o.1 == m.1)).collect();
             // (as rustc prints a trait: without the trailing arguments that are its defaults, `Base<u8>` of `trait
             // Base<T = u8>` is `Base`)
             for (_, ts) in missing.iter_mut() {
@@ -4774,6 +5037,12 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                     *ts = if keep == 0 { base.to_string() } else { format!("{base}<{}>", all[..keep].join(", ")) };
                 }
             }
+            if let Some(p) = binder {
+                let lts = text[t[p + 1].1..t[q - 1].2].split_whitespace().collect::<String>().replace(',', ", ");
+                for (m, _) in missing.iter_mut().zip(&of_principal).filter(|(_, o)| **o) {
+                    m.1 = format!("for{lts} {}", m.1);
+                }
+            }
             // (one trait: its types in the order it declares them; several: each `X` in `Tr`, sorted)
             let what = if missing.iter().all(|m| m.1 == missing[0].1) {
                 let names: Vec<String> = missing.iter().map(|m| format!("`{}`", m.0)).collect();
@@ -4787,7 +5056,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                 each.sort();
                 format!("types {}", each.join(", "))
             };
-            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[q].1);
+            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[binder.unwrap_or(q)].1);
             return Some(format!("{line}:{col}: the value of the associated {what} must be specified (E0191)"));
         }
     }
@@ -10067,8 +10336,14 @@ fn after_word<'a>(t: &'a str, w: &str) -> Option<&'a str> {
 /// E0200: an impl of an unsafe trait (`Send`, `Sync`, or an `unsafe trait` of the program) must be an `unsafe impl`.
 /// Implementing `Send` for a type holding an `Rc` is how safe code would otherwise share it between threads
 fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
+    // (an item's first byte past its leading whitespace: a fn's `f` is no `unsafe trait` and no `impl`, nor is any item
+    // but one that starts with those, `pub`, an attribute or a comment)
+    let head = |it: &SrcItem| src.get(it.start..it.end).and_then(|t| t.bytes().find(|b| !b.is_ascii_whitespace())).unwrap_or(0);
     let mut unsafe_traits: Vec<&str> = vec!["Send", "Sync"];
     for it in items {
+        if !matches!(head(it), b'u' | b'p' | b'#' | b'/') {
+            continue;
+        }
         let (t, _) = after_attrs(src.get(it.start..it.end).unwrap_or(""));
         let t = after_word(t, "pub").map(|r| if r.starts_with('(') { r.find(')').map(|k| r[k + 1..].trim_start()).unwrap_or(r) } else { r }).unwrap_or(t);
         if let Some(r) = after_word(t, "unsafe").and_then(|r| after_word(r, "trait")) {
@@ -10079,7 +10354,7 @@ fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
         }
     }
     for it in items {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) || !matches!(head(it), b'i' | b'u' | b'#' | b'/') {
             continue;
         }
         let (t, skipped) = after_attrs(src.get(it.start..it.end).unwrap_or(""));
@@ -11164,7 +11439,12 @@ fn hoisted_err_holds(msg: &str) -> bool {
         // (an item's written types: an unsized type where a Sized one is needed, sized_error)
         "the size for values of type `",
         // (an impl's method against its trait's: an impl in a fn body is hoisted)
-        "impl has stricter requirements than trait"];
+        "impl has stricter requirements than trait",
+        // (a fn pointer type's binder in a local item's type: `type Bad = for<'a> fn() -> &'a u8;` in a fn body)
+        "return type references lifetime `",
+        // (a generic associated type's binding's lifetime that no binder of the item declares: an item in a fn body
+        // sees no lifetime of the fn's)
+        "use of undeclared lifetime name `"];
     let unused = msg.starts_with("function `") && msg.contains("is never used") || msg.starts_with("type parameter `") && msg.ends_with("is never used (E0091)")
         // (two variants or foreign items of one name, in the item itself)
         || msg.starts_with("the name `") && msg.ends_with("is defined multiple times (E0428)");
@@ -13831,6 +14111,38 @@ fn const_init_eq(src: &str, name: &str) -> Option<usize> {
     Some(eq)
 }
 
+/// E0605 of a constant of the program's whose value casts a reference to a fn item of the program's to a reference to
+/// a fn pointer (`const ptr: &fn(&Event<'_>) = &my_fn as _;`, cast/func-pointer-issue-140491.rs): no coercion makes
+/// the one the other, and rustc checks a constant's value used or not. At the `&`. Only a cast written `as _` of a
+/// constant typed `&fn(..)`, or `as &fn(..)`. src is the program's text as written (a constant in a fn is hoisted in
+/// the prepared one)
+fn fn_ref_cast_const(prog: &Program, src: &str) -> Option<String> {
+    use crate::parse::{Expr, Ty as PTy};
+    for c in prog.consts.iter().filter(|c| c.item < prog.prelude_from && c.stat.is_none() && c.expr.trim_start().starts_with('&') && c.expr.contains(" as ")) {
+        let Ok(Expr::Cast(x, t)) = crate::parse::parse_expr(&c.expr) else { continue };
+        let Expr::Ref(_, inner) = &*x else { continue };
+        let Expr::Path(None, p) = &**inner else { continue };
+        let [seg] = p.segs.as_slice() else { continue };
+        if !seg.args.is_empty() || !prog.index.contains_key(seg.name.as_str()) || prog.consts.iter().any(|o| o.name == seg.name) {
+            continue;
+        }
+        let to_fn = match &*t {
+            PTy::Infer => matches!(c.ty, Ty::Ref(_, Ty::Fn(_))),
+            PTy::Ref(_, _, i) => matches!(**i, PTy::Fn(..)),
+            _ => false,
+        };
+        if !to_fn {
+            continue;
+        }
+        let eq = const_init_eq(src, &c.name)?;
+        let amp = eq + src.get(eq..)?.find('&')?;
+        let line = src[..amp].matches('\n').count() + 1;
+        let col = amp - src[..amp].rfind('\n').map_or(0, |p| p + 1) + 1;
+        return Some(format!("{line}:{col}: non-primitive cast: `&fn {{{}}}` as `{}` (E0605): a reference to a fn item is not one to a fn pointer", seg.name, prog.tn(c.ty)));
+    }
+    None
+}
+
 /// The constants constant `n`'s initializer names (`A`, `T::W`)
 #[cold]
 fn const_reads(prog: &Program, n: &str) -> Vec<String> {
@@ -14424,6 +14736,525 @@ fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
 }
 
 /// The where clause of an item's header text: (subject, bounds) of each predicate, split at depth 0 (None: no where)
+/// Whether a text writes a binder, `for<` or `for <` (a prefilter: the binder's parse decides)
+fn writes_binder(t: &str) -> bool {
+    t.match_indices("for").any(|(i, _)| t[i + 3..].trim_start().starts_with('<'))
+}
+
+/// A trait member's text that declares an associated type, after its attributes (`#[..] type Item<'a> where ..;`):
+/// that declaration, up to its `;`. None for a method or a constant
+fn assoc_type_decl(text: &str) -> Option<&str> {
+    let mut t = text.trim_start();
+    while let Some(r) = t.strip_prefix("#[") {
+        t = r[r.find(']')? + 1..].trim_start();
+    }
+    if !t.starts_with("type ") {
+        return None;
+    }
+    Some(&t[..t.find(';').map_or(t.len(), |e| e + 1)])
+}
+
+/// The GATs a trait member's text declares with `where X: 'l` on one of their lifetimes, X `Self` or an identifier
+/// (`type Type<'a> where T: 'a;`): (name, X, the lifetime's position among the GAT's lifetimes)
+fn gat_type_outlives(text: &str) -> Vec<(String, String, usize)> {
+    let mut out = vec![];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(k) = text[i..].find("type ") {
+        let at = i + k;
+        i = at + 5;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+            continue;
+        }
+        let rest = &text[i..];
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some(gl) = rest[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let Some(close) = gl.find('>') else { continue };
+        let lts: Vec<&str> = gl[..close].split(',').map(|x| x.trim()).filter(|x| x.starts_with('\'')).map(|x| x.split(':').next().unwrap_or(x).trim()).collect();
+        let end = gl[close..].find(';').map_or(gl.len(), |e| close + e);
+        let Some(w) = gl[close..end].find("where") else { continue };
+        for pred in gl[close + w + 5..end].split(',') {
+            let Some((x, r)) = pred.split_once(':') else { continue };
+            let x = x.trim();
+            if x.is_empty() || !x.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            for l in r.split('+') {
+                if let Some(p) = lts.iter().position(|y| *y == l.trim()) {
+                    out.push((name.clone(), x.to_string(), p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The type parameters a trait header's text declares, in order (`trait Foo<'a, T: Clone, U>`: T, U)
+fn trait_type_params(head: &str, tr: &str) -> Vec<String> {
+    let Some(at) = head.find(&format!("trait {tr}")) else { return vec![] };
+    let Some(g) = head[at + 6 + tr.len()..].trim_start().strip_prefix('<') else { return vec![] };
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let mut out = vec![];
+    for c in g.chars() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' if depth > 0 => depth -= 1,
+            '>' => break,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    out.push(cur);
+    out.iter().map(|p| p.trim()).filter(|p| !p.starts_with('\'') && !p.is_empty() && !p.starts_with("const ")).map(|p| p.split(|c: char| c == ':' || c == '=').next().unwrap_or(p).trim().to_string()).collect()
+}
+
+/// A `let` annotation whose fn pointer type binds a lifetime that is a GAT's argument where the GAT asks `T: 'a` of it
+/// (`let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T)` with `type Type<'a> where T: 'a`): the binder makes it hold for
+/// every lifetime, so T outlives 'static; a type parameter of the fn's without that bound "does not live long enough",
+/// as rustc reports (generic-associated-types/issue-91139.rs). A lifetime in a fn pointer type that is none of the fn's
+/// own (nor 'static) is the fn pointer's
+fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> R<Option<String>> {
+    use crate::parse::{GArg, GParam, Stmt, Ty as P};
+    // ((trait, GAT), the subject: None for Self, else the trait's type parameter's index, the lifetime's position)
+    let mut gats: Vec<(String, String, Option<usize>, usize)> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("where") || !raw.contains("type") {
+            continue;
+        }
+        let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        let hraw = blank_comments(src.get(items[h as usize].start..items[h as usize].end).unwrap_or(""));
+        let tps = trait_type_params(&hraw, tr);
+        let text = blank_comments(raw);
+        let Some(decl) = assoc_type_decl(&text) else { continue };
+        for (g, x, k) in gat_type_outlives(decl) {
+            let subj = if x == "Self" { None } else { match tps.iter().position(|p| *p == x) { Some(i) => Some(i), None => continue } };
+            gats.push((tr.to_string(), g, subj, k));
+        }
+    }
+    if gats.is_empty() {
+        return Ok(None);
+    }
+    for ii in 0..user.min(items.len()) {
+        if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+            continue;
+        }
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("fn(") || !raw.contains("let") || !raw.contains("::") {
+            continue;
+        }
+        let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        // (the fn's type parameters that outlive 'static)
+        let statics: Vec<&str> = f
+            .sig
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| if let GParam::Ty(n, bs, _) = p { bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")).then_some(n.as_str()) } else { None })
+            .chain(f.sig.generics.preds.iter().filter_map(|(t, bs)| match t {
+                P::Path(None, p) if p.segs.len() == 1 && bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) => Some(p.segs[0].name.as_str()),
+                _ => None,
+            }))
+            .collect();
+        let tparams: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).filter(|n| !statics.contains(n)).collect();
+        if tparams.is_empty() {
+            continue;
+        }
+        fn walk<'t>(t: &'t P, in_fn: bool, own: &[&str], tparams: &[&str], gats: &[(String, String, Option<usize>, usize)], out: &mut Option<String>) {
+            if out.is_some() {
+                return;
+            }
+            match t {
+                P::Fn(ps, r) => {
+                    for x in ps.iter().chain(std::iter::once(&**r)) {
+                        walk(x, true, own, tparams, gats, out);
+                    }
+                }
+                P::Path(q, p) => {
+                    if let (true, Some(q), true) = (in_fn, q, p.segs.len() >= 2) {
+                        let (ts, gs) = (&p.segs[p.segs.len() - 2], &p.segs[p.segs.len() - 1]);
+                        let glts: Vec<&str> = gs.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+                        let targs: Vec<&P> = ts.args.iter().filter_map(|a| if let GArg::Ty(x) = a { Some(x) } else { None }).collect();
+                        for (tr, g, subj, k) in gats {
+                            if *tr != ts.name || *g != gs.name {
+                                continue;
+                            }
+                            let Some(l) = glts.get(*k) else { continue };
+                            if *l == "'static" || own.contains(l) {
+                                continue;
+                            }
+                            let st = match subj {
+                                None => Some(&**q),
+                                Some(i) => targs.get(*i).copied(),
+                            };
+                            if let Some(P::Path(None, sp)) = st {
+                                if sp.segs.len() == 1 && sp.segs[0].args.is_empty() && tparams.contains(&sp.segs[0].name.as_str()) {
+                                    *out = Some(sp.segs[0].name.clone());
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(q) = q {
+                        walk(q, in_fn, own, tparams, gats, out);
+                    }
+                    for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                        if let GArg::Ty(x) = a {
+                            walk(x, in_fn, own, tparams, gats, out);
+                        }
+                    }
+                }
+                P::Ref(_, _, i) | P::Ptr(_, i) | P::Slice(i) | P::Array(i, _) => walk(i, in_fn, own, tparams, gats, out),
+                P::Tuple(v) => {
+                    for x in v {
+                        walk(x, in_fn, own, tparams, gats, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for st in &f.block.stmts {
+            let Stmt::Let(_, Some(ann), _, _, lp) = st else { continue };
+            let mut out = None;
+            walk(ann, false, &own, &tparams, &gats, &mut out);
+            if let Some(n) = out {
+                // (at the annotation, or the `let` where the type has no position of its own (a fn pointer type))
+                let at = crate::wf::pos_of(ann).filter(|p| p.line > 0).unwrap_or(*lp);
+                let line = items[ii].line + (at.line as usize).max(1) - 1;
+                return Ok(Some(format!("{line}:{}: `{n}` does not live long enough (the fn pointer type's binder makes a GAT's `{n}: 'a` hold for every lifetime 'a, so `{n}: 'static`)", at.col + 1)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A GAT whose bound is under a binder of its own and names the GAT again (`type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;`),
+/// and an impl's value of it (`type Gat<'a> = &'a str;`): the value must be `Lengthen<&'b str>` for every 'a and 'b. Where
+/// the program's impls of the bound's trait for the value's type give it only with the two lifetimes one (`impl<'a>
+/// Lengthen<&'a str> for &'a str`), rustc's "implementation of `Lengthen` is not general enough" at the value
+/// (generic-associated-types/gat-bounds-not-checked-with-right-substitutions.rs). Read from the texts: a value naming
+/// the GAT's one lifetime once, and impls whose self type and trait argument are the value's but for one lifetime each
+fn gat_hr_bound_value_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    // (a text without the whitespace no two identifier characters need: `&'a str` stays, `Lengthen < &'b str >` is
+    // `Lengthen<&'b str>`)
+    fn norm(t: &str) -> String {
+        let w = |c: char| c.is_alphanumeric() || c == '_';
+        let cs: Vec<char> = t.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i].is_whitespace() {
+                let j = (i..cs.len()).find(|&j| !cs[j].is_whitespace()).unwrap_or(cs.len());
+                if out.chars().last().is_some_and(w) && cs.get(j).is_some_and(|&c| w(c)) {
+                    out.push(' ');
+                }
+                i = j;
+                continue;
+            }
+            out.push(cs[i]);
+            i += 1;
+        }
+        out
+    }
+    // (the lifetimes a type's text names, in order, and the text with each erased to `'_`)
+    fn lts(t: &str) -> (Vec<String>, String) {
+        let (mut v, mut out) = (vec![], String::new());
+        let cs: Vec<char> = t.chars().collect();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i] == '\'' {
+                let j = (i + 1..cs.len()).find(|&j| !(cs[j].is_alphanumeric() || cs[j] == '_')).unwrap_or(cs.len());
+                v.push(cs[i..j].iter().collect());
+                out.push_str("'_");
+                i = j;
+                continue;
+            }
+            out.push(cs[i]);
+            i += 1;
+        }
+        (v, out)
+    }
+    // (the part of s from its start to its `<`'s matching `>`, past it)
+    fn angle(s: &str) -> Option<(&str, &str)> {
+        let mut d = 0;
+        for (i, c) in s.char_indices() {
+            match c {
+                '<' => d += 1,
+                '>' => {
+                    d -= 1;
+                    if d == 0 {
+                        return Some((&s[1..i], &s[i + 1..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    // ((trait, GAT), the bound's trait)
+    let mut gats: Vec<(String, String, String)> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("for") || !raw.contains("Self") || !raw.contains("type") {
+            continue;
+        }
+        let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+        let t = norm(&blank_comments(raw));
+        let Some(rest) = t.strip_prefix("type ") else { continue };
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some((params, rest)) = angle(&rest[name.len()..]).filter(|_| rest[name.len()..].starts_with('<')) else { continue };
+        if !params.starts_with('\'') || params.contains(',') {
+            continue;
+        }
+        let Some(bounds) = rest.strip_prefix(':') else { continue };
+        let Some((b, after)) = bounds.strip_prefix("for").filter(|r| r.starts_with('<')).and_then(angle) else { continue };
+        if !b.starts_with('\'') || b.contains(',') {
+            continue;
+        }
+        let btr: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if after[btr.len()..].starts_with(&format!("<Self::{name}<{b}>>")) && !btr.is_empty() {
+            gats.push((tr.rsplit("::").next().unwrap_or(tr).to_string(), name, btr));
+        }
+    }
+    if gats.is_empty() {
+        return None;
+    }
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::ImplMember(h) = items[ii].kind else { continue };
+        let Some(itr) = sums.get(h as usize).and_then(|sm| sm.impl_trait.as_deref()) else { continue };
+        let itr = itr.split('<').next().unwrap_or(itr).trim();
+        let itr = itr.rsplit("::").next().unwrap_or(itr);
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        let text = blank_comments(raw);
+        let t = norm(&text);
+        for (tr, name, btr) in gats.iter().filter(|g| g.0 == itr) {
+            let Some(rest) = t.strip_prefix(&format!("type {name}<")) else { continue };
+            let Some((a, rest)) = angle(&format!("<{rest}")).map(|(a, r)| (a.to_string(), r.to_string())) else { continue };
+            let Some(v) = rest.strip_prefix('=') else { continue };
+            let v = v.split([';']).next().unwrap_or("").split(" where").next().unwrap_or("").trim();
+            let (vl, ve) = lts(v);
+            if vl != [a.clone()] {
+                continue;
+            }
+            // (the program's impls of the bound's trait for the value's type)
+            let (mut found, mut general) = (false, false);
+            for (hi, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+                if !matches!(items[hi].kind, ItemKind::Normal | ItemKind::ImplHeader) || sm.impl_trait.as_deref().is_none_or(|x| x.split('<').next().unwrap_or(x).trim() != btr) {
+                    continue;
+                }
+                if sm.impl_self.as_deref().is_some_and(|n| sm.impl_generics.iter().any(|g| g.0 == n)) {
+                    general = true;
+                    break;
+                }
+                let ht = norm(&blank_comments(src.get(items[hi].start..items[hi].end).unwrap_or("").split('{').next().unwrap_or("")));
+                let Some(r) = ht.strip_prefix("impl") else { continue };
+                let r = if r.starts_with('<') { angle(r).map_or("", |x| x.1) } else { r };
+                let Some(r) = r.trim_start().strip_prefix(btr.as_str()) else { continue };
+                let Some((garg, r)) = angle(r).filter(|_| r.starts_with('<')) else { continue };
+                let Some(st) = r.trim_start().strip_prefix("for") else { continue };
+                let st = st.split(" where").next().unwrap_or(st).trim();
+                let ((sl, se), (gl, ge)) = (lts(st), lts(garg));
+                if se != ve || ge != ve {
+                    continue;
+                }
+                found = true;
+                if sl.len() != 1 || gl.len() != 1 || sl[0] != gl[0] || sl[0] == "'static" {
+                    general = true;
+                }
+            }
+            if !found || general {
+                continue;
+            }
+            // (at the value)
+            let eq = text.find('=')?;
+            let off = eq + 1 + text[eq + 1..].len() - text[eq + 1..].trim_start().len();
+            let abs = items[ii].start + off;
+            let line = src[..abs].matches('\n').count() + 1;
+            let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
+            let _ = tr;
+            return Some(format!("{line}:{col}: implementation of `{btr}` is not general enough (the bound of `{name}` is for every lifetime of its binder; the impl is for one)"));
+        }
+    }
+    None
+}
+
+/// A fn whose where clause bounds its type parameter by a trait under a binder that binds a GAT of the binder's
+/// lifetime (`for<'a> T: Get<Value<'a> = ()>`), where the GAT asks `Self: 'a`: rustc proves the clause again for each
+/// closure in the body, for every 'a, so T outlives 'static there; a T without that bound "does not live long enough"
+/// at the first closure (generic-associated-types/collectivity-regression.rs)
+fn gat_binding_closure_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> R<Option<String>> {
+    use crate::parse::{Expr, GParam, Stmt};
+    let mut gats: Vec<(String, String, usize)> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("Self") || !raw.contains("where") {
+            continue;
+        }
+        let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+        let text = blank_comments(raw);
+        let Some(decl) = assoc_type_decl(&text) else { continue };
+        for (g, k) in gat_self_outlives(decl) {
+            gats.push((tr.rsplit("::").next().unwrap_or(tr).to_string(), g, k));
+        }
+    }
+    if gats.is_empty() {
+        return Ok(None);
+    }
+    // (the binder's lifetimes of a predicate's text, on its subject or its bound: `for<'a> T` / `for<'a> Get<..>`)
+    let binder_of = |t: &str| -> Vec<String> {
+        let t = t.trim();
+        let Some(r) = t.strip_prefix("for").map(str::trim_start).and_then(|r| r.strip_prefix('<')) else { return vec![] };
+        r.split('>').next().unwrap_or("").split(',').map(|l| l.trim().to_string()).filter(|l| l.starts_with('\'')).collect()
+    };
+    // (whether a bound's text binds one of those GATs with a lifetime of the binder at its position: `Get<Value<'a> = ()>`)
+    let binds = |b: &str, binder: &[String]| -> bool {
+        let tr = bound_text_trait(b);
+        gats.iter().any(|(t, g, k)| {
+            *t == tr
+                && b.match_indices(g.as_str()).any(|(i, _)| {
+                    let rest = b[i + g.len()..].trim_start();
+                    let Some(r) = rest.strip_prefix('<') else { return false };
+                    let Some(close) = r.find('>') else { return false };
+                    let lts: Vec<&str> = r[..close].split(',').map(|x| x.trim()).collect();
+                    r[close + 1..].trim_start().starts_with('=') && lts.get(*k).is_some_and(|l| binder.iter().any(|x| x == l))
+                })
+        })
+    };
+    for ii in 0..user.min(items.len()) {
+        if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+            continue;
+        }
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        let rh = raw.split('{').next().unwrap_or("");
+        if !writes_binder(rh) || !raw.contains('|') || !rh.contains('=') {
+            continue;
+        }
+        let text = blank_comments(raw);
+        let head = text.split('{').next().unwrap_or("");
+        let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        let tparams: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        let statics: Vec<String> = where_preds(head)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(s, bs)| tparams.contains(&s.trim()) && bs.iter().any(|b| b.trim() == "'static"))
+            .map(|(s, _)| s.trim().to_string())
+            .chain(f.sig.generics.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")).then(|| n.clone()) } else { None }))
+            .collect();
+        // (the parameters so bounded: by a where clause, or inline `T: for<'a> Get<Value<'a> = ()>`)
+        let mut hit: Option<String> = None;
+        for (subj, bs) in where_preds(head).unwrap_or_default() {
+            let sb = binder_of(&subj);
+            let p = subj.trim().strip_prefix("for").map(|r| r.split_once('>').map_or(r, |x| x.1)).unwrap_or(subj.trim()).trim().to_string();
+            if !tparams.contains(&p.as_str()) || statics.contains(&p) {
+                continue;
+            }
+            if bs.iter().any(|b| {
+                let mut binder = sb.clone();
+                binder.extend(binder_of(b));
+                binds(b, &binder)
+            }) {
+                hit = Some(p);
+                break;
+            }
+        }
+        let Some(p) = hit else { continue };
+        fn first_closure(e: &Expr) -> Option<crate::parse::Pos> {
+            if let Expr::Closure(.., at) = e {
+                return Some(*at);
+            }
+            let mut found = None;
+            crate::ast_closure::each_child_pub(e, &mut |x| {
+                if found.is_none() {
+                    found = first_closure(x);
+                }
+            });
+            found
+        }
+        let at = f.block.stmts.iter().find_map(|st| match st {
+            Stmt::Let(_, _, Some(e), _, _) | Stmt::Expr(e, _) => first_closure(e),
+            _ => None,
+        });
+        if let Some(at) = at {
+            let line = items[ii].line + (at.line as usize).max(1) - 1;
+            return Ok(Some(format!("{line}:{}: `{p}` does not live long enough (a closure proves the where clause's GAT binding again for every lifetime 'a, so `{p}: 'static`)", at.col + 1)));
+        }
+    }
+    Ok(None)
+}
+
+/// The trait a bound's text names, its last segment (`for<'a> Tr<'a>`: `Tr`)
+fn bound_text_trait(b: &str) -> &str {
+    let mut b = b.trim();
+    if let Some(r) = b.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')) {
+        b = r.find('>').map_or(r, |i| r[i + 1..].trim_start());
+    }
+    let n = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
+    n.rsplit("::").next().unwrap_or(n)
+}
+
+/// The GATs a trait's text declares with `where Self: 'l` on one of their lifetimes (`type Item<'a> where Self: 'a;`):
+/// (name, the lifetime's position among the GAT's lifetimes)
+fn gat_self_outlives(text: &str) -> Vec<(String, usize)> {
+    let mut out = vec![];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(k) = text[i..].find("type ") {
+        let at = i + k;
+        i = at + 5;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+            continue;
+        }
+        let rest = &text[i..];
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some(gl) = rest[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let Some(close) = gl.find('>') else { continue };
+        let lts: Vec<&str> = gl[..close].split(',').map(|x| x.trim()).filter(|x| x.starts_with('\'')).map(|x| x.split(':').next().unwrap_or(x).trim()).collect();
+        let end = gl[close..].find(';').map_or(gl.len(), |e| close + e);
+        let Some(w) = gl[close..end].find("where") else { continue };
+        for pred in gl[close + w + 5..end].split(',') {
+            let Some(r) = pred.trim().strip_prefix("Self").map(str::trim_start).and_then(|r| r.strip_prefix(':')) else { continue };
+            for l in r.split('+') {
+                if let Some(p) = lts.iter().position(|x| *x == l.trim()) {
+                    out.push((name.clone(), p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A where clause's subject that is a projection of a GAT under a binder of its own (`for<'a> I::Item<'a>`,
+/// `for<'a> <I as Tr>::Item<'a>`): (the binder's lifetimes, the self type's text, the trait's name when written, the
+/// GAT's name, its lifetime arguments)
+fn gat_projection_under_binder(subj: &str) -> Option<(Vec<String>, String, Option<String>, String, Vec<String>)> {
+    let r = subj.trim().strip_prefix("for")?.trim_start().strip_prefix('<')?;
+    let close = r.find('>')?;
+    let binder: Vec<String> = r[..close].split(',').map(|l| l.trim().to_string()).filter(|l| l.starts_with('\'')).collect();
+    let body = r[close + 1..].trim();
+    let (p, tr, rest) = if let Some(q) = body.strip_prefix('<') {
+        let (p, t) = q.split_once(" as ")?;
+        let (t, rest) = t.split_once(">::")?;
+        (p.trim().to_string(), Some(t.split('<').next()?.trim().rsplit("::").next()?.to_string()), rest)
+    } else {
+        let (p, rest) = body.split_once("::")?;
+        (p.trim().to_string(), None, rest)
+    };
+    let (g, args) = rest.split_once('<')?;
+    let args = args.strip_suffix('>')?;
+    let lts: Vec<String> = args.split(',').map(|a| a.trim().to_string()).filter(|a| a.starts_with('\'')).collect();
+    Some((binder, p, tr, g.trim().to_string(), lts))
+}
+
 fn where_preds(head: &str) -> Option<Vec<(String, Vec<String>)>> {
     let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
     let (w, _) = head.match_indices("where").find(|(i, _)| ok(head[..*i].chars().next_back()) && ok(head[i + 5..].chars().next()))?;
@@ -14557,6 +15388,425 @@ fn param_maybe_unsized(text: &str, n: &str) -> bool {
 /// with no blanket impl: std's have impls zustc does not see (`impl<I: Iterator> IntoIterator for I`). A bound of Tr
 /// with other type arguments does not give it (`T: Foo<isize>` for `<T as Foo<usize>>::Bar`). Read from the fns whose
 /// text writes one (` as ` and `>::`), whatever their bodies call (the placeholder instances leave out many)
+/// E0491 of an impl's associated type value where the impl's header has a projection whose trait's impls all give a
+/// type that names no lifetime nor type parameter (`impl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget>`
+/// with `impl<T> GoodBye for T { type Forget = (); }`): rustc takes an impl's implied bounds from its normalized header
+/// alone, so `<&'a &'b ()>`'s 'b: 'a is not one, and `type Assoc = &'a &'b ();` is an error
+/// (implied-bounds/impl-header-unnormalized-types.rs). The summary's check leaves the lifetimes in a projection
+/// unchecked; this checks again with each such projection normalized. Only for an impl that declares no bounds and no
+/// where clause
+/// E0309 / E0310 at a field of a struct or an enum whose type is a projection (`<T as Dummy<'a>>::Out`, written or
+/// through a type alias) of a trait whose one impl is a blanket impl that asks `T: 'a` of its self type (`impl<'a, T>
+/// Dummy<'a> for T where T: 'a`), with T a type parameter of the definition that does not bound it by 'a. rustc checks
+/// the field's type well formed; the outlives requirements it infers for the definition come from references and
+/// other definitions' bounds, not from projections (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs). Not where
+/// 'a appears in the definition's other types, from which an outlives requirement may be inferred
+fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, Fields, GArg, GParam, ItemKind, Ty as PTy};
+    let n = user.min(items.len());
+    let text = |i: usize| src.get(items[i].start..items[i].end);
+    // (a struct, an enum or a type alias that writes a qualified path: most programs have none, and nothing here is
+    // parsed for them. The traits those paths name: only their impls are read)
+    let qualified = |t: &str| t.contains(" as ") && t.contains("::");
+    // (an item's head without its visibility: `strip_prefix`, which a string pattern's searcher does not set up for each
+    // of the program's items)
+    fn head(t: &str) -> &str {
+        let h = t.trim_start();
+        h.strip_prefix("pub(crate) ").or_else(|| h.strip_prefix("pub ")).unwrap_or(h)
+    }
+    let adt_like = |t: &str| {
+        let h = head(t);
+        h.starts_with("type ") || h.starts_with("struct ") || h.starts_with("enum ")
+    };
+    let mut named: Vec<&str> = vec![];
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t) && qualified(t)) else { continue };
+        for part in t.split(" as ").skip(1) {
+            let name = part.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
+            let name = name.rsplit("::").next().unwrap_or(name);
+            if !name.is_empty() && !named.contains(&name) {
+                named.push(name);
+            }
+        }
+    }
+    if named.is_empty() {
+        return None;
+    }
+    // (the traits whose one impl is a blanket impl `impl<'a, T> Tr<'a> for T` that bounds T by some of its lifetime
+    // arguments: by the trait's name, the positions of those arguments)
+    let mut impls: crate::fxhash::FxMap<String, Option<Vec<usize>>> = crate::fxhash::FxMap::default();
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::ImplHeader {
+            continue;
+        }
+        let Some(head) = text(i).filter(|h| named.iter().any(|t| h.contains(t))) else { continue };
+        let parsed = crate::parse::parse_file(&format!("{head}\n}}")).ok();
+        let Some(name) = parsed.as_ref().and_then(|f| match f.items.first().map(|x| &x.kind) {
+            Some(ItemKind::Impl(_, Some((_, tp)), ..)) => tp.segs.last().map(|s| s.name.clone()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let req = parsed.as_ref().and_then(|f| match f.items.first().map(|x| &x.kind) {
+            Some(ItemKind::Impl(g, Some((_, tp)), PTy::Path(None, sp), _)) if sp.segs.len() == 1 && sp.segs[0].args.is_empty() => {
+                let t = &sp.segs[0].name;
+                let lts: Vec<&String> = tp.segs.last()?.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l) } else { None }).collect();
+                let mut outl: Vec<String> = vec![];
+                for p in &g.params {
+                    if let GParam::Ty(x, bs, _) = p {
+                        if x == t {
+                            outl.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some(l.clone()) } else { None }));
+                        }
+                    }
+                }
+                for (pt, bs) in &g.preds {
+                    if matches!(pt, PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == *t) {
+                        outl.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some(l.clone()) } else { None }));
+                    }
+                }
+                g.params.iter().any(|p| matches!(p, GParam::Ty(x, ..) if x == t)).then(|| lts.iter().enumerate().filter(|(_, l)| outl.contains(*l)).map(|(k, _)| k).collect::<Vec<usize>>())
+            }
+            _ => None,
+        });
+        match impls.get_mut(&name) {
+            // (a second impl of the trait: which one a type parameter's projection takes is not this check's)
+            Some(slot) => *slot = None,
+            None => {
+                impls.insert(name, req.filter(|r| !r.is_empty()));
+            }
+        }
+    }
+    if impls.values().all(|r| r.is_none()) {
+        return None;
+    }
+    // (the program's type aliases: name, lifetime and type parameters, value; read before the definitions, which may
+    // come first and name them)
+    let mut aliases: crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)> = crate::fxhash::FxMap::default();
+    let head_of = |t: &str| head(t).to_string();
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t) && head_of(t).starts_with("type ") && qualified(t)) else { continue };
+        let Ok(f) = crate::parse::parse_file(t) else { continue };
+        if let Some(ItemKind::Type(name, g, _, Some(v))) = f.items.into_iter().next().map(|it| it.kind) {
+            let lts = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+            let tys = g.params.iter().filter_map(|p| if let GParam::Ty(x, ..) = p { Some(x.clone()) } else { None }).collect();
+            aliases.insert(name, (lts, tys, v));
+        }
+    }
+    let mut adts: Vec<(usize, crate::parse::Item)> = vec![];
+    for i in 0..n {
+        if items[i].kind != crate::lexer::ItemKind::Normal {
+            continue;
+        }
+        let Some(t) = text(i).filter(|t| adt_like(t)) else { continue };
+        if head_of(t).starts_with("type ") || (!qualified(t) && !aliases.keys().any(|a| t.contains(a.as_str()))) {
+            continue;
+        }
+        let Ok(f) = crate::parse::parse_file(t) else { continue };
+        let Some(it) = f.items.into_iter().next() else { continue };
+        if matches!(it.kind, ItemKind::Struct(..) | ItemKind::Enum(..)) {
+            adts.push((i, it));
+        }
+    }
+    // (a type with an alias's parameters replaced by its arguments)
+    fn subst(t: &PTy, ls: &[(String, String)], ts: &[(String, PTy)], depth: u32) -> PTy {
+        if depth > 16 {
+            return t.clone();
+        }
+        let go = |x: &PTy| subst(x, ls, ts, depth + 1);
+        let lt = |l: &String| ls.iter().find(|x| x.0 == *l).map(|x| x.1.clone()).unwrap_or_else(|| l.clone());
+        match t {
+            PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() && ts.iter().any(|x| x.0 == p.segs[0].name) => ts.iter().find(|x| x.0 == p.segs[0].name).map(|x| x.1.clone()).unwrap_or_else(|| t.clone()),
+            PTy::Path(q, p) => {
+                let mut p = p.clone();
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        match a {
+                            GArg::Ty(x) | GArg::Bind(_, x) => *x = go(x),
+                            GArg::Lifetime(l) => *l = lt(l),
+                            _ => {}
+                        }
+                    }
+                }
+                PTy::Path(q.as_ref().map(|q| Box::new(go(q))), p)
+            }
+            PTy::Ref(l, m, i) => PTy::Ref(l.as_ref().map(lt), *m, Box::new(go(i))),
+            PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(go(i))),
+            PTy::Slice(i) => PTy::Slice(Box::new(go(i))),
+            PTy::Array(i, n) => PTy::Array(Box::new(go(i)), n.clone()),
+            PTy::Tuple(v) => PTy::Tuple(v.iter().map(go).collect()),
+            t => t.clone(),
+        }
+    }
+    // (the projections of a type parameter in t, aliases expanded: (parameter, lifetime it must outlive, the path's
+    // position); and the lifetimes t names elsewhere)
+    fn walk(t: &PTy, aliases: &crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)>, impls: &crate::fxhash::FxMap<String, Option<Vec<usize>>>, at: Option<crate::parse::Pos>, out: &mut Vec<(String, String, crate::parse::Pos)>, other: &mut Vec<String>, depth: u32, expanded: u32) {
+        // (nesting and alias expansions counted apart: an alias that expands to itself stops at the second limit)
+        if depth > 16 || expanded > 8 {
+            return;
+        }
+        match t {
+            PTy::Path(Some(q), p) => {
+                let k = p.segs.len();
+                let req = (k >= 2).then(|| &p.segs[k - 2]).and_then(|ts| impls.get(&ts.name).cloned().flatten().map(|r| (ts, r)));
+                if let (PTy::Path(None, qp), Some((ts, r))) = (&**q, req) {
+                    if qp.segs.len() == 1 && qp.segs[0].args.is_empty() {
+                        let lts: Vec<&String> = ts.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l) } else { None }).collect();
+                        for &i in &r {
+                            if let Some(l) = lts.get(i) {
+                                out.push((qp.segs[0].name.clone(), (*l).clone(), at.unwrap_or(p.pos)));
+                            }
+                        }
+                        return;
+                    }
+                }
+                crate::regions::lifetimes_in(t, other);
+            }
+            PTy::Path(None, p) => {
+                if let (1, Some((als, ats, v))) = (p.segs.len(), aliases.get(&p.segs[0].name)) {
+                    let args = &p.segs[0].args;
+                    let la: Vec<String> = args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
+                    let ta: Vec<PTy> = args.iter().filter_map(|a| if let GArg::Ty(x) = a { Some(x.clone()) } else { None }).collect();
+                    if la.len() == als.len() && ta.len() == ats.len() {
+                        let ls: Vec<(String, String)> = als.iter().cloned().zip(la).collect();
+                        let ts: Vec<(String, PTy)> = ats.iter().cloned().zip(ta).collect();
+                        walk(&subst(v, &ls, &ts, 0), aliases, impls, Some(at.unwrap_or(p.pos)), out, other, depth, expanded + 1);
+                        return;
+                    }
+                }
+                for sg in &p.segs {
+                    for a in &sg.args {
+                        match a {
+                            GArg::Ty(x) | GArg::Bind(_, x) => walk(x, aliases, impls, at, out, other, depth + 1, expanded),
+                            GArg::Lifetime(l) => other.push(l.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Ref(l, _, i) => {
+                if let Some(l) = l {
+                    other.push(l.clone());
+                }
+                walk(i, aliases, impls, at, out, other, depth + 1, expanded);
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, aliases, impls, at, out, other, depth + 1, expanded),
+            PTy::Tuple(v) => v.iter().for_each(|x| walk(x, aliases, impls, at, out, other, depth + 1, expanded)),
+            t => crate::regions::lifetimes_in(t, other),
+        }
+    }
+    for (i, it) in &adts {
+        let (g, fields): (&crate::parse::Generics, Vec<&PTy>) = match &it.kind {
+            ItemKind::Struct(_, g, f) => (g, match f {
+                Fields::Unit => vec![],
+                Fields::Tuple(v) => v.iter().collect(),
+                Fields::Named(v) => v.iter().map(|x| &x.1).collect(),
+            }),
+            ItemKind::Enum(_, g, vs) => (g, vs.iter().flat_map(|v| match &v.1 {
+                Fields::Unit => vec![],
+                Fields::Tuple(x) => x.iter().collect(),
+                Fields::Named(x) => x.iter().map(|y| &y.1).collect(),
+            }).collect()),
+            _ => continue,
+        };
+        let tps: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Ty(x, ..) = p { Some(x) } else { None }).collect();
+        if tps.is_empty() {
+            continue;
+        }
+        let mut out = vec![];
+        let mut other = vec![];
+        for f in &fields {
+            walk(f, &aliases, &impls, None, &mut out, &mut other, 0, 0);
+        }
+        // (what the definition bounds its parameter by: lifetimes, or a trait, which its where clause may make hold)
+        let bounds = |t: &str| -> Vec<&Bound> {
+            let mut v: Vec<&Bound> = vec![];
+            for p in &g.params {
+                if let GParam::Ty(x, bs, _) = p {
+                    if x == t {
+                        v.extend(bs.iter());
+                    }
+                }
+            }
+            for (pt, bs) in &g.preds {
+                if matches!(pt, PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == t) {
+                    v.extend(bs.iter());
+                }
+            }
+            v
+        };
+        for (t, l, pos) in out {
+            if !tps.contains(&&t) || other.contains(&l) {
+                continue;
+            }
+            let bs = bounds(&t);
+            // (a lifetime bound of another lifetime may give it through the definition's outlives (`T: 'b` with `'b:
+            // 'a`), a trait bound through the trait's (`T: Any`): not followed here, so either keeps it from an error)
+            if bs.iter().any(|b| matches!(b, Bound::Trait(..) | Bound::Lifetime(_))) {
+                continue;
+            }
+            let (code, what) = if l == "'static" { ("E0310", "'static".to_string()) } else { ("E0309", l.clone()) };
+            return Some(format!("{}:{}: the parameter type `{t}` may not live long enough (it must outlive `{what}`) ({code})", items[*i].line as usize + pos.line.max(1) as usize - 1, pos.col + 1));
+        }
+    }
+    None
+}
+
+fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, ItemKind, Ty as PTy};
+    let n = user.min(sums.len()).min(items.len());
+    // (an impl's source: its header, the members that follow it, and the closing brace)
+    let impl_text = |i: usize| -> Option<String> {
+        let h = &items[i];
+        let mut end = h.end;
+        for m in &items[i + 1..n] {
+            if m.kind != crate::lexer::ItemKind::ImplMember(i as u32) {
+                break;
+            }
+            end = m.end;
+        }
+        Some(format!("{}\n}}", src.get(h.start..end)?))
+    };
+    // (a value that names no lifetime nor type parameter: `()`, a number, bool, char, str, a tuple or a slice of them)
+    // (not a type parameter of the impl's that shadows a primitive's name, `impl<u8> GoodBye for u8`)
+    fn plain(t: &PTy, depth: u32, tps: &[&str]) -> bool {
+        depth < 8
+            && match t {
+                PTy::Path(None, p) => p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && !tps.contains(&p.segs[0].name.as_str()) && (crate::types::Ty::prim(&p.segs[0].name).is_some() || p.segs[0].name == "str"),
+                PTy::Tuple(v) => v.iter().all(|x| plain(x, depth + 1, tps)),
+                PTy::Slice(i) => plain(i, depth + 1, tps),
+                PTy::Never => true,
+                _ => false,
+            }
+    }
+    // (every impl of tr gives x as a plain type, and there is one: read from the impls' source, whose associated types
+    // the summaries keep apart)
+    let normalizes = |tr: &str, x: &str| -> bool {
+        let mut any = false;
+        for (i, sm) in sums[..n].iter().enumerate() {
+            if items[i].kind != crate::lexer::ItemKind::ImplHeader || sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) != Some(tr) {
+                continue;
+            }
+            any = true;
+            let Some(text) = impl_text(i) else { return false };
+            let Ok(file) = crate::parse::parse_file(&text) else { return false };
+            let Some(ItemKind::Impl(g, _, _, members)) = file.items.first().map(|i| &i.kind) else { return false };
+            let tps: Vec<&str> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+            let given = members.iter().find_map(|m| match &m.kind {
+                ItemKind::Type(name, mg, _, Some(v)) if name == x => Some(mg.params.is_empty() && plain(v, 0, &tps)),
+                _ => None,
+            });
+            if given != Some(true) {
+                return false;
+            }
+        }
+        any
+    };
+    // (t with each projection that normalizes replaced by `()`; None where one does not)
+    fn norm(t: &PTy, normalizes: &dyn Fn(&str, &str) -> bool, changed: &mut bool, depth: u32) -> Option<PTy> {
+        if depth > 12 {
+            return None;
+        }
+        let go = |x: &PTy, c: &mut bool| norm(x, normalizes, c, depth + 1);
+        Some(match t {
+            PTy::Path(Some(_), p) => {
+                let k = p.segs.len();
+                if k < 2 || !p.segs[k - 1].args.is_empty() || !normalizes(&p.segs[k - 2].name, &p.segs[k - 1].name) {
+                    return None;
+                }
+                *changed = true;
+                PTy::Tuple(vec![])
+            }
+            PTy::Path(None, p) => {
+                let mut p = p.clone();
+                for s in &mut p.segs {
+                    for a in &mut s.args {
+                        if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                            *x = go(x, changed)?;
+                        }
+                    }
+                }
+                PTy::Path(None, p)
+            }
+            PTy::Ref(l, m, i) => PTy::Ref(l.clone(), *m, Box::new(go(i, changed)?)),
+            PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(go(i, changed)?)),
+            PTy::Slice(i) => PTy::Slice(Box::new(go(i, changed)?)),
+            PTy::Tuple(v) => PTy::Tuple(v.iter().map(|x| go(x, changed)).collect::<Option<Vec<_>>>()?),
+            PTy::Fn(..) | PTy::Dyn(_) | PTy::Impl(_) | PTy::Array(..) | PTy::Macro(_) => return None,
+            t => t.clone(),
+        })
+    }
+    for i in 0..n {
+        let sm = &sums[i];
+        if sm.impl_self.is_none() || sm.impl_generics.iter().any(|g| !g.1.is_empty()) {
+            continue;
+        }
+        let Some(r) = sm.hdr_regions.as_deref() else { continue };
+        if !r.outlives.is_empty() || !r.ty_outlives.is_empty() {
+            continue;
+        }
+        let it = &items[i];
+        if it.kind != crate::lexer::ItemKind::ImplHeader {
+            continue;
+        }
+        // (a qualified path's `>::` and `as` however they are spaced: `<Q as Tr> :: X`)
+        let Some(head) = src.get(it.start..it.end) else { continue };
+        let words = || head.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let squeezed: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+        if !squeezed.contains(">::") || !words().any(|w| w == "as") || words().any(|w| w == "where") {
+            continue;
+        }
+        let Some(text) = impl_text(i) else { continue };
+        let Ok(file) = crate::parse::parse_file(&text) else { continue };
+        let Some(ItemKind::Impl(g, tr, self_ty, members)) = file.items.first().map(|i| &i.kind) else { continue };
+        if !g.preds.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        let Some(st) = norm(self_ty, &normalizes, &mut changed, 0) else { continue };
+        let mut targs = vec![];
+        let mut all = true;
+        if let Some((_, tp)) = tr {
+            for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
+                if let GArg::Ty(t) = a {
+                    match norm(t, &normalizes, &mut changed, 0) {
+                        Some(x) => targs.push(x),
+                        None => all = false,
+                    }
+                }
+            }
+        }
+        if !changed || !all {
+            continue;
+        }
+        let mut k = crate::wf::Known::default();
+        k.add_generics(g);
+        k.implied(&st, 0);
+        for t in &targs {
+            k.implied(t, 0);
+        }
+        for m in members {
+            if let ItemKind::Type(_, mg, _, Some(v)) = &m.kind {
+                // (nor one with parameters or a where clause of its own, `type Assoc = &'a &'b () where 'b: 'a;`, whose
+                // bounds hold for its value)
+                if !mg.params.is_empty() || !mg.preds.is_empty() {
+                    continue;
+                }
+                if let Some((pos, msg)) = k.check(v, false, 0) {
+                    let line = pos.map_or(m.line as usize, |p| p.line as usize);
+                    return Some(format!("{}:{}: in type `{}`, {msg}", it.line + line.max(1) - 1, pos.map_or(1, |p| p.col + 1), crate::parse::ty_text(v)));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
     type Found<'f> = &'f mut dyn FnMut(&PTy, &Seg, Pos);
@@ -14773,7 +16023,21 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         let t = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
         Some(format!("the trait bound `{}: {t}` is not satisfied (E0277)", s.name))
     }
-    if prog.user_traits.is_empty() {
+    fn has_fnptr(t: &crate::types::TySyn) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::FnPtr(_) => true,
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => has_fnptr(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(has_fnptr),
+            _ => false,
+        }
+    }
+    // (impls for fn pointer types, and for the program's types with fn pointer types among their arguments
+    // (`impl B<fn(&'static ())>`))
+    let fnptr_impls = sums[..user.min(sums.len())]
+        .iter()
+        .any(|sm| sm.impl_self.as_deref() == Some("__fnptr") || sm.impl_self_ty.as_ref().is_some_and(|t| matches!(t, crate::types::TySyn::App(..)) && has_fnptr(t)));
+    if prog.user_traits.is_empty() && !fnptr_impls {
         return None;
     }
     // (the program's traits whose header has a where clause, which may give supertraits (`where Self: Get`) the
@@ -14817,8 +16081,147 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         });
         m.get(n).cloned().flatten()
     };
-    let fnptr_impls = sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr"));
+    // (the names of the program's type aliases to an associated type, by the summaries)
+    let alias_names: Vec<&str> = prog.aliases.iter().filter(|(_, (_, t))| matches!(t, crate::types::TySyn::Assoc(..))).map(|(n, _)| n.as_str()).collect();
+    // (the program's type aliases to a qualified projection, `type Assoc<'a, T> = <T as ToUnit<'a>>::Unit;`: their
+    // lifetime and type parameters and their type, read from their items when an impl's header names one)
+    let proj_aliases: std::cell::OnceCell<Vec<(String, Vec<String>, Vec<String>, PTy)>> = std::cell::OnceCell::new();
+    let proj_aliases = || {
+        proj_aliases.get_or_init(|| {
+            let mut out = vec![];
+            for it in &items[..user.min(items.len())] {
+                let text = src.get(it.start..it.end).unwrap_or("");
+                let t0 = text.trim_start().trim_start_matches("pub ").trim_start_matches("pub(crate) ");
+                if !t0.starts_with("type ") || !text.contains(">::") {
+                    continue;
+                }
+                let Ok(file) = crate::parse::parse_file(text) else { continue };
+                let Some(crate::parse::ItemKind::Type(n, g, _, Some(t))) = file.items.first().map(|i| &i.kind) else { continue };
+                let lts = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+                let tps = g.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+                out.push((n.clone(), lts, tps, t.clone()));
+            }
+            out
+        })
+    };
+    // (an alias's type for the arguments a use gives it)
+    fn subst(t: &PTy, lts: &[(&str, &str)], tys: &[(&str, &PTy)]) -> PTy {
+        let lt = |l: &str| lts.iter().find(|x| x.0 == l).map_or(l.to_string(), |x| x.1.to_string());
+        match t {
+            PTy::Ref(l, m, i) => PTy::Ref(l.as_deref().map(lt), *m, Box::new(subst(i, lts, tys))),
+            PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && tys.iter().any(|x| x.0 == p.segs[0].name) => {
+                tys.iter().find(|x| x.0 == p.segs[0].name).map(|x| x.1.clone()).unwrap_or_else(|| t.clone())
+            }
+            PTy::Path(q, p) => {
+                let mut p = p.clone();
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        *a = match a {
+                            GArg::Lifetime(l) => GArg::Lifetime(lt(l)),
+                            GArg::Ty(t) => GArg::Ty(subst(t, lts, tys)),
+                            GArg::Bind(n, t) => GArg::Bind(n.clone(), subst(t, lts, tys)),
+                            GArg::Const(e) => GArg::Const(e.clone()),
+                        };
+                    }
+                }
+                PTy::Path(q.as_ref().map(|q| Box::new(subst(q, lts, tys))), p)
+            }
+            PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(subst(i, lts, tys))),
+            PTy::Slice(i) => PTy::Slice(Box::new(subst(i, lts, tys))),
+            PTy::Array(i, n) => PTy::Array(Box::new(subst(i, lts, tys)), n.clone()),
+            PTy::Tuple(ts) => PTy::Tuple(ts.iter().map(|t| subst(t, lts, tys)).collect()),
+            PTy::Fn(ps, r) => PTy::Fn(ps.iter().map(|t| subst(t, lts, tys)).collect(), Box::new(subst(r, lts, tys))),
+            _ => t.clone(),
+        }
+    }
+    // (the paths of one segment a type writes, which may name an alias)
+    fn one_seg_paths<'t>(t: &'t PTy, out: &mut Vec<&'t crate::parse::Path>) {
+        match t {
+            PTy::Path(q, p) => {
+                if q.is_none() && p.segs.len() == 1 {
+                    out.push(p);
+                }
+                if let Some(q) = q {
+                    one_seg_paths(q, out);
+                }
+                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                    if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                        one_seg_paths(x, out);
+                    }
+                }
+            }
+            PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => one_seg_paths(x, out),
+            PTy::Tuple(v) => v.iter().for_each(|x| one_seg_paths(x, out)),
+            PTy::Fn(ps, r) => {
+                ps.iter().for_each(|x| one_seg_paths(x, out));
+                one_seg_paths(r, out);
+            }
+            _ => {}
+        }
+    }
     for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
+        // (an impl's header: its trait's arguments and its self type, with the impl's parameters and their bounds,
+        // and the aliases to qualified projections it names expanded: `impl<T> Overlap<for<'a> fn(&'a (), Assoc<'a,
+        // T>)> for T` needs `for<'a> T: ToUnit<'a>` (higher-ranked/structually-relate-aliases.rs))
+        if sm.impl_self.is_some() && !sm.impl_generics.is_empty() {
+            let text = src.get(it.start..it.end).unwrap_or("");
+            let head = text.split('{').next().unwrap_or(text);
+            // (`as` as a word and `>::` with any spaces: a header written over lines)
+            let qpath = head.contains("as") && names_word(head, "as") && head.contains("::") && {
+                let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.contains(">::")
+            };
+            // (an alias to a projection by its name as a word in the header, the summaries' aliases asked first: the
+            // items of the aliases are parsed only then)
+            let aliased = !qpath && head.contains('<') && !alias_names.is_empty() && alias_names.iter().any(|n| names_word(head, n)) && !proj_aliases().is_empty();
+            if (qpath || aliased) && !text.contains("#[cfg") {
+                let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+                let Some(crate::parse::ItemKind::Impl(_, tr, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+                let mut tys: Vec<&PTy> = vec![st];
+                if let Some((_, tp)) = tr {
+                    for a in tp.segs.iter().flat_map(|s| s.args.iter()) {
+                        if let GArg::Ty(x) | GArg::Bind(_, x) = a {
+                            tys.push(x);
+                        }
+                    }
+                }
+                let mut found: Option<(Pos, String)> = None;
+                for t in &tys {
+                    let mut f = |q: &PTy, trs: &Seg, pos: Pos| {
+                        if found.is_none() {
+                            found = check(prog, &sm.impl_generics, &where_traits, &defaults, q, trs).map(|m| (pos, m));
+                        }
+                    };
+                    in_ty(t, &mut f);
+                    if !proj_aliases().is_empty() {
+                        let mut uses = vec![];
+                        one_seg_paths(t, &mut uses);
+                        for u in uses {
+                            let sg = &u.segs[0];
+                            let Some((_, alts, atps, at)) = proj_aliases().iter().find(|a| a.0 == sg.name) else { continue };
+                            let largs: Vec<&str> = sg.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+                            let targs: Vec<&PTy> = sg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+                            if largs.len() != alts.len() || targs.len() != atps.len() {
+                                continue;
+                            }
+                            let lts: Vec<(&str, &str)> = alts.iter().map(String::as_str).zip(largs).collect();
+                            let tps: Vec<(&str, &PTy)> = atps.iter().map(String::as_str).zip(targs).collect();
+                            let e = subst(at, &lts, &tps);
+                            let mut g = |q: &PTy, trs: &Seg, _: Pos| {
+                                if found.is_none() {
+                                    found = check(prog, &sm.impl_generics, &where_traits, &defaults, q, trs).map(|m| (u.pos, m));
+                                }
+                            };
+                            in_ty(&e, &mut g);
+                        }
+                    }
+                }
+                if let Some((pos, m)) = found {
+                    return Some(format!("{}:{}: {m}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+            }
+            continue;
+        }
         let Some((_, sig)) = sm.fns.first() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
         let fn_qself = fnptr_impls && (text.contains("<fn") || text.contains("<for<"));
@@ -14839,6 +16242,15 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if let Some(b) = body {
             in_block(b, &mut f);
         }
+        // (`<fn(&'a ()) as Trait>::Assoc` in the signature: a trait of the program's impls give only for the type with
+        // other binders)
+        if found.is_none() && fn_qself && !["<for<", "< for<", "(for<"].iter().any(|w| text.contains(w)) {
+            for t in fsig.params.iter().map(|p| &p.1).chain(fsig.ret.iter()) {
+                if found.is_none() {
+                    found = fnptr_qself_error(sums, user, t, 0);
+                }
+            }
+        }
         // (`<fn(&())>::make_g()`: an item of a fn pointer type's impls, which bind its lifetimes as the type does)
         if found.is_none() && fn_qself {
             if let Some(b) = body {
@@ -14848,9 +16260,21 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                         return;
                     }
                     if let Expr::Path(Some(q), p) = e {
-                        if matches!(&**q, PTy::Fn(..)) {
-                            if let Some(last) = p.segs.last() {
+                        if let Some(last) = p.segs.last() {
+                            if matches!(&**q, PTy::Fn(..)) {
                                 found = fnptr_item_error(prog, sums, user, q, &last.name, &lts).map(|m| (p.pos, m));
+                            } else if p.segs.len() == 1 && matches!(&**q, PTy::Path(None, _)) {
+                                found = adt_fnptr_item_error(prog, sums, src, items, user, q, &last.name, &lts).map(|m| (p.pos, m));
+                            }
+                        }
+                    }
+                    // (`B::<for<'a> fn(&'a ())>::method(y)`: the program's type with fn pointer types among its
+                    // arguments, whose impls bind their lifetimes as the written type does)
+                    if let Expr::Path(None, p) = e {
+                        if let [ty @ .., last] = p.segs.as_slice() {
+                            if !ty.is_empty() && ty.last().is_some_and(|s| !s.args.is_empty()) {
+                                let q = PTy::Path(None, crate::parse::Path { global: false, segs: ty.to_vec(), pos: p.pos });
+                                found = adt_fnptr_item_error(prog, sums, src, items, user, &q, &last.name, &lts).map(|m| (p.pos, m));
                             }
                         }
                     }
@@ -14872,6 +16296,1277 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
     }
     None
+}
+
+/// E0308 of a `match`'s arms or an `if`'s branches that are a fn's parameters of fn pointer types which bind their
+/// lifetimes differently (`fn(&u8, &u8)`, `for<'a> fn(&'a u8, &'a u8)`), the value of a `let` with no type: each is
+/// a subtype of the other, but rustc finds no type that both are (no least upper bound), lub-glb/old-lub-glb-hr-eq.rs.
+/// With a type to coerce to (`let z: T = ..`, a cast of an arm) there is none
+fn fnptr_lub_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Expr, ItemKind, Pat, Stmt};
+    let user_items = &items[..user.min(items.len())];
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        let Some((_, sig)) = sm.fns.first() else { continue };
+        let Some(r) = sig.regions.as_deref() else { continue };
+        // (the parameters' binder patterns: each region a fn pointer type binds by its class, renumbered by its first
+        // place; those of no fn pointer type left out)
+        let pattern = |cs: &[u8]| -> Option<Vec<i32>> {
+            if !cs.contains(&crate::types::R_FN) {
+                return None;
+            }
+            let mut classes: Vec<u8> = vec![];
+            let mut out = vec![];
+            for &c in cs.iter().filter(|&&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS) {
+                out.push(if c == crate::types::R_BOUND {
+                    classes.push(c);
+                    classes.len() as i32 - 1
+                } else if crate::types::is_bound_code(c) {
+                    match classes.iter().position(|&x| x == c && x != crate::types::R_BOUND) {
+                        Some(k) => k as i32,
+                        None => {
+                            classes.push(c);
+                            classes.len() as i32 - 1
+                        }
+                    }
+                } else {
+                    -1 - c as i32
+                });
+            }
+            Some(out)
+        };
+        let pats: Vec<Option<Vec<i32>>> = r.slots.iter().map(|cs| pattern(cs)).collect();
+        if pats.iter().filter(|p| p.is_some()).count() < 2 {
+            continue;
+        }
+        let Some(it) = user_items.get(ii) else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !(text.contains("match") || text.contains("if")) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let Some(ItemKind::Fn(fs, Some(body))) = file.items.first().map(|i| &i.kind) else { continue };
+        if fs.recv.is_some() {
+            continue;
+        }
+        // (a parameter's name, unless a pattern of the body binds it again: `let x = y;` shadows `x`)
+        let rebound = |n: &str| {
+            body.stmts.iter().any(|s| match s {
+                Stmt::Let(p, _, init, els, ..) => crate::ast_closure::pat_binds_name_pub(p, n) || els.is_some() || init.as_ref().is_some_and(|x| crate::ast_closure::binds_name(x, n, 0)),
+                Stmt::Expr(x, _) => crate::ast_closure::binds_name(x, n, 0),
+                _ => true,
+            })
+        };
+        let names: Vec<Option<&str>> = fs.params.iter().map(|p| if let Pat::Ident(_, _, n, None) = &p.0 { Some(n.as_str()).filter(|n| !rebound(n)) } else { None }).collect();
+        // (the patterns of the parameters' types as written, their elided regions linked as elision links them:
+        // `fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`)
+        let lts: Vec<String> = fs.generics.params.iter().filter_map(|g| if let crate::parse::GParam::Lifetime(l) = g { Some(l.clone()) } else { None }).collect();
+        let pats: Vec<Option<Vec<i32>>> = fs
+            .params
+            .iter()
+            .enumerate()
+            .map(|(k, (_, t))| {
+                pats.get(k)?.as_ref()?;
+                let mut t = t.clone();
+                link_elided(&mut t, &mut 0);
+                let mut s = crate::regions::Slots { lts: lts.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                let mut codes = vec![];
+                s.slots(&t, false, &mut codes);
+                pattern(&codes)
+            })
+            .collect();
+        let pat_of = |e: &Expr| -> Option<&Vec<i32>> {
+            let Expr::Path(None, p) = e else { return None };
+            let [seg] = p.segs.as_slice() else { return None };
+            let k = names.iter().position(|n| *n == Some(seg.name.as_str()))?;
+            pats.get(k)?.as_ref()
+        };
+        // (the branches' values: a block's tail)
+        fn tail(e: &Expr) -> Option<&Expr> {
+            match e {
+                Expr::Block(None, _, b) => match b.stmts.last() {
+                    Some(Stmt::Expr(t, false)) => tail(t),
+                    _ => None,
+                },
+                _ => Some(e),
+            }
+        }
+        for st in &body.stmts {
+            let Stmt::Let(_, None, Some(init), ..) = st else { continue };
+            let (branches, what): (Vec<&Expr>, &str) = match init {
+                Expr::Match(_, arms) => (arms.iter().filter_map(|a| tail(&a.body)).collect(), "`match` arms have incompatible types"),
+                Expr::If(_, b, Some(els)) => {
+                    let mut v = vec![];
+                    if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                        v.extend(tail(t));
+                    }
+                    v.extend(tail(els));
+                    (v, "`if` and `else` have incompatible types")
+                }
+                _ => continue,
+            };
+            let Some(first) = branches.first().and_then(|e| pat_of(e)) else { continue };
+            for e in &branches[1..] {
+                if let Some(p) = pat_of(e) {
+                    if p.len() == first.len() && p != first {
+                        let pos = crate::parse::expr_pos(e);
+                        return Some(format!("{}:{}: {what} (E0308)", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A fn pointer type whose inputs have exactly one lifetime gives it to its result's elided ones, as elision does
+/// (`fn(&u8) -> &u8` is `for<'a> fn(&'a u8) -> &'a u8`); one elided there too is a fresh name (`'__elidedN`) in both.
+/// Nested fn pointer types on their own; inputs with a trait object or `impl Trait` are left as written
+fn link_elided(t: &mut crate::parse::Ty, n: &mut usize) {
+    use crate::parse::{GArg, Ty as PTy};
+    fn input_lts(t: &PTy, out: &mut Vec<Option<String>>) -> bool {
+        match t {
+            PTy::Ref(l, _, i) => {
+                out.push(l.clone().filter(|l| l != "'_"));
+                input_lts(i, out)
+            }
+            PTy::Path(q, p) => {
+                let mut ok = q.as_deref().is_none_or(|q| input_lts(q, out));
+                for sg in &p.segs {
+                    ok &= sg.fn_args.is_none();
+                    for a in &sg.args {
+                        match a {
+                            GArg::Lifetime(l) => out.push(Some(l.clone()).filter(|l| l != "'_")),
+                            GArg::Ty(t) | GArg::Bind(_, t) => ok &= input_lts(t, out),
+                            GArg::Const(_) => {}
+                        }
+                    }
+                }
+                ok
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => input_lts(i, out),
+            PTy::Tuple(ts) => ts.iter().fold(true, |ok, t| input_lts(t, out) && ok),
+            PTy::Fn(..) | PTy::Never => true,
+            _ => false,
+        }
+    }
+    fn fill(t: &mut PTy, name: &str) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                if l.as_deref().is_none_or(|l| l == "'_") {
+                    *l = Some(name.to_string());
+                }
+                fill(i, name);
+            }
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    fill(q, name);
+                }
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        match a {
+                            GArg::Lifetime(l) if l == "'_" => *l = name.to_string(),
+                            GArg::Ty(t) | GArg::Bind(_, t) => fill(t, name),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => fill(i, name),
+            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| fill(t, name)),
+            _ => {}
+        }
+    }
+    match t {
+        PTy::Fn(ps, r) => {
+            ps.iter_mut().for_each(|p| link_elided(p, n));
+            link_elided(r, n);
+            let mut lts = vec![];
+            if ps.iter().fold(true, |ok, p| input_lts(p, &mut lts) && ok) && lts.len() == 1 {
+                let name = match lts.pop().flatten() {
+                    Some(l) => l,
+                    None => {
+                        *n += 1;
+                        let name = format!("'__elided{n}");
+                        ps.iter_mut().for_each(|p| fill(p, &name));
+                        name
+                    }
+                };
+                fill(r, &name);
+            }
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => link_elided(i, n),
+        PTy::Tuple(ts) => ts.iter_mut().for_each(|t| link_elided(t, n)),
+        PTy::Path(q, p) => {
+            if let Some(q) = q {
+                link_elided(q, n);
+            }
+            for sg in &mut p.segs {
+                for a in &mut sg.args {
+                    if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                        link_elided(t, n);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// E0277 of a trait's or a struct's where clause on a concrete type (`trait StackContext where Ctx<()>: for<'a>
+/// BufferUdpStateContext<&'a ()>`) that the trait solver finds does not hold (the blanket impl's `B: BufferMut` of
+/// `&'a ()`): rustc proves it where the trait bounds a type parameter (`C: StackContext`), or where an impl is of the
+/// struct (higher-ranked/trait-bounds/normalize-under-binder/issue-89118.rs). Of the program's traits as the clause's
+/// bound, at the first such use
+fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    // (the trait's impls are none, or each asks of a type parameter one of the program's traits that no impl gives
+    // (`impl<B: BufferMut, C> BufferUdpStateContext<B> for C` with no impl of BufferMut): no type meets the clause)
+    let impl_heads = |tr: &str| -> Vec<String> {
+        user_items
+            .iter()
+            .zip(sums)
+            .filter(|(_, sm)| sm.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr))
+            .map(|(it, _)| src.get(it.start..it.end).unwrap_or("").split('{').next().unwrap_or("").to_string())
+            .collect()
+    };
+    let unmet = |tr: &str| -> bool {
+        impl_heads(tr).iter().all(|head| {
+            let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { return false };
+            let Some(ItemKind::Impl(g, _, _, _)) = file.items.first().map(|i| &i.kind) else { return false };
+            let params: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+            let param_bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(
+                g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, x) if x.segs.len() == 1 && x.segs[0].args.is_empty() && params.contains(&x.segs[0].name.as_str()))).map(|(_, bs)| bs.as_slice()),
+            );
+            param_bounds.flatten().any(|b| matches!(b, Bound::Trait(false, bp) if bp.segs.last().is_some_and(|u| prog.user_traits.contains(&u.name) && u.name != tr && impl_heads(&u.name).is_empty())))
+        })
+    };
+    // (the owners with such a clause: (name, a trait's, the clause's text), by the headers that write `where`)
+    let mut owners: Vec<(String, bool, String)> = vec![];
+    for (it, sm) in user_items.iter().zip(sums) {
+        let is_trait = sm.trait_decl.is_some();
+        let adt = sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone()));
+        if !is_trait && adt.is_none() {
+            continue;
+        }
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains("where") {
+            continue;
+        }
+        let head = if is_trait { text.split('{').next().unwrap_or(text) } else { text };
+        let src_text = if is_trait { format!("{head} {{}}") } else { text.to_string() };
+        let Ok(file) = crate::parse::parse_file(&src_text) else { continue };
+        let (name, g) = match file.items.first().map(|i| &i.kind) {
+            Some(ItemKind::Trait(n, g, _, _)) => (n.clone(), g),
+            Some(ItemKind::Struct(n, g, _)) | Some(ItemKind::Enum(n, g, _)) => (n.clone(), g),
+            _ => continue,
+        };
+        let params: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
+        for (t, bs) in &g.preds {
+            let text = crate::parse::ty_text(t);
+            let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+            if words.contains(&"Self") || params.iter().any(|p| words.contains(p)) || matches!(t, PTy::Path(Some(_), _)) {
+                continue;
+            }
+            let Ok(syn) = crate::ast_types::tysyn(t, None) else { continue };
+            let Ok(ty) = prog.resolve_g(&syn, &[]) else { continue };
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                if !prog.user_traits.contains(&last.name) {
+                    continue;
+                }
+                // (the bound's text with its lifetimes left out, as the solver's goals are)
+                let bound = crate::parse::path_text(bp);
+                let mut goal = String::new();
+                let mut chars = bound.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\'' {
+                        while chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                            chars.next();
+                        }
+                        while chars.peek() == Some(&' ') {
+                            chars.next();
+                        }
+                    } else {
+                        goal.push(c);
+                    }
+                }
+                let _ = (ty, &goal);
+                if !prog.blanket_traits.contains(&last.name) && impl_heads(&last.name).is_empty() || unmet(&last.name) {
+                    let lts: Vec<String> = {
+                        let mut v: Vec<String> = vec![];
+                        for (i, _) in bound.match_indices('\'') {
+                            let l = &bound[i..i + 1 + bound[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(bound.len() - i - 1)];
+                            if l != "'static" && !v.iter().any(|x| x == l) {
+                                v.push(l.to_string());
+                            }
+                        }
+                        v
+                    };
+                    let binder = if lts.is_empty() { String::new() } else { format!("for<{}> ", lts.join(", ")) };
+                    owners.push((name.clone(), is_trait, format!("{binder}{text}: {bound}")));
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    // (the first use: a bound of a fn's or an impl's type parameter by the trait, or an impl of the struct)
+    for (it, sm) in user_items.iter().zip(sums) {
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        for (name, is_trait, clause) in &owners {
+            if !names_word(head, name) {
+                continue;
+            }
+            if !*is_trait {
+                if sm.impl_self.as_deref() == Some(name.as_str()) {
+                    let at = head.match_indices(name.as_str()).map(|(i, _)| i).find(|&i| head[..i].contains("impl")).unwrap_or(0);
+                    let line = it.line + head[..at].matches('\n').count();
+                    let col = at - head[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
+                    return Some(format!("{line}:{col}: the trait bound `{clause}` is not satisfied (E0277)"));
+                }
+                continue;
+            }
+            if sm.trait_decl.is_some() || !(sm.fns.first().is_some() || sm.impl_self.is_some() || sm.impl_trait.is_some()) {
+                continue;
+            }
+            let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end().trim_end_matches(';'))) else { continue };
+            let g = match file.items.first().map(|i| &i.kind) {
+                Some(ItemKind::Fn(fs, _)) => &fs.generics,
+                Some(ItemKind::Impl(g, ..)) => g,
+                _ => continue,
+            };
+            let bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(g.preds.iter().map(|(_, bs)| bs.as_slice()));
+            for bs in bounds {
+                for b in bs {
+                    if let Bound::Trait(_, bp) = b {
+                        if bp.segs.last().is_some_and(|s| s.name == *name) {
+                            let line = it.line + (bp.pos.line as usize).max(1) - 1;
+                            return Some(format!("{line}:{}: the trait bound `{clause}` is not satisfied (E0277)", bp.pos.col + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// E0277 of a free fn's where clause on a type of the program's (no type parameter of its own) whose trait has no impl
+/// for the type at all: `fn f() where for<'a> Foo: From<&'a String>` with no `impl From<..> for Foo`
+/// (traits/explicit-reference-cast-hrtb.rs). rustc proves a higher-ranked one at each call (at the first call's
+/// place here) and another at the fn. Of the program's traits with no blanket impl, and of `From` with an argument
+/// other than the type
+fn global_pred_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        let Some((fname, sig)) = sm.fns.first() else { continue };
+        if sig.preds.is_empty() || !sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() {
+            continue;
+        }
+        let Some(it) = user_items.get(ii) else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end())) else { continue };
+        let Some(ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let own: Vec<&str> = fs.generics.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        for (t, bs) in &fs.generics.preds {
+            let PTy::Path(None, tp) = t else { continue };
+            let [seg] = tp.segs.as_slice() else { continue };
+            if !seg.args.is_empty() || seg.fn_args.is_some() {
+                continue;
+            }
+            let Ok(crate::types::Ty::Struct(sid)) = prog.resolve_g(&crate::types::TySyn::Named(seg.name.clone()), &[]) else { continue };
+            if prog.struct_item.get(sid as usize).is_none_or(|&i| i as usize >= user) {
+                continue;
+            }
+            let base = prog.base_of(sid);
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                let tn = last.name.as_str();
+                let has_impl = prog.impls.iter().any(|(s2, x)| *s2 == base && x.split('<').next().unwrap_or(x).trim() == tn);
+                let violated = if prog.user_traits.contains(tn) {
+                    !prog.blanket_traits.contains(tn) && !has_impl
+                } else if tn == "From" {
+                    // (std's `From<T> for T` gives it only for the type itself, an alias of it too)
+                    let arg = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                    let same = arg.and_then(|t| crate::ast_types::tysyn(t, None).ok()).and_then(|t| prog.resolve_g(&t, &[]).ok()) == Some(crate::types::Ty::Struct(sid));
+                    !has_impl && arg.is_some() && !same
+                } else {
+                    false
+                };
+                if !violated {
+                    continue;
+                }
+                // (a lifetime the fn does not declare: the clause's binder's, proven at the calls)
+                let hr = crate::parse::path_text(bp).match_indices('\'').any(|(i, _)| {
+                    let t = crate::parse::path_text(bp);
+                    let l = &t[i..i + 1 + t[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(t.len() - i - 1)];
+                    l != "'static" && l != "'_" && !own.contains(&l)
+                });
+                let bound = crate::parse::path_text(bp);
+                if !hr {
+                    return Some(format!("{}:1: the trait bound `{}: {bound}` is not satisfied (E0277)", it.line, seg.name));
+                }
+                // (the first call: a call expression of a path that ends in the fn's name, in another fn's body)
+                let name = fname.rsplit("::").next().unwrap_or(fname);
+                for (jj, jt) in user_items.iter().enumerate() {
+                    if jj == ii {
+                        continue;
+                    }
+                    let jtext = src.get(jt.start..jt.end).unwrap_or("");
+                    if !jtext.contains(name) {
+                        continue;
+                    }
+                    let Ok(jfile) = crate::parse::parse_file(jtext) else { continue };
+                    let Some(ItemKind::Fn(_, Some(body))) = jfile.items.first().map(|i| &i.kind) else { continue };
+                    let mut at: Option<crate::parse::Pos> = None;
+                    fn walk(e: &crate::parse::Expr, name: &str, at: &mut Option<crate::parse::Pos>) {
+                        if at.is_some() {
+                            return;
+                        }
+                        if let crate::parse::Expr::Call(callee, _) = e {
+                            if let crate::parse::Expr::Path(None, p) = &**callee {
+                                if p.segs.last().is_some_and(|s| s.name == name) {
+                                    *at = Some(p.pos);
+                                    return;
+                                }
+                            }
+                        }
+                        crate::ast_closure::each_child_pub(e, &mut |c| walk(c, name, at));
+                    }
+                    for st in &body.stmts {
+                        match st {
+                            crate::parse::Stmt::Let(_, _, Some(e), ..) | crate::parse::Stmt::Expr(e, _) => walk(e, name, &mut at),
+                            _ => {}
+                        }
+                    }
+                    if let Some(pos) = at {
+                        {
+                            let line = jt.line + (pos.line as usize).max(1) - 1;
+                            let col = pos.col as usize + 1;
+                            let lts: Vec<String> = {
+                                let t = crate::parse::path_text(bp);
+                                let mut v: Vec<String> = vec![];
+                                for (i, _) in t.match_indices('\'') {
+                                    let l = &t[i..i + 1 + t[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(t.len() - i - 1)];
+                                    if l != "'static" && l != "'_" && !own.contains(&l) && !v.iter().any(|x| x == l) {
+                                        v.push(l.to_string());
+                                    }
+                                }
+                                v
+                            };
+                            return Some(format!("{line}:{col}: the trait bound `for<{}> {}: {bound}` is not satisfied (E0277)", lts.join(", "), seg.name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// E0261 of a lifetime in a generic associated type's binding's arguments (`dyn for<'a> X<Y<'x> = &'a [u32]>`) that
+/// neither the item's generics nor a `for<..>` binder declares: the parser leaves the binding's arguments out
+/// (generic-associated-types/gat-in-trait-path-undeclared-lifetime.rs). Of free fns, structs, enums and type aliases
+/// only (a method's impl may declare it), and only where the item writes a binder (`for<`), as the summaries check
+/// the others
+fn gat_binding_lt_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    let user_items = &items[..user.min(items.len())];
+    // (only a program that declares a type of lifetime parameters by `type Name<'..`, a generic associated type's
+    // or an alias's: the items that begin with `type`)
+    let gat = user_items.iter().any(|it| {
+        let t = src.get(it.start..it.end).unwrap_or("").trim_start();
+        let t = t.strip_prefix("pub ").unwrap_or(t);
+        t.strip_prefix("type ").is_some_and(|r| r.split([';', '=', ':']).next().is_some_and(|h| h.contains("<'")))
+    });
+    if !gat {
+        return None;
+    }
+    for (ii, it) in user_items.iter().enumerate() {
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains("for<") || !text.contains("<'") || text.contains("#[cfg") {
+            continue;
+        }
+        let sm = sums.get(ii)?;
+        if sm.impl_self.is_some() || sm.trait_decl.is_some() || sm.fns.iter().any(|(_, s)| s.impl_of.is_some() || s.trait_of.is_some()) {
+            continue;
+        }
+        // (a fn's signature only: its body's `<`s are comparisons, its `'`s char literals)
+        let text = if sm.fns.is_empty() { text } else { text.split('{').next().unwrap_or(text) };
+        let b = text.as_bytes();
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let lt_at = |i: usize| -> &str {
+            let mut j = i + 1;
+            while j < b.len() && id(b[j]) {
+                j += 1;
+            }
+            &text[i..j]
+        };
+        // (the lifetimes declared: those of `for<..>` binders and of the item's own generics, every `<..>` right after
+        // `for`, `fn name`, `struct name`, `enum name` or `type name`)
+        let mut declared: Vec<&str> = vec!["'static", "'_"];
+        for (i, _) in text.match_indices('<') {
+            let before = text[..i].trim_end();
+            let word_end = before.len();
+            let word_start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+            let word = &before[word_start..word_end];
+            let prev = before[..word_start].trim_end();
+            let prev_word = &prev[prev.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1)..];
+            let decl = word == "for" || matches!(prev_word, "fn" | "struct" | "enum" | "type" | "union");
+            if !decl {
+                continue;
+            }
+            let mut depth = 0;
+            let mut k = i;
+            while k < b.len() {
+                match b[k] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b'\'' if depth == 1 => declared.push(lt_at(k)),
+                    _ => {}
+                }
+                k += 1;
+            }
+        }
+        // (a binding of a generic associated type: a name with arguments after `<` or `,`, then `=` or `:`)
+        for (i, _) in text.match_indices('<') {
+            let before = text[..i].trim_end();
+            let ws = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+            if ws == before.len() || !before[..ws].trim_end().ends_with(['<', ',']) {
+                continue;
+            }
+            let mut depth = 0;
+            let mut k = i;
+            let mut lts = vec![];
+            while k < b.len() {
+                match b[k] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b'\'' => lts.push(k),
+                    _ => {}
+                }
+                k += 1;
+            }
+            let after = text.get(k + 1..).unwrap_or("").trim_start();
+            let binding = (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>")) || (after.starts_with(':') && !after.starts_with("::"));
+            if !binding {
+                continue;
+            }
+            if let Some(&at) = lts.iter().find(|&&at| !declared.contains(&lt_at(at))) {
+                let line = it.line + text[..at].matches('\n').count();
+                let col = at - text[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
+                return Some(format!("{line}:{col}: use of undeclared lifetime name `{}` (E0261)", lt_at(at)));
+            }
+        }
+    }
+    None
+}
+
+/// The items whose summaries have a fn type: a fn pointer type, a trait object or a bound of `Fn`'s, in a fn's
+/// signature and bounds or a struct's fields and bounds (hidden_lt_elision_error's and proj_elision_error's: only their
+/// texts are looked at)
+fn items_with_fn_types(sums: &[Summary], n: usize) -> Vec<usize> {
+    fn tysyn_fn(t: &crate::types::TySyn) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::FnPtr(_) => true,
+            TySyn::Dyn(s) | TySyn::Named(s) => s.contains("Fn"),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => tysyn_fn(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().any(tysyn_fn),
+            _ => false,
+        }
+    }
+    sums[..n.min(sums.len())]
+        .iter()
+        .enumerate()
+        .filter(|(_, sm)| {
+            sm.fns.iter().any(|(_, sig)| {
+                sig.params.iter().chain([&sig.ret]).any(tysyn_fn)
+                    || sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains("Fn")))
+                    || sig.preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains("Fn")))
+            })
+                || sm.structs.iter().any(|(_, fs)| fs.iter().any(|(_, t)| tysyn_fn(t)))
+                || sm.adt_bounds.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn")))
+        })
+        .map(|(ii, _)| ii)
+        .collect()
+}
+
+/// A fn type's elided result where the inputs' one elided lifetime is written only inside a qualified projection
+/// (`impl Fn(<S as T<'_>>::A) -> <S as T<'_>>::A`): a projection does not constrain its lifetimes, so the result
+/// takes one the inputs do not give. rustc: "binding for associated type `Output` references an anonymous lifetime,
+/// which does not appear in the trait input types" (E0582) of `Fn(..)`'s sugar, "return type references an anonymous
+/// lifetime, which is not constrained by the fn input types" (E0581) of a fn pointer type
+/// (associated-types/issue-62200.rs). Inputs with more elided lifetimes, one of them in a projection, are E0106
+fn proj_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, Ty as PTy};
+    // (a projection's `'_` is a lifetime argument of its trait's: only a program with a trait of lifetime parameters
+    // is looked at, by the traits' headers)
+    let user_items = &items[..user.min(items.len())];
+    if !user_items.iter().zip(sums).any(|(it, sm)| sm.trait_decl.is_some() && src.get(it.start..it.end).is_some_and(|t| t.split('{').next().unwrap_or(t).contains("<'"))) {
+        return None;
+    }
+    // (elided lifetimes outside and inside qualified projections, named ones)
+    #[derive(Default)]
+    struct C {
+        out: usize,
+        inside: usize,
+        named: usize,
+    }
+    fn elided(c: &mut C, proj: bool) {
+        if proj {
+            c.inside += 1
+        } else {
+            c.out += 1
+        }
+    }
+    fn lts(t: &PTy, proj: bool, c: &mut C) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                match l.as_deref() {
+                    None | Some("'_") => elided(c, proj),
+                    Some(_) => c.named += 1,
+                }
+                lts(i, proj, c);
+            }
+            PTy::Path(q, p) => {
+                let proj = proj || q.is_some();
+                if let Some(q) = q {
+                    lts(q, proj, c);
+                }
+                for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                    match a {
+                        GArg::Lifetime(l) if l == "'_" => elided(c, proj),
+                        GArg::Lifetime(_) => c.named += 1,
+                        GArg::Ty(t) => lts(t, proj, c),
+                        _ => {}
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => lts(i, proj, c),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| lts(t, proj, c)),
+            _ => {}
+        }
+    }
+    // (the error of one fn type, `sugar` for `Fn(..)`'s)
+    let check = |ps: &[PTy], r: &PTy, sugar: bool| -> Option<&'static str> {
+        let mut rc = C::default();
+        lts(r, false, &mut rc);
+        if rc.out + rc.inside == 0 {
+            return None;
+        }
+        let mut c = C::default();
+        ps.iter().for_each(|p| lts(p, false, &mut c));
+        if c.inside == 0 {
+            return None;
+        }
+        if c.out + c.inside + c.named > 1 {
+            return Some("missing lifetime specifier (E0106)");
+        }
+        if c.named == 0 && c.out == 0 {
+            return Some(if sugar {
+                "binding for associated type `Output` references an anonymous lifetime, which does not appear in the trait input types (E0582)"
+            } else {
+                "return type references an anonymous lifetime, which is not constrained by the fn input types (E0581)"
+            });
+        }
+        None
+    };
+    type Check<'c> = &'c dyn Fn(&[PTy], &PTy, bool) -> Option<&'static str>;
+    fn walk(t: &PTy, check: Check, found: &mut Option<&'static str>) {
+        if found.is_some() {
+            return;
+        }
+        match t {
+            PTy::Fn(ps, r) => {
+                *found = check(ps, r, false);
+                ps.iter().for_each(|p| walk(p, check, found));
+                walk(r, check, found);
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, check, found),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| walk(t, check, found)),
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    walk(q, check, found);
+                }
+                for sg in &p.segs {
+                    if let Some((ps, r)) = &sg.fn_args {
+                        if let Some(r) = r {
+                            if found.is_none() {
+                                *found = check(ps, r, true);
+                            }
+                            walk(r, check, found);
+                        }
+                        ps.iter().for_each(|x| walk(x, check, found));
+                    }
+                    for a in &sg.args {
+                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                            walk(t, check, found);
+                        }
+                    }
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    if let crate::parse::Bound::Trait(_, p) = b {
+                        walk(&PTy::Path(None, p.clone()), check, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for ii in items_with_fn_types(sums, user_items.len()) {
+        let it = &user_items[ii];
+        let text = src.get(it.start..it.end).unwrap_or("");
+        if !text.contains("'_") || !text.contains(">::") || !text.contains("->") || text.contains("#[cfg") {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let mut tys: Vec<PTy> = vec![];
+        let mut generics = |g: &crate::parse::Generics, tys: &mut Vec<PTy>| {
+            for p in &g.params {
+                if let crate::parse::GParam::Ty(_, bs, _) = p {
+                    tys.push(PTy::Impl(bs.clone()));
+                }
+            }
+            for (t, bs) in &g.preds {
+                tys.push(t.clone());
+                tys.push(PTy::Impl(bs.clone()));
+            }
+        };
+        for item in &file.items {
+            match &item.kind {
+                crate::parse::ItemKind::Fn(fs, _) => {
+                    generics(&fs.generics, &mut tys);
+                    tys.extend(fs.params.iter().map(|p| p.1.clone()));
+                    tys.extend(fs.ret.iter().cloned());
+                }
+                crate::parse::ItemKind::Struct(_, g, fields) => {
+                    generics(g, &mut tys);
+                    match fields {
+                        crate::parse::Fields::Tuple(v) => tys.extend(v.iter().cloned()),
+                        crate::parse::Fields::Named(v) => tys.extend(v.iter().map(|x| x.1.clone())),
+                        crate::parse::Fields::Unit => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for t in &tys {
+            walk(t, &check, &mut found);
+            if let Some(m) = found {
+                return Some(format!("{}:1: {m}", it.line));
+            }
+        }
+    }
+    None
+}
+
+/// A fn type (`fn`, `Fn`, `FnMut` or `FnOnce` as a word followed by `(`, spaces between too: not a fn item's
+/// `fn name(`) whose parameters or result name one of these as a word: its parentheses, and after `->` the text to
+/// the end of the type (`,`, `)`, `>` or `{` outside brackets, or `;`)
+fn fn_type_names(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool {
+    let b = text.as_bytes();
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for pat in ["fn", "Fn"] {
+        for (start, _) in text.match_indices(pat) {
+            let mut j = start + 2;
+            if pat == "Fn" {
+                for suffix in [&b"Mut"[..], &b"Once"[..]] {
+                    if b[j..].starts_with(suffix) {
+                        j += suffix.len();
+                        break;
+                    }
+                }
+            }
+            if (start > 0 && id(b[start - 1])) || b.get(j).is_some_and(|&c| id(c)) {
+                continue;
+            }
+            while b.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'(') {
+                continue;
+            }
+            // (the parameters, to the matching `)`)
+            let (open, mut depth, mut k) = (j, 0i32, j);
+            while k < b.len() {
+                match b[k] {
+                    b'(' | b'[' | b'<' => depth += 1,
+                    b')' | b']' => depth -= 1,
+                    b'>' if k > 0 && b[k - 1] != b'-' => depth -= 1,
+                    _ => {}
+                }
+                k += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if names_any_word(&text[open..k.min(text.len())], names) {
+                return true;
+            }
+            // (the result)
+            let mut r = k;
+            while b.get(r).is_some_and(|c| c.is_ascii_whitespace()) {
+                r += 1;
+            }
+            if b[r.min(b.len())..].starts_with(b"->") {
+                let (from, mut depth, mut e) = (r + 2, 0i32, r + 2);
+                while e < b.len() {
+                    match b[e] {
+                        b'(' | b'[' | b'<' => depth += 1,
+                        b')' | b']' | b'>' | b',' | b'{' if depth == 0 => break,
+                        b')' | b']' => depth -= 1,
+                        b'>' if b[e - 1] != b'-' => depth -= 1,
+                        b';' if depth == 0 => break,
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                if names_any_word(&text[from..e.min(text.len())], names) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// One of these names as a word in text
+fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if names.contains_key(&text[s..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// E0277 of a bound `T: Foo` of a fn's or an impl's whose trait's where clause asks something of a type that names
+/// `Self` other than `Self` itself (`trait Foo where for<'a> &'a Self: Bar`): rustc does not take such a clause as the
+/// bound's consequence but as its requirement, which the item's own where clauses must give (`where for<'a> &'a T:
+/// Bar`), suggestions/correct-binder-for-arbitrary-bound-sugg.rs. Of the program's traits whose impls are none for
+/// a type of an impl's parameter (`impl<T> Bar for &T` would give it)
+fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    // (the clauses: trait, the type with `Self` in it, the bound's trait)
+    // (the clauses: trait, the type with `Self` in it, the bound's trait, the trait's type parameters)
+    let mut clauses: Vec<(String, PTy, String, Vec<String>)> = vec![];
+    for (it, sm) in user_items.iter().zip(sums) {
+        let Some(tn) = sm.trait_decl.as_deref() else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        if !head.contains("where") || !head.contains("Self") {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+        let Some(ItemKind::Trait(_, g, _, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let tparams: Vec<String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+        let tlts: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        for (t, bs) in &g.preds {
+            // (`Self` itself is a supertrait; `Self::U`, `Self::Gat<'a>` and `<Self as N>::U` are bounds of its
+            // associated types, which a bound of the trait gives (part 63's))
+            let is_ref_like = matches!(t, PTy::Ref(..) | PTy::Tuple(_) | PTy::Slice(_) | PTy::Array(..))
+                || matches!(t, PTy::Path(None, p) if p.segs.first().is_some_and(|s| s.name != "Self") && p.segs.last().is_some_and(|s| !s.args.is_empty()));
+            let text = crate::parse::ty_text(t);
+            let names_self = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self");
+            // (a clause on the trait's own lifetimes is left out: what a bound gives them is not read)
+            if !is_ref_like || !names_self || tlts.iter().any(|l| names_word(&text, &l[1..])) {
+                continue;
+            }
+            for b in bs {
+                if let Bound::Trait(false, bp) = b {
+                    if let Some(last) = bp.segs.last() {
+                        if prog.user_traits.contains(&last.name) && last.args.is_empty() {
+                            clauses.push((tn.to_string(), t.clone(), last.name.clone(), tparams.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    // (a type's text with its words replaced (`Self` by the parameter, the trait's parameters by the bound's
+    // arguments), before the spaces go: `&'a mut Self`)
+    fn subst_words(t: &str, map: &[(&str, String)]) -> String {
+        t.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+            .map(|w| {
+                let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(w.len()));
+                match map.iter().find(|(k, _)| *k == word) {
+                    Some((_, v)) => format!("{v}{rest}"),
+                    None => w.to_string(),
+                }
+            })
+            .collect()
+    }
+    // (a type's text with no spaces, and its lifetimes as what they are: `'static`, one the item declares (`'p`),
+    // or one a binder declares (`'_`): `&'static T` does not give `for<'a> &'a T`)
+    let norm = |t: &str, own: &[&str]| {
+        let mut out = String::new();
+        let b = t.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                let l = &t[i..j];
+                out.push_str(if l == "'static" { "'static" } else if own.contains(&l) { "'p" } else { "'_" });
+                i = j;
+            } else {
+                if !b[i].is_ascii_whitespace() {
+                    out.push(b[i] as char);
+                }
+                i += 1;
+            }
+        }
+        out
+    };
+    // (an impl of the bound's trait for a type that names one of the impl's parameters: it may give the clause)
+    let generic_impl = |tr: &str| {
+        user_items.iter().zip(sums).any(|(it, sm)| {
+            if sm.impl_trait.as_deref() != Some(tr) {
+                return false;
+            }
+            let text = src.get(it.start..it.end).unwrap_or("");
+            text.trim_start().starts_with("impl<") && !text.trim_start().starts_with("impl<'")
+                || sm.impl_generics.iter().any(|g| !g.0.starts_with('\''))
+        })
+    };
+    for (it, sm) in user_items.iter().zip(sums) {
+        let fn_or_impl = sm.fns.first().is_some() || sm.impl_self.is_some();
+        if !fn_or_impl || sm.trait_decl.is_some() {
+            continue;
+        }
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        if !clauses.iter().any(|c| head.contains(c.0.as_str())) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end().trim_end_matches(';'))) else { continue };
+        let g = match file.items.first().map(|i| &i.kind) {
+            Some(ItemKind::Fn(fs, _)) => &fs.generics,
+            Some(ItemKind::Impl(g, ..)) => g,
+            _ => continue,
+        };
+        let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        // (each type parameter's bounds, written on it or in the where clause)
+        for p in &g.params {
+            let GParam::Ty(tp, bs, _) = p else { continue };
+            let wh = g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, x) if x.segs.len() == 1 && x.segs[0].name == *tp && x.segs[0].args.is_empty())).flat_map(|(_, bs)| bs.iter());
+            for b in bs.iter().chain(wh) {
+                let Bound::Trait(_, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                for (_, ct, cb, tparams) in clauses.iter().filter(|c| c.0 == last.name) {
+                    if generic_impl(cb) {
+                        continue;
+                    }
+                    // (`Self` the parameter, the trait's parameters the bound's arguments: `T: Foo<u8>` asks `(T, u8):
+                    // Bar` of `trait Foo<A> where (Self, A): Bar`. Arguments left to defaults are not read)
+                    let targs: Vec<String> = last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(crate::parse::ty_text(t)) } else { None }).collect();
+                    if targs.len() != tparams.len() {
+                        continue;
+                    }
+                    let mut map: Vec<(&str, String)> = vec![("Self", tp.clone())];
+                    map.extend(tparams.iter().map(String::as_str).zip(targs));
+                    // (the clause for this parameter, `&'a T`, in the item's where clause with the bound)
+                    let shown = subst_words(&crate::parse::ty_text(ct), &map);
+                    let want = norm(&shown, &[]);
+                    let given = g.preds.iter().any(|(t, bs)| {
+                        norm(&crate::parse::ty_text(t), &own) == want && bs.iter().any(|b| matches!(b, Bound::Trait(_, x) if x.segs.last().is_some_and(|s| s.name == *cb)))
+                    });
+                    if !given {
+                        // (the lifetimes the clause's binder declares: those the trait does not)
+                        let ctext = crate::parse::ty_text(ct);
+                        let mut hr: Vec<&str> = vec![];
+                        for (i, _) in ctext.match_indices('\'') {
+                            let l = &ctext[i..i + 1 + ctext[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(ctext.len() - i - 1)];
+                            if l != "'static" && !hr.contains(&l) {
+                                hr.push(l);
+                            }
+                        }
+                        let binder = if hr.is_empty() { String::new() } else { format!("for<{}> ", hr.join(", ")) };
+                        let line = it.line + (bp.pos.line as usize).max(1) - 1;
+                        return Some(format!("{line}:{}: the trait bound `{binder}{shown}: {cb}` is not satisfied (E0277)", bp.pos.col + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// E0106 of a fn pointer type's or an `Fn(..)` bound's elided result where the inputs' elided lifetimes are not one,
+/// counting those a struct or an enum of the program's has and an input writes it without (`&X` of `struct X<'a>`
+/// is two: `dyn Fn(&X) -> &X`, suggestions/missing-lt-for-hrtb.rs). Those of plain references are the summaries'
+/// (fn_elision_err); only where an ADT's hidden lifetimes are among the inputs or the result
+fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, Ty as PTy};
+    let adts: crate::fxhash::FxMap<&str, usize> = sums[..user.min(sums.len())]
+        .iter()
+        .filter_map(|sm| {
+            let n = sm.adt_regions.as_ref().filter(|r| !r.lts.is_empty())?.lts.len();
+            let name = sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str()))?;
+            Some((name, n))
+        })
+        .collect();
+    if adts.is_empty() {
+        return None;
+    }
+    // (the lifetimes a type writes or hides: (named, elided, hidden ADT ones), a nested fn pointer or trait object
+    // binding its own. A name the item's type parameters take is theirs, not the struct's: `fn f<Frame>(..)`)
+    struct Lts {
+        named: Vec<String>,
+        elided: usize,
+        hidden: usize,
+    }
+    fn count(t: &PTy, adts: &crate::fxhash::FxMap<&str, usize>, tparams: &[String], c: &mut Lts) {
+        match t {
+            PTy::Ref(l, _, i) => {
+                match l.as_deref() {
+                    None | Some("'_") => c.elided += 1,
+                    Some(l) if !c.named.iter().any(|x| x == l) => c.named.push(l.to_string()),
+                    _ => {}
+                }
+                count(i, adts, tparams, c);
+            }
+            PTy::Path(None, p) => {
+                let mut lts = 0;
+                for sg in &p.segs {
+                    for a in &sg.args {
+                        match a {
+                            GArg::Lifetime(l) => {
+                                lts += 1;
+                                if l == "'_" {
+                                    c.elided += 1;
+                                } else if !c.named.iter().any(|x| x == l) {
+                                    c.named.push(l.clone());
+                                }
+                            }
+                            GArg::Ty(t) => count(t, adts, tparams, c),
+                            _ => {}
+                        }
+                    }
+                }
+                if lts == 0 && p.segs.len() == 1 && !tparams.contains(&p.segs[0].name) {
+                    if let Some(&n) = adts.get(p.segs[0].name.as_str()) {
+                        c.hidden += n;
+                    }
+                }
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => count(i, adts, tparams, c),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| count(t, adts, tparams, c)),
+            _ => {}
+        }
+    }
+    // (inputs and result of one fn type: an error where the result elides and the inputs' lifetimes are not one,
+    // and an ADT's hidden ones take part)
+    let bad = |ps: &[PTy], r: &PTy, tparams: &[String]| {
+        let mut rc = Lts { named: vec![], elided: 0, hidden: 0 };
+        count(r, &adts, tparams, &mut rc);
+        if rc.elided + rc.hidden == 0 {
+            return false;
+        }
+        let mut c = Lts { named: vec![], elided: 0, hidden: 0 };
+        ps.iter().for_each(|p| count(p, &adts, tparams, &mut c));
+        (c.hidden > 0 || rc.hidden > 0) && c.named.len() + c.elided + c.hidden != 1
+    };
+    type Bad<'b> = &'b dyn Fn(&[PTy], &PTy) -> bool;
+    // (every fn type in t, each signature on its own: a fn pointer type's, an `Fn(..) -> R`'s, in a trait object's
+    // or `impl Trait`'s bounds, and those nested in their parameters and results)
+    fn walk(t: &PTy, bad: Bad, found: &mut Option<crate::parse::Pos>, at: crate::parse::Pos) {
+        if found.is_some() {
+            return;
+        }
+        match t {
+            PTy::Fn(ps, r) => {
+                if bad(ps, r) {
+                    *found = Some(at);
+                    return;
+                }
+                ps.iter().for_each(|p| walk(p, bad, found, at));
+                walk(r, bad, found, at);
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, bad, found, at),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| walk(t, bad, found, at)),
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    walk(q, bad, found, at);
+                }
+                for sg in &p.segs {
+                    if let Some((ps, r)) = &sg.fn_args {
+                        if let Some(r) = r {
+                            if bad(ps, r) {
+                                *found = Some(p.pos);
+                                return;
+                            }
+                            walk(r, bad, found, p.pos);
+                        }
+                        ps.iter().for_each(|x| walk(x, bad, found, p.pos));
+                    }
+                    for a in &sg.args {
+                        if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                            walk(t, bad, found, p.pos);
+                        }
+                    }
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                for b in bs {
+                    if let crate::parse::Bound::Trait(_, p) = b {
+                        walk(&PTy::Path(None, p.clone()), bad, found, p.pos);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let user_items = &items[..user.min(items.len())];
+    let with_fn = items_with_fn_types(sums, user_items.len());
+    for &ii in &with_fn {
+        let it = &user_items[ii];
+        let text = src.get(it.start..it.end).unwrap_or("");
+        // (an item with a result type whose fn types name one of those structs and enums as a word: only it is
+        // parsed)
+        if !text.contains("->") || text.contains("#[cfg") || !fn_type_names(text, &adts) {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let mut tys: Vec<&PTy> = vec![];
+        let mut bounds: Vec<PTy> = vec![];
+        let mut tparams: Vec<String> = vec![];
+        // (a generics' own type parameters, and their bounds and where clauses' as types to walk)
+        let mut generics = |g: &crate::parse::Generics, bounds: &mut Vec<PTy>| {
+            for p in &g.params {
+                if let crate::parse::GParam::Ty(n, bs, _) = p {
+                    tparams.push(n.clone());
+                    bounds.push(PTy::Impl(bs.clone()));
+                }
+            }
+            for (_, bs) in &g.preds {
+                bounds.push(PTy::Impl(bs.clone()));
+            }
+        };
+        for item in &file.items {
+            match &item.kind {
+                crate::parse::ItemKind::Fn(fs, _) => {
+                    generics(&fs.generics, &mut bounds);
+                    tys.extend(fs.params.iter().map(|p| &p.1));
+                    tys.extend(fs.ret.iter());
+                }
+                crate::parse::ItemKind::Struct(_, g, fields) => {
+                    generics(g, &mut bounds);
+                    match fields {
+                        crate::parse::Fields::Tuple(v) => tys.extend(v.iter()),
+                        crate::parse::Fields::Named(v) => tys.extend(v.iter().map(|x| &x.1)),
+                        crate::parse::Fields::Unit => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        tys.extend(bounds.iter());
+        let bad = |ps: &[PTy], r: &PTy| bad(ps, r, &tparams);
+        let mut found = None;
+        for t in tys {
+            walk(t, &bad, &mut found, crate::parse::Pos::default());
+            if let Some(pos) = found {
+                return Some(format!("{}:1: missing lifetime specifier (E0106)", it.line + (pos.line as usize).max(1) - 1));
+            }
+        }
+    }
+    None
+}
+
+/// E0599 of an item named on a type of the program's with fn pointer types among its arguments (`B::<for<'a>
+/// fn(&'a ())>::method(y)`) whose impls of the item are for that type with other binders (`impl B<fn(&'static ())>`):
+/// a path's type is matched invariantly, as for fn pointer types (methods/receiver-equality.rs). The impls' self
+/// types are read from their headers: a region bound in a fn pointer type where the written type's is, a parameter
+/// of the impl or 'static where it is not. None when an impl fits, or none gives the item
+#[allow(clippy::too_many_arguments)]
+fn adt_fnptr_item_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, q: &crate::parse::Ty, name: &str, fn_lts: &[String]) -> Option<String> {
+    let want_ty = crate::ast_types::tysyn(q, None).ok()?;
+    let crate::types::TySyn::App(adt, _) = &want_ty else { return None };
+    let marker = |c: &&u8| **c != crate::types::R_FN && **c != crate::types::R_DYN_ARGS;
+    let flags = |t: &crate::parse::Ty, lts: &[String]| -> (Vec<bool>, bool) {
+        let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        s.slots(t, false, &mut codes);
+        (codes.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect(), codes.contains(&crate::types::R_FN))
+    };
+    let (want, in_fn) = flags(q, fn_lts);
+    if !in_fn {
+        return None;
+    }
+    // (an impl that has the item: an inherent impl's own (the items after its header, `B::method`), or a trait's
+    // that declares it)
+    let has_item = |ii: usize, sm: &Summary| {
+        let own = sm.impl_trait.is_none()
+            && sums[ii + 1..user.min(sums.len())]
+                .iter()
+                .take_while(|m| m.impl_self.is_none() && m.fns.first().is_some_and(|f| f.0.strip_prefix(adt.as_str()).is_some_and(|r| r.starts_with("::"))))
+                .any(|m| m.fns.iter().any(|f| f.0.rsplit("::").next() == Some(name)));
+        own || sm.impl_trait.as_deref().and_then(|tr| prog.traits.get(tr)).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(name)))
+    };
+    // (an impl of the type with parameters (`impl<T> B<T>`) that has the item may be the path's: none is told)
+    if sums[..user.min(sums.len())].iter().enumerate().any(|(ii, sm)| sm.impl_self.as_deref() == Some(adt.as_str()) && sm.impl_self_ty.as_ref() != Some(&want_ty) && !sm.impl_generics.is_empty() && has_item(ii, sm)) {
+        return None;
+    }
+    let mut any = false;
+    for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+        if sm.impl_self.as_deref() != Some(adt.as_str()) || sm.impl_self_ty.as_ref() != Some(&want_ty) {
+            continue;
+        }
+        if !has_item(ii, sm) {
+            continue;
+        }
+        let text = src.get(items.get(ii)?.start..items.get(ii)?.end)?;
+        let head = text.split('{').next().unwrap_or(text);
+        let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+        let Some(crate::parse::ItemKind::Impl(g, _, st, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let lts: Vec<String> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+        any = true;
+        let (got, _) = flags(st, &lts);
+        if got.len() != want.len() || got == want {
+            return None;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(format!("no associated function or constant named `{name}` found for struct `{}` in the current scope (E0599)", crate::parse::ty_text(q)))
 }
 
 /// E0599 of an item named on a fn pointer type (`<fn(&())>::make_g()`) that the program's impls for fn pointer types
@@ -14913,43 +17608,248 @@ fn fnptr_item_error(prog: &Program, sums: &[Summary], user: usize, q: &crate::pa
     Some(format!("no function or associated item named `{name}` found for fn pointer `{}` in the current scope (E0599)", crate::parse::ty_text(q)))
 }
 
+/// A qualified path in t whose self type is a fn pointer type of which the program's impls of the trait give the trait
+/// only with other binders (`<fn(&'a ()) as Trait>::Assoc` with `impl Trait for fn(&())`, which is for `for<'r>
+/// fn(&'r ())`): rustc's "implementation of `Trait` is not general enough" (higher-ranked/do-not-blame-outlives-static-ice.rs).
+/// The parsed type keeps no binder: called where the item writes none at a qualified path's self type (`<for<'a>
+/// fn(..) as Tr>`), so the lifetimes the self type names are the fn's or an enclosing fn pointer type's (`for<'a>
+/// fn(<fn(&'a ()) as Trait>::Assoc)`), not bound by it; its elided ones are
+fn fnptr_qself_error(sums: &[Summary], user: usize, t: &crate::parse::Ty, depth: u32) -> Option<(crate::parse::Pos, String)> {
+    use crate::parse::{GArg, Ty as PTy};
+    if depth > 8 {
+        return None;
+    }
+    let go = |x: &PTy| fnptr_qself_error(sums, user, x, depth + 1);
+    match t {
+        PTy::Path(q, p) => {
+            if let (Some(q @ PTy::Fn(..)), Some(tr)) = (q.as_deref(), p.segs.len().checked_sub(2).map(|i| &p.segs[i])) {
+                if let Some(m) = fnptr_trait_error(sums, user, q, tr) {
+                    return Some((crate::wf::pos_of(t).unwrap_or(p.pos), m));
+                }
+            }
+            if let Some(x) = q.as_deref().and_then(go) {
+                return Some(x);
+            }
+            p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| match a {
+                GArg::Ty(x) | GArg::Bind(_, x) => go(x),
+                _ => None,
+            })
+        }
+        PTy::Ref(_, _, x) | PTy::Ptr(_, x) | PTy::Slice(x) | PTy::Array(x, _) => go(x),
+        PTy::Tuple(v) => v.iter().find_map(go),
+        PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).find_map(go),
+        _ => None,
+    }
+}
+
+/// fnptr_qself_error of one qualified path's self type q (a fn pointer type) and trait tr, with its arguments. As
+/// fnptr_item_error: only where an impl of the trait is for that type but for its lifetimes, and none binds them as the
+/// written type does. Only the impls whose trait arguments are the path's count (`impl Tr<u8> for fn(&())` does not
+/// answer `<fn(&'a ()) as Tr<u16>>`), and one for a type parameter (`impl<T> Tr<u16> for T`) or for a fn pointer type
+/// with parameters may give it: then nothing is reported
+fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &crate::parse::Seg) -> Option<String> {
+    use crate::parse::Ty as PTy;
+    let crate::parse::Ty::Fn(ps, r) = q else { return None };
+    // (the lifetimes q names, none of a fn pointer type inside it, whose binder is not known either)
+    fn nested_fn(t: &PTy, depth: u32) -> bool {
+        depth > 8
+            || match t {
+                PTy::Fn(..) | PTy::Dyn(_) | PTy::Impl(_) => true,
+                PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => nested_fn(i, depth + 1),
+                PTy::Tuple(ts) => ts.iter().any(|t| nested_fn(t, depth + 1)),
+                PTy::Path(q, p) => q.as_deref().is_some_and(|q| nested_fn(q, depth + 1)) || p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, crate::parse::GArg::Ty(x) | crate::parse::GArg::Bind(_, x) if nested_fn(x, depth + 1))),
+                _ => false,
+            }
+    }
+    let parts: Vec<&PTy> = ps.iter().chain(std::iter::once(&**r)).collect();
+    if parts.iter().any(|t| nested_fn(t, 0)) {
+        return None;
+    }
+    // (an impl's trait argument that names one of its parameters: it may be any)
+    fn names_param(t: &crate::types::TySyn, gens: &[(String, Vec<String>)], depth: u32) -> bool {
+        use crate::types::TySyn;
+        depth > 8
+            || match t {
+                TySyn::Named(n) => gens.iter().any(|g| g.0 == *n),
+                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| names_param(x, gens, depth + 1)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => names_param(i, gens, depth + 1),
+                TySyn::Infer => true,
+                _ => false,
+            }
+    }
+    let want_args: Option<Vec<crate::types::TySyn>> = tr.args.iter().filter_map(|a| if let crate::parse::GArg::Ty(t) = a { Some(crate::ast_types::tysyn(t, None).ok()) } else { None }).collect();
+    let mut named = vec![];
+    for t in &parts {
+        crate::regions::lifetimes_in(t, &mut named);
+    }
+    let want_ty = crate::ast_types::tysyn(q, None).ok()?;
+    let mut s = crate::regions::Slots { lts: named, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+    let mut codes = vec![];
+    s.slots(q, false, &mut codes);
+    let marker = |c: &&u8| **c != crate::types::R_FN && **c != crate::types::R_DYN_ARGS;
+    let want: Vec<bool> = codes.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect();
+    let mut any = false;
+    for sm in &sums[..user.min(sums.len())] {
+        let Some(it) = sm.impl_trait.as_deref() else { continue };
+        if it.split('<').next().unwrap_or(it).trim() != tr.name {
+            continue;
+        }
+        // (the impl's trait arguments against the path's, lifetimes left out: one that names the impl's parameters, or
+        // that either leaves to the trait's defaults, may be the path's)
+        if let Some(w) = &want_args {
+            if sm.impl_trait_args.len() == w.len() && sm.impl_trait_args.iter().zip(w).any(|(g, w)| g != w && !names_param(g, &sm.impl_generics, 0)) {
+                continue;
+            }
+        }
+        // (an impl for a type parameter may give the trait for q)
+        if sm.impl_self.as_deref().is_some_and(|n| sm.impl_generics.iter().any(|g| g.0 == n)) {
+            return None;
+        }
+        if sm.impl_self.as_deref() != Some("__fnptr") {
+            continue;
+        }
+        // (an impl for another fn pointer type, or a generic one: it may give the trait)
+        if sm.impl_self_ty.as_ref() != Some(&want_ty) {
+            if !sm.impl_generics.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        any = true;
+        let got: Vec<bool> = match sm.hdr_regions.as_deref() {
+            Some(r) => r.self_slots.iter().filter(marker).map(|&c| crate::types::is_bound_code(c)).collect(),
+            None => vec![true; want.len()],
+        };
+        if got.len() != want.len() || got == want {
+            return None;
+        }
+    }
+    any.then(|| format!("implementation of `{}` is not general enough", tr.name))
+}
+
 /// coherence_leak_check, where it is denied: two impls of one trait for fn pointer types that are one type but for
 /// their lifetimes, where one binds a lifetime (`fn(&u8)`, `for<'a> fn(&'a u8)`) that the other takes as a parameter
 /// of the impl (`impl<'a> Tr for fn(&'a u8)`): rustc's "conflicting implementations of trait" at the later
 /// (coherence/coherence-free-vs-bound-region.rs). Only where the two differ in that alone: a `'static` against a
 /// parameter is another matter
-fn coherence_leak_error(sums: &[Summary], items: &[SrcItem], user: usize) -> Option<String> {
+fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, deny_leak: bool) -> Option<String> {
+    use crate::parse::GArg;
     use crate::types::TySyn;
-    let mut seen: Vec<(&str, &TySyn, Option<Vec<u8>>)> = vec![];
+    if !sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr") && sm.impl_trait.is_some()) {
+        return None;
+    }
+    // (each region of the impl's self type, as written, the markers of fn pointer types left out: a region the fn
+    // pointer type binds by its class (renumbered by its first place: `for<'a, 'b> fn(&'a u8, &'b u8)` and `fn(&u8,
+    // &u8)` are one), the impl's parameter by its place (negative), 'static and the others apart; elided regions
+    // linked first, link_elided)
+    // (the qualifiers of the fn pointer types an impl's header writes, which its parsed type does not keep:
+    // `unsafe fn(&u8)` and `extern "C" fn(&u8)` are not `fn(&u8)`. `extern` alone is `extern "C"`)
+    fn qualifiers(head: &str) -> String {
+        let head = head.trim_start();
+        let head = head.strip_prefix("unsafe").map(str::trim_start).unwrap_or(head);
+        let mut out = String::new();
+        let mut rest = head;
+        while let Some(i) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '"' || c == '_') {
+            rest = &rest[i..];
+            if let Some(r) = rest.strip_prefix('"') {
+                let end = r.find('"').unwrap_or(r.len());
+                out.push_str(&r[..end]);
+                out.push(' ');
+                rest = r.get(end + 1..).unwrap_or("");
+                continue;
+            }
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let w = &rest[..end];
+            rest = &rest[end..];
+            match w {
+                "unsafe" => out.push_str("unsafe "),
+                "extern" => {
+                    out.push_str("extern ");
+                    if !rest.trim_start().starts_with('"') {
+                        out.push_str("C ");
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    // (an impl's trait arguments as types, lifetimes left out as coherence leaves them out, where none has a fn
+    // pointer type or a trait object, whose binders the types do not keep; and all of them read)
+    fn plain(t: &TySyn) -> bool {
+        match t {
+            TySyn::FnPtr(_) | TySyn::Dyn(_) | TySyn::Infer => false,
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => plain(i),
+            TySyn::App(_, a) | TySyn::Tuple(a) => a.iter().all(plain),
+            _ => true,
+        }
+    }
+    let pattern = |ii: usize| -> Option<(Vec<i32>, String)> {
+        let text = src.get(items.get(ii)?.start..items.get(ii)?.end)?;
+        let head = text.split('{').next().unwrap_or(text);
+        let file = crate::parse::parse_file(&format!("{head} {{}}")).ok()?;
+        let crate::parse::ItemKind::Impl(g, tr, st, _) = &file.items.first()?.kind else { return None };
+        let targs = tr.as_ref()?.1.segs.last()?.args.iter().filter(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))).count();
+        if targs != sums.get(ii)?.impl_trait_args.len() || !sums.get(ii)?.impl_trait_args.iter().all(plain) {
+            return None;
+        }
+        let lts: Vec<String> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect();
+        let mut st = st.clone();
+        link_elided(&mut st, &mut 0);
+        let mut s = crate::regions::Slots { lts: lts.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        s.slots(&st, false, &mut codes);
+        let mut classes: Vec<u8> = vec![];
+        let mut out = vec![];
+        for c in codes.into_iter().filter(|&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS) {
+            out.push(if c == crate::types::R_BOUND {
+                // (an elided one: a class of its own)
+                classes.push(c);
+                classes.len() as i32 - 1
+            } else if crate::types::is_bound_code(c) {
+                match classes.iter().position(|&x| x == c && x != crate::types::R_BOUND) {
+                    Some(k) => k as i32,
+                    None => {
+                        classes.push(c);
+                        classes.len() as i32 - 1
+                    }
+                }
+            } else if (c as usize) < lts.len() {
+                -100 - c as i32
+            } else if c == crate::types::R_STATIC {
+                -1
+            } else {
+                -2
+            });
+        }
+        Some((out, qualifiers(head)))
+    };
+    let mut seen: Vec<(&str, &[TySyn], &TySyn, Vec<i32>, String)> = vec![];
     for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
         if sm.impl_self.as_deref() != Some("__fnptr") {
             continue;
         }
         let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
-        // (each region of the self type, the markers of fn pointer types left out: 0 the impl's parameter, 1 bound by
-        // the fn pointer type, 2 another ('static). An impl with no lifetime parameters has no regions kept: its fn
-        // pointer types' elided lifetimes are bound, None)
-        let kind: Option<Vec<u8>> = sm.hdr_regions.as_deref().map(|r| {
-            r.self_slots
-                .iter()
-                .filter(|&&c| c != crate::types::R_FN && c != crate::types::R_DYN_ARGS)
-                .map(|&c| if crate::types::is_bound_code(c) { 1 } else if (c as usize) < r.lts.len() { 0 } else { 2 })
-                .collect()
-        });
-        for (tr2, st2, k2) in &seen {
-            let all_bound = |k: &Vec<u8>| vec![1u8; k.len()];
-            let (a, b) = match (k2, &kind) {
-                (Some(a), Some(b)) => (a.clone(), b.clone()),
-                (Some(a), None) => (a.clone(), all_bound(a)),
-                (None, Some(b)) => (all_bound(b), b.clone()),
-                (None, None) => continue,
-            };
-            let leak = a.len() == b.len() && a != b && a.iter().zip(&b).all(|(x, y)| x == y || (*x < 2 && *y < 2));
-            if *tr2 == tr && *st2 == st && leak {
-                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type that binds a lifetime the other impl takes as its parameter (coherence_leak_check)", items.get(ii)?.line));
+        let Some((pat, quals)) = pattern(ii) else { continue };
+        // (two impls of one trait for fn pointer types of one shape whose regions differ where one of them is bound
+        // by the type: rustc's leak check tells them apart, which the lint denies (`for<'a, 'b> fn(&'a u8, &'b u8)`
+        // and `for<'a> fn(&'a u8, &'a u8)`, `for<'a> fn(&'a u8)` and `fn(&'static u8)`, `impl<'a> .. for fn(&'a u8)`
+        // and `fn(&u8)`). Ones with no region bound are not of the lint: equal, or overlapping, or not)
+        for (tr2, a2, st2, p2, q2) in &seen {
+            let bound = |p: &Vec<i32>| p.iter().any(|&x| x >= 0);
+            if *tr2 != tr || *a2 != sm.impl_trait_args.as_slice() || *st2 != st || p2.len() != pat.len() || *q2 != quals {
+                continue;
+            }
+            // (one type, its lifetimes named or bound alike (`for<'a> fn(&'a u8)` and `for<'b> fn(&'b u8)`): E0119,
+            // whatever the lint)
+            if *p2 == pat {
+                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type (E0119)", items.get(ii)?.line));
+            }
+            if deny_leak && (bound(p2) || bound(&pat)) {
+                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for a fn pointer type that binds a lifetime the other impl does not (coherence_leak_check)", items.get(ii)?.line));
             }
         }
-        seen.push((tr, st, kind));
+        seen.push((tr, &sm.impl_trait_args, st, pat, quals));
     }
     None
 }
@@ -14962,6 +17862,12 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 if let TySyn::Named(x) = &**b {
                     if !n.starts_with('#') {
                         out.push((x, n));
+                    }
+                }
+                // (a generic associated type applied to type arguments, `T::Ty<dyn Inner>`: its base is the first part)
+                if let (Some(g), TySyn::Tuple(ps)) = (n.strip_prefix(crate::ast_types::GAT_PREFIX), &**b) {
+                    if let Some(TySyn::Named(x)) = ps.first() {
+                        out.push((x, g));
                     }
                 }
                 shorthands(b, out);
@@ -15432,6 +18338,10 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             let param_may = |t: Ty| matches!(t, Ty::Param(i) if gens.get(i as usize).is_some_and(|n| sig.own_unsized.contains(n)) && !implies_sized(&sig.generics[i as usize].1));
             let may = |t: Ty| prog.maybe_unsized_with(t, &param_may);
             for (k, t) in sig.params.iter().chain([&sig.ret]).enumerate() {
+                // (a primitive type is sized)
+                if matches!(t, crate::types::TySyn::Prim(_)) {
+                    continue;
+                }
                 let Ok(t) = prog.resolve_g(t, &gn) else { continue };
                 // (a value of the type itself: an argument, or the result)
                 let by_value = may(t) && !(k == sig.params.len() && matches!(t, Ty::Dyn(_)));
@@ -15450,6 +18360,19 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
         }
     }
     None
+}
+
+/// The offset in an item's text of the first name of a struct or an enum of the program's with a bounded parameter
+/// (as a whole word, past the `=` of a `type X = ..;`)
+fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize> {
+    let from = text.find('=').map_or(0, |e| e + 1);
+    let names: Vec<&str> = sums[..user.min(sums.len())].iter().filter(|sm| !sm.adt_bounds.is_empty()).filter_map(|sm| sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str()))).collect();
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    names
+        .iter()
+        .filter_map(|n| text[from..].match_indices(n).map(|(i, _)| from + i).find(|&i| (i == 0 || !word(b[i - 1])) && b.get(i + n.len()).is_none_or(|&c| !word(c))))
+        .min()
 }
 
 /// Well-formedness of the program's struct fields and impl headers: a type that names a struct of the program's whose
@@ -15596,6 +18519,66 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             return Some(format!("{}:1: {m}", items[ii].line));
         }
     }
+    // (the associated types' values of the program's impls: `type Bar = MySet<T>;` of `impl<T> Foo for T` with `struct
+    // MySet<T: MyHash>`, at the struct's name in the value, as rustc's well-formedness check of the impl)
+    for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        let ItemKind::ImplMember(h) = items[ii].kind else { continue };
+        if sm.assocs.is_empty() {
+            continue;
+        }
+        let Some(hd) = sums.get(h as usize) else { continue };
+        for a in &sm.assocs {
+            // (the impl's parameters; a generic associated type's own are not read)
+            if a.generics.iter().any(|g| g == "#gat") {
+                continue;
+            }
+            let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
+            let Ok(v) = prog.resolve_g(&a.value, &gn) else { continue };
+            let mut ns = vec![];
+            needs(prog, sums, user, v, &mut ns, 0);
+            if ns.is_empty() {
+                continue;
+            }
+            let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
+            let bounds = |n: &str| hd.impl_generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+            // (the header's text for its where clauses, and the member's)
+            let head = blank_comments(src.get(items[h as usize].start..items[h as usize].end).unwrap_or(""));
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(m) = failing(&ns, &gens, &bounds, &format!("{head}\n{text}")) {
+                // (at the first of the bounded structs the value names)
+                let at = bounded_struct_at(sums, user, &text);
+                let k = at.unwrap_or(0);
+                let abs = items[ii].start + k;
+                let (l, c) = (text[..k].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1);
+                return Some(format!("{}:{c}: {m}", items[ii].line + l));
+            }
+        }
+    }
+    // (the names of the program's structs and enums with a bounded parameter)
+    let bounded_names: Vec<String> = sums[..user.min(sums.len())]
+        .iter()
+        .filter(|sm| !sm.adt_bounds.is_empty())
+        .filter_map(|sm| sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone())))
+        .collect();
+    // (a type that writes a lifetime the fn does not declare, or an elided reference: a bound's binder's)
+    fn binder_lt(t: &crate::parse::Ty, own: &[&str]) -> bool {
+        use crate::parse::{GArg, Ty as PTy};
+        match t {
+            PTy::Ref(l, _, i) => l.as_deref().is_none_or(|l| l == "'_" || (l != "'static" && !own.contains(&l))) || binder_lt(i, own),
+            PTy::Path(q, p) => {
+                q.as_deref().is_some_and(|q| binder_lt(q, own))
+                    || p.segs.iter().flat_map(|s| s.args.iter()).any(|a| match a {
+                        GArg::Lifetime(l) => l == "'_" || (l != "'static" && !own.contains(&l.as_str())),
+                        GArg::Ty(t) | GArg::Bind(_, t) => binder_lt(t, own),
+                        _ => false,
+                    })
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => binder_lt(i, own),
+            PTy::Tuple(ts) => ts.iter().any(|t| binder_lt(t, own)),
+            // (a nested fn pointer type or trait object binds its own)
+            _ => false,
+        }
+    }
     // (the signatures of the program's free fns: `fn explode(x: Foo<u32>)` with `struct Foo<T: Trait>`)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(items[ii].kind, ItemKind::Normal) {
@@ -15612,14 +18595,50 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     needs(prog, sums, user, t, &mut ns, 0);
                 }
             }
+            // (the signature only: a bound written in the body is no bound of the fn's)
+            let raw_head = src.get(items[ii].start..items[ii].end).unwrap_or("").split('{').next().unwrap_or("");
+            let names_bounded = bounded_names.iter().any(|n| raw_head.contains(n.as_str()));
+            if ns.is_empty() && !names_bounded {
+                continue;
+            }
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            let head = text.split('{').next().unwrap_or("").to_string();
+            // (and the types the fn's bounds write, `F: FnOnce(NeedsBound<T>)`, `F: Tr<NeedsBound<T>>`, where the
+            // head names a bounded struct: those under no binder, as rustc checks them at the fn; a bound that
+            // declares a lifetime, `for<'a>` or an elided one of `Fn(&X)`, is left to its uses)
+            if names_bounded {
+                if let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end())) {
+                    if let Some(crate::parse::ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) {
+                        let own: Vec<&str> = fs.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+                        let bound_tys = fs.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(fs.generics.preds.iter().map(|(_, bs)| bs.as_slice()));
+                        for bs in bound_tys {
+                            for b in bs {
+                                let crate::parse::Bound::Trait(_, bp) = b else { continue };
+                                let Some(sg) = bp.segs.last() else { continue };
+                                let mut tys: Vec<&crate::parse::Ty> = sg.args.iter().filter_map(|a| if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a { Some(t) } else { None }).collect();
+                                if let Some((ps, r)) = &sg.fn_args {
+                                    tys.extend(ps.iter());
+                                    tys.extend(r.iter().map(|r| &**r));
+                                }
+                                let binds = tys.iter().any(|t| binder_lt(t, &own));
+                                if binds {
+                                    continue;
+                                }
+                                for t in tys {
+                                    if let Some(t) = crate::ast_types::tysyn(t, None).ok().and_then(|t| prog.resolve_g(&t, &gn).ok()) {
+                                        needs(prog, sums, user, t, &mut ns, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if ns.is_empty() {
                 continue;
             }
             let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
             let bounds = |n: &str| sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
-            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
-            // (the signature only: a bound written in the body is no bound of the fn's)
-            let head = text.split('{').next().unwrap_or("").to_string();
             if let Some(m) = failing(&ns, &gens, &bounds, &head) {
                 return Some(format!("{}:1: {m}", items[ii].line));
             }
@@ -15863,6 +18882,7 @@ fn lint_bits(p: &Program) -> u16 {
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
+        | (p.deny_deprecated_safe as u16) << 11
 }
 
 /// The attributes behind a feature gate, and the feature

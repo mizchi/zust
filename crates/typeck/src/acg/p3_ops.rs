@@ -103,6 +103,10 @@ impl Cx<'_> {
                         .or(expected.filter(|t| t.is_int()))
                         .or_else(|| self.lets.get(&(lit_e as *const Expr as usize)).copied().filter(|t| t.is_int()))
                         .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| t.is_int()))
+                        // (a macro's argument read again, `assert_eq!(f(-1, 1), 5i8)`: inference's type by the
+                        // expression's shape, as peek reads it for a literal that is not negated)
+                        .or_else(|| (!self.texts.is_empty()).then(|| self.peek(lit_e)).flatten().filter(|t| t.is_int()))
+                        .or_else(|| (!self.texts.is_empty()).then(|| self.peek(e)).flatten().filter(|t| t.is_int()))
                         .unwrap_or(Ty::I32);
                     if ty.signed() {
                         if let Ok(n) = i.base10_digits().parse::<u128>() {
@@ -664,6 +668,18 @@ impl Cx<'_> {
                 if let Some((f, ft)) = self.deref_to_slice(r, sid, false) {
                     r = f;
                     rt = ft;
+                }
+            } else if let (Ty::Struct(a), Ty::Struct(b)) = (lt, rt) {
+                // (`Cow<str> == String` and `String == Cow<str>`: both as their text)
+                let cow = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "__CowStr";
+                let string = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "String";
+                if (cow(a) && string(b)) || (string(a) && cow(b)) {
+                    if let (Some((f, ft)), Some((g, gt))) = (self.deref_to_slice(l, a, false), self.deref_to_slice(r, b, false)) {
+                        l = f;
+                        lt = ft;
+                        r = g;
+                        rt = gt;
+                    }
                 }
             }
         }

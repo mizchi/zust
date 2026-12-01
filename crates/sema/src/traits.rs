@@ -66,6 +66,10 @@ pub struct Pred {
     pub eqs: Vec<(String, Ty)>,
     /// every binding was read (else some are left out of eqs)
     pub eqs_read: bool,
+    /// a where clause of an impl on what is not a parameter, read from the header's text (TraitDb::add_where): the
+    /// region codes of its subject against the impl head's lifetimes, then the lifetimes of the predicate's own binder
+    /// (`where for<'a> &'a T: Foo<'static, T>`), and those lifetimes' names
+    pub hr: Option<Box<(Vec<u8>, Vec<String>)>>,
 }
 
 /// An impl of one of the program's traits
@@ -100,6 +104,10 @@ pub struct Clause {
 #[derive(Default, Debug, Clone)]
 pub struct TraitDb {
     pub clauses: FxMap<String, Vec<Clause>>,
+    /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
+    /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
+    /// (acg's method_hr_where)
+    pub hr_where: bool,
     /// the program's traits (only these are solved here; the rest are asked of `implements`)
     pub user: crate::fxhash::FxSet<String>,
     /// the traits the prelude declares: `implements` judges these exactly for scalars and plain structs
@@ -411,34 +419,45 @@ impl TraitDb {
             }
             db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, where_ok: s.where_types.is_empty(), assocs, alias, head });
         }
-        // (and a trait an impl of which has a where clause of such a trait (`impl<T> DeserializeOwned for T where T:
-        // for<'de> Deserialize<'de>`), or one with a lifetime (`T: Tr<'a>`), to a fixed point)
-        loop {
-            let mut more = vec![];
-            for (tr, cs) in &db.clauses {
-                if db.lt_traits.contains(tr) {
-                    continue;
-                }
-                if cs.iter().any(|c| c.body.iter().any(|w| db.lt_traits.contains(&w.tr) || (db.user.contains(&w.tr) && w.raw.contains('\'')))) {
-                    more.push(tr.clone());
-                }
-            }
-            if more.is_empty() {
-                break;
-            }
-            db.lt_traits.extend(more);
-        }
+        db.close_lt_traits();
         db
     }
 
     /// The where clauses of impl `item` on what is not one of its parameters, read by the driver from its header
     /// (`where T::Assoc: Foo`, `where (): Array<Element = &()>`): added to its clause; `all`: every one was read
     pub fn add_where(&mut self, item: usize, preds: Vec<Pred>, all: bool) {
+        let lt = !preds.is_empty();
+        self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
         for cs in self.clauses.values_mut() {
             for c in cs.iter_mut().filter(|c| c.item == item) {
                 c.body.extend(preds.iter().cloned());
                 c.where_ok = all;
             }
+        }
+        // (its trait relates regions now, if such a clause does)
+        if lt {
+            self.close_lt_traits();
+        }
+    }
+
+    /// lt_traits with every trait an impl of which has a where clause of such a trait (`impl<T> DeserializeOwned for T
+    /// where T: for<'de> Deserialize<'de>`), or one with a lifetime (`T: Tr<'a>`), or one on a type under a binder of
+    /// its own (Pred::hr), to a fixed point
+    fn close_lt_traits(&mut self) {
+        loop {
+            let mut more = vec![];
+            for (tr, cs) in &self.clauses {
+                if self.lt_traits.contains(tr) {
+                    continue;
+                }
+                if cs.iter().any(|c| c.body.iter().any(|w| self.lt_traits.contains(&w.tr) || (self.user.contains(&w.tr) && w.raw.contains('\'')) || w.hr.as_ref().is_some_and(|h| !h.1.is_empty()))) {
+                    more.push(tr.clone());
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            self.lt_traits.extend(more);
         }
     }
 
@@ -1473,7 +1492,7 @@ fn pred_of(p: &Program, t: Ty, b: &str, gn: &[&str]) -> Option<Pred> {
             }
         }
     }
-    Some(Pred { ty: t, tr, raw: b.to_string(), args, eqs, eqs_read })
+    Some(Pred { ty: t, tr, raw: b.to_string(), args, eqs, eqs_read, hr: None })
 }
 
 /// A where clause's bound on a type that is not a bare parameter, as predicates (pub for the driver)
