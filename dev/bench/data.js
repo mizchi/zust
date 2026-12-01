@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796124027381,
+  "lastUpdate": 1796124032655,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -126016,6 +126016,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 178.641,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93974e72180830f6c7de27610fd765682527a175",
+          "message": "Merge pull request #511 from mizchi/codex/crate-coverage-followup\n\nSupport process outputs, C strings, and formatting paths",
+          "timestamp": "2026-12-01T20:10:07+09:00",
+          "tree_id": "171fcad9c9408356d722d1a0dc36bfba106e8af5",
+          "url": "https://github.com/mizchi/zust/commit/93974e72180830f6c7de27610fd765682527a175"
+        },
+        "date": 1796124031771,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.698,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.366,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.705,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 14.297,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.649,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.658,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.531,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 317.439,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 182.605,
             "unit": "MiB"
           }
         ]
