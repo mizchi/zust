@@ -60,7 +60,25 @@ impl Set {
 fn find(haystack: &[u8], span: Span, b: u8) -> Option<usize> {
     haystack[span].iter().position(|&x| x == b).map(|i| span.start + i)
 }
+#[derive(Clone, Copy)]
+struct Alternate;
+impl core::ops::Index<Alternate> for [u32] {
+    type Output = u32;
+    fn index(&self, _: Alternate) -> &u32 { &self[0] }
+}
+impl core::ops::IndexMut<Alternate> for [u32] {
+    fn index_mut(&mut self, _: Alternate) -> &mut u32 { &mut self[1] }
+}
+impl core::ops::Index<Alternate> for [u8] {
+    type Output = [u8];
+    fn index(&self, _: Alternate) -> &[u8] { &self[..1] }
+}
 fn main() {
+    let mut words = [3u32, 4];
+    words[Alternate] = 9;
+    let via_slice: &[u32] = &words;
+    let bytes: &[u8] = b"ab";
+    println!("{} {} {}", via_slice[Alternate] + 1, words[1], bytes[Alternate].len());
     let mut s = Set { which: vec![false, true, false].into_boxed_slice() };
     s.insert(Pid(2));
     println!("{} {} {}", s.contains(Pid(0)), s.contains(Pid(1)), s.contains(Pid(2)));

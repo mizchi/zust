@@ -4102,14 +4102,11 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
     }
 }
 
-// (an enumerated exact-size iterator's last: its index is the count so far and the length left, less one
-// (regex-automata's `flags.iter().enumerate().next_back()`); gated (`__enumerate_back`), only for a program that
-// calls next_back itself)
-impl<J: Iterator> Enumerate<J> {
+// The back index is the number consumed from the front plus the exact length after consuming the back item.
+impl<J: ExactSizeIterator + DoubleEndedIterator> Enumerate<J> {
     pub fn next_back(&mut self) -> Option<(usize, J::Item)> {
-        let left = self.iter.size_hint().0;
         let x = self.iter.next_back()?;
-        Some((self.n + left - 1, x))
+        Some((self.n + self.iter.len(), x))
     }
 }
 
@@ -4177,6 +4174,18 @@ impl<I: Iterator, T: Copy> Iterator for Copied<I, T> {
 // (std's ExactSizeIterator of Copied over one, and of a Range of the integers whose every range's length fits in a
 // usize (std's set: not u64 / i64 / u128 / i128), only with the trait's name (gated_impl): an array's `into_iter()` is
 // `iter().copied()` here. A Range's length is the difference of its ends as usize, wrapping, so `-128i8..127` is 255)
+impl<I: ExactSizeIterator, F: FnMut(I::Item) -> B, B> ExactSizeIterator for Map<I, F, B> {
+    fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator, T: Clone> ExactSizeIterator for Cloned<I, T> {
+    fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Rev<I> {
+    fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
+    fn len(&self) -> usize { self.iter.len() }
+}
 impl<I: ExactSizeIterator, T: Copy> ExactSizeIterator for Copied<I, T> {
     fn len(&self) -> usize {
         self.iter.len()
@@ -18845,7 +18854,7 @@ fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
     __exr_escape_debug_at::<()>(c, 1)
 }
 
-// (bit: 1 for a char or a str's first char, 2 for a str's later char, whose grapheme extender is itself)
+// Bit 1 selects the build toolchain's first-character behavior, bit 2 its behavior for a subsequent character.
 fn __exr_escape_debug_at<G>(c: char, bit: u32) -> CharEscape {
     let escaped = match c {
         '\0' => '0',
