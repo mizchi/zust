@@ -3901,11 +3901,8 @@ fn attr_denies(src: &str) -> bool {
         let rest = src[i + 1..].trim_start();
         let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
         let Some(body) = rest.strip_prefix('[') else { continue };
-        let mut end = body.find(']').unwrap_or(body.len()).min(400);
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        let attr = &body[..end];
+        // (to the attribute's `]`, however long: the levels' own reading takes the whole attribute too)
+        let attr = &body[..body.find(']').unwrap_or(body.len())];
         if attr.contains("deny") || attr.contains("forbid") {
             return true;
         }
