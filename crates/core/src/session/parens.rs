@@ -398,7 +398,8 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         for (p, before, at) in found {
             let Some(&ls) = starts.get(p.line as usize - 1) else { continue };
             let Some((column, _)) = text[ls..].char_indices().nth(p.col as usize) else { continue };
-            let Ok(i) = tokens.binary_search_by_key(&(ls + column), |t| t.1) else { continue };
+            // A labeled break/continue is positioned at its apostrophe, just before the lexer's label token.
+            let i = tokens.partition_point(|&(_, _, end)| end <= ls + column);
             let Some(open) = i.checked_sub(before.len()) else { continue };
             // The lexer already skipped whitespace and comments, including nested block comments.
             if !tokens[open..i].iter().rev().zip(&before).all(|(&(_, a, b), &want)| &text[a..b] == want) {
