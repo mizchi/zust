@@ -336,6 +336,29 @@ pub fn infer_ctx_margs(
     gen_params: &[(String, Ty)],
 ) -> (Full, MacroArgs, TextTypes) {
 
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params)
+}
+
+/// The concrete type before a static's pointee is coerced to a trait object.
+pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
+    let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
+    let ((_, ty, _), _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
+    ty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_block(
+    prog: &Program,
+    recv: bool,
+    params: &[(Pat, PTy)],
+    body: &Block,
+    (param_types, generics): (&[Ty], &[(String, Vec<String>)]),
+    env: &TyEnv,
+    extra: &[(String, Ty)],
+    ret: Option<Ty>,
+    root: Option<(u32, u32)>,
+    gen_params: &[(String, Ty)],
+) -> (Full, MacroArgs, TextTypes) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -355,7 +378,7 @@ pub fn infer_ctx_margs(
             }
         }
     };
-    as_targets(&sig.generics);
+    as_targets(generics);
     if let Some((r, _)) = root {
         as_targets(&prog.sigs[r as usize].generics);
     }
@@ -409,7 +432,7 @@ pub fn infer_ctx_margs(
             _ => None,
         });
     }
-    for (name, &t) in names.into_iter().zip(&sig.params) {
+    for (name, &t) in names.into_iter().zip(param_types) {
         let Some(name) = name else {
             let v = s.var();
             pvars.push(v);
@@ -426,11 +449,11 @@ pub fn infer_ctx_margs(
     }
     // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    let into_bound = sig.generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
     for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
         let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
         let [seg] = &tp.segs[..] else { continue };
-        let Some((_, bs)) = sig.generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
         let targets: Vec<Ty> = bs
             .iter()
             .filter_map(|b| {

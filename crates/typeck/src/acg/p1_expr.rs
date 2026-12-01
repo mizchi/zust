@@ -4128,6 +4128,22 @@ impl Cx<'_> {
     }
 
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
+        let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
+        let k = match self.vtables.iter().position(|x| *x == fns) {
+            Some(k) => k,
+            None => {
+                self.vtables.push(fns);
+                self.vtables.len() - 1
+            }
+        };
+        let vt = self.vtable_sym(k as u32);
+        let fat = self.temp(Ty::Ref(false, intern(Ty::Dyn(crate::types::intern_str(crate::types::dyn_autos(tr).0)))));
+        self.b.ins().store(mf(), v, fat, 0);
+        self.b.ins().store(mf(), vt, fat, 8);
+        Ok(fat)
+    }
+
+    pub(super) fn vtable_entries(&mut self, t: Ty, tr: &str, (size, align): (u32, u32), span: Sp) -> R<Vec<u32>> {
         // (a `str` / `[T]` has no size for a vtable to give: `"test" as &dyn Any`, a `&[u8]` as a `&dyn Debug` (E0277,
         // cast/trait-object-size-error-14366.rs); a `dyn` itself is an upcast)
         if matches!(t, Ty::Str | Ty::Slice(_)) {
@@ -4307,24 +4323,12 @@ impl Cx<'_> {
         fns.push(de);
         // (then the size and the alignment: a struct with this type as its unsized tail places the tail by them,
         // size_of_val reads them)
-        let (size, align) = self.prog.size_align(t);
         if size > VT_LIT_MAX {
             return err(span, format!("`{}` is too large for a trait object ({size} bytes)", self.prog.tn(t)));
         }
         fns.push(VT_LIT | size);
         fns.push(VT_LIT | align);
-        let k = match self.vtables.iter().position(|x| *x == fns) {
-            Some(k) => k,
-            None => {
-                self.vtables.push(fns);
-                self.vtables.len() - 1
-            }
-        };
-        let vt = self.vtable_sym(k as u32);
-        let fat = self.temp(Ty::Ref(false, intern(Ty::Dyn(crate::types::intern_str(tr)))));
-        self.b.ins().store(mf(), v, fat, 0);
-        self.b.ins().store(mf(), vt, fat, 8);
-        Ok(fat)
+        Ok(fns)
     }
 
     /// Calls the vtable's idx-th entry. fat is the address of the `&dyn`'s (data, vtable)
