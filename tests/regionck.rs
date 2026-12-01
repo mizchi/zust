@@ -8136,3 +8136,14 @@ fn part99_returned_borrows_through_overloaded_derefs() {
     // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
     errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
 }
+
+#[test]
+fn part100_builtin_methods_through_mut_references_to_shared_references() {
+    // (a slice's or a str's method through `&mut &'a [u8]` (`s.split_at(i)`, `&**s`): the reborrow lives as long as the
+    // shared reference it is through, not the `&mut` (quick-xml's `self.split_at(i)` in `impl XmlSource<'a> for &'a
+    // [u8]`, rustc 1.97 accepts each))
+    errors_at("pub trait Src<'a> {\n    fn read(&mut self, i: usize) -> &'a [u8];\n}\nimpl<'a> Src<'a> for &'a [u8] {\n    fn read(&mut self, i: usize) -> &'a [u8] {\n        let (bytes, rest) = self.split_at(i);\n        *self = rest;\n        bytes\n    }\n}\npub fn f<'a>(s: &mut &'a [u8]) -> &'a [u8] {\n    let (b, r) = s.split_at(1);\n    *s = r;\n    b\n}\npub fn g<'a>(s: &mut &'a [u8]) -> &'a [u8] {\n    let b = &s[..1];\n    b\n}\npub fn h<'a>(s: &mut &'a [u8]) -> &'a u8 {\n    s.first().unwrap()\n}\npub fn k<'a>(s: &mut &'a str) -> &'a str {\n    let r = s.trim();\n    r\n}\nfn main() {}\n", &[], "shared");
+    // (through a `&mut` the reborrow lives no longer than the reference it is behind, and a shared one's region is
+    // still its own (rustc 1.97 at lines 2, 5 and 8))
+    errors_at("pub fn a<'a, 'm>(s: &'m &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn b<'a, 'm>(s: &'m mut &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn c<'a>(v: &'a [u8]) -> &'static [u8] {\n    v.split_at(1).0\n}\npub fn d<'a, 'm>(s: &'m mut &'a str) -> &'m str {\n    s.trim()\n}\nfn main() {}\n", &[(2, "`'m` must outlive `'a`"), (5, "`'m` must outlive `'a`"), (8, "`'a` must outlive `'static`")], "mut");
+}
