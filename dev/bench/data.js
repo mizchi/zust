@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796169088497,
+  "lastUpdate": 1796169092783,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -136276,6 +136276,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 183.973,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "82b9754a5470ffc14e7c3b95832b00f63b7659e6",
+          "message": "Merge pull request #619 from mizchi/fix/remaining-unused-parens-246\n\nFinish unused_parens diagnostics for grouped syntax and nested functions",
+          "timestamp": "2026-12-02T08:39:52+09:00",
+          "tree_id": "a1c95ad978896c1d3982dfe62a2b0d3d6ff8bd39",
+          "url": "https://github.com/mizchi/zust/commit/82b9754a5470ffc14e7c3b95832b00f63b7659e6"
+        },
+        "date": 1796169091801,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.608,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.153,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.203,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 17.27,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.466,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.311,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 270.24,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 184.738,
             "unit": "MiB"
           }
         ]
