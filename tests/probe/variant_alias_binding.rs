@@ -28,7 +28,12 @@ mod generic {
     }
     define_allowed!();
 }
+fn inherited(c: Color) -> u8 {
+    fn nested(c: Color) -> u8 { match c { Green => 7, _ => 0 } }
+    nested(c)
+}
 fn main() {
+    println!("{}", inherited(Color::red));
     println!("{}", generic::bound::<u8, u16>(Color::Green));
     println!("{}", generic::generated(Color::red));
     use Color::red as selected;

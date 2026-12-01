@@ -1502,7 +1502,12 @@ impl Session {
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
         let item_cols = item_columns(&src, src0, &items[..user_src]);
-        let mut binding_levels = if has_binding_lint { variant_binding_levels(expanded.as_deref().unwrap_or(src0)) } else { vec![] };
+        let written = expanded.as_deref().unwrap_or(src0);
+        let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
+        if !binding_levels.is_empty() {
+            let inherited = hoisted_binding_levels(written, &src, &items[..user_src], &item_cols, &binding_levels);
+            binding_levels.extend(inherited);
+        }
         // Generated item attributes have the coordinates of their expanded AST. Use the
         // same item origin that lowering uses for its patterns, including hoisted functions.
         let own_end = items[..user_src].last().map_or(0, |it| it.end);
@@ -11679,14 +11684,56 @@ fn hoisted_err_holds(msg: &str) -> bool {
 /// E0164), an unsafe call outside `unsafe` (E0133). Not one naming `Self` (of an impl around the item, which the
 /// hoisting leaves behind), a name the hoisting made, or what zustc does not read
 fn hoisted_check_err_holds(msg: &str) -> bool {
-    const HOLDS: [&str; 5] = [
+    const HOLDS: [&str; 6] = [
         "cannot find type `",
         "attempt to use a non-constant value in a constant",
         "this pattern has ",
         "expected tuple struct or tuple variant, found ",
         "call to unsafe function",
+        "pattern binding `",
     ];
     HOLDS.iter().any(|h| msg.starts_with(h)) && !msg.contains("Self") && !msg.contains("__h") && !msg.contains("unsupported")
+}
+
+/// Hoisted functions keep the lint level at their written declaration. Their own
+/// item and block attributes are applied afterwards in the lowered coordinates.
+#[cold]
+fn hoisted_binding_levels(written: &str, src: &str, items: &[SrcItem], cols: &[u32], levels: &[((u32, u32), (u32, u32), u8)]) -> Vec<((u32, u32), (u32, u32), u8)> {
+    let marks = crate::prep::hoist_marks(&src[..items.last().map_or(0, |it| it.end)]);
+    if marks.is_empty() { return Vec::new(); }
+    let lines: Vec<_> = written.lines().collect();
+    let mut inherited = Vec::new();
+    for (it, &col) in items.iter().zip(cols) {
+        if it.line < marks[0].0 { continue; }
+        let word = |&(a, b): &(u32, u32)| &src[a as usize..b as usize];
+        let Some(pair) = it.idents.windows(2).find(|w| word(&w[0]) == "fn") else { continue };
+        let (decl, _) = pair[0];
+        let lowered_line = it.line + src[it.start..decl as usize].matches('\n').count();
+        let Some(row) = crate::prep::hoisted_at(&marks, lowered_line) else { continue };
+        let Some(&line) = lines.get(row - 1) else { continue };
+        let name = word(&pair[1]);
+        let name = name.rsplit_once("__h").filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())).map_or(name, |(n, _)| n);
+        let tokens = crate::lexer::tokenize(line.as_bytes());
+        let declaration = &src[it.start..decl as usize];
+        let estimated = declaration.rsplit('\n').next().unwrap_or("").chars().count() as u32 + if it.line == lowered_line { col + 1 } else { 1 };
+        let column = tokens.windows(2).filter_map(|w| {
+            let original = &line[w[1].1..w[1].2];
+            (&line[w[0].1..w[0].2] == "fn" && (original == name || name.strip_suffix(original).is_some_and(|p| p.ends_with("__"))))
+                .then(|| line[..w[0].1].chars().count() as u32 + 1)
+        }).min_by_key(|c| c.abs_diff(estimated)).unwrap_or(estimated);
+        let pos = (row as u32, column);
+        let mut level = None;
+        for &(lo, hi, l) in levels {
+            if level != Some(2) && lo <= pos && pos < hi { level = Some(l); }
+        }
+        if let Some(l) = level {
+            let text = &src[it.start..it.end];
+            let last = it.line + text.matches('\n').count();
+            let end_col = text.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1 + if last == it.line { col } else { 0 };
+            inherited.push(((it.line as u32, col + 1), (last as u32, end_col), l));
+        }
+    }
+    inherited
 }
 
 /// Lexical extent of each explicit bindings_with_variant_name level. The original source
