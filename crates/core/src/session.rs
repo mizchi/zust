@@ -18133,6 +18133,19 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
     None
 }
 
+/// The offset in an item's text of the first name of a struct or an enum of the program's with a bounded parameter
+/// (as a whole word, past the `=` of a `type X = ..;`)
+fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize> {
+    let from = text.find('=').map_or(0, |e| e + 1);
+    let names: Vec<&str> = sums[..user.min(sums.len())].iter().filter(|sm| !sm.adt_bounds.is_empty()).filter_map(|sm| sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str()))).collect();
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    names
+        .iter()
+        .filter_map(|n| text[from..].match_indices(n).map(|(i, _)| from + i).find(|&i| (i == 0 || !word(b[i - 1])) && b.get(i + n.len()).is_none_or(|&c| !word(c))))
+        .min()
+}
+
 /// Well-formedness of the program's struct fields and impl headers: a type that names a struct of the program's whose
 /// parameter is bounded (`struct S<T: Tr>`) needs the bound of what it gives the parameter (E0277). A parameter of
 /// the enclosing item holds it when its own bounds give it, or when the item names the trait anywhere (a where clause
@@ -18275,6 +18288,41 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
         if let Some(m) = failing(&ns, &gens, &bounds, &text) {
             return Some(format!("{}:1: {m}", items[ii].line));
+        }
+    }
+    // (the associated types' values of the program's impls: `type Bar = MySet<T>;` of `impl<T> Foo for T` with `struct
+    // MySet<T: MyHash>`, at the struct's name in the value, as rustc's well-formedness check of the impl)
+    for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        let ItemKind::ImplMember(h) = items[ii].kind else { continue };
+        if sm.assocs.is_empty() {
+            continue;
+        }
+        let Some(hd) = sums.get(h as usize) else { continue };
+        for a in &sm.assocs {
+            // (the impl's parameters; a generic associated type's own are not read)
+            if a.generics.iter().any(|g| g == "#gat") {
+                continue;
+            }
+            let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
+            let Ok(v) = prog.resolve_g(&a.value, &gn) else { continue };
+            let mut ns = vec![];
+            needs(prog, sums, user, v, &mut ns, 0);
+            if ns.is_empty() {
+                continue;
+            }
+            let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
+            let bounds = |n: &str| hd.impl_generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+            // (the header's text for its where clauses, and the member's)
+            let head = blank_comments(src.get(items[h as usize].start..items[h as usize].end).unwrap_or(""));
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(m) = failing(&ns, &gens, &bounds, &format!("{head}\n{text}")) {
+                // (at the first of the bounded structs the value names)
+                let at = bounded_struct_at(sums, user, &text);
+                let k = at.unwrap_or(0);
+                let abs = items[ii].start + k;
+                let (l, c) = (text[..k].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1);
+                return Some(format!("{}:{c}: {m}", items[ii].line + l));
+            }
         }
     }
     // (the names of the program's structs and enums with a bounded parameter)
