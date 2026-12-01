@@ -2543,6 +2543,30 @@ fn link_names_and_members_rustc_rejects() {
 }
 
 #[test]
+fn documented_associated_type_in_macro_expansion() {
+    let src = r#"
+macro_rules! members {
+    () => {
+        /// Error type.
+        #[doc = "May contain a closing ] in its documentation."]
+        type Error;
+        fn make() -> Result<Self, Self::Error>;
+    };
+}
+trait Fallible: Sized { members!(); }
+struct W;
+impl Fallible for W {
+    type Error = u8;
+    fn make() -> Result<Self, Self::Error> { Err(42) }
+}
+fn main() { assert_eq!(W::make().err(), Some(42)); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn elided_lifetimes_and_foreign_bodies() {
     // (E0726, and a fn with a body in an extern block, at the lines rustc 1.100 reports them)
     let first = |src: &str| {
