@@ -8259,3 +8259,10 @@ fn part102_default_methods_of_impls_for_raw_and_fn_pointers() {
     // (a pointer type the impl is not for: rustc's E0599)
     errors_at("trait Tr { fn get(&self) -> u8 { 7 } }\nimpl Tr for *mut String {}\npub fn f() -> u8 {\n    let s = String::new();\n    let q: *const String = &s;\n    q.get()\n}\nfn main() {}\n", &[(6, "raw pointer method `get`")], "other pointer type");
 }
+
+#[test]
+fn part102_unit_patterns_of_closure_parameters() {
+    // (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`: the `()` pattern makes the parameter the unit type, not the
+    // struct of an empty tuple (normalize-under-binder/issue-62529-2's `C::<Id<_>, _>(|()| 3)`, checked against rustc 1.97))
+    errors_at("struct E<I>(fn(I) -> u8);\nstruct C<I, O>(fn(I) -> O);\nfn g<I>(f: fn(I) -> u8, i: I) -> u8 { f(i) }\npub fn f() -> String {\n    let e = E::<_>(|()| 3);\n    let e2: E<()> = E(|()| 4);\n    let r = g(|()| 5, ());\n    let c = |()| 6u8;\n    let d = C(|()| 7u8);\n    let h = C::<(), _>(|()| 8u16);\n    let k = |((), x): ((), u8)| x;\n    format!(\"{} {} {} {} {} {} {}\", (e.0)(()), (e2.0)(()), r, c(()), (d.0)(()), (h.0)(()), k(((), 9)))\n}\nfn main() {}\n", &[], "unit patterns");
+}

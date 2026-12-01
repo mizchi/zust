@@ -1194,6 +1194,12 @@ impl Inf<'_> {
                 };
                 self.pat_elems(elems, &fts, mode);
             }
+            // (`|()| 3`: the unit type, not the struct of an empty tuple (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`))
+            Pat::Tuple(elems) if elems.is_empty() => {
+                let (v, _) = self.auto_deref(v, mode);
+                let u = self.known(Ty::Unit);
+                self.unify(v, u);
+            }
             Pat::Tuple(elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
                 let base = self.prog.tuple_base(elems.len());
