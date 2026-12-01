@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796138245386,
+  "lastUpdate": 1796138250000,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -172403,6 +172403,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9143b357336d1e083fc98b4a71daee3abed20416"
         },
         "date": 1796137399063,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 73.529,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 88.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.161,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "61edb8cd78130e74697ec91e8e5619d27f030e28",
+          "message": "Merge pull request #528 from mizchi/codex/futures-io-compat\n\nBuild futures-io through pinned I/O methods and std reexports",
+          "timestamp": "2026-12-02T00:10:25+09:00",
+          "tree_id": "3f7362fed12e0936d8853a0e10c0de2c638b160e",
+          "url": "https://github.com/mizchi/zust/commit/61edb8cd78130e74697ec91e8e5619d27f030e28"
+        },
+        "date": 1796138249299,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
