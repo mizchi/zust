@@ -2892,9 +2892,34 @@ impl Session {
                 cands.push((id, ii, preds));
             }
         }
+        // (and the program's impls whose header writes such a clause (`impl<T> Pmt for T where T: Project, for<'a>
+        // T::Projected<'a>: MyTrait`): the parameter outlives 'static wherever the impl is selected, the head's `T:
+        // 'static` (lifetimes/issue-105507.rs))
+        let mut impl_cands: Vec<(String, usize, Vec<(String, Vec<String>)>, Vec<(String, Vec<String>)>)> = vec![];
+        if !prog.tdb.user.is_empty() {
+            for (tr, cs) in &prog.tdb.clauses {
+                for (k, c) in cs.iter().enumerate() {
+                    let ii = c.item;
+                    let Some(sm) = sums.get(ii).filter(|_| ii < user.min(items.len())) else { continue };
+                    if sm.impl_generics.is_empty() {
+                        continue;
+                    }
+                    let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+                    let rh = raw.split('{').next().unwrap_or("");
+                    if !writes_binder(rh) || !rh.contains("where") {
+                        continue;
+                    }
+                    let text = blank_comments(raw);
+                    let Some(preds) = where_preds(text.split('{').next().unwrap_or("")) else { continue };
+                    if preds.iter().any(|(subj, _)| gat_projection_under_binder(subj).is_some()) {
+                        impl_cands.push((tr.clone(), k, sm.impl_generics.clone(), preds));
+                    }
+                }
+            }
+        }
         let mut gat_self: Vec<(String, String, usize)> = vec![];
         // (a trait's members are items of their own, `TraitMember(header)`)
-        for ii in 0..if cands.is_empty() { 0 } else { user.min(items.len()) } {
+        for ii in 0..if cands.is_empty() && impl_cands.is_empty() { 0 } else { user.min(items.len()) } {
             let ItemKind::TraitMember(h) = items[ii].kind else { continue };
             let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
             let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
@@ -2945,6 +2970,39 @@ impl Session {
                         sig.regions = crate::regions::sig_regions(&f.sig, None, &[], &[]).map(|b| std::sync::Arc::new(*b));
                     }
                 }
+            }
+        }
+        if !gat_self.is_empty() && !impl_cands.is_empty() {
+            let mut added = false;
+            for (tr, k, gens, preds) in impl_cands {
+                let bounded = |p: &str, t: &str| gens.iter().any(|(g, bs)| g == p && bs.iter().any(|b| bound_text_trait(b) == t)) || preds.iter().any(|(s, bs)| s.trim() == p && bs.iter().any(|b| bound_text_trait(b) == t));
+                let mut statics: Vec<u8> = vec![];
+                for (subj, _) in &preds {
+                    let Some((binder, p, ptr, g, lts)) = gat_projection_under_binder(subj) else { continue };
+                    let Some(gi) = gens.iter().position(|x| x.0 == p) else { continue };
+                    if statics.contains(&(gi as u8)) {
+                        continue;
+                    }
+                    let hit = gat_self.iter().any(|(t, n, kk)| *n == g && ptr.as_deref().map_or_else(|| bounded(&p, t), |q| q == t) && lts.get(*kk).is_some_and(|l| binder.contains(l)));
+                    if hit {
+                        statics.push(gi as u8);
+                    }
+                }
+                if statics.is_empty() {
+                    continue;
+                }
+                let Some(c) = prog.tdb.clauses.get_mut(&tr).and_then(|cs| cs.get_mut(k)) else { continue };
+                let h = c.head.get_or_insert_with(Default::default);
+                for gi in statics {
+                    h.ty_outlives.push((gi, crate::types::R_STATIC));
+                }
+                prog.tdb.lt_traits.insert(tr.clone());
+                prog.tdb.static_traits.insert(tr);
+                added = true;
+            }
+            if added {
+                prog.tdb.close_lt_traits();
+                prog.tdb.close_static_traits();
             }
         }
         // (the auto traits among the program's traits' supertraits, which the summaries leave out: `trait Foo: Send`,

@@ -4321,7 +4321,11 @@ impl Cx<'_> {
         // (not in a generic function's instance: rustc proves the bounds of its body's calls once, from its where
         // clauses, whatever its parameters are; an impl of the instance's types is no proof there
         // (implied-bounds-on-trait-hierarchy-2.rs, a check-pass test, with `S: for<'a, 'b> Subtrait<..>`))
-        if prog.tdb.lt_traits.is_empty() || !self.rg.inst_args.is_empty() {
+        // (but a placeholder instance (zustc check of a generic fn, its parameters placeholders) for goals of
+        // static_traits on types with placeholders in them: an impl proves those, and it asks 'static of the
+        // placeholder (lifetimes/issue-105507.rs))
+        let ph = !self.rg.inst_args.is_empty() && !prog.tdb.static_traits.is_empty() && self.rg.inst_args.iter().all(|&a| prog.is_placeholder_ty(a));
+        if prog.tdb.lt_traits.is_empty() || (!self.rg.inst_args.is_empty() && !ph) {
             return;
         }
         let sig0 = &prog.sigs[id as usize];
@@ -4335,11 +4339,11 @@ impl Cx<'_> {
         let all: Option<Vec<Ty>> = sol.iter().copied().collect();
         for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
             let (Some(&Some(t)), Some(Some(tree))) = (sol.get(gi), targs.get(gi)) else { continue };
-            if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+            if prog.has_param(t) || (prog.holds_placeholder(t, 0) && !ph) {
                 continue;
             }
             for b in bounds {
-                if !prog.tdb.lt_traits.contains(bound_trait(b)) {
+                if !prog.tdb.lt_traits.contains(bound_trait(b)) || (ph && !prog.tdb.static_traits.contains(bound_trait(b))) {
                     continue;
                 }
                 let Some(mut pr) = crate::traits::preds_of(prog, t, &[b.as_str()], &gn).pop() else { continue };
@@ -4363,6 +4367,9 @@ impl Cx<'_> {
         // (its where clauses on what is not a parameter under a binder of their own (Program::fn_where_hr): their
         // subjects' regions as written, of the callee's lifetimes at the call, the binder's a placeholder each)
         let (Some(ws), Some(all)) = (fw, all.as_ref()) else { return };
+        if ph {
+            return;
+        }
         for w in ws {
             let Some((codes, binder)) = w.hr.as_deref() else { continue };
             let wt = prog.subst(w.ty, all);
@@ -4388,6 +4395,14 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether the checked fn's where clauses on other than a parameter name trait tr (`where Option<T>: Tr`): those
+    /// on a parameter (`T: Tr`) are of the placeholder alone
+    fn env_names(&self, tr: &str) -> bool {
+        let prog = self.prog;
+        let root = self.root;
+        prog.fn_preds.get(&root).is_some_and(|ps| ps.iter().any(|p| p.2.iter().any(|b| bound_trait(b) == tr))) || prog.fn_where_hr.get(&root).is_some_and(|ws| ws.iter().any(|w| w.tr == tr))
+    }
+
     /// One trait obligation `t: b` (tree: t's regions) that selects impl c of the program's: c's head is t (and its
     /// trait's arguments the bound's), so their regions are equal; c's `'b: 'a` must hold of its lifetimes there, and
     /// its where clauses of such traits are obligations in turn. A lifetime b names that is not in `scope` is the
@@ -4401,6 +4416,11 @@ impl Cx<'_> {
             return;
         }
         let tr = bound_trait(b);
+        // (a goal on a type with placeholders in it: a placeholder itself, or one of a trait the checked fn's where
+        // clauses on other types name, may be the environment's, which rustc prefers to impls)
+        if prog.holds_placeholder(t, 0) && (prog.is_placeholder_ty(t) || self.env_names(tr)) {
+            return;
+        }
         let sel = prog.tdb.select(prog, t, tr, args);
         if debug() {
             eprintln!("regionck: obligation {}: {b} (args {:?}) selects {:?}", prog.tn(t), args.map(|a| a.iter().map(|&x| prog.tn(x)).collect::<Vec<_>>()), sel.as_ref().map(|x| (x.0.item, x.0.head.is_some())));

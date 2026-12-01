@@ -8341,3 +8341,16 @@ fn part104_trait_objects_under_binders_as_their_instances() {
     errors_at("pub trait Tr<T> { fn hi(&self) -> u8 { 1 } }\nimpl<T> Tr<T> for () {}\npub fn a() -> u8 {\n    let a = &() as &'static dyn for<'a> Tr<&'a ()>;\n    let b = a as &'static dyn Tr<&'static ()>;\n    let c: &dyn Tr<&'static ()> = a;\n    b.hi() + c.hi()\n}\nfn main() {}\n", &[], "dyn binder instances");
     errors_at("pub trait Tr<T> { fn hi(&self) -> u8 { 1 } }\nimpl<T> Tr<T> for () {}\npub fn h(a: &'static dyn Tr<&'static ()>) -> u8 { let c: &dyn for<'x> Tr<&'x ()> = a; c.hi() }\nfn main() {}\n", &[(3, "mismatched types")], "dyn binder instances apart");
 }
+
+#[test]
+fn part104_impl_where_clauses_under_binders_on_gats_with_self_bounds() {
+    // (`impl<T> Pmt for T where T: Project, for<'a> T::Projected<'a>: MyTrait` with `type Projected<'a> where Self:
+    // 'a`: the impl asks 'static of T, so a goal of it on `Option<T>` in a generic fn needs `T: 'static`, also through
+    // another impl's where clause (lifetimes/issue-105507); a where clause on the very type gives it; each checked
+    // against rustc 1.97)
+    let decls = "pub struct Wrapper<'a, T: ?Sized>(&'a T);\npub trait Project { type Projected<'a> where Self: 'a; }\npub trait MyTrait {}\npub trait Pmt {}\nimpl<T> Project for Option<T> { type Projected<'a> = Option<Wrapper<'a, T>> where T: 'a; }\nimpl<T: MyTrait> MyTrait for Option<Wrapper<'_, T>> {}\nimpl<T: Pmt> MyTrait for Wrapper<'_, T> {}\nimpl<T> Pmt for T where T: Project, for<'a> T::Projected<'a>: MyTrait {}\nfn req<T: MyTrait>(_: T) {}\nfn req_p<T: Pmt>(_: T) {}\n";
+    errors_at(&format!("{decls}pub fn foo<T: MyTrait>(w: Wrapper<'_, Option<T>>) {{ req(w); }}\nfn main() {{}}\n"), &[(11, "may not live long enough")], "impl gat 'static via where clause");
+    errors_at(&format!("{decls}pub fn foo<T: MyTrait>(x: Option<T>) {{ req_p(x); }}\nfn main() {{}}\n"), &[(11, "may not live long enough")], "impl gat 'static");
+    errors_at(&format!("{decls}pub fn foo<T: MyTrait + 'static>(w: Wrapper<'_, Option<T>>, x: Option<T>) {{ req(w); req_p(x); }}\nfn main() {{}}\n"), &[], "impl gat 'static given");
+    errors_at(&format!("{decls}pub fn foo<T: MyTrait>(w: Wrapper<'_, Option<T>>) where Option<T>: Pmt {{ req(w); }}\npub fn bar<T: Pmt>(t: T) {{ req_p(t); }}\nfn main() {{}}\n"), &[], "impl gat 'static by the environment");
+}

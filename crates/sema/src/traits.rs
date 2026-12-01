@@ -122,6 +122,11 @@ pub struct TraitDb {
     /// fn pointer type, or one of its where clauses is of such a trait (regionck's trait obligations look only at
     /// bounds of these)
     pub lt_traits: crate::fxhash::FxSet<String>,
+    /// the program's traits an impl of which asks 'static of a type parameter, from a where clause under a binder on
+    /// its GAT (`for<'a> T::Projected<'a>: MyTrait` with `type Projected<'a> where Self: 'a`: the driver's head
+    /// `T: 'static`), and those an impl of which has a where clause of such a trait: their goals on types with
+    /// placeholders in them are proved by impls in the region check too (rg_obligation)
+    pub static_traits: crate::fxhash::FxSet<String>,
 }
 
 /// A bound as text with an instance's types for the item's parameters (`AsRef<T>` with T = str: `AsRef<str>`) and
@@ -443,7 +448,7 @@ impl TraitDb {
     /// lt_traits with every trait an impl of which has a where clause of such a trait (`impl<T> DeserializeOwned for T
     /// where T: for<'de> Deserialize<'de>`), or one with a lifetime (`T: Tr<'a>`), or one on a type under a binder of
     /// its own (Pred::hr), to a fixed point
-    fn close_lt_traits(&mut self) {
+    pub fn close_lt_traits(&mut self) {
         loop {
             let mut more = vec![];
             for (tr, cs) in &self.clauses {
@@ -458,6 +463,17 @@ impl TraitDb {
                 break;
             }
             self.lt_traits.extend(more);
+        }
+    }
+
+    /// static_traits with every trait an impl of which has a where clause of such a trait, to a fixed point
+    pub fn close_static_traits(&mut self) {
+        loop {
+            let more: Vec<String> = self.clauses.iter().filter(|(tr, cs)| !self.static_traits.contains(*tr) && cs.iter().any(|c| c.body.iter().any(|w| self.static_traits.contains(&w.tr)))).map(|(tr, _)| tr.clone()).collect();
+            if more.is_empty() {
+                break;
+            }
+            self.static_traits.extend(more);
         }
     }
 
