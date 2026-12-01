@@ -1663,6 +1663,9 @@ impl Inf<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = &q.segs[0].name;
                 let ms = &q.segs[1].name;
+                if self.prog.has_user_blanket_impl(tr) {
+                    return None;
+                }
                 if let Some(ds) = self.prog.traits.get(tr) {
                     let selfm = ds
                         .iter()

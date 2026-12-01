@@ -7137,6 +7137,9 @@ impl Cx<'_> {
                 if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
                     return Some(call);
                 }
+                if self.prog.has_user_blanket_impl(&tr) {
+                    return None;
+                }
                 if let Some(ds) = self.prog.traits.get(&tr) {
                     let selfm = ds
                         .iter()
