@@ -2628,13 +2628,14 @@ impl Session {
             let mut extra = vec![];
             // (the regions of the head, which a subject's codes are of)
             let head_lts: Vec<String> = sm.impl_head.as_ref().map(|h| h.lts.clone()).unwrap_or_default();
+            let head_self: &[u8] = sm.impl_head.as_ref().map(|h| h.self_slots.as_slice()).unwrap_or(&[]);
             for (subj, bounds) in &preds {
                 if subj.starts_with('\'') || gn.contains(&subj.as_str()) {
                     continue;
                 }
                 // (a subject under a binder of its own, `for<'a> &'a T: Foo<'static, T>`: its type, with the binder's
                 // lifetimes in its codes, which the region check makes placeholders of)
-                let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn);
+                let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn, head_self);
                 let ty = match &hr {
                     Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok()),
                     None => None,

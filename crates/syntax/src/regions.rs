@@ -323,8 +323,9 @@ pub fn opaque_captures(bs: &[Bound], elides: &dyn Fn(&str) -> bool) -> Option<Ve
 
 /// A where clause's subject as an impl's header writes it (`for<'a> &'a T`, `&'s T`): the text with its binder taken
 /// off, the region codes of the type against `lts` (an impl head's lifetimes) and then the binder's lifetimes, and those
-/// lifetimes' names (`tparams`: the impl's type parameters). None where the type does not parse
-pub fn where_subject_codes(subj: &str, lts: &[String], tparams: &[&str]) -> Option<(String, Vec<u8>, Vec<String>)> {
+/// lifetimes' names (`tparams`: the impl's type parameters; `self_slots`: the codes of the head's self type, which
+/// `Self` in the subject stands for, `for<'a> (&'a (), Self)`). None where the type does not parse
+pub fn where_subject_codes(subj: &str, lts: &[String], tparams: &[&str], self_slots: &[u8]) -> Option<(String, Vec<u8>, Vec<String>)> {
     let mut binder = vec![];
     let mut rest = subj.trim();
     if let Some(r) = rest.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')) {
@@ -335,7 +336,7 @@ pub fn where_subject_codes(subj: &str, lts: &[String], tparams: &[&str]) -> Opti
     let f = crate::parse::parse_file(&format!("type __W = {rest};")).ok()?;
     let crate::parse::ItemKind::Type(_, _, _, Some(t)) = &f.items.first()?.kind else { return None };
     let all: Vec<String> = lts.iter().cloned().chain(binder.iter().cloned()).collect();
-    let mut s = Slots { lts: all, tparams: tparams.to_vec(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+    let mut s = Slots { lts: all, tparams: tparams.to_vec(), self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
     let mut codes = vec![];
     s.slots(t, false, &mut codes);
     Some((rest.to_string(), codes, binder))

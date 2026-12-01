@@ -2240,7 +2240,7 @@ impl Cx<'_> {
         // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
         // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
         // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
-        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) && f.sig.quals.iter().any(|q| q == crate::parse::RET_BINDING_IMPL) {
+        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) && f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 if let Some(m) = self.nested_opaque_binder_capture(f, bs, sig.ret) {
                     let sp = crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default();
@@ -2564,6 +2564,8 @@ impl Cx<'_> {
     fn nested_opaque_binder_capture(&self, f: &ItemFn, bs: &[crate::parse::Bound], hidden: Ty) -> Option<String> {
         let prog = self.prog;
         let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        // (the bindings written `= impl ..`: an associated type bound, `X: Sized`, is parsed into the same argument)
+        let opaque: Vec<&str> = f.sig.quals.iter().filter_map(|q| q.strip_prefix(crate::parse::RET_BINDING_IMPL)?.strip_prefix(':')).collect();
         for b in bs {
             let crate::parse::Bound::Trait(_, p) = b else { continue };
             let Some(seg) = p.segs.last() else { continue };
@@ -2574,6 +2576,9 @@ impl Cx<'_> {
             }
             for a in &seg.args {
                 let crate::parse::GArg::Bind(name, crate::parse::Ty::Impl(_)) = a else { continue };
+                if !opaque.contains(&name.as_str()) {
+                    continue;
+                }
                 let mut found = None;
                 for (i, ad) in prog.assocs.iter().enumerate() {
                     if ad.name != *name || ad.ngat != 0 || ad.trait_name.rsplit("::").next() != Some(seg.name.as_str()) {

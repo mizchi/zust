@@ -3415,12 +3415,27 @@ impl Parser {
         if ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer) {
             return Err(self.err_plain(PLACEHOLDER_FN));
         }
-        // (an associated type binding to an `impl Trait` in the result, `-> impl Tr<Assoc = impl Sized>`, which the
-        // type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own (regionck's
-        // nested_opaque_binder_capture))
+        // (an associated type binding to an `impl Trait` in the result, `-> impl Tr<Assoc = impl Sized>` (or `= (impl
+        // Sized)`), which the type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own
+        // (regionck's nested_opaque_binder_capture). Marked with the binding's name, `#ret_binding_impl:Assoc`)
         let mut quals = quals;
-        if ret.is_some() && (ret_at..self.i.saturating_sub(1)).any(|k| self.toks.get(k).is_some_and(|t| t.kind == TokKind::Punct && t.text == "=") && self.toks.get(k + 1).is_some_and(|t| t.kind == TokKind::Ident && t.text == "impl")) {
-            quals.push(RET_BINDING_IMPL.to_string());
+        if ret.is_some() {
+            for k in ret_at + 1..self.i.saturating_sub(1) {
+                let is = |k: usize, kind: TokKind, s: &str| self.toks.get(k).is_some_and(|t| t.kind == kind && t.text == s);
+                if !is(k, TokKind::Punct, "=") {
+                    continue;
+                }
+                let mut j = k + 1;
+                while is(j, TokKind::Open, "(") {
+                    j += 1;
+                }
+                if let (true, Some(n)) = (is(j, TokKind::Ident, "impl"), self.toks.get(k - 1).filter(|t| t.kind == TokKind::Ident)) {
+                    let q = format!("{RET_BINDING_IMPL}:{}", n.text);
+                    if !quals.contains(&q) {
+                        quals.push(q);
+                    }
+                }
+            }
         }
         self.where_clause(&mut g)?;
         Ok(FnSig { name: name, generics: g, recv: recv, recv_ty: recv_ty, params: params, ret: ret, quals: quals })
