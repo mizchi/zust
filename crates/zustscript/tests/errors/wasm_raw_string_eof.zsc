@@ -1,0 +1,2 @@
+// expect: unterminated raw string
+wasm fn value() -> i32 { let _ = r##"not closed"#; 0 }
