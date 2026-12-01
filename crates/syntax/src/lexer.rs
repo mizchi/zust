@@ -5839,14 +5839,13 @@ pub fn flatten_modules_in(src: &str, crates: &[String]) -> Option<String> {
 
 /// fix: rename_module_collisions_fix と同じ (平らにするのは位置を変えない)
 pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    // Both rewrites require a use declaration. Share its presence check before reading
+    // any paths, since most source chunks contain only function bodies.
+    if !src.contains("use") { return flatten_modules_fix_in(src, crates, fix); }
+    let std_alias = qualify_crate_std_aliases(src, crates, fix);
+    let src = std_alias.as_deref().unwrap_or(src);
     let aliased = expand_module_aliases(src);
-    let changed = aliased.is_some();
-    let src: &str = aliased.as_deref().unwrap_or(src);
-    let r = flatten_modules_fix_in(src, crates, fix);
-    if r.is_none() && changed {
-        return aliased;
-    }
-    r
+    flatten_modules_fix_in(aliased.as_deref().unwrap_or(src), crates, fix).or(aliased).or(std_alias)
 }
 
 /// A module imported by a `use` (`use crate::arch::generic::memchr as generic;`, `use crate::arch::{generic::packedpair}`):
@@ -5854,7 +5853,7 @@ pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32
 /// module's path instead (`crate::arch::generic::memchr::Iter`), which the flattening of modules renames. None if
 /// there is none.
 pub fn expand_module_aliases(src: &str) -> Option<String> {
-    if !src.contains("use") || !src.contains("mod") {
+    if !src.contains("mod") || !src.contains("use") {
         return None;
     }
     let s = src.as_bytes();
