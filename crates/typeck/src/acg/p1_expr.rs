@@ -1306,9 +1306,11 @@ impl Cx<'_> {
         // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
         // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
         // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
-        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t) {
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
+            && ws != gs
+        {
             let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
-            if wb == gb && ws != gs && self.prog.is_prelude_rc(wb) {
+            if wb == gb && self.prog.is_prelude_rc(wb) {
                 let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
                 match (wa, ga) {
                     (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g && self.dyn_coerces(g, w) => return Ok((Some(v), want)),

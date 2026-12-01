@@ -2113,6 +2113,7 @@ run-pass	consts/const_let_eq.rs
 run-pass	consts/const_let_eq_float.rs
 check-pass	consts/const_prop_slice_pat_ice.rs
 run-pass	consts/const_refs_to_static.rs
+compile-fail	consts/const_refs_to_static_fail_invalid.rs
 check-pass	consts/const_short_circuit.rs
 run-pass	consts/const_unsafe_unreachable.rs
 run-pass	consts/consts-in-patterns.rs
@@ -2542,6 +2543,7 @@ compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
 run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-field-align.rs
+run-pass	dst/dst-index-success.rs
 run-pass	dst/dst-irrefutable-bind.rs
 compile-fail	dst/dst-rvalue.rs
 compile-fail	dst/dst-sized-trait-param.rs
@@ -4198,6 +4200,7 @@ compile-fail	let-else/let-else-missing-semicolon.rs
 compile-fail	let-else/let-else-no-double-error.rs
 run-pass	let-else/let-else-non-copy.rs
 compile-fail	let-else/let-else-non-diverging.rs
+check-pass	let-else/let-else-ref-bindings-pass.rs
 run-pass	let-else/let-else-run-pass.rs
 compile-fail	let-else/let-else-slicing-error.rs
 run-pass	let-else/let-else-source-expr-nomove-pass.rs

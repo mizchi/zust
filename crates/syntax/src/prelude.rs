@@ -1806,6 +1806,17 @@ fn float_lit_in(src: &str) -> bool {
     }
 }
 
+/// `Rc<str>` / `Rc<[T]>` / `Arc<str>` / `Arc<[T]>` written in the program (the `R`s and `A`s found with memchr
+/// (`str::match_indices` of an ASCII char), not a substring search)
+fn names_rc_of_unsized(src: &str) -> bool {
+    let unsized_after = |i: usize| {
+        let r = src[i..].trim_start();
+        r.starts_with("str") || r.starts_with('[')
+    };
+    src.match_indices('R').any(|(i, _)| src[i + 1..].starts_with("c<") && unsized_after(i + 3))
+        || src.match_indices('A').any(|(i, _)| src[i + 1..].starts_with("rc<") && unsized_after(i + 4))
+}
+
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
     let all = items();
     cache.items = None;
@@ -2841,11 +2852,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
-    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("from") || need.contains("into") || need.contains("From")) {
+    // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
+    // beside a `String::from` takes none of them)
+    if (need.contains("Rc") || need.contains("Arc"))
+        && (need.contains("from") || need.contains("into") || need.contains("From"))
+        && names_rc_of_unsized(user_src)
+    {
         op_impls.push("From");
         need.insert("__rc_from");
     }
-    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("as_ref") || need.contains("AsRef")) {
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && names_rc_of_unsized(user_src)) {
         op_impls.push("AsRef");
         need.insert("__rc_asref");
     }

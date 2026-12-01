@@ -881,6 +881,22 @@ impl Cx<'_> {
                 let n = self.b.ins().load(types::I64, mf(), x, 8);
                 self.fmt_list(f, p, n, **e, me)?;
             }
+            // (x: `&dyn Tr` itself, the glue's `__exr_debug::<dyn Tr>` (`Rc<dyn Debug>`'s Debug): the trait object's own
+            // `fmt`)
+            Ty::Dyn(s) if debug && self.prog.dyn_any_debug(s) => {
+                let l = self.str_const("Any { .. }");
+                self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
+            }
+            Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
+                self.scopes.push(vec![]);
+                self.bind("__exr_dv".into(), Ty::Ref(false, intern(Ty::Dyn(s))), Some(x));
+                self.bind("__exr_df".into(), fref, Some(f));
+                let e = self.keep_expr(mcall(path_expr("__exr_dv"), "fmt", vec![path_expr("__exr_df")]));
+                self.explicit_traits.insert(e as *const Expr as usize, if debug { "Debug" } else { "Display" }.to_string());
+                let r = self.expr(e, None);
+                self.scopes.pop();
+                r?;
+            }
             Ty::Slice(e) if debug => {
                 let p = self.b.ins().load(PTR, mf(), x, 0);
                 let n = self.b.ins().load(types::I64, mf(), x, 8);

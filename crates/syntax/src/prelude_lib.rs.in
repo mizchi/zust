@@ -10031,14 +10031,9 @@ fn __rc_off(align: usize) -> usize {
     (16 + align - 1) / align * align
 }
 
-// (the counts of the value p points to: its box's start, by the value's alignment, a trait object's from its vtable)
-fn __rc_head<T: ?Sized>(p: *mut T) -> *mut __RcHead {
-    unsafe { (p as *mut u8).sub(__rc_off(core::mem::align_of_val(&*p))) as *mut __RcHead }
-}
-
 // 参照カウント (単一スレッド)。弱参照はまだない
 // (the value's address, as std's: a pointer to an unsized value (`Rc<dyn Tr>`, `Rc<str>`, `Rc<[T]>`) is the pair,
-// and the counts are before the value (__rc_head))
+// and the counts are before the value (__bx))
 pub struct Rc<T: ?Sized> {
     p: *mut T,
 }
@@ -10074,7 +10069,8 @@ impl<T> Rc<T> {
 
 impl<T: ?Sized> Rc<T> {
     fn __bx(&self) -> *mut __RcHead {
-        __rc_head(self.p)
+        // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
+        unsafe { (self.p as *mut u8).sub(__rc_off(core::mem::align_of_val(&*self.p))) as *mut __RcHead }
     }
     pub fn clone(&self) -> Rc<T> {
         unsafe {
@@ -10237,7 +10233,8 @@ impl<T> Arc<T> {
 
 impl<T: ?Sized> Arc<T> {
     fn __bx(&self) -> *mut __RcHead {
-        __rc_head(self.p)
+        // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
+        unsafe { (self.p as *mut u8).sub(__rc_off(core::mem::align_of_val(&*self.p))) as *mut __RcHead }
     }
     fn __strong(&self) -> *mut usize {
         unsafe { &mut (*self.__bx()).strong as *mut usize }
