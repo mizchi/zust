@@ -927,7 +927,8 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
         return false;
     }
     match t {
-        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) => holds_no_closure(prog, *i, depth + 1),
+        // (a raw pointer as a reference: cordyceps' `tail: UnsafeCell<*mut T>`)
+        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) | Ty::Ptr(_, i) => holds_no_closure(prog, *i, depth + 1),
         Ty::Struct(sid) => {
             let st = &prog.structs[sid as usize];
             let base = prog.base_of(sid);
@@ -943,13 +944,14 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             if prog.is_placeholder(sid) {
                 return true;
             }
-            if prelude || prog.closure_of_struct.get(&base).is_some() {
+            if prog.closure_of_struct.get(&base).is_some() {
                 return false;
             }
-            // (the program's own, with no parameter that a closure or a borrow could be put in; or with parameters,
-            // whose fields, as this instance has them, cannot hold a closure (`struct Name<'a> { source: &'a str }`,
-            // `Consumer<'a, T> { q: &'a Q<T> }` of a type parameter T, cordyceps' `Consumer { q: self }`): a borrow of a
-            // closure needs a field that could be one)
+            // (the program's own or the prelude's, with no parameter that a closure or a borrow could be put in; or with
+            // parameters, whose fields, as this instance has them, cannot hold a closure (`struct Name<'a> { source: &'a
+            // str }`, `Consumer<'a, T> { q: &'a Q<T> }` of a type parameter T, cordyceps' `Consumer { q: self }` with
+            // `MpscQueue<T>`'s `AtomicPtr<T>`, `UnsafeCell<*mut T>` and `NonNull<T>` fields): a borrow of a closure needs
+            // a field that could be one)
             (bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()))
                 || st.fields.iter().chain(st.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1))
         }
