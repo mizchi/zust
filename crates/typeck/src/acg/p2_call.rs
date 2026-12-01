@@ -945,7 +945,7 @@ impl Cx<'_> {
                 n += 1;
             }
             if let Ty::Box(Ty::Slice(el)) = t {
-                if !matches!(method.as_str(), "clone" | "to_owned" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" | "borrow" | "as_ref") {
+                if !matches!(method.as_str(), "clone" | "to_owned" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" | "borrow" | "as_ref" | "as_mut" | "borrow_mut") {
                     let mutating = all_mut && crate::program::Program::slice_mut_self(method);
                     let mut d = (**recv).clone();
                     for _ in 0..=n {

@@ -1598,6 +1598,12 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether src writes a char literal followed by `..`, with any spaces between (`'a' ..= 'z'`): the `'` that closes the
+/// literal (a lifetime has none)
+fn char_lit_range(src: &str) -> bool {
+    src.match_indices("..").any(|(i, _)| src[..i].trim_end().ends_with('\''))
+}
+
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
 fn box_of_slice_or_str(src: &str) -> bool {
     src.match_indices("Box").any(|(i, _)| {
@@ -2212,7 +2218,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_char_from_u8");
     }
     // (and a `for` over a range of chars, which is over their code points: `char::from_u32` of each)
-    if need.contains("from_u32") || (sc.has("for ") && (sc.has("'..") || (need.contains("char") && sc.has("..")))) {
+    // (a char literal before `..`, whatever the spaces: `'a' ..= 'z'`)
+    if need.contains("from_u32") || (sc.has("for ") && (char_lit_range(sc.src) || (need.contains("char") && sc.has("..")))) {
         need.insert("__exr_char_from_u32_checked");
     }
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
