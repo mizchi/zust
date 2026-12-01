@@ -1866,28 +1866,54 @@ fn path_names(t: &PTy, depth: u32) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnOnceCapture {
+    None,
+    Inferred,
+    ByValue,
+}
+
 /// Whether closure c calls its capture n (`n(..)`, in a closure in it too), a parameter of the fn sig whose type is a
 /// type parameter (or an `impl Trait`) bounded by `FnOnce` and by neither `Fn` nor `FnMut`: the call takes it by value,
 /// so the closure holds it by value, as rustc infers (`self.get_or_try_init(|| Ok(f()))` of once_cell)
-fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
-    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
+    let Expr::Closure(_, ps, _, body, _) = c else { return FnOnceCapture::None };
     if ps.iter().any(|(p, _)| pat_name(p) == Some(n)) {
-        return false;
+        return FnOnceCapture::None;
     }
-    let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return false };
+    let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return FnOnceCapture::None };
     // (not a `Copy` one: calling it copies it, which a borrow does (`F: FnOnce() + Copy`))
-    let once_only = |bs: &[Bound]| {
+    let classify = |bs: &[Bound], declared_here: bool| {
         let names: Vec<&str> = bs.iter().filter_map(|b| if let Bound::Trait(false, p) = b { p.segs.last().map(|s| s.name.as_str()) } else { None }).collect();
-        names.contains(&"FnOnce") && !names.iter().any(|x| matches!(*x, "Fn" | "FnMut" | "Copy"))
+        if !names.contains(&"FnOnce") || names.iter().any(|x| matches!(*x, "Fn" | "FnMut" | "Copy")) {
+            return FnOnceCapture::None;
+        }
+        // An additional trait can imply Copy or Fn through a supertrait. Use the written capture mode for a
+        // directly declared callable bound whose other bounds are lifetimes, even if an instance's F is Copy.
+        let direct = |b: &Bound| match b {
+            Bound::Lifetime(_) => true,
+            Bound::Trait(false, p) => {
+                let Some((last, prefix)) = p.segs.split_last() else { return false };
+                last.name == "FnOnce" && last.fn_args.is_some() && match prefix {
+                    [] => !p.global,
+                    [root, ops] => matches!(root.name.as_str(), "std" | "core") && ops.name == "ops",
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if declared_here && bs.iter().all(direct) { FnOnceCapture::ByValue } else { FnOnceCapture::Inferred }
     };
     let bounded = match ty {
-        PTy::Impl(bs) => once_only(bs),
+        PTy::Impl(bs) => classify(bs, true),
         PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
             let tp = p.segs[0].name.as_str();
             let mut bs: Vec<Bound> = vec![];
+            let mut declared_here = false;
             for g in &sig.generics.params {
                 if let GParam::Ty(x, b, _) = g {
                     if x == tp {
+                        declared_here = true;
                         bs.extend(b.iter().cloned());
                     }
                 }
@@ -1897,13 +1923,10 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
                     bs.extend(b.iter().cloned());
                 }
             }
-            once_only(&bs)
+            classify(&bs, declared_here)
         }
-        _ => false,
+        _ => FnOnceCapture::None,
     };
-    if !bounded {
-        return false;
-    }
     fn calls(e: &Expr, n: &str, depth: u32) -> bool {
         if depth > 64 {
             return false;
@@ -1917,7 +1940,7 @@ fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
         ast_closure::each_child_pub(e, &mut |x| found = found || calls(x, n, depth + 1));
         found
     }
-    calls(body, n, 0)
+    if bounded != FnOnceCapture::None && calls(body, n, 0) { bounded } else { FnOnceCapture::None }
 }
 
 /// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
@@ -3027,10 +3050,15 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         };
         let assigns = ast_closure::assigns_capture(c, &caps);
         let mut moved: Vec<bool> = Vec::new();
+        let mut consumed_params = Vec::new();
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
-        for n in &caps {
-            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || calls_fn_once_param(c, n, sig_ast));
+        for (i, n) in caps.iter().enumerate() {
+            let capture = if *mv { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
+            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || capture != FnOnceCapture::None);
+            if capture == FnOnceCapture::ByValue {
+                consumed_params.push(i as u64);
+            }
             // (a parameter that is a shared reference (`h: &T`, `&self`), used only through a deref of it: edition 2021
             // captures `*h` by reference, the same as a copy of h, which the closure may then hold past the fn. Not
             // where the fn's body binds the name again)
@@ -3063,6 +3091,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 }
             })
             .collect();
+        consumed_params.retain(|&i| param_caps[i as usize] != 0);
         out.push(ClosureSyn {
             name: name,
             generics: generics,
@@ -3070,6 +3099,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             sig: csig,
             by_move: by_move,
             moved: moved,
+            consumed_params,
             ret_ann: ret_ann,
             n_parent: n_parent,
             fake_reads,

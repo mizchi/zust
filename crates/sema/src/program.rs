@@ -1116,6 +1116,8 @@ pub struct ClosureDef {
     pub by_move: bool,
     /// For each capture, whether it is held by value (the rest are held by reference)
     pub moved: Vec<bool>,
+    /// ClosureSyn::consumed_params
+    pub consumed_params: Vec<u64>,
     /// For each capture, whether the body assigns to it or borrows it mutably (ClosureSyn::mutated)
     pub mutated: Vec<bool>,
     /// The number of the parent's type parameters (they lead the type arguments)
@@ -2910,6 +2912,7 @@ impl Program {
                         // (from edition 2021, a shared reference used only through a deref is held by value)
                         by_move: c.by_move || (p.edition >= 2021 && !c.moved.is_empty() && c.moved.iter().zip(&c.deref).all(|(m, d)| *m || *d)),
                         moved: if p.edition >= 2021 { c.moved.iter().zip(c.deref.iter().chain(std::iter::repeat(&false))).map(|(m, d)| *m || *d).collect() } else { c.moved.clone() },
+                        consumed_params: c.consumed_params.clone(),
                         n_parent: c.n_parent as usize,
                         ret_ann,
                         fake_reads: c.fake_reads.clone(),

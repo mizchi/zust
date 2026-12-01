@@ -622,6 +622,8 @@ pub struct ClosureSyn {
     pub by_move: bool,
     /// Per capture, whether it is held by value (`move`, or the body passes / returns that capture by value). The rest are held by reference
     pub moved: Vec<bool>,
+    /// Indices of unshadowed parameter captures consumed by a call through a declared `FnOnce` bound.
+    pub consumed_params: Vec<u64>,
     /// The return type annotation (`|x| -> u8 { .. }`)
     pub ret_ann: Option<TySyn>,
     /// The number of the parent's type parameters
