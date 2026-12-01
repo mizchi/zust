@@ -5529,14 +5529,12 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
     let module_brace = |sc: usize| if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
     let mut enum_variants: LMap<(usize, Vec<u8>), LMap<Vec<u8>, bool>> = LMap::default();
-    let mut block_enum_names: LSet<&[u8]> = LSet::default();
     let mut variant_toks: Vec<usize> = vec![];
     let mut value_variant_aliases: LSet<Vec<u8>> = LSet::default();
     let mut record_variant_paths: LSet<Vec<u8>> = LSet::default();
     let mut k = 0;
     while k + 1 < toks.len() {
         if is_id(k, b"enum") && toks[k + 1].0 == 0 {
-            if variant_aliases && block_of[k] != module_brace(scope_of(k)) { block_enum_names.insert(tok(k + 1)); }
             let mut j = k + 2;
             while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
                 j += 1;
@@ -5663,7 +5661,13 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 continue;
             }
             // (none when the name is only a value, beside the module a `self` entry names)
-            let found = resolve_path(sc, mpath, k, &use_names, use_lead(k)).map(|m| (m, def_ns.get(&(m, name[0].clone())).copied().unwrap_or(NS_ANY) & want));
+            let found = resolve_path(sc, mpath, k, &use_names, use_lead(k)).filter(|&m| {
+                if !variant_aliases || m == usize::MAX || local == name[0] { return true; }
+                // A block-local module with the enum's name is visible only in that block.
+                let outer = block_of[mods[m].1];
+                outer == module_brace(scope_of(mods[m].1.saturating_sub(1)))
+                    || close_at.get(&outer).is_some_and(|&end| outer < k && k < end)
+            }).map(|m| (m, def_ns.get(&(m, name[0].clone())).copied().unwrap_or(NS_ANY) & want));
             // An explicitly renamed variant belongs to the use's module or block. Qualify it
             // before flattening erases that scope, so a sibling can still bind the same name.
             if found.is_none() && variant_aliases && local != name[0] {
@@ -5681,9 +5685,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 };
                 if let Some((parent, block, &record)) = scope.and_then(|(m, b)| enum_variants.get(&(b, en.clone()))?.get(&name[0]).map(|r| (m, b, r))) {
                     let mut qualified = if block == module_brace(parent) { renamed_in(parent, en).unwrap_or_else(|| en.clone()) } else { en.clone() };
-                    if block == module_brace(parent) && block_enum_names.contains(en.as_slice()) {
-                        // The flattened module's enum is at the crate root. A block-local
-                        // enum of that name must not capture its imported variant.
+                    if block == module_brace(parent) {
+                        // A local type, generic or import can shadow any module-owned enum.
+                        // After flattening its definition is rooted at the crate level.
                         qualified.splice(..0, b"crate::".iter().copied());
                     }
                     qualified.extend_from_slice(b"::");
