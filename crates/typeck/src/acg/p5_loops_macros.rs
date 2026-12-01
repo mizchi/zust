@@ -2786,13 +2786,13 @@ impl Cx<'_> {
                     let tr = &p.segs[p.segs.len() - 2].name;
                     if let Some(&ci) = self.prog.const_index.get(&format!("{tn} as {tr}::{}", last.name)) {
                         let ci = self.pick_const_qualified(ci, t, p, _expected);
-                        return self.const_value(e, ci);
+                        return self.const_value(e, ci, _expected);
                     }
                 }
                 // (`<W<u8>>::C` / `<&S>::C` of a const of more impls: the one of t's)
                 if let Some(&ci) = self.prog.const_index.get(&format!("{tn}::{}", last.name)).filter(|ci| self.prog.const_group.contains_key(ci)) {
                     let ci = self.pick_const_qualified(ci, t, p, _expected);
-                    return self.const_value(e, ci);
+                    return self.const_value(e, ci, _expected);
                 }
                 if self.prog.const_index.contains_key(&format!("{tn}::{}", last.name)) {
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
@@ -2805,7 +2805,7 @@ impl Cx<'_> {
                 if p.segs.len() >= 2 {
                     let tseg = &p.segs[p.segs.len() - 2];
                     match self.blanket_const(t, Some(&tseg.name), Some(&tseg.args), &last.name) {
-                        Some(Ok(ci)) => return self.const_value(e, ci),
+                        Some(Ok(ci)) => return self.const_value(e, ci, _expected),
                         Some(Err(())) => return unsupported_path(Some(q), p),
                         None => {}
                     }
@@ -2816,7 +2816,7 @@ impl Cx<'_> {
                     if let Some(&ci) = self.prog.const_index.get(&format!("{tr}::{}", last.name)) {
                         let c = &self.prog.consts[ci as usize];
                         if !c.expr.contains("Self") {
-                            return self.const_value(e, ci);
+                            return self.const_value(e, ci, _expected);
                         }
                         // (`const B: u8 = Self::A;`: Self is the qualified type; a cycle is cut by a depth limit)
                         thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
@@ -2847,7 +2847,7 @@ impl Cx<'_> {
         }
         if let Some(ci) = self.const_of(e) {
             let ci = self.pick_const_expr(e, ci, _expected);
-            return self.const_value(e, ci);
+            return self.const_value(e, ci, _expected);
         }
         // (`T::parse` of a type parameter `T: Parse` as a value: its bound's trait's fn, `<T as Parse>::parse`, not
         // another trait's of the name (syn's blanket `impl<F: FnOnce(ParseStream) -> Result<T>> Parser for F` with its
@@ -2986,7 +2986,7 @@ impl Cx<'_> {
             if let [one] = &np.segs[..] {
                 if let Some(&ci) = self.prog.const_index.get(one.name.as_str()) {
                     let e: &Expr = self.keep_expr(Expr::Path(None, np));
-                    return self.const_value(e, ci);
+                    return self.const_value(e, ci, _expected);
                 }
                 // (nor a local of the name, `let yield_now = ..; std::thread::yield_now`: what the path names is not
                 // one, and is reported as written)

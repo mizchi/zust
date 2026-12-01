@@ -275,6 +275,16 @@ pub struct ConstDef {
     pub stat: Option<bool>,
 }
 
+/// The types in a generic associated constant's declaration, over the impl's parameters.
+#[derive(Clone, Debug)]
+pub struct GenericConst {
+    pub self_ty: Ty,
+    pub params: Vec<String>,
+    pub value_ty: Option<Ty>,
+    /// The initializer itself names an impl parameter or `Self`.
+    pub init_uses_params: bool,
+}
+
 /// The impl block of an associated const of a group (Program::const_groups)
 #[derive(Clone, Debug)]
 pub struct ConstImpl {
@@ -862,10 +872,8 @@ pub struct Program {
     /// The declared type (as written) of a constant whose type is not known yet during layout (`[u8; 1]`, `(u8,)`):
     /// what an element or field of it is before its type is resolved
     pub early_syn: FxMap<u32, crate::types::TySyn>,
-    /// The self type (over its parameters) and the type parameters of the impl of an associated constant whose
-    /// initializer names them or `Self`, for an impl with type parameters only: a use binds them to the instance it
-    /// names (`Holder::<u8>::SZ` of `impl<T> Holder<T> { const SZ: usize = size_of::<T>(); }`)
-    pub const_generics: FxMap<u32, (Ty, Vec<String>)>,
+    /// Generic associated constants whose declared type or initializer uses the impl's parameters.
+    pub const_generics: FxMap<u32, GenericConst>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
     /// Consts and statics
@@ -2507,14 +2515,18 @@ impl Program {
                     Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
-                // (one of a generic impl whose initializer names its parameters or `Self`: see const_generics)
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
                     let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
                     let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
-                    if !gn.is_empty() && only_tys && gn.iter().chain(&["Self"]).any(|w| names_word(e, w)) {
-                        if let Some(st) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok()) {
-                            p.const_generics.insert(k as u32, (st, gn.iter().map(|g| g.to_string()).collect()));
+                    if !gn.is_empty() && only_tys {
+                        let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
+                        let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
+                        if (value_ty.is_some() || init_uses_params)
+                            && let Some(self_ty) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok())
+                        {
+                            let params = gn.iter().map(|g| g.to_string()).collect();
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, init_uses_params });
                         }
                     }
                 }

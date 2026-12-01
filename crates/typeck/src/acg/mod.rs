@@ -516,7 +516,6 @@ impl<'p> Cx<'p> {
             user_code: true,
             int_as_float: 0,
             raw_ref: 0,
-            const_hint: None,
             unsafe_ok: 0,
             overflow_checks: prog.overflow_checks,
             traps: vec![],
@@ -1416,8 +1415,6 @@ pub struct Cx<'p> {
     pub unsafe_ok: u32,
     /// > 0 under `&raw const` / `&raw mut` / `addr_of!` (a raw reference to a `static mut` is safe)
     pub raw_ref: u32,
-    /// the expected type at a use of a const whose type names its impl's parameters (`impl<T> S<T> { const C: Option<T> = None; }`)
-    pub const_hint: Option<Ty>,
     pub overflow_checks: bool,
     pub traps: Vec<(u32, u32)>,
     pub origin: ItemOrigin,
