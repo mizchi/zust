@@ -7122,6 +7122,25 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args.to_vec()))
     }
 
+    /// Whether a trait path call receives the object whose vtable supplies this method.
+    /// A further reference, as in `Tr::m(&d)` for `d: &dyn Tr`, can have its own blanket impl.
+    fn ufcs_vtable_receiver(&self, tr: &str, method: &str, first: &Expr) -> bool {
+        let (arg, object) = match self.peek(first) {
+            Some(t @ Ty::Ref(_, Ty::Dyn(obj))) | Some(t @ Ty::Box(Ty::Dyn(obj))) => (t, obj),
+            _ => return false,
+        };
+        let object = crate::types::dyn_autos(object).0.split('<').next().unwrap_or("").trim();
+        self.prog.dyn_methods(object).into_iter().any(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && self.prog.names[id as usize].rsplit_once("::") == Some((tr, method))
+                && match (sig.params.first(), arg) {
+                    (Some(Ty::Ref(mutable, _)), Ty::Ref(actual, _)) => !mutable || actual,
+                    (Some(Ty::Box(_)), Ty::Box(_)) => true,
+                    _ => false,
+                }
+        })
+    }
+
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
         let Expr::Call(func, cargs) = e else { return None };
         let Expr::Path(qself, p) = &**func else { return None };
@@ -7145,12 +7164,15 @@ impl Cx<'_> {
                 if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
                     return Some(call);
                 }
-                if self.prog.has_user_blanket_impl(&tr) || (self.prog.trait_method_shares_builtin_name(&tr, &ms)
-                    && self.peek(&cargs[0]).is_some_and(|t| {
+                let keep_path = if self.prog.has_user_blanket_impl(&tr) {
+                    !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0])
+                } else {
+                    self.prog.trait_method_shares_builtin_name(&tr, &ms) && self.peek(&cargs[0]).is_some_and(|t| {
                         let t = self.strip_refs(t);
                         t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))
-                    }))
-                {
+                    })
+                };
+                if keep_path {
                     return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
