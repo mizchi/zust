@@ -19838,16 +19838,37 @@ impl<'a> dyn Any + 'a {
     pub fn is<T: 'static>(&self) -> bool {
         self.type_id() == TypeId::of::<T>()
     }
+    // (the object's data as a `T`, when it is one: the data pointer of the fat pointer, as std's)
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        if self.is::<T>() { unsafe { Some(&*(self as *const (dyn Any + 'a) as *const T)) } } else { None }
+    }
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        if self.is::<T>() { unsafe { Some(&mut *(self as *mut (dyn Any + 'a) as *mut T)) } } else { None }
+    }
 }
 // (std's three inherent impls: an object's auto traits make it another type, so `dyn Any + Send`'s `is` is its own)
 impl<'a> dyn Any + Send + 'a {
     pub fn is<T: 'static>(&self) -> bool {
         self.type_id() == TypeId::of::<T>()
     }
+    // (the object's data as a `T`, when it is one: the data pointer of the fat pointer, as std's)
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        if self.is::<T>() { unsafe { Some(&*(self as *const (dyn Any + Send + 'a) as *const T)) } } else { None }
+    }
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        if self.is::<T>() { unsafe { Some(&mut *(self as *mut (dyn Any + Send + 'a) as *mut T)) } } else { None }
+    }
 }
 impl<'a> dyn Any + Send + Sync + 'a {
     pub fn is<T: 'static>(&self) -> bool {
         self.type_id() == TypeId::of::<T>()
+    }
+    // (the object's data as a `T`, when it is one: the data pointer of the fat pointer, as std's)
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        if self.is::<T>() { unsafe { Some(&*(self as *const (dyn Any + Send + Sync + 'a) as *const T)) } } else { None }
+    }
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        if self.is::<T>() { unsafe { Some(&mut *(self as *mut (dyn Any + Send + Sync + 'a) as *mut T)) } } else { None }
     }
 }
 

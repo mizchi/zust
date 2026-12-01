@@ -3447,7 +3447,7 @@ impl Cx<'_> {
         }
         // (E0631: a parameter written with another type than the bound of a callee of the program's gives it (`|_: ()|
         // {}` for `F: Fn(&())`), regions aside; not where either names a type parameter or writes a hole)
-        if bound.is_some() && !to_prelude && self.user_code {
+        if (bound.is_some() || to_prelude) && self.user_code {
             if let Some((hps, _)) = hint.as_ref() {
                 for (i, p) in inputs.iter().enumerate() {
                     let (Some(a), Some(&h)) = (p.1.as_ref(), hps.get(i)) else { continue };
@@ -3458,6 +3458,26 @@ impl Cx<'_> {
                     let Some(&at) = sig0.params.get(i + 1) else { continue };
                     if at != h && !prog.has_param(at) && !prog.names_placeholder(at, 0) {
                         return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", prog.tn(at), prog.tn(h))));
+                    }
+                }
+                // (one type parameter of the callee's at two of the bound's places, which the closure writes as two
+                // types: `|x: u32, y: i32|` for `F: FnOnce(A, A)` (closure-expected-type/expect-infer-var-appearing-twice.rs))
+                let mut seen: Vec<(Ty, Ty)> = vec![];
+                for (i, p) in inputs.iter().enumerate() {
+                    let (Some(a), Some(&h @ Ty::Param(_))) = (p.1.as_ref(), hps.get(i)) else { continue };
+                    if crate::regions::has_hole(a) {
+                        continue;
+                    }
+                    let Some(&at) = sig0.params.get(i + 1) else { continue };
+                    if prog.has_param(at) || prog.names_placeholder(at, 0) {
+                        continue;
+                    }
+                    match seen.iter().find(|x| x.0 == h) {
+                        Some(&(_, first)) if first != at => {
+                            return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: the closure takes `{}` and `{}` where the bound gives one type (E0631)", prog.tn(first), prog.tn(at))));
+                        }
+                        Some(_) => {}
+                        None => seen.push((h, at)),
                     }
                 }
             }
@@ -3572,6 +3592,19 @@ impl Cx<'_> {
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
+        // (a result that holds no reference, or only those of literals: what it borrows is the closure's alone
+        // (Bk::confined))
+        if self.bk_on() && self.user_code {
+            if let Some(&rt) = args.get(ri) {
+                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b)) {
+                    if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                        for ln in ls {
+                            self.bk.confined.insert(ln, sid);
+                        }
+                    }
+                }
+            }
+        }
         // (the parameters its result is made of: a call's result holds what those arguments borrow)
         if self.user_code && self.bk.level >= 2 && !self.clo_ret_from.iter().any(|x| x.0 == cd.sid) {
             if let Expr::Closure(_, ins, _, body, _) = c {
@@ -3939,12 +3972,28 @@ impl Cx<'_> {
             // (a trait of the program's: by the trait solver (an impl for a reference or an array, a blanket impl with
             // where clauses); std's: implements, unless the solver knows better (`()`'s impls))
             let own = self.prog.tdb.user.contains(tr);
+            // (a type with a type parameter's placeholder, in a fn whose parameters have only the bounds written on
+            // them: proved by those bounds alone (`Box::new(Wrapper(p))` as a `Box<dyn Wrap>` with `impl<P: Process>
+            // Wrap for Wrapper<P>` and `P` unbounded, E0277))
+            let mut rigid_no = false;
             let no = if own || t == Ty::Unit {
-                !self.prog.has_param(t) && self.prog.tdb.holds(self.prog, t, tr) == crate::traits::Ans::No
+                !self.prog.has_param(t)
+                    && match self.prog.tdb.holds(self.prog, t, tr) {
+                        crate::traits::Ans::No => true,
+                        crate::traits::Ans::Overflow if own && self.env_rigid && self.prog.names_placeholder(t, 0) => {
+                            rigid_no = self.prog.tdb.holds_rigid(self.prog, t, tr) == crate::traits::Ans::No;
+                            rigid_no
+                        }
+                        _ => false,
+                    }
             } else {
                 !self.prog.implements(t, tr)
             };
             if !auto && no {
+                // (proved of the placeholders' bounds: reported of the generic fn, as the trait solver's proofs are)
+                if rigid_no {
+                    return err(span, format!("the trait bound `{}: {tr}` is not satisfied {}", self.prog.tn(t), crate::traits::SOLVED_NO));
+                }
                 return err(span, format!("the trait `{tr}` is not implemented for `{}`", self.prog.tn(t)));
             }
             // (a trait of the program's with its arguments, by the trait solver: `Struct` to `dyn Trait<isize>` needs
@@ -5311,9 +5360,13 @@ impl Cx<'_> {
                 }
             }
         }
+        let took0 = self.rg.last_took.take();
+        let kept0 = self.keep.len();
         let r = self.call_inner(c, expected);
         self.caller_locs.truncate(n);
         self.explicit_trait = prev;
+        // (lowered as another call or a method call (`X::m(x)` as `(x).m()`): its tree is this one's)
+        self.rg_alias_lowered(c, took0, kept0, r.as_ref().ok().map(|v| v.1));
         r
     }
 
@@ -5708,7 +5761,10 @@ impl Cx<'_> {
                 if user {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
-                return self.expr(m, expected);
+                let r = self.expr(m, expected);
+                // (the call's tree is the method call's: `X::m(x)` of an `impl X for u8` borrows x as `x.m()` does)
+                self.rg_alias_call(m, c);
+                return r;
             }
         }
         if let Expr::Path(_, p) = &**func {
@@ -5876,6 +5932,7 @@ impl Cx<'_> {
         }
         // (the lifetimes written on the type: `A::<'a>::new`, `<A<'a>>::new`, `<A<'a> as Tr>::f`)
         let mut written = None;
+        let mut written_tys = None;
         if let Expr::Path(q, p) = &**func {
             let seg = match q.as_deref() {
                 Some(crate::parse::Ty::Path(None, qp)) => qp.segs.last(),
@@ -5884,6 +5941,11 @@ impl Cx<'_> {
             };
             let ls: Vec<String> = seg.map(|s| s.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect()).unwrap_or_default();
             written = (!ls.is_empty()).then(|| (self.rg.depth + 1, id, ls));
+            // (and the type arguments, where one has a fn pointer type: `Foo::<One>::new(..)`)
+            let ts: Vec<crate::parse::Ty> = seg.map(|s| s.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t.clone()) } else { None }).collect()).unwrap_or_default();
+            if (self.rg_on() || self.rg.eligible) && ts.iter().any(|t| self.parse_ty(t).is_ok_and(|t| super::regionck::has_fn_ty(t, 0))) {
+                written_tys = Some((self.rg.depth + 1, id, ts));
+            }
         }
         // (and those it writes for the fn's own, of a fn with no late-bound lifetime: `lt::<'a>()`)
         let mut fn_written = None;
@@ -5898,6 +5960,7 @@ impl Cx<'_> {
         }
         // (a call of this kind in the arguments keeps the outer one's for after it)
         let outer = std::mem::replace(&mut self.rg.call_self, written);
+        let outer_tys = std::mem::replace(&mut self.rg.call_self_tys, written_tys);
         let outer_fn = std::mem::replace(&mut self.rg.call_fn_lts, fn_written);
         self.bk_arg_flows_before(id, &args);
         // (`<&[u8] as Tr>::m(&v)`: the impl the qualified type names, whose self type it is; not another overload
@@ -5952,6 +6015,7 @@ impl Cx<'_> {
             self.keep_overload.set(None);
         }
         self.rg.call_self = outer;
+        self.rg.call_self_tys = outer_tys;
         self.rg.call_fn_lts = outer_fn;
         if r.is_ok() {
             self.bk_arg_flows(id, &args);

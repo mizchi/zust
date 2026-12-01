@@ -180,7 +180,15 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
             w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
         })
     };
-    tys.len() == 2 && tys.iter().all(|t| !t.contains("::") && !t.contains(" as ") && !t.contains("impl ") && !t.contains("dyn ") && !t.contains('\'') && !unknown(t))
+    // (a `()` where a type with a trait object is expected (a body with no tail, `-> Rc<&dyn Fn(&T)>`): no coercion
+    // gives a trait object from it, whatever the parameters are. A trait object's arguments are written spaced
+    // (`dyn Fn(& T #)`): its placeholders joined to their mark first)
+    let unit_for_dyn = |a: &str, b: &str| {
+        let a = a.replace(" #", "#");
+        b == "()" && a != "()" && a.contains("dyn ") && !a.contains("::") && !a.contains(" as ") && !a.contains("impl ") && !unknown(&a)
+    };
+    tys.len() == 2
+        && (tys.iter().all(|t| !t.contains("::") && !t.contains(" as ") && !t.contains("impl ") && !t.contains("dyn ") && !t.contains('\'') && !unknown(t)) || unit_for_dyn(tys[0], tys[1]))
 }
 
 pub fn borrow_check_error(e: &str) -> bool {
@@ -587,6 +595,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         self_sid: env.self_sid,
         sret: None,
         fresh: Default::default(),
+        env_rigid: prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty())))),
         ret_call: None,
         dst_hint: None,
         adt_targs: None,
@@ -822,7 +831,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
-    let r = if placeholder { r.map_err(|e| e.replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
+    // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
+    let r = if placeholder { r.map_err(|e| e.replace(" #)", ")").replace(" #>", ">").replace(" #,", ",").replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
     let r = r.map_err(|e| if solved(&e) { e.replace(crate::traits::SOLVED_NO, "(E0277)").replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)") } else { e });
     r?;
     cx.bk_check()?;
@@ -1378,6 +1388,11 @@ pub struct Cx<'p> {
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
+    /// The type parameters' placeholders have only the bounds written on them: the fn has no where clause but on its
+    /// type parameters (which their placeholders' bounds hold), it is no method (whose impl's where clauses may bound
+    /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
+    /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
+    pub env_rigid: bool,
     /// 戻り値になる呼び出しの式 (関数の末尾・return の式): その呼び出しには sret の場所に直接書かせる
     pub ret_call: Option<usize>,
     /// call_fn の入口で取る: この呼び出しの戻り値を書く先
@@ -2237,6 +2252,52 @@ impl Cx<'_> {
                 }
                 _ => false,
             };
+        // (before edition 2024, an `impl Trait` result whose bounds name lifetimes: what its hidden type may capture,
+        // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
+        // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
+        self.rg.member_lts = None;
+        // (an `impl Trait` result's bounds that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
+        // trait an impl of which relates regions: obligations of its hidden type, checked after rg_begin)
+        self.rg.opaque_hr.clear();
+        if self.user_code && self.rg.closure.is_none() && self.rg.inst_args.is_empty() && !sig.is_generic() && !self.prog.tdb.lt_traits.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                let own: Vec<String> = sig.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+                for b in bs {
+                    let crate::parse::Bound::Trait(false, p) = b else { continue };
+                    let Some(seg) = p.segs.last() else { continue };
+                    if !self.prog.tdb.lt_traits.contains(&seg.name) || seg.fn_args.is_some() {
+                        continue;
+                    }
+                    if regionck::bound_names(&seg.text).iter().any(|l| !own.contains(l)) {
+                        self.rg.opaque_hr.push(seg.text.clone());
+                    }
+                }
+            }
+        }
+        // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
+        // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
+        // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
+        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && (!self.prog.assoc_regions.is_empty() || !self.prog.opaque_binds.is_empty()) && self.prog.opaque.contains(&self.rg.base) && f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                if let Some((m, at)) = self.nested_opaque_binder_capture(f, bs, sig.ret) {
+                    let sp = at.unwrap_or_else(|| crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default());
+                    return Err(self.at(sp, m));
+                }
+            }
+        }
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.prog.edition < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                let prog = self.prog;
+                // (a struct or an enum with lifetimes, or a trait whose impls give it lifetime arguments: `impl Tr +
+                // Cap<'b>` with `trait Tr<'r>` elides Tr's, which rustc takes from the signature)
+                let lt_trait = |n: &str| {
+                    let of = |cs: &[crate::traits::Clause]| cs.iter().any(|c| c.head.as_ref().is_some_and(|h| !h.trait_lts.is_empty()));
+                    prog.tdb.clauses.get(n).is_some_and(|cs| of(cs)) || prog.tdb.clauses.iter().any(|(t, cs)| t.rsplit("::").next() == Some(n) && of(cs))
+                };
+                let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty())) || lt_trait(n);
+                self.rg.member_lts = crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty());
+            }
+        }
         if self.rg.on && sig.regions.is_none() && self.rg.closure.is_none() && !self.rg.force && !self.rg.static_opaque {
             let n: usize = sig.params.iter().map(|&t| regionck::count(self.prog, t, 0).unwrap_or(0)).sum();
             // (a placeholder's region is universal, whether a parameter's type has it or not (`f::<T>(x)`))
@@ -2248,7 +2309,7 @@ impl Cx<'_> {
             // bounds a type parameter by 'static: its types' well-formedness may need T: 'static (`None::<Static<T>>`
             // with `struct Static<T: 'static>(T)`, E0310))
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds {
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
                 self.rg.late = Some((se, f.sig.recv.is_some() && !se));
@@ -2295,6 +2356,21 @@ impl Cx<'_> {
                 if other_self {
                     self.rg.ret = None;
                 }
+                // (a parameter whose type is a projection of a placeholder's bound that binds the trait's lifetime
+                // (`x: <I as Foo<&'a isize>>::A` with `I: for<'x> Foo<&'x isize>`): its tree as written, which the
+                // signature's codes do not follow)
+                if self.rg.on && !self.rg.inst_args.is_empty() {
+                    let off = ps.len() - f.sig.params.len().min(ps.len());
+                    for (k, (_, pty)) in f.sig.params.iter().enumerate() {
+                        let Some(&(loc, t)) = ps.get(off + k) else { continue };
+                        if !matches!(pty, crate::parse::Ty::Path(Some(_), _)) || self.rg.locals.contains_key(&loc) {
+                            continue;
+                        }
+                        if let Some(tr) = self.rg_hr_proj_ann(pty, t) {
+                            self.rg.locals.insert(loc, tr);
+                        }
+                    }
+                }
                 // (a parameter whose type is a projection the summary does not follow (`_wf: <&'a u8 as Tr>::Ty`): its
                 // impl's associated type's value, with the regions its self type writes; what it implies is known
                 // (implied-bounds/assoc-ty-wf-used-to-get-assoc-ty.rs))
@@ -2319,6 +2395,13 @@ impl Cx<'_> {
                             self.rg.where_trees.push((t, tr, trs));
                         }
                     }
+                }
+                if self.rg.on && !self.rg.opaque_hr.is_empty() {
+                    let sp = match f.block.stmts.last() {
+                        Some(crate::parse::Stmt::Expr(e, false)) => borrowck::pos(e),
+                        _ => crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default(),
+                    };
+                    self.rg_opaque_obligations(sig.ret, sp);
                 }
                 if self.rg.on && !self.prog.assoc_regions.is_empty() {
                     // (and a projection a parameter's type or the result's is requires what its impl's header declares
@@ -2517,6 +2600,82 @@ impl Cx<'_> {
             Ok(l) if has_loc(&e) => format!("{}:{rest}", self.line_base + l),
             _ => e,
         }
+    }
+
+    /// The message of a nested `impl Trait` that is an associated type binding of a bound whose binder lifetime the
+    /// value of that associated type names, in the impl the hidden type `hidden` selects (nested_opaque check above).
+    /// A binder lifetime is one the bound names that the function does not declare
+    fn nested_opaque_binder_capture(&self, f: &ItemFn, bs: &[crate::parse::Bound], hidden: Ty) -> Option<(String, Option<Sp>)> {
+        let prog = self.prog;
+        let msg = || "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string();
+        // (a body whose value is another fn's `impl Trait` result (`fn bar() -> impl for<'a> Trait<&'a (), Assoc = impl
+        // Sized> { foo() }`): the associated type of that is its projection, of the trait's arguments, unless its bound
+        // binds it; reported at the value (rfcs/impl-trait/higher-ranked-regions-diag.rs))
+        let tail = match f.block.stmts.last() {
+            Some(crate::parse::Stmt::Expr(e @ crate::parse::Expr::Call(callee, _), false)) => match &**callee {
+                crate::parse::Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                    prog.index.get(p.segs[0].name.as_str()).and_then(|&g| prog.opaque_binds.get(&g)).map(|b| (b, borrowck::pos(e)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        // (the bindings written `= impl ..`, by trait and name: an associated type bound, `X: Sized`, is parsed into the
+        // same argument)
+        let opaque: Vec<&str> = f.sig.quals.iter().filter_map(|q| q.strip_prefix(crate::parse::RET_BINDING_IMPL)?.strip_prefix(':')).collect();
+        for b in bs {
+            let crate::parse::Bound::Trait(_, p) = b else { continue };
+            let Some(seg) = p.segs.last() else { continue };
+            let lts: Vec<&str> = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+            let bound: Vec<usize> = lts.iter().enumerate().filter(|(_, l)| **l != "'static" && **l != "'_" && !own.contains(l)).map(|(j, _)| j).collect();
+            if bound.is_empty() && tail.is_none() {
+                continue;
+            }
+            for a in &seg.args {
+                let crate::parse::GArg::Bind(name, crate::parse::Ty::Impl(_)) = a else { continue };
+                if !opaque.iter().any(|q| q.split_once(':').is_some_and(|(t, n)| t == seg.name && n == name)) {
+                    continue;
+                }
+                if let Some((binds, sp)) = tail {
+                    // (the binder's lifetimes in the trait's arguments, types or lifetimes; a bound of the trait's that
+                    // binds the associated type, or none of it: not followed)
+                    let mut named = vec![];
+                    for x in &seg.args {
+                        match x {
+                            crate::parse::GArg::Lifetime(l) => named.push(l.clone()),
+                            crate::parse::GArg::Ty(t) => crate::regions::lifetimes_in(t, &mut named),
+                            _ => {}
+                        }
+                    }
+                    let binder = named.iter().any(|l| l != "'static" && l != "'_" && !own.contains(&l.as_str()));
+                    if binder && binds.iter().any(|(t, ns)| *t == seg.name && !ns.contains(name)) && !binds.iter().any(|(t, ns)| *t == seg.name && ns.contains(name)) {
+                        return Some((msg(), Some(sp)));
+                    }
+                    continue;
+                }
+                let mut found = None;
+                for (i, ad) in prog.assocs.iter().enumerate() {
+                    if ad.name != *name || ad.ngat != 0 || ad.trait_name.rsplit("::").next() != Some(seg.name.as_str()) {
+                        continue;
+                    }
+                    if prog.match_ty(ad.self_ty, hidden, &mut vec![None; ad.ngen]) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(i as u32);
+                    }
+                }
+                let Some((codes, _, _, trait_lts)) = found.and_then(|ai| prog.assoc_regions.get(&ai)) else { continue };
+                if trait_lts.len() != lts.len() {
+                    continue;
+                }
+                if bound.iter().any(|&j| trait_lts[j] < crate::types::R_STATIC && codes.contains(&trait_lts[j])) {
+                    return Some((msg(), None));
+                }
+            }
+        }
+        None
     }
 
     pub fn at(&self, sp: Sp, m: String) -> String {

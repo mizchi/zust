@@ -597,10 +597,20 @@ pub struct Program {
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
+    /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
+    /// the solver reads those of a call only then (Solver::int_lit_by_preds)
+    pub ref_preds: std::sync::OnceLock<bool>,
+    /// Whether some trait asks 'static of its `Self` (`trait Animal<X>: 'static`, trait_self_outlives), made once: a
+    /// call's region check reads its bounds' traits for it only then
+    pub self_static_any: std::sync::OnceLock<bool>,
     /// normalize's answers so far, by (type, trait, associated type)
     pub normalized: CloneMutex<FxMap<(Ty, String, String), Option<Ty>>>,
     /// A fn's where clauses on other than a parameter (SigSyn::preds), by fn id: goals of each instance (issue #2)
     pub fn_preds: FxMap<u32, Vec<(crate::types::TySyn, String, Vec<String>)>>,
+    /// The program's traits with a blanket impl, and whether all their impls are blanket impls that bound their
+    /// parameter by 'static (`impl<T: 'static> Tr for T`): a projection `<&'a u8 as Tr>::Ty` asks 'a: 'static of its
+    /// uses then (regionck's rg_call)
+    pub static_blankets: FxMap<String, bool>,
     /// SigSyn::hr_outlives, by the fn's item: where clauses no call proves (but those marked `?`), nor a closure of
     /// the fn's
     pub hr_outlives: FxMap<u32, Vec<String>>,
@@ -939,6 +949,15 @@ pub struct Program {
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
     pub opaque_generic: HashMap<u32, std::sync::Arc<(Vec<(crate::parse::Pat, crate::parse::Ty)>, crate::parse::Block, bool, Option<crate::parse::Ty>)>>,
+    /// fns of the program returning `impl Trait`: the traits of its bounds (the path's last segment) with the
+    /// associated types each binds (`-> impl for<'a> Trait<&'a (), Assoc = ()>`: ("Trait", ["Assoc"])). A projection of
+    /// such a value through a trait it names but does not bind is opaque to other fns
+    pub opaque_binds: HashMap<u32, Vec<(String, Vec<String>)>>,
+    /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
+    /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
+    /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
+    /// the binder's lifetimes placeholders (regionck's rg_obligations)
+    pub fn_where_hr: HashMap<u32, Vec<crate::traits::Pred>>,
     /// Comparison impls' eq for a right-hand type (`Vec::<PartialEq<[T;N]>>::eq`): tried when `a == b`'s types differ
     pub peq: Vec<u32>,
     /// Type aliases: name → (type parameters, body)
@@ -1803,8 +1822,11 @@ impl Program {
             prelude_from: u32::MAX,
             std_items_from: user as u32,
             fn_preds: FxMap::default(),
+            static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
+            ref_preds: std::sync::OnceLock::new(),
+            self_static_any: std::sync::OnceLock::new(),
             normalized: Default::default(),
             overflow_checks: false,
             trait_supers: FxMap::default(),
@@ -1931,6 +1953,8 @@ impl Program {
             assocs: vec![],
             assoc_bounds: Default::default(),
             opaque_generic: Default::default(),
+            opaque_binds: Default::default(),
+            fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
             pord: vec![],
@@ -2814,11 +2838,21 @@ impl Program {
                             // (a path names only types with lifetime arguments, so never a type parameter, even one
                             // that shadows a type alias's name)
                             let alias = |paths: &str| paths.split(',').any(|n| p.aliases.contains_key(n));
+                            // (what a projection's trait may ask of its self type, `#proj:Tr`: kept, for the calls
+                            // to decide by the trait's impls (regionck's rg_call))
+                            let mut proj = vec![];
                             for (paths, a, c) in std::mem::take(&mut r.derived) {
-                                if !alias(&paths) && !r.outlives.contains(&(a, c)) {
+                                if let Some(rest) = paths.strip_prefix("#proj:") {
+                                    // (but where the lifetime is inside an alias, which may erase it: `<Erased<'a> as
+                                    // Tr>::Ty` with `type Erased<'a> = ()`)
+                                    if !rest.split_once('#').is_some_and(|(_, ps)| alias(ps)) {
+                                        proj.push((paths, a, c));
+                                    }
+                                } else if !alias(&paths) && !r.outlives.contains(&(a, c)) {
                                     r.outlives.push((a, c));
                                 }
                             }
+                            r.derived = proj;
                             for (paths, t, c) in std::mem::take(&mut r.derived_ty) {
                                 if !alias(&paths) && !r.ty_outlives.contains(&(t.clone(), c)) {
                                     r.ty_outlives.push((t, c));
@@ -3203,6 +3237,19 @@ impl Program {
                 blanket_bounds.entry(tr.clone()).or_default().push(if sm.where_types.is_empty() { bs } else { vec![] });
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
+                // (whether every impl of the trait is a blanket impl that bounds its parameter by 'static, which its
+                // header's regions say: an impl for a reference, a primitive or a fn pointer asks no such thing)
+                if !p.static_blankets.contains_key(tr) {
+                    let static_blanket = |o: &Summary| {
+                        o.impl_self.as_ref().is_some_and(|on| {
+                            o.impl_generics.iter().any(|g| g.0 == *on)
+                                && matches!(&o.impl_self_ty, Some(TySyn::Named(n)) if n == on)
+                                && o.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == on && *c == crate::types::R_STATIC))
+                        })
+                    };
+                    let all = sums.iter().filter(|o| o.impl_trait.as_deref() == Some(tr.as_str())).all(static_blanket);
+                    p.static_blankets.insert(tr.clone(), all);
+                }
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
                 let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
                 p.blanket_bounds.entry(tr.clone()).or_default().push(bs);
@@ -7040,6 +7087,28 @@ impl Program {
 
     /// sized_wf with may_unsized saying which types may be unsized (a definition's `?Sized` parameters too)
     pub fn sized_wf_with(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, depth: u32) -> Option<Ty> {
+        self.sized_wf_in(t, may_unsized, false, depth)
+    }
+
+    /// [`Program::sized_wf_with`], binder: t is inside a fn pointer type. There rustc leaves the obligations that name
+    /// the binder's regions (`fn(&[dyn Send])`, `fn(&[[&u8]])` are accepted): only an unsized type that can name no
+    /// region is one (`fn(&[str])`, `fn([[u8]])`, `fn(&[Tail])` with `struct Tail(str)`, `fn(&[W<str>])`)
+    fn sized_wf_in(&self, t: Ty, may_unsized: &dyn Fn(Ty) -> bool, binder: bool, depth: u32) -> Option<Ty> {
+        // (a type that names no region: of the program's structs, one with no lifetime parameter whose arguments name
+        // none)
+        fn plain(p: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Str | Ty::Bool | Ty::Char | Ty::Unit => true,
+                    Ty::Slice(e) | Ty::Array(e, _) => plain(p, *e, depth + 1),
+                    Ty::Struct(sid) => {
+                        let b = p.base_of(sid);
+                        p.adt_regions.get(&b).is_none_or(|r| r.lts.is_empty()) && p.structs[sid as usize].args.iter().all(|&a| plain(p, a, depth + 1))
+                    }
+                    t => t.is_int() || t.is_float(),
+                }
+        }
+        let bad = |a: Ty| may_unsized(a) && (!binder || plain(self, a, 0));
         if depth > 16 {
             return None;
         }
@@ -7059,23 +7128,23 @@ impl Program {
                     } else {
                         !std_sized
                     };
-                    if !may && may_unsized(a) {
+                    if !may && bad(a) {
                         return Some(a);
                     }
-                    if let Some(x) = self.sized_wf_with(a, may_unsized, depth + 1) {
+                    if let Some(x) = self.sized_wf_in(a, may_unsized, binder, depth + 1) {
                         return Some(x);
                     }
                 }
                 None
             }
             Ty::Slice(e) | Ty::Array(e, _) => {
-                if may_unsized(*e) {
+                if bad(*e) {
                     return Some(*e);
                 }
-                self.sized_wf_with(*e, may_unsized, depth + 1)
+                self.sized_wf_in(*e, may_unsized, binder, depth + 1)
             }
-            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) => self.sized_wf_with(*i, may_unsized, depth + 1),
-            Ty::Fn(f) => f.params.iter().chain([&f.ret]).find_map(|&x| self.sized_wf_with(x, may_unsized, depth + 1)),
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) => self.sized_wf_in(*i, may_unsized, binder, depth + 1),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).find_map(|&x| self.sized_wf_in(x, may_unsized, true, depth + 1)),
             _ => None,
         }
     }
@@ -8045,6 +8114,12 @@ impl Program {
                 }
                 let tname = tr.split('<').next().unwrap_or(tr).trim();
                 if !self.user_traits.contains(tname) {
+                    // (a std trait the program's struct or enum derives (`where for<'a> S<'a, T>: Clone` with
+                    // `#[derive(Clone)] struct S<'a, T>(&'a T)`): the derived impl asks it of each type argument, as
+                    // rustc's derive does (derives/imperfect-derive-higher-ranked.rs))
+                    if let Some(e) = self.derived_pred_error(st, tname) {
+                        return Some(e);
+                    }
                     continue;
                 }
                 match self.evaluate(st, tr) {
@@ -8057,6 +8132,25 @@ impl Program {
             }
         }
         None
+    }
+
+    /// fn_pred_error of a std trait `tr` that the program's struct or enum `t` is of derives: the first of its type
+    /// arguments that surely does not implement it, as the derived impl's bounds ask. Surely: a `&mut` for Clone and
+    /// Copy, or a struct or enum of the program's, whose impls are all known (the trait solver does not know all of
+    /// std's for std's types: `fn(u8) -> u8: Debug`)
+    fn derived_pred_error(&self, t: Ty, tr: &str) -> Option<String> {
+        if !matches!(tr, "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+            return None;
+        }
+        let Ty::Struct(s) = t else { return None };
+        let b = self.base_of(s);
+        if !self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from) || !self.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr)) {
+            return None;
+        }
+        let own = |a: Ty| matches!(a, Ty::Struct(x) if !self.is_placeholder(x) && !self.is_tuple(x) && self.struct_item.get(self.base_of(x) as usize).is_some_and(|&i| i < self.prelude_from));
+        let fails = |a: Ty| (matches!(a, Ty::Ref(true, _)) && matches!(tr, "Clone" | "Copy")) || (own(a) && matches!(self.evaluate(a, tr), Certainty::No));
+        let a = self.structs[s as usize].args.iter().copied().find(|&a| fails(a))?;
+        Some(format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.tn(a)))
     }
 
     /// The type a where clause on other than a parameter names for the arguments `args` of a fn's parameters

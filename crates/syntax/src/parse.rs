@@ -430,6 +430,9 @@ pub enum Bound {
     Lifetime(String),
 }
 
+/// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
+pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
+
 /// the initializer text of a `static X: T;` declared in an extern block
 pub const EXTERN_STATIC: &str = "__exr_extern_static";
 /// the initializer text Program keeps for such a static: this, then its line in the extern block, a space and the symbol
@@ -989,19 +992,20 @@ impl Parser {
         for b in binder {
             let GArg::Lifetime(l) = b else { continue };
             // (the predicate's own type is an input: `for<'a> &'a T: IntoIterator<Item = &'a U>`)
-            let mut ins = self_ty.is_some_and(|t| crate::regions::mentions_lt(t, l)) || last.args.iter().any(|a| match a {
-                GArg::Ty(t) => crate::regions::mentions_lt(t, l),
+            // (a qualified projection among them does not constrain its lifetimes: `for<'a> Fn(<S as T<'a>>::A) -> &'a u8`)
+            let mut ins = self_ty.is_some_and(|t| crate::regions::constrains_lt(t, l)) || last.args.iter().any(|a| match a {
+                GArg::Ty(t) => crate::regions::constrains_lt(t, l),
                 GArg::Lifetime(x) => x == l,
                 _ => false,
             });
             // (`Item = T` binds; `Item: 'a` (parsed as `impl` bounds) only bounds it, which a binder's lifetime may)
             let mut out = last.args.iter().any(|a| matches!(a, GArg::Bind(_, t) if !matches!(t, Ty::Impl(_)) && crate::regions::mentions_lt(t, l)));
             if let Some((ps, r)) = &last.fn_args {
-                ins |= ps.iter().any(|t| crate::regions::mentions_lt(t, l));
+                ins |= ps.iter().any(|t| crate::regions::constrains_lt(t, l));
                 out |= r.as_deref().is_some_and(|t| crate::regions::mentions_lt(t, l));
             }
             // (an earlier segment's arguments are inputs too: `a::Tr<'a>::..` is rare, taken as one)
-            ins |= p.segs[..p.segs.len() - 1].iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Lifetime(x) if x == l) || matches!(a, GArg::Ty(t) if crate::regions::mentions_lt(t, l))));
+            ins |= p.segs[..p.segs.len() - 1].iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Lifetime(x) if x == l) || matches!(a, GArg::Ty(t) if crate::regions::constrains_lt(t, l))));
             if out && !ins {
                 let line = self.toks.get(at).map(|t| (t.line, t.col + 1)).unwrap_or((0, 0));
                 let bound_name = last.args.iter().find_map(|a| match a {
@@ -1586,7 +1590,7 @@ impl Parser {
             // (E0581: a lifetime the fn pointer type's binder declares that its result names but none of its
             // parameters: no call can choose it (`for<'a> fn() -> &'a u32`). At the result's first use of it)
             if let Ty::Fn(ps, r) = &t {
-                if let Some(l) = binder.iter().find(|l| crate::regions::mentions_lt(r, l) && !ps.iter().any(|p| crate::regions::mentions_lt(p, l))) {
+                if let Some(l) = binder.iter().find(|l| crate::regions::mentions_lt(r, l) && !ps.iter().any(|p| crate::regions::constrains_lt(p, l))) {
                     let arrow = (at..self.i).find(|&k| self.toks[k].text == "-" && self.toks.get(k + 1).is_some_and(|t| t.text == ">"));
                     let pos = arrow.and_then(|a| (a..self.i).find(|&k| self.toks[k].kind == TokKind::Lifetime && self.toks[k].text == *l)).and_then(|k| self.toks.get(k));
                     let (line, col) = pos.map_or((0, 0), |t| (t.line, t.col + 1));
@@ -3406,9 +3410,48 @@ impl Parser {
         }
         self.in_params = in_params;
         self.expect_close(")")?;
+        let ret_at = self.i;
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
         if ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer) {
             return Err(self.err_plain(PLACEHOLDER_FN));
+        }
+        // (an associated type binding to an `impl Trait` in the result, `-> impl Tr<Assoc = impl Sized>` (or `= (impl
+        // Sized)`), which the type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own
+        // (regionck's nested_opaque_binder_capture). Marked with the trait's and the binding's names, `#ret_binding_impl:Tr:Assoc`)
+        let mut quals = quals;
+        if ret.is_some() {
+            for k in ret_at + 1..self.i.saturating_sub(1) {
+                let is = |k: usize, kind: TokKind, s: &str| self.toks.get(k).is_some_and(|t| t.kind == kind && t.text == s);
+                if !is(k, TokKind::Punct, "=") {
+                    continue;
+                }
+                let mut j = k + 1;
+                while is(j, TokKind::Open, "(") {
+                    j += 1;
+                }
+                if let (true, Some(n)) = (is(j, TokKind::Ident, "impl"), self.toks.get(k - 1).filter(|t| t.kind == TokKind::Ident)) {
+                    // (and the trait whose arguments it is in: the name before the `<` that opens them, as two bounds
+                    // may bind associated types of one name, `A<'a, X: Sized> + B<'b, X = impl Sized>`)
+                    let mut depth = 0i32;
+                    let mut tr = None;
+                    for b in (ret_at..k.saturating_sub(1)).rev() {
+                        let t = &self.toks[b];
+                        if t.kind != TokKind::Punct {
+                            continue;
+                        }
+                        depth += t.text.matches('>').count() as i32 - t.text.matches("->").count() as i32;
+                        depth -= t.text.matches('<').count() as i32;
+                        if depth < 0 {
+                            tr = b.checked_sub(1).and_then(|b| self.toks.get(b)).filter(|t| t.kind == TokKind::Ident).map(|t| t.text.clone());
+                            break;
+                        }
+                    }
+                    let q = format!("{RET_BINDING_IMPL}:{}:{}", tr.unwrap_or_default(), n.text);
+                    if !quals.contains(&q) {
+                        quals.push(q);
+                    }
+                }
+            }
         }
         self.where_clause(&mut g)?;
         Ok(FnSig { name: name, generics: g, recv: recv, recv_ty: recv_ty, params: params, ret: ret, quals: quals })

@@ -292,6 +292,12 @@ impl Cx<'_> {
                 if m && is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {
                     self.bk_mut_use(&*mc_recv);
                 }
+                // (an array's receiver is borrowed (autoref), and a result that borrows from self holds the loan:
+                // `let it = a.first(); a[0] = 5;` is E0506, as for any `&self` method)
+                if matches!(rt, Ty::Array(..)) {
+                    let flows = self.bk_on() && self.bk_ret_from(id, 0);
+                    self.bk_array_recv(mc, mc_recv, m, flows);
+                }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
                 let args: Vec<&Expr> = mc_args.iter().collect();
@@ -336,8 +342,13 @@ impl Cx<'_> {
         match name.as_str() {
             // `xs.iter()` / `xs.iter_mut()` as a value: the prelude's Iter / IterMut
             "iter" | "iter_mut" if self.prog.index.contains_key("__exr_slice_iter") || name == "iter_mut" => {
-                let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let m = name == "iter_mut";
+                // (an array's receiver is borrowed, and the iterator holds the loan: `let it = a.iter(); a[0] = 5;` is
+                // E0506, an iterator of a parameter's array returned as `impl Iterator` before 2024 E0700)
+                if matches!(rt, Ty::Array(..)) {
+                    self.bk_array_recv(mc, mc_recv, m, true);
+                }
+                let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let fat = self.make_fat_v(base, len);
                 let f = if m { "__exr_slice_iter_mut" } else { "__exr_slice_iter" };
                 self.call_named(f, vec![elem], &[(fat, Ty::Ref(m, intern(Ty::Slice(intern(elem)))))], SP)
@@ -417,6 +428,9 @@ impl Cx<'_> {
                 if name == "get_mut" && matches!(self.peek(&*mc_recv), Some(Ty::Ref(false, _))) {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
+                if matches!(rt, Ty::Array(..)) {
+                    self.bk_array_recv(mc, mc_recv, name == "get_mut", true);
+                }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
                 // (`..=usize::MAX`: its end + 1 wraps to 0; None, as the str's get)
@@ -465,6 +479,10 @@ impl Cx<'_> {
                     if is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {
                         self.bk_mut_use(&*mc_recv);
                     }
+                }
+                // (an array's element borrowed through it: `let r = a.first(); a[0] = 5;` is E0506)
+                if matches!(rt, Ty::Array(..)) {
+                    self.bk_array_recv(mc, mc_recv, name.ends_with("_mut"), true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let i = match name.as_str() {
@@ -1823,3 +1841,20 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "saturating_mul", "wrapping_div_euclid", "wrapping_rem_euclid", "overflowing_div_euclid",
     "overflowing_rem_euclid",
 ];
+
+impl Cx<'_> {
+    /// An array's receiver of a method of slices (`a.iter()`, `a.first()`, `a.sort()`): borrowed by the autoref, as
+    /// a `&self` / `&mut self` method's receiver is, and the call's value holds the loan when `flows` (it borrows from
+    /// self: `let it = a.iter(); a[0] = 5;` is E0506, an iterator of a parameter's array returned as `impl Iterator`
+    /// before 2024 E0700). The lowering takes the array's address itself, with no borrow of its own
+    fn bk_array_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+        if !self.bk_on() {
+            return;
+        }
+        let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+        if let (true, Some(super::borrowck::Ev::Acc(_, super::borrowck::Acc::Borrow(ln), _))) = (flows, &ev) {
+            self.bk.loan_of.insert(mc as *const Expr as usize, *ln);
+        }
+        self.bk_push(ev);
+    }
+}
