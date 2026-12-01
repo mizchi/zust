@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796161920173,
+  "lastUpdate": 1796161923847,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -217948,6 +217948,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5682,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "488452288990094f75d08d89d52eb98d19f8680a",
+          "message": "Region check part 104: projections of bounds under binders as type arguments (E0309), trait objects under binders as their instances, impl where clauses under binders on GATs, fn where clauses by their bounds' type arguments, trait objects with the callee's lifetimes, impls for () as trait objects, where clauses naming Self (E0038) (higher-ranked bounds, 62) (#601)\n\nRegion check part 104: projections of bounds under binders as type arguments (E0309), trait objects under binders as their instances, impl where clauses under binders on GATs, fn where clauses by their bounds' type arguments, trait objects with the callee's lifetimes, impls for () as trait objects, where clauses naming Self (E0038) (higher-ranked bounds, 62)",
+          "timestamp": "2026-12-02T06:39:09+09:00",
+          "tree_id": "e72f0f091eaf568442cc6affc6c429d255afc2a3",
+          "url": "https://github.com/mizchi/zust/commit/488452288990094f75d08d89d52eb98d19f8680a"
+        },
+        "date": 1796161923321,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2021,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1618,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5686,
             "unit": "tests"
           }
         ]
