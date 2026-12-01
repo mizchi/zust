@@ -1720,7 +1720,12 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
         if !(rest.starts_with("std::") || rest.starts_with("core::") || rest.starts_with("alloc::")) {
             continue;
         }
-        let line = &rest[..rest.find(';').unwrap_or(rest.len()).min(400)];
+        // (at most 400 bytes, cut at a char's start)
+        let mut end = rest.find(';').unwrap_or(rest.len()).min(400);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = &rest[..end];
         // (the names that end a path or an `as`: before `,` / `}` / the end)
         for part in line.split(|c| c == ',' || c == '{' || c == '}') {
             let last = part.trim().rsplit([':', ' ']).next().unwrap_or("");
@@ -1786,11 +1791,14 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
                 j += 3;
             }
             let sc = scope[k];
+            // (`{self as sio, ..}`: the prefix itself under the alias)
             let mut add = |name: &[u8], a: &[u8], prefix: &[&[u8]]| {
-                if name.first().is_some_and(|c| c.is_ascii_lowercase()) {
+                if name.first().is_some_and(|c| c.is_ascii_lowercase()) && a != b"self" {
                     let mut p = prefix.join(&b"::"[..]);
-                    p.extend_from_slice(b"::");
-                    p.extend_from_slice(name);
+                    if name != b"self" {
+                        p.extend_from_slice(b"::");
+                        p.extend_from_slice(name);
+                    }
                     alias.push((sc, a.to_vec(), p));
                 }
             };

@@ -2869,7 +2869,7 @@ impl Cx<'_> {
         // (nor a reference a call returns (`match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }`, regex-syntax's
         // lift_common_prefix): the pattern matches through it, and `ref xs` borrows what it points to, which outlives
         // the temporary)
-        let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..)));
+        let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..))) && !pats.iter().any(|p| binds_ref_mut(p));
         if self.bk.level >= 2 && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {

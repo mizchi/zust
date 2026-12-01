@@ -225,9 +225,18 @@ impl Cx<'_> {
                         (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
                     // (a place's bounds are evaluated before it is borrowed, as rustc's two-phase borrow of the
-                    // receiver: `self.bytes.drain(..self.len() - len)` (regex-syntax's literal.rs))
+                    // receiver: `self.bytes.drain(..self.len() - len)` (regex-syntax's literal.rs). Only a place whose
+                    // evaluation reads nothing the bounds could change, a variable's fields: `rows[next(&mut i)]`
+                    // is evaluated first, as rustc does)
+                    fn fields_of_var(e: &Expr) -> bool {
+                        match e {
+                            Expr::Path(None, _) => true,
+                            Expr::Field(b, _, _) | Expr::Paren(b) => fields_of_var(b),
+                            _ => false,
+                        }
+                    }
                     let mut stmts = vec![];
-                    let (lo, hi) = if !local && place {
+                    let (lo, hi) = if !local && place && fields_of_var(r) {
                         let mut bind = |n: &str, e: Expr| {
                             if matches!(e, Expr::Lit(..)) || rg_end.is_none() && n == "__exr_drain_hi" {
                                 return e;

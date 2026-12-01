@@ -2408,15 +2408,17 @@ impl Program {
                 }
             }
         }
-        // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize` with
-        // `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress): tried again after the
-        // others, while that helps)
+        // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize`
+        // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
+        // holds such an enum: tried again after the others, while that helps)
         let late = |e: &String| e.contains("unsupported path in constant");
         let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             match p.layout(id, &sdefs, items, &mut state, &mut held) {
-                Err(e) if late(&e) && matches!(sdefs[id].2, AdtShape::Enum(_)) => {
-                    state[id] = 0;
+                // (the type, and each it was laying out on the way, an enum or a struct that holds it: tried again
+                // from scratch; what was settled stays)
+                Err(e) if late(&e) => {
+                    state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
                     deferred.push((id, e));
                 }
                 r => r?,
@@ -2428,7 +2430,7 @@ impl Program {
             for (id, _) in deferred {
                 match p.layout(id, &sdefs, items, &mut state, &mut held) {
                     Err(e) if late(&e) => {
-                        state[id] = 0;
+                        state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
                         again.push((id, e));
                     }
                     r => r?,
@@ -6536,7 +6538,7 @@ impl Program {
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
     /// error, `!` and `<<` keep its bits (`!0u8` is 255, so `!0u8 as u16` is 255)
-    fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
+    pub(crate) fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
         match e {
@@ -6961,7 +6963,7 @@ impl Program {
                 let u = if bits < 128 { (v as u128) & ((1u128 << bits) - 1) } else { v as u128 };
                 let u32t = Some(It::U32);
                 // (an argument is its parameter's type: `pow`'s exponent a u32, `min` / `max`'s the receiver's)
-                let aw = if m == "pow" { u32t } else { t };
+                let aw = if matches!(m.as_str(), "pow" | "rotate_left" | "rotate_right") { u32t } else { t };
                 let a: Vec<i128> = args.iter().map(|x| Ok(self.eval_t(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
                 Ok(match (m.as_str(), a.as_slice()) {
                     ("ilog10", []) if (unsigned && u != 0) || (!unsigned && v > 0) => {
@@ -11175,7 +11177,7 @@ fn strip_parens(e: &crate::parse::Expr) -> &crate::parse::Expr {
 }
 
 /// A value as a literal: with its type's suffix when it has one (`255u8`), so that it keeps the type
-fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate::parse::Expr {
+pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate::parse::Expr {
     use crate::parse::Expr;
     let sfx = t.map(|it| it.name()).unwrap_or("");
     // (a u128 past i128::MAX is held as a negative bit pattern: its literal is the unsigned value)
