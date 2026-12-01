@@ -18,4 +18,5 @@ fn main() {
     assert_eq!(indices.next(), None);
     assert_eq!(indices.as_str(), "");
     println!("{}", suffix("é漢"));
+    assert_eq!(text[1..].char_indices().as_str(), "é漢😀Z");
 }

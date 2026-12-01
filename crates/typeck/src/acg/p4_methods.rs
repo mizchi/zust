@@ -347,15 +347,7 @@ impl Cx<'_> {
                         Expr::Ref(_, source) => &**source,
                         _ => r,
                     };
-                    if !is_place_expr(source) && self.peek(source) == Some(rt) {
-                        let key = source as *const Expr as usize;
-                        self.bk.direct.push(key);
-                        self.bk_temp_borrow(source, false, rt);
-                        self.bk.direct.pop();
-                        if let Some(&loan) = self.bk.loan_of.get(&key) {
-                            self.bk.loan_of.insert(mc as *const Expr as usize, loan);
-                        }
-                    }
+                    self.bk_char_indices_temp(mc, source, rt);
                 }
                 let e: Expr = Expr::MethodCall(
                     Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
@@ -2029,8 +2021,19 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
+    pub(crate) fn bk_char_indices_temp(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
+        if is_place_expr(source) || self.peek(source) != Some(ty) { return; }
+        let key = source as *const Expr as usize;
+        self.bk.direct.push(key);
+        self.bk_temp_borrow(source, false, ty);
+        self.bk.direct.pop();
+        if let Some(&loan) = self.bk.loan_of.get(&key) {
+            self.bk.loan_of.insert(mc as *const Expr as usize, loan);
+        }
+    }
+
     /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
-    fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+    pub(crate) fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
         if !self.bk_on() {
             return;
         }
