@@ -2684,6 +2684,20 @@ impl Parser {
                     if matches!(q, Ty::Infer) && had_as.is_some() && path.segs.len() >= 2 {
                         return Ok(Expr::Path(None, path));
                     }
+                    // Raw pointer mutability casts are fn items too (`result.map_err(<*mut T>::cast_const)`).
+                    // The prelude functions take the written pointee type and the method's exact receiver type.
+                    if let (Ty::Ptr(mutable, element), [seg], None) = (&q, path.segs.as_mut_slice(), had_as) {
+                        let helper = match (*mutable, seg.name.as_str()) {
+                            (false, "cast_mut") => Some("__exr_ptr_cast_mut"),
+                            (true, "cast_const") => Some("__exr_ptr_cast_const"),
+                            _ => None,
+                        };
+                        if let Some(helper) = helper.filter(|_| seg.args.is_empty()) {
+                            seg.name = helper.into();
+                            seg.args.push(GArg::Ty((**element).clone()));
+                            return Ok(Expr::Path(None, path));
+                        }
+                    }
                     // (`<u16>::from_be_bytes` / `<S>::f`, no trait: the path `u16::from_be_bytes`)
                     if let (Ty::Path(None, qp), true) = (&q, had_as.is_none()) {
                         if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty() {
