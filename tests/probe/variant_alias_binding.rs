@@ -35,6 +35,7 @@ fn inherited(c: Color) -> u8 {
 mod records {
     enum E { A { x: u8 } }
     use self::E::A as selected;
+    fn unrelated() { enum E { A } }
     pub fn parameter(selected: u8) -> u8 {
         let value = selected { x: selected };
         match value { selected { x: selected } => selected }

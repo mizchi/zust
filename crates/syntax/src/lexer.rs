@@ -3017,7 +3017,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 return matches!(
                     &p[st..],
                     b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"f32"
-                        | b"f64" | b"bool" | b"char" | b"str"
+                        | b"f64" | b"bool" | b"char" | b"str" | b"crate"
                 );
             }
             b.ends_with(b".") && !b.ends_with(b"..")
@@ -4544,12 +4544,15 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
     }
     // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
-    let mut enum_variants: LMap<(usize, Vec<u8>, Vec<u8>), bool> = LMap::default();
+    let module_brace = |sc: usize| if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
+    let mut enum_variants: LMap<(usize, Vec<u8>), LMap<Vec<u8>, bool>> = LMap::default();
+    let mut block_enum_names: LSet<&[u8]> = LSet::default();
     let mut variant_toks: Vec<usize> = vec![];
     let mut record_variant_paths: LSet<Vec<u8>> = LSet::default();
     let mut k = 0;
     while k + 1 < toks.len() {
         if is_id(k, b"enum") && toks[k + 1].0 == 0 {
+            if variant_aliases && block_of[k] != module_brace(scope_of(k)) { block_enum_names.insert(tok(k + 1)); }
             let mut j = k + 2;
             while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
                 j += 1;
@@ -4574,7 +4577,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         } else if expect && toks[m].0 == 0 {
                             variant_toks.push(m);
                             if variant_aliases {
-                                enum_variants.insert((scope_of(k), tok(k + 1).to_vec(), tok(m).to_vec()), is_sym(m + 1, b'{'));
+                                enum_variants.entry((block_of[k], tok(k + 1).to_vec())).or_default().insert(tok(m).to_vec(), is_sym(m + 1, b'{'));
                             }
                             expect = false;
                         }
@@ -4682,13 +4685,23 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             if found.is_none() && variant_aliases && local != name[0] {
                 let (en, modules) = mpath.split_last().unwrap();
                 let root = crate_root(sc);
-                let parent = if modules.is_empty() {
-                    if enum_variants.contains_key(&(sc, en.clone(), name[0].clone())) { Some(sc) } else { Some(root) }
+                let scope = if modules.is_empty() {
+                    let mut block = block_of[k];
+                    loop {
+                        if enum_variants.contains_key(&(block, en.clone())) { break Some((sc, block)); }
+                        if block == own_brace || block == usize::MAX { break Some((root, module_brace(root))); }
+                        block = block_of[block];
+                    }
                 } else {
-                    resolve_path(sc, modules, k, &use_names, use_lead(k))
+                    resolve_path(sc, modules, k, &use_names, use_lead(k)).map(|m| (m, module_brace(m)))
                 };
-                if let Some((parent, &record)) = parent.and_then(|m| enum_variants.get(&(m, en.clone(), name[0].clone())).map(|record| (m, record))) {
-                    let mut qualified = renamed_in(parent, en).unwrap_or_else(|| en.clone());
+                if let Some((parent, block, &record)) = scope.and_then(|(m, b)| enum_variants.get(&(b, en.clone()))?.get(&name[0]).map(|r| (m, b, r))) {
+                    let mut qualified = if block == module_brace(parent) { renamed_in(parent, en).unwrap_or_else(|| en.clone()) } else { en.clone() };
+                    if block == module_brace(parent) && block_enum_names.contains(en.as_slice()) {
+                        // The flattened module's enum is at the crate root. A block-local
+                        // enum of that name must not capture its imported variant.
+                        qualified.splice(..0, b"crate::".iter().copied());
+                    }
                     qualified.extend_from_slice(b"::");
                     qualified.extend_from_slice(&name[0]);
                     if record { record_variant_paths.insert(qualified.clone()); }
@@ -5655,6 +5668,11 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // independently name a local value, including in a field binding or condition.
             let nn = nn.filter(|name| {
                 if record_variant_paths.is_empty() || !record_variant_paths.contains(name) { return true; }
+                // A block-local unit variant can have the same written path as a record
+                // variant in another scope. Use the namespace of the visible alias.
+                let local_ns = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc)
+                    .max_by_key(|b| b.0).map(|b| b.5);
+                if local_ns.or_else(|| import_ns.get(&(sc, n.to_vec())).copied()) == Some(NS_VALUE) { return true; }
                 if is_sym(k + 1, b':') && is_sym(k + 2, b':') && is_sym(k + 3, b'<') { return true; }
                 let Some(&end) = close_at.get(&(k + 1)) else { return false };
                 // An or-pattern in an if-let or while-let ends at the assignment.
