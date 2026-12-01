@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796140343034,
+  "lastUpdate": 1796140347259,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -209004,6 +209004,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9df1bff94e9a12482b1cd45ae1ebd13f7fe1453f"
         },
         "date": 1796139614354,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1614,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4b15278ca457e03be100b09e74a97059a5127cf",
+          "message": "Merge pull request #531 from mizchi/fix/adt-default-definition-scope\n\nResolve omitted ADT arguments in the declaration scope",
+          "timestamp": "2026-12-02T00:46:08+09:00",
+          "tree_id": "056a20323695be629c33f5a2afe65020eff05848",
+          "url": "https://github.com/mizchi/zust/commit/e4b15278ca457e03be100b09e74a97059a5127cf"
+        },
+        "date": 1796140346737,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
