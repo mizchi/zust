@@ -8220,3 +8220,15 @@ fn part100_derived_clones_of_places() {
     // at lines 8 and 13; both were missed); of a 'static one, or through a reference parameter, it is not)
     errors_at("#[derive(Clone)]\npub struct H<'a> {\n    r: &'a str,\n}\npub fn f<'a>(_x: &'a u8) -> H<'a> {\n    let s = String::new();\n    let h = H { r: &s };\n    h.clone()\n}\npub fn g<'a>(_x: &'a u8) -> H<'a> {\n    let s = String::new();\n    let h = H { r: &s };\n    H::clone(&h)\n}\npub fn k() -> H<'static> {\n    let h = H { r: \"x\" };\n    H::clone(&h)\n}\npub fn m<'a>(h: &H<'a>) -> H<'a> {\n    let r = &h;\n    H::clone(r)\n}\nfn main() {}\n", &[(8, "`s` is dropped"), (13, "`s` is dropped")], "copies");
 }
+
+#[test]
+fn part101_type_parameters_of_fn_pointers_solved_by_closures() {
+    // (a closure for a constructor's field or a callee's parameter of a fn pointer type over a type parameter (`D(|_|
+    // 3)` with `struct D<O>(fn(u8) -> O)`, `g(|x| x as i64)` with `fn g<O>(f: fn(u8) -> O)`, through a projection under
+    // a binder, `for<'a> fn(<I as Lt<'a>>::T) -> O` of normalize-under-binder/issue-62529-2): its parameters and result
+    // decide them, as a written `fn(u8) -> _` does (rustc 1.97 accepts each))
+    errors_at("use std::marker::PhantomData;\npub struct D<O>(fn(u8) -> O);\npub struct E<I>(fn(I) -> u8);\npub fn a() -> i32 {\n    let c = D(|_| 3);\n    c.0(1)\n}\npub fn b() -> i32 {\n    let c = D::<_>(|x| x as i32);\n    c.0(1)\n}\npub fn d() -> u8 {\n    let c = E(|x: u16| x as u8);\n    c.0(1)\n}\npub fn g<O>(f: fn(u8) -> O) -> O {\n    f(1)\n}\npub fn h() -> i64 {\n    g(|x| x as i64)\n}\ntrait Lt<'a> {\n    type T;\n}\npub struct Id<T>(PhantomData<T>);\nimpl<'a, T> Lt<'a> for Id<T> {\n    type T = T;\n}\npub struct C<I, O>(for<'a> fn(<I as Lt<'a>>::T) -> O)\nwhere\n    I: for<'a> Lt<'a>;\npub fn k() -> i32 {\n    let c = C::<Id<u8>, _>(|x| x as i32);\n    c.0(1)\n}\nfn main() {}\n", &[], "solved");
+    // (a closure whose types do not fit what is given, or that captures (no fn pointer), is still E0308 (rustc 1.97 at
+    // lines 3, 10 and 14))
+    errors_at("pub struct D<O>(fn(u8) -> O);\npub fn a() -> String {\n    let c = D::<String>(|_| 3);\n    c.0(1)\n}\npub fn g<O>(f: fn(u8) -> O) -> O {\n    f(1)\n}\npub fn h() -> u8 {\n    g::<u8>(|_| \"x\")\n}\npub fn k() -> i32 {\n    let y = 2;\n    let c = D(|_| y);\n    c.0(1)\n}\nfn main() {}\n", &[(3, "mismatched types"), (10, "mismatched types"), (14, "mismatched types")], "mismatched");
+}

@@ -1364,6 +1364,17 @@ impl Solver<'_> {
                 let vars: Vec<u32> = args.into_iter().map(|a| self.known_g(a, pv)).collect();
                 self.adt(base, vars)
             }
+            // (a fn pointer type that names the parameters, a constructor's field `fn(u8) -> O` or a callee's parameter:
+            // its parameters and result as variables, so a closure coerced to it decides them, `D(|_| 3)`, as a
+            // written `fn(u8) -> _` does)
+            Ty::Fn(f) if self.prog.has_param(t) => {
+                let (ps, r) = (f.params.clone(), f.ret);
+                let n = ps.len() as u32;
+                let vs: Vec<u32> = ps.into_iter().chain([r]).map(|x| self.known_g(x, pv)).collect();
+                let st = self.adt_args.len() as u32;
+                self.adt_args.extend(vs);
+                self.with(Shape::Fnp(st, n))
+            }
             Ty::Assoc(a) => {
                 let b = self.known_g(a.base, pv);
                 let name = a.name.clone();
