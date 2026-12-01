@@ -4661,6 +4661,13 @@ impl Inf<'_> {
                 _ => self.var(),
             };
         }
+        if avs.is_empty() && matches!(name, "as_ref" | "as_mut")
+            && let Some(Ty::Ptr(m, e)) = self.resolve(rv)
+            && (m || name == "as_ref")
+        {
+            let referent = self.known(Ty::Ref(name == "as_mut", e));
+            return self.option_of(referent);
+        }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {
                 // (the count is a usize (an isize for the offsets): `p.add(2 * V::BYTES)`'s literal is one)
