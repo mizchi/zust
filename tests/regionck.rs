@@ -8021,3 +8021,14 @@ fn part97_matches_of_a_borrow_of_a_shared_reference() {
     // (one that binds the whole, a `ref` binding of s itself, or through a `&mut`, borrows s (E0515))
     errors_at("pub enum B {\n    Owned(Vec<u8>),\n    Other,\n}\npub fn f<'a>(s: &'a B) -> &'a &'a B {\n    match &s { x => x }\n}\npub fn g<'a>(s: &'a B) -> &'a &'a B {\n    match &s { &ref y => y }\n}\npub fn h<'a>(s: &'a mut B) -> &'a [u8] {\n    match &s { B::Owned(v) => v, _ => &[] }\n}\nfn main() {}\n", &[(6, "cannot return a reference to a local variable: `s`"), (9, "cannot return a reference to a local variable: `s`"), (12, "cannot return a reference to a local variable: `s`")], "s itself");
 }
+
+#[test]
+fn part97_mut_receivers_that_cannot_hold_an_arguments_borrow() {
+    // (a `&mut self` method of a type with no lifetime and no type parameter stores no borrow its arguments make but a
+    // 'static one: `dbg.field("description", &err)`, then `dbg.finish()` after err's buffer is gone (getrandom's
+    // `impl Debug for Error`, rustc 1.97 accepts it))
+    errors_at("use std::fmt;\npub struct E(u32);\nfn os_err(_e: i32, buf: &mut [u8]) -> Option<&str> {\n    core::str::from_utf8(&buf[..1]).ok()\n}\nimpl fmt::Debug for E {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        let mut dbg = f.debug_struct(\"Error\");\n        if self.0 > 0 {\n            dbg.field(\"os_error\", &self.0);\n            let mut buf = [0u8; 128];\n            if let Some(err) = os_err(1, &mut buf) {\n                dbg.field(\"description\", &err);\n            }\n        }\n        dbg.finish()\n    }\n}\nfn main() {}\n", &[], "no parameters");
+    // (one whose method asks a 'static argument, or whose type has a lifetime parameter the argument's borrow is
+    // for, still holds it (E0597))
+    errors_at("pub struct P {\n    n: Vec<&'static str>,\n}\nimpl P {\n    pub fn add(&mut self, s: &'static str) {\n        self.n.push(s);\n    }\n}\npub fn b() {\n    let mut p = P { n: vec![] };\n    let s = String::from(\"a\");\n    p.add(&s);\n}\npub struct Q<'a> {\n    v: Vec<&'a str>,\n}\nimpl<'a> Q<'a> {\n    pub fn add(&mut self, s: &'a str) {\n        self.v.push(s);\n    }\n    pub fn len(&self) -> usize {\n        self.v.len()\n    }\n}\npub fn c() -> usize {\n    let mut q = Q { v: vec![] };\n    {\n        let s = String::from(\"a\");\n        q.add(&s);\n    }\n    q.len()\n}\nfn main() {}\n", &[(12, "`s` does not live long enough"), (29, "`s` does not live long enough")], "a lifetime");
+}

@@ -2589,7 +2589,20 @@ impl Cx<'_> {
         if (shared_holder && stores.is_empty() && self.cell_store(id, st)) || cell_deref {
             stores = vec![1];
         }
-        let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && (matches!(recv_ty, Ty::Ref(true, _)) || !stores.is_empty());
+        // (not into a type with no lifetime and no type parameter, which can hold no borrow an argument makes but a
+        // 'static one: a raw pointer it has is not followed (`dbg.field("d", &err)` of the prelude's DebugStruct, then
+        // `dbg.finish()` after err's buffer is gone; rustc reads field's signature))
+        let holds_args = || match st {
+            Ty::Struct(sid) => {
+                let b = self.prog.base_of(sid);
+                let sig = &self.prog.sigs[id as usize];
+                !self.prog.structs[b as usize].generics.is_empty()
+                    || self.prog.adt_regions.get(&b).is_some_and(|r| !r.lts.is_empty())
+                    || sig.regions.as_deref().is_some_and(|r| r.slots.iter().skip(1).flatten().any(|&c| c == crate::types::R_STATIC))
+            }
+            _ => true,
+        };
+        let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && (matches!(recv_ty, Ty::Ref(true, _)) && holds_args() || !stores.is_empty());
         // (the arguments stored: their loans flow out of the call, as a result's that borrows them)
         let stores0 = std::mem::replace(&mut self.bk.store_args, stores);
         if into_recv {
