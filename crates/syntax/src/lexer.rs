@@ -2303,12 +2303,17 @@ fn anon_const_head(s: &[u8], toks: &[(u8, usize, usize)], k: usize) -> bool {
     false
 }
 
-/// The body of an anonymous const that opens at token k (`const _: () = {`), when it is on one line (a macro wrote
-/// it): the names of the types it defines at its top level, which stay in it. None when it is not on one line (read
-/// where it is, as before); Some(None) when it is skipped whole, as before this branch: an item that would go out names
-/// a type, const or static that stays (`const _: () = { type Local = u32; fn helper(_: Local) {} };` would lose `Local`)
+enum AnonBody<'a> {
+    Keep,
+    KeepTypes(Vec<&'a [u8]>),
+    HoistTogether,
+}
+
+/// How to expose impls from a one-line anonymous const (typical macro output).
+/// Keep compile-time items local when siblings that need to be visible outside can stand alone.
+/// An impl on an outer type may depend on the block's items, including through a helper.
 #[inline(never)]
-fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Option<Option<Vec<&'a [u8]>>> {
+fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Option<AnonBody<'a>> {
     let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
     let ident = |k: usize| toks[k].0 == 0;
@@ -2342,10 +2347,12 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         return None;
     }
     if names.is_empty() && values.is_empty() {
-        return Some(Some(names));
+        return Some(AnonBody::KeepTypes(names));
     }
     // (its items at the top level, from their first word to their `;` or closing brace: one that goes out (a fn,
     // `use`, trait, extern block, or an impl for none of its types) must not name what stays)
+    let mut outer_impl = false;
+    let mut depends_on_local = false;
     let mut i = k + 1;
     while i < j {
         if is_sym(i, b'#') || is_sym(i, b';') {
@@ -2385,12 +2392,14 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             (start..h).any(|q| ident(q) && names.contains(&tok(q)))
         };
         let goes_out = matches!(kind, Some(b"fn" | b"use" | b"trait" | b"impl" | b"mod" | b"extern")) && !local_impl;
-        if goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q)))) {
-            return Some(None);
+        outer_impl |= kind == Some(b"impl") && !local_impl;
+        depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
+        if outer_impl && depends_on_local {
+            return Some(AnonBody::HoistTogether);
         }
         i = end + 1;
     }
-    Some(Some(names))
+    Some(if depends_on_local { AnonBody::Keep } else { AnonBody::KeepTypes(names) })
 }
 
 /// The token of the `}` that closes the `{` at token k (the last token when it is not closed)
@@ -2482,6 +2491,8 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     // consts and statics go out, as a fn body's do. Each one's `{` (token), and the types it defines, which stay in it:
     // an impl for one stays too)
     let mut anons: Vec<(usize, Vec<&[u8]>)> = vec![];
+    // Body openers whose items are moved together. Even a unique local name needs a scoped name.
+    let mut lifted_anons = Vec::new();
     // (a top-level `const` / `static` whose initializer is a block, `const F: fn() = { fn broken() {..} broken };`: the
     // block's items are hoisted as a fn body's are. Set at the item's keyword, until its `;`)
     let mut init_item = false;
@@ -2620,7 +2631,8 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             let anon_keeps = in_anon && !extern_block && (!matches!(t, b"impl" | b"use" | b"fn" | b"trait") || (t == b"impl" && local_impl()));
             // (an anonymous const that stays, in another one's body: its own body is one too)
             // (its `{` is found as any anonymous const's is)
-            if anon_keeps && t == b"const" && ik + 1 < toks.len() && tok(ik + 1) == b"_" {
+            let nested_anon = t == b"const" && ik + 1 < toks.len() && tok(ik + 1) == b"_";
+            if nested_anon && (anon_keeps || fn_bodies.last().is_some_and(|&(_, open)| lifted_anons.contains(&open))) {
             } else if anon_keeps && item_kw && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && is_sym(ik + 1, b"<"))) {
                 // (another item that stays, `impl Section { fn len(&self) .. }`, `impl<T> Local<T> { .. }`: past its end,
                 // whose fns are its own)
@@ -2801,14 +2813,18 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         // expansion): its own rules, anon_body_types)
                         let anon = if k >= 5 && is_sym(k - 1, b"=") && anon_const_head(s, &toks, k) { anon_body_types(s, &toks, k) } else { None };
                         match anon {
-                            Some(Some(names)) => {
+                            Some(AnonBody::HoistTogether) => {
+                                fn_bodies.push((depth, k));
+                                lifted_anons.push(k);
+                            }
+                            Some(AnonBody::KeepTypes(names)) => {
                                 fn_bodies.push((depth, k));
                                 anons.push((k, names));
                             }
                             // (one skipped whole: past its closing brace, so that its items are not moved out of a
                             // body around it either, `const _: () = { const _: () = { type Local = u32; fn helper(_:
                             // Local) {} }; };`)
-                            Some(None) => {
+                            Some(AnonBody::Keep) => {
                                 k = brace_close(s, &toks, k) + 1;
                                 continue;
                             }
@@ -2866,7 +2882,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     let mut rename_ns: Vec<u8> = vec![];
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        if !dup {
+        if !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
