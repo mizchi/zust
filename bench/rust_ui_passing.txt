@@ -5411,6 +5411,7 @@ compile-fail	nll/closure-captures.rs
 compile-fail	nll/closure-move-spans.rs
 check-pass	nll/closure-requirements/issue-58127-mutliple-requirements.rs
 check-pass	nll/closure-requirements/thread_scope_correct_implied_bound.rs
+compile-fail	nll/closure-requirements/thread_scope_incorrect_implied_bound.rs
 check-pass	nll/closure-requirements/type-test-subject-non-trivial-region.rs
 check-pass	nll/closure-requirements/type-test-subject-opaque-1.rs
 check-pass	nll/closure-requirements/type-test-subject-unnamed-region.rs

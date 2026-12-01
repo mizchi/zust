@@ -3,4 +3,4 @@
 run-pass	2021
 check-pass	1618
 build-pass	108
-compile-fail	5617
+compile-fail	5618
