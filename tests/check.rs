@@ -4590,3 +4590,16 @@ fn impl_trait_result_of_a_match_or_if_on_a_parameter() {
         assert_eq!(check(src), want, "{src}");
     }
 }
+
+#[test]
+fn ref_binding_through_a_returned_reference() {
+    // (edition 2021: `match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }` borrows what the returned `&K` points
+    // to, not the temporary (regex-syntax's lift_common_prefix); a `ref` binding of a value a call returns still borrows
+    // the temporary. Each expected line is rustc 1.100's; None where rustc accepts the source)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(check("// `match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }`: xs borrows what the `&K` the call returns points to,\n// which outlives the match (regex-syntax's lift_common_prefix)\n#[derive(Debug, PartialEq)]\nenum Kind {\n    Lit(u8),\n    Concat(Vec<Hir>),\n}\n#[derive(Debug, PartialEq)]\nstruct Hir {\n    kind: Kind,\n}\nimpl Hir {\n    fn kind(&self) -> &Kind { &self.kind }\n}\nfn common(hirs: Vec<Hir>) -> Result<usize, Vec<Hir>> {\n    if hirs.len() <= 1 {\n        return Err(hirs);\n    }\n    let mut prefix = match hirs[0].kind() {\n        Kind::Concat(ref xs) => &**xs,\n        _ => return Err(hirs),\n    };\n    for h in hirs.iter().skip(1) {\n        let concat = match h.kind() {\n            Kind::Concat(ref xs) => xs,\n            _ => return Err(hirs),\n        };\n        let n = prefix.iter().zip(concat.iter()).take_while(|(x, y)| x == y).count();\n        prefix = &prefix[..n];\n    }\n    Ok(prefix.len())\n}\nfn main() {\n    let c = |v: &[u8]| Hir { kind: Kind::Concat(v.iter().map(|&b| Hir { kind: Kind::Lit(b) }).collect()) };\n    println!(\"{:?}\", common(vec![c(&[1, 2, 3]), c(&[1, 2, 4]), c(&[1, 2])]));\n    println!(\"{:?}\", common(vec![c(&[1]), Hir { kind: Kind::Lit(0) }]).is_err());\n}\n"), None);
+    assert_eq!(check("fn f() -> Option<String> { Some(\"a\".into()) }\nfn main() {\n    let r = match f() { Some(ref x) => x, None => return };\n    println!(\"{}\", r);\n}\n"), Some((3, "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string())));
+}

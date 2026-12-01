@@ -2866,7 +2866,11 @@ impl Cx<'_> {
         let of_temp = matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
         let binds_ref = |p: &Pat| if of_temp { pat_binds_ref(p) } else { pat_binds_ref_outside_ref(p) };
         let binds_ref_mut = |p: &Pat| if of_temp { pat_binds_ref_mut(p) } else { pat_binds_ref_mut_outside_ref(p) };
-        if self.bk.level >= 2 && !in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
+        // (nor a reference a call returns (`match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }`, regex-syntax's
+        // lift_common_prefix): the pattern matches through it, and `ref xs` borrows what it points to, which outlives
+        // the temporary)
+        let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..)));
+        if self.bk.level >= 2 && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {
                 Some(t) => (t, self.bk_ty(t).1),
