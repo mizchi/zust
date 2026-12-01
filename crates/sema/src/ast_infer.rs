@@ -594,6 +594,15 @@ impl Inf<'_> {
         self.prog.structs[x as usize].variants.iter().position(|vd| !vd.fields.is_empty() && crate::program::names_variant(&seg.name, &vd.name)).map(|vi| (x, vi))
     }
 
+    /// The type of `T::C`, a non-generic type's associated const (`StateID::ZERO`), where it is a struct's of the
+    /// program's and names no parameter
+    fn assoc_const_ty(&self, segs: &[&str]) -> Option<Ty> {
+        let [.., ty, c] = segs else { return None };
+        let &ci = self.prog.const_index.get(format!("{ty}::{c}").as_str())?;
+        let t = self.prog.consts[ci as usize].ty;
+        (matches!(t, Ty::Struct(_)) && !self.prog.has_param(t)).then_some(t)
+    }
+
     fn struct_by(&self, p: &Path) -> Option<u32> {
         self.prog.struct_by_p(&PPath::of(p), self.self_sid)
     }
@@ -2084,6 +2093,13 @@ impl Inf<'_> {
                                     "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" => Ty::I32,
                                     _ => f,
                                 })
+                            }
+                            // (a type's associated const of a type of its own, `StateID::ZERO` (regex-automata): that
+                            // type, where its declaration names no parameter; a key of the program's Index impls is then
+                            // not a usize)
+                            None if self.assoc_const_ty(&segs).is_some() => {
+                                let t = self.assoc_const_ty(&segs).unwrap();
+                                self.known(t)
                             }
                             // (`std::marker::PhantomData` / `m::S`: a unit struct through a module path)
                             _ => match self.prog.struct_index.get(crate::types::std_unit_name(&segs)).copied() {
