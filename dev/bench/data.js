@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796141944011,
+  "lastUpdate": 1796141947946,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -129436,6 +129436,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 111.863,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "25a0876e952153d6b7fd74eeeb84ca87f6133a16",
+          "message": "Region check part 99: false borrow errors of real crates (raw pointers of temporaries, closures in generic structs, field captures, copies out of Deref) and borrows returned through Deref (higher-ranked bounds, 57) (#530)\n\nRegion check part 99: false borrow errors of real crates (raw pointers of temporaries, closures in generic structs, field captures, copies out of Deref) and borrows returned through Deref (higher-ranked bounds, 57)",
+          "timestamp": "2026-12-02T01:04:41+09:00",
+          "tree_id": "3ef1cad45d2f4a7eba509264fd62e88828f99047",
+          "url": "https://github.com/mizchi/zust/commit/25a0876e952153d6b7fd74eeeb84ca87f6133a16"
+        },
+        "date": 1796141947392,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.698,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.335,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.099,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 10.558,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.92,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.793,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.39,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 314.742,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 112.059,
             "unit": "MiB"
           }
         ]
