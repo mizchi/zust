@@ -1019,6 +1019,7 @@ impl Cx<'_> {
                 Expr::Tuple(tp) => matches!(t, Ty::Struct(sid) if self.prog.is_tuple(self.prog.base_of(sid))
                     && self.prog.structs[sid as usize].args.len() == tp.len()),
                 Expr::Array(a) => matches!(t, Ty::Array(_, n) if n as usize == a.len()),
+                e @ (Expr::Call(..) | Expr::MethodCall(..)) => self.lets.get(&(e as *const Expr as usize)) == Some(&t),
                 _ => false,
             }
         };

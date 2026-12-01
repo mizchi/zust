@@ -610,6 +610,10 @@ pub struct Program {
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
     pub deny_unreachable: bool,
+    /// Source ranges setting bindings_with_variant_name, in attribute order (0 allows,
+    /// 1 denies, 2 forbids). Coordinates are one-based.
+    pub variant_binding_levels: Vec<((u32, u32), (u32, u32), u8)>,
+    pub variant_binding_key: u64,
     /// structs / enums with `#[derive(PartialEq)]` (base ids): a constant of such a type (with fields of such types) is
     /// structural, usable as a pattern
     pub derived_peq: FxSet<u32>,
@@ -683,9 +687,9 @@ pub struct Program {
     /// The names a `use` of the program's has a path through (`E` of `use E::*;` / `use m::E::{A, B};`): an enum of
     /// one of these names may have its variants in scope, so a binding of a variant's name may be the variant
     pub use_prefixes: Vec<String>,
-    /// The variants `use`s of the program's bring from a lowercase enum: (the enum, the variant's name, or `*` for a
+    /// The individual variants imported from lowercase enums and enums checked under explicit variant-binding lint levels: (the enum, the variant's name, or `*` for a
     /// glob): `use color::{red, green};` brings red and green, not color's other variants
-    pub use_lower: Vec<(String, String)>,
+    pub imported_variants: Vec<(String, String)>,
     /// The crate enables `fn_traits` (`#![feature(fn_traits)]`): a call of a closure's `call` / `call_mut` /
     /// `call_once` is allowed
     pub fn_traits: bool,
@@ -1843,6 +1847,8 @@ impl Program {
             dyn_impls_lt: FxSet::default(),
             fnptr_impls: Default::default(),
             deny_unreachable: false,
+            variant_binding_levels: vec![],
+            variant_binding_key: 0,
             deny_must_use: false,
             edition,
             deny_bare_trait: deny_bare,
@@ -1851,7 +1857,7 @@ impl Program {
             deny_unused_mut: false,
             allow_overflowing_literals: false,
             use_prefixes: Vec::new(),
-            use_lower: vec![],
+            imported_variants: vec![],
             fn_traits: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
@@ -7699,6 +7705,20 @@ impl Program {
         false
     }
 
+    /// A literal's numeric type when a single concrete PartialEq implementation accepts that
+    /// family on the right. Multiple candidate widths leave integer/float fallback in place.
+    pub fn numeric_eq_rhs(&self, lhs: Ty, float: bool) -> Option<Ty> {
+        let mut found = None;
+        for &id in &self.peq {
+            let sig = &self.sigs[id as usize];
+            let [Ty::Ref(_, left), Ty::Ref(_, right)] = sig.params.as_slice() else { continue };
+            if **left != lhs || sig.is_generic() || !(if float { right.is_float() } else { right.is_int() }) { continue; }
+            if found.is_some_and(|t| t != **right) { return None; }
+            found = Some(**right);
+        }
+        found
+    }
+
     /// A bound b gives one of the traits `want`: itself, or through its supertraits. A trait zustc does not know (a
     /// std one's, `Fn(u8)`) gives them when `unknown` says so: as the caller's safe side is
     pub fn bound_implies(&self, b: &str, want: &[&str], unknown: bool, _depth: u32) -> bool {
@@ -10970,7 +10990,7 @@ impl Program {
                     let v = self.variant_names.get(n).copied().flatten()?;
                     let user = self.struct_item.get(v.0 as usize).is_some_and(|&ii| ii < self.prelude_from);
                     let en = &self.structs[v.0 as usize].name;
-                    let used = self.use_lower.iter().any(|(e, m)| e == en && (m == "*" || m == n));
+                    let used = self.imported_variants.iter().any(|(e, m)| e == en && (m == "*" || m == n));
                     let other = self.index.contains_key(n) || self.const_index.contains_key(n) || self.struct_index.contains_key(n);
                     return (user && used && !other).then_some(v);
                 }

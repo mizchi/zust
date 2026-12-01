@@ -242,6 +242,20 @@ impl Solver<'_> {
     /// `==` の両辺: Vec と配列 (`PartialEq<[U; N]> for Vec<T>`) なら要素の型どうし、それ以外は普通に単一化する
     pub fn seq_unify(&mut self, a: u32, b: u32) {
         let (fa, fb) = (self.find(a), self.find(b));
+        // An integral or floating inference variable can flow through a generic call. Its
+        // comparison with a user type constrains it through PartialEq<Rhs>.
+        if !self.prog.peq.is_empty() && self.shape[fb as usize].is_none()
+            && (self.int_lit[fb as usize] || self.float_lit[fb as usize])
+            && matches!(self.shape[fa as usize], Some(Shape::Known(Ty::Struct(_)) | Shape::Adt(..)))
+        {
+            if let Some(lhs) = self.resolve(fa) {
+                if let Some(rhs) = self.prog.numeric_eq_rhs(lhs, self.float_lit[fb as usize]) {
+                    let want = self.known(rhs);
+                    self.unify(b, want);
+                }
+                return;
+            }
+        }
         let elem = |s: &mut Self, v: u32| -> Option<u32> {
             // (`&[T]` against `[U; N]` (`PartialEq<[U; N]> for &[T]`): the slice's element. So for a reference to an
             // array, a `&[_]` initialized from one: `let e: &[_] = &[1, 2, 3]; assert_eq!(e, ORDER)`)

@@ -3930,9 +3930,16 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
 
 pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
     let has_mod = src.contains("mod");
+    let variant_aliases = src.contains("enum") && src.contains("use") && src.match_indices("use").any(|(i, _)| {
+        let b = src.as_bytes();
+        if (i != 0 && is_ident_cont(b[i - 1])) || b.get(i + 3).is_none_or(|&c| is_ident_cont(c)) {
+            return false;
+        }
+        src[i + 3..].split_once(';').is_some_and(|(stmt, _)| stmt.contains("::") && stmt.contains("as"))
+    });
     // (only without modules: with them the pass runs anyway)
     let std_renames = !has_mod && renames_std(src);
-    if !has_mod && !std_renames {
+    if !has_mod && !std_renames && !variant_aliases {
         return None;
     }
     let s = src.as_bytes();
@@ -3967,7 +3974,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         k += 1;
     }
     // (no module: only for a `use` that renames an item of std)
-    if mods.is_empty() && !std_renames && !renames_std(src) {
+    if mods.is_empty() && !std_renames && !variant_aliases && !renames_std(src) {
         return None;
     }
     // トークン k のスコープ (いちばん内側のモジュール。なければ usize::MAX = ルート)。
@@ -4146,7 +4153,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    if renamed.is_empty() && !src.contains(" as ") && !(std_renames || renames_std(src)) {
+    if renamed.is_empty() && !variant_aliases && !src.contains(" as ") && !(std_renames || renames_std(src)) {
         return None;
     }
     // (the definitions in the type namespace, a struct / enum / union / trait / type alias: (scope, name). A fn, const or
@@ -4501,6 +4508,47 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             break;
         }
     }
+    // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
+    let mut enum_variants: LSet<(usize, Vec<u8>, Vec<u8>)> = LSet::default();
+    let mut variant_toks: Vec<usize> = vec![];
+    let mut k = 0;
+    while k + 1 < toks.len() {
+        if is_id(k, b"enum") && toks[k + 1].0 == 0 {
+            let mut j = k + 2;
+            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
+                j += 1;
+            }
+            if j < toks.len() && is_sym(j, b'{') {
+                let mut d = 0i32;
+                let mut expect = true;
+                let mut m = j;
+                while m < toks.len() {
+                    if is_sym(m, b'{') || is_sym(m, b'(') || is_sym(m, b'[') {
+                        d += 1;
+                    } else if is_sym(m, b'}') || is_sym(m, b')') || is_sym(m, b']') {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    } else if d == 1 {
+                        if is_sym(m, b',') {
+                            expect = true;
+                        } else if is_sym(m, b'#') {
+                            // 属性はそのまま
+                        } else if expect && toks[m].0 == 0 {
+                            variant_toks.push(m);
+                            if variant_aliases {
+                                enum_variants.insert((scope_of(k), tok(k + 1).to_vec(), tok(m).to_vec()));
+                            }
+                            expect = false;
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+        k += 1;
+    }
     // (the namespaces of the names `use` imports: (scope, name) -> namespaces)
     let mut import_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
@@ -4593,6 +4641,24 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
             // (none when the name is only a value, beside the module a `self` entry names)
             let found = resolve_path(sc, mpath, k, &use_names, use_lead(k)).map(|m| (m, def_ns.get(&(m, name[0].clone())).copied().unwrap_or(NS_ANY) & want));
+            // An explicitly renamed variant belongs to the use's module or block. Qualify it
+            // before flattening erases that scope, so a sibling can still bind the same name.
+            if found.is_none() && variant_aliases && local != name[0] {
+                let (en, modules) = mpath.split_last().unwrap();
+                let root = crate_root(sc);
+                let parent = if modules.is_empty() {
+                    if enum_variants.contains(&(sc, en.clone(), name[0].clone())) { Some(sc) } else { Some(root) }
+                } else {
+                    resolve_path(sc, modules, k, &use_names, use_lead(k))
+                };
+                if let Some(parent) = parent.filter(|m| enum_variants.contains(&(*m, en.clone(), name[0].clone()))) {
+                    let mut qualified = renamed_in(parent, en).unwrap_or_else(|| en.clone());
+                    qualified.extend_from_slice(b"::");
+                    qualified.extend_from_slice(&name[0]);
+                    add(local, qualified, NS_VALUE);
+                    continue;
+                }
+            }
             if let Some((m, ns)) = found.filter(|f| f.1 != 0) {
                 if let Some(nn) = renamed_in(m, &name[0]) {
                     // (and the item of the other namespace the name has there: libc's `fn sigaction` beside the
@@ -4686,43 +4752,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
         }
     }
-    // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
-    let mut variant_toks: Vec<usize> = vec![];
-    let mut k = 0;
-    while k + 1 < toks.len() {
-        if is_id(k, b"enum") && toks[k + 1].0 == 0 {
-            let mut j = k + 2;
-            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
-                j += 1;
-            }
-            if j < toks.len() && is_sym(j, b'{') {
-                let mut d = 0i32;
-                let mut expect = true;
-                let mut m = j;
-                while m < toks.len() {
-                    if is_sym(m, b'{') || is_sym(m, b'(') || is_sym(m, b'[') {
-                        d += 1;
-                    } else if is_sym(m, b'}') || is_sym(m, b')') || is_sym(m, b']') {
-                        d -= 1;
-                        if d == 0 {
-                            break;
-                        }
-                    } else if d == 1 {
-                        if is_sym(m, b',') {
-                            expect = true;
-                        } else if is_sym(m, b'#') {
-                            // 属性はそのまま
-                        } else if expect && toks[m].0 == 0 {
-                            variant_toks.push(m);
-                            expect = false;
-                        }
-                    }
-                    m += 1;
-                }
-            }
-        }
-        k += 1;
-    }
     // 書き換え
     // (飛ばすトークン (use 文・バリアント名)、定義の名前のトークン、取り込んだ名前の表 (先のものが勝つ))
     let mut skip: Vec<bool> = vec![false; toks.len()];
@@ -4788,6 +4817,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 },
                 0 if t.2 == t.1 + 2 && &s[t.1..t.2] == b"fn" => fns.push(k),
                 _ => {}
+            }
+        }
+        // stringify! quotes its input before any value-name resolution.
+        if src.contains("stringify") {
+            for k in 0..toks.len().saturating_sub(2) {
+                if is_id(k, b"stringify") && is_sym(k + 1, b'!') && close[k + 2] != usize::MAX {
+                    skip[k + 2..=close[k + 2]].fill(true);
+                }
             }
         }
         // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`

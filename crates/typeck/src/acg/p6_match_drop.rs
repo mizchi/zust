@@ -306,12 +306,11 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
         let scrut_drop = self.bk.scrut_drop.take();
-        // (E0004: the arms must cover the scrutinee's type; user code only)
+        // A same-named variant outside scope is a binding. The lint level controls
+        // the diagnostic; permitting it leaves a catch-all even for an uppercase name.
+        let adjusted = if self.user_code { self.variant_bindings(arms, place.ty())? } else { None };
+        let arms = adjusted.as_deref().unwrap_or(arms);
         if self.user_code {
-            // (first E0170: such a binding is a catch-all arm in rustc, which zustc reads as the variant)
-            if let Some(e) = self.variant_binding(arms, place.ty()) {
-                return Err(e);
-            }
             if let Some(w) = self.non_exhaustive(arms, place.ty()) {
                 // (no arms at all: rustc names the type, `match () {}`)
                 if arms.is_empty() {
@@ -1123,25 +1122,26 @@ impl Cx<'_> {
     /// arm (rustc 1.100's message)
     #[cold]
     #[inline(never)]
-    fn variant_binding(&self, arms: &[crate::parse::Arm], t: Ty) -> Option<String> {
-        let Ty::Struct(sid) = self.strip_refs(t) else { return None };
+    fn variant_bindings(&self, arms: &[crate::parse::Arm], t: Ty) -> R<Option<Vec<crate::parse::Arm>>> {
+        let Ty::Struct(sid) = self.strip_refs(t) else { return Ok(None) };
         let sd = &self.prog.structs[sid as usize];
         let base = self.prog.base_of(sid);
         let name = &self.prog.structs[base as usize].name;
         // (the program's own enums, whose variants no `use` may bring into scope: zustc resolves a variant's name
         // alone as the variant, as if it were imported)
         let prelude = self.prog.struct_item.get(base as usize).is_none_or(|&ii| ii >= self.prog.prelude_from);
-        // (a lowercase enum's variants the `use`s bring are known one by one (use_lower): `use color::red as renamed;`
+        // (a lowercase enum's variants the `use`s bring are known one by one (imported_variants): `use color::red as renamed;`
         // brings no `red`, so a `red` arm is still a binding)
         // (by the enum's own name, not a crate's flattened prefix: `cc__boundary__Boundary` is no lowercase enum)
         let lower = name.rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
         // (a crate's enum under its flattened name, `cc__boundary__Boundary`, which a `use Boundary::*;` in a fn body
         // names by its own: convert_case's `Boundary::matches`)
         let named = |u: &String| u == name || name.strip_suffix(u.as_str()).is_some_and(|h| h.ends_with("__"));
-        if !sd.is_enum || prelude || (!lower && self.prog.use_prefixes.iter().any(named)) {
-            return None;
+        if !sd.is_enum || prelude || (!lower && self.prog.variant_binding_levels.is_empty() && self.prog.use_prefixes.iter().any(named)) {
+            return Ok(None);
         }
-        for arm in arms {
+        let mut adjusted = None;
+        for (i, arm) in arms.iter().enumerate() {
             let mut p = &arm.pat;
             while let Pat::Ref(_, q) = p {
                 p = q;
@@ -1151,12 +1151,25 @@ impl Cx<'_> {
                 continue;
             }
             // (a constant of the name is no binding, nor a variant a `use` brings)
-            if self.prog.const_index.contains_key(n.as_str()) || (lower && self.prog.use_lower.iter().any(|(e, v)| e == name && (v == n || v == "*"))) {
+            if self.prog.const_index.contains_key(n.as_str()) || self.prog.imported_variants.iter().any(|(e, v)| named(e) && (v == n || v == "*")) {
                 continue;
             }
-            return Some(self.at(arm.pos, format!("pattern binding `{n}` is named the same as one of the variants of the type `{name}` (E0170)")));
+            let pos = self.origin.diagnostic_pos(arm.pos);
+            let mut level = 1;
+            for &(lo, hi, l) in &self.prog.variant_binding_levels {
+                if level != 2 && lo <= pos && pos < hi { level = l; }
+            }
+            if level > 0 {
+                return Err(self.at(arm.pos, format!("pattern binding `{n}` is named the same as one of the variants of the type `{name}` (E0170)")));
+            }
+            if unit_variant_ident(self.prog, p).is_some() {
+                let out = adjusted.get_or_insert_with(|| arms.to_vec());
+                let mut pat = &mut out[i].pat;
+                while let Pat::Ref(_, q) = pat { pat = q; }
+                if let Pat::Ident(_, _, _, sub) = pat { *sub = Some(Box::new(Pat::Wild)); }
+            }
         }
-        None
+        Ok(adjusted)
     }
 
     /// E0533: a path pattern of a tuple or struct variant, at the path

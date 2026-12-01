@@ -1493,8 +1493,15 @@ impl Session {
             }
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
+        let binding_levels = if src0.contains("bindings_with_variant_name") { variant_binding_levels(src0) } else { vec![] };
+        let binding_key = if binding_levels.is_empty() { 0 } else {
+            let mut h = KeyHasher::new();
+            h.add(&binding_levels);
+            h.finish() as u64
+        };
         let iface_fp = {
             let mut h = KeyHasher::new();
+            if binding_key != 0 { h.add(&binding_key); }
             h.add(&self.ctx.dep_ranges.len());
             // (the edition changes what a body's check finds: tail temporaries)
             h.add(&self.opts.edition);
@@ -2535,6 +2542,8 @@ impl Session {
         }
         prog.overflow_checks = !self.opts.opt;
         prog.deny_unreachable = deny_unreachable;
+        prog.variant_binding_levels = binding_levels;
+        prog.variant_binding_key = binding_key;
         // (the program has modules: read from its source as written, before flattening blanks their headers)
         prog.has_mods = has_mod_word;
         prog.field_priv = fpriv.take();
@@ -2625,7 +2634,7 @@ impl Session {
                 if start < end && (b[start].is_ascii_uppercase() || lower_enum()) {
                     prog.use_prefixes.push(rest[start..end].to_string());
                     // (the variants it brings of a lowercase enum: a glob, a list (not one renamed by `as`), or one)
-                    if !b[start].is_ascii_uppercase() {
+                    if !b[start].is_ascii_uppercase() || !prog.variant_binding_levels.is_empty() {
                         let after = rest[end + 2..].trim_start();
                         let enum_name = rest[start..end].to_string();
                         let names: Vec<String> = if after.starts_with('*') {
@@ -2639,7 +2648,7 @@ impl Session {
                             if name.is_empty() || renamed { vec![] } else { vec![name.to_string()] }
                         };
                         for nm in names {
-                            prog.use_lower.push((enum_name.clone(), nm));
+                            prog.imported_variants.push((enum_name.clone(), nm));
                         }
                     }
                 }
@@ -10736,6 +10745,7 @@ impl Session {
             h.add(&3u8);
             h.add(&(self.opts.opt as u8));
             h.add(&lint_bits(&a.prog));
+            if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -10828,6 +10838,7 @@ impl Session {
         h.add(&1u8);
         h.add(&(self.opts.opt as u8));
         h.add(&lint_bits(&a.prog));
+        if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         h.add(&(self.opts.backend_id()));
         h.add(&a.items[ii].hash);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
@@ -11647,19 +11658,62 @@ fn hoisted_check_err_holds(msg: &str) -> bool {
     HOLDS.iter().any(|h| msg.starts_with(h)) && !msg.contains("Self") && !msg.contains("__h") && !msg.contains("unsupported")
 }
 
-/// E0170 (bindings_with_variant_name) taken out of errs where an attribute of an item's (its leading ones) or of the
-/// crate's names the lint (an `allow`, read for all of the program)
+/// Lexical extent of each explicit bindings_with_variant_name level. The original source
+/// still has module braces and inner attributes that flattening removes.
 #[cold]
-#[inline(never)]
-fn allow_variant_bindings(src: &str, errs: &mut Vec<String>) {
-    let Ok(items) = crate::lexer::split(src) else { return };
-    // (the crate's own, `#![allow(..)]`, is an item of its own)
-    let allowed = items.iter().any(|it| {
-        src.get(it.start..it.end).is_some_and(|t| t.starts_with('#') && if t.starts_with("#!") { t } else { leading_attrs(t) }.contains("bindings_with_variant_name"))
-    });
-    if allowed {
-        errs.retain(|e| !e.ends_with("(E0170)"));
+fn variant_binding_levels(src: &str) -> Vec<((u32, u32), (u32, u32), u8)> {
+    let b = src.as_bytes();
+    let ts = crate::lexer::tokenize(b);
+    let text = |k: usize| ts.get(k).map(|t| &src[t.1..t.2]);
+    let mut blocks = Vec::new();
+    let mut ends = FxMap::default();
+    for (k, t) in ts.iter().enumerate() {
+        match &b[t.1..t.2] {
+            b"{" => blocks.push(k),
+            b"}" => if let Some(o) = blocks.pop() { ends.insert(o, t.2); },
+            _ => {}
+        }
     }
+    let lines: Vec<_> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let pos = |at: usize| {
+        let row = lines.partition_point(|&l| l <= at) - 1;
+        (row as u32 + 1, src[lines[row]..at].chars().count() as u32 + 1)
+    };
+    let mut ranges = Vec::new();
+    let mut k = 0;
+    while k < ts.len() {
+        match text(k) {
+            Some("{") => blocks.push(k),
+            Some("}") => { blocks.pop(); }
+            Some("#") => {
+                let inner = text(k + 1) == Some("!");
+                let o = k + 1 + usize::from(inner);
+                if text(o) != Some("[") { k += 1; continue; }
+                let Some(end) = attr_close(b, ts[o].1) else { break };
+                let next = ts.partition_point(|t| t.1 <= end);
+                let level = match text(o + 1) {
+                    Some("allow" | "expect" | "warn") => Some(0),
+                    Some("deny") => Some(1),
+                    Some("forbid") => Some(2),
+                    _ => None,
+                };
+                if let Some(l) = level.filter(|_| text(o + 2) == Some("(")
+                    && (o + 3..next.saturating_sub(1)).any(|i| text(i) == Some("bindings_with_variant_name"))) {
+                    let (start, stop) = if inner {
+                        blocks.last().and_then(|o| ends.get(o).map(|&e| (ts[*o].1, e))).unwrap_or((0, src.len()))
+                    } else {
+                        (ts[k].1, scope_end(b, end + 1))
+                    };
+                    ranges.push((pos(start), pos(stop), l));
+                }
+                k = next;
+                continue;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    ranges
 }
 
 /// The items of a `<..>` list starting at the `<` at byte k of t, split at its top-level commas, and the byte after
@@ -14373,10 +14427,6 @@ impl Session {
         self.const_lines.clear();
         if errs.is_empty() {
             errs.extend(a.late_err.clone());
-        }
-        // (E0170 is a lint: not where an attribute an item starts with allows it, read only when there is one)
-        if errs.iter().any(|e| e.ends_with("(E0170)")) {
-            allow_variant_bindings(src, &mut errs);
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
