@@ -485,39 +485,37 @@ fn fmt_uses_exp(src: &str) -> bool {
 }
 
 /// Whether some `vec![x; n]` has an x that is not a literal
-/// Whether src indexes by a range (`v[1..2]`, `s[i..]`, `x[..n]`): a `..` whose nearest open bracket on its line follows a
-/// name, a `)` or a `]` (not a `for i in 0..n`, nor an array of a range `[0..5]`)
+/// Whether src indexes by a range (`v[1..2]`, `s[i..]`, `x[..n]`): an open bracket after a name, a `)` or a `]` whose
+/// contents on its line have a `..` of their own (not a `for i in 0..n`, nor an array of a range `[0..5]`). The brackets
+/// are found by memchr: a `..` is far more frequent than such a bracket
 fn range_index(src: &str) -> bool {
     let b = src.as_bytes();
     let mut i = 0;
-    while let Some(k) = src[i..].find("..") {
+    while let Some(k) = src[i..].find('[') {
         let at = i + k;
-        let mut j = at;
+        i = at + 1;
+        if at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b')' || b[at - 1] == b']') {
+            continue;
+        }
         let mut depth = 0i32;
-        while j > 0 {
-            j -= 1;
+        let end = (at + 256).min(b.len());
+        let mut j = at + 1;
+        while j < end {
             match b[j] {
-                b']' | b')' => depth += 1,
-                b'(' => {
+                b'[' | b'(' => depth += 1,
+                b')' => depth -= 1,
+                b']' => {
                     if depth == 0 {
                         break;
                     }
                     depth -= 1;
                 }
-                b'[' => {
-                    if depth == 0 {
-                        if j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_' || b[j - 1] == b')' || b[j - 1] == b']') {
-                            return true;
-                        }
-                        break;
-                    }
-                    depth -= 1;
-                }
+                b'.' if depth == 0 && b.get(j + 1) == Some(&b'.') => return true,
                 b'\n' | b';' | b'{' | b'}' => break,
                 _ => {}
             }
+            j += 1;
         }
-        i = at + 2;
     }
     false
 }
