@@ -1478,9 +1478,12 @@ impl RgSt {
         let sd = &prog.structs[base as usize];
         let nl = lts_of(prog, base);
         let ng = sd.generics.len();
-        // (a placeholder: covariant in its one region)
+        // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
+        // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
+        // (rg_hr_proj_ann), in which a projection is invariant)
         if sd.placeholder.is_some() {
-            let v: std::sync::Arc<[Var]> = vec![Var::Co; nl + ng].into();
+            let inv = !self.ph.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
+            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
             self.variance.insert(base, v.clone());
             return v;
         }
@@ -3460,7 +3463,7 @@ impl Cx<'_> {
                 // they write: `fn(_, &'a T) -> &'static T`)
                 let sp = crate::wf::pos_of(a).filter(|s| s.line != 0).unwrap_or(self.rg.let_sp);
                 self.rg_proj_wf(a, sp);
-                tr.or_else(|| self.rg_proj_ann(a, t)).or_else(|| if crate::ast_summary::has_infer(a) { self.rg_alias_ann(a, t).or_else(|| self.rg_fn_ann_holes(a, t)).or_else(|| self.rg.fresh(prog, t)) } else { None })
+                tr.or_else(|| self.rg_proj_ann(a, t)).or_else(|| self.rg_hr_proj_ann(a, t)).or_else(|| if crate::ast_summary::has_infer(a) { self.rg_alias_ann(a, t).or_else(|| self.rg_fn_ann_holes(a, t)).or_else(|| self.rg.fresh(prog, t)) } else { None })
             }
             // (a fn item with no type written (`let g = id;`): the local is of the item's type, whose own regions a
             // call through it takes afresh, its type arguments' are fixed (`let f = id::<&'static u32>;`))
@@ -3635,6 +3638,60 @@ impl Cx<'_> {
         let value = prog.assocs[ai as usize].value;
         let tr = self.rg.instantiate(prog, value, Some(&codes), &lts, &targs, &mut |me| me.var())?;
         (count(prog, t, 0) == Some(tr.len())).then_some(tr)
+    }
+
+    /// The tree of a projection of a placeholder's bound that binds the trait's lifetime, as a `let` or a parameter
+    /// writes it (`<T as Trait<'a>>::Type` with `T: for<'z> Trait<'z>`, `<I as Foo<&'a isize>>::A` with `I: for<'x>
+    /// Foo<&'x isize>`): its one region is the one region the path gives the trait, in which it is invariant
+    /// (variance), so that `<T as Trait<'a>>::Type` is no `<T as Trait<'b>>::Type` unless 'a and 'b are one
+    /// (associated-types/associated-types-subtyping-1.rs, -project-from-hrtb-in-fn-body.rs). Written as the shorthand
+    /// (`I::A`), a fresh one. Only a trait path whose arguments name one lifetime of the function's, or 'static
+    pub(crate) fn rg_hr_proj_ann(&mut self, ann: &PTy, t: Ty) -> Option<RT> {
+        let (PTy::Path(q, path), Ty::Struct(asid)) = (ann, t) else { return None };
+        let prog = self.prog;
+        prog.assoc_placeholder_of(asid)?;
+        if self.rg.ph.iter().any(|x| x.0 == asid) || count(prog, t, 0) != Some(1) {
+            return None;
+        }
+        if q.is_none() {
+            return (path.segs.len() == 2 && path.segs.iter().all(|s| s.args.is_empty())).then(|| vec![self.rg.var()]);
+        }
+        let tseg = path.segs.len().checked_sub(2).and_then(|k| path.segs.get(k))?;
+        // (the lifetimes the trait's arguments name: one, and nothing elided)
+        fn lts<'t>(t: &'t PTy, out: &mut Vec<&'t str>, depth: u32) -> Option<()> {
+            if depth > 8 {
+                return None;
+            }
+            match t {
+                PTy::Ref(Some(l), _, i) => {
+                    out.push(l);
+                    lts(i, out, depth + 1)
+                }
+                PTy::Ref(None, ..) | PTy::Fn(..) | PTy::Dyn(_) | PTy::Impl(_) | PTy::Macro(_) | PTy::Path(Some(_), _) => None,
+                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => lts(i, out, depth + 1),
+                PTy::Tuple(ts) => ts.iter().try_for_each(|x| lts(x, out, depth + 1)),
+                PTy::Path(None, p) => p.segs.iter().flat_map(|s| &s.args).try_for_each(|a| match a {
+                    GArg::Lifetime(l) => {
+                        out.push(l);
+                        Some(())
+                    }
+                    GArg::Ty(x) => lts(x, out, depth + 1),
+                    _ => None,
+                }),
+                PTy::Never | PTy::Infer => Some(()),
+            }
+        }
+        let mut named = vec![];
+        for a in &tseg.args {
+            match a {
+                GArg::Lifetime(l) => named.push(l.as_str()),
+                GArg::Ty(x) => lts(x, &mut named, 0)?,
+                _ => return None,
+            }
+        }
+        let [l] = named.as_slice() else { return None };
+        let r = if *l == "'static" { STATIC } else { self.rg.lt_names.iter().position(|x| x == l).and_then(|p| self.rg.lts.get(p).copied())? };
+        Some(vec![r])
     }
 
     /// The impl a projection written in the function selects (`<&'a () as Visitor<'d>>::Value`), where one impl's
@@ -4496,7 +4553,7 @@ impl Cx<'_> {
                 self.rg.dyn_infer = true;
                 let tree = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var());
                 self.rg.dyn_infer = false;
-                tree.or_else(|| self.rg_proj_ann(ann, t))
+                tree.or_else(|| self.rg_proj_ann(ann, t)).or_else(|| self.rg_hr_proj_ann(ann, t))
             }
         }
     }
