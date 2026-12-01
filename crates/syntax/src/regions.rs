@@ -1081,6 +1081,23 @@ fn static_dyn(t: &mut PTy, behind: bool) {
     }
 }
 
+/// Whether t has a trait object of the default lifetime that no reference is around, as a type argument (`Box<dyn
+/// Debug>`): 'static there, in an impl's header. Not an impl for the trait object itself (`impl S for dyn L`), which a
+/// goal reaches through a reference, whose object lifetime in a body is inferred apart from the reference's in rustc,
+/// and zustc's is the reference's
+fn dyn_default_owned(t: &PTy, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match t {
+        PTy::Dyn(bs) => depth > 0 && !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))),
+        PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if dyn_default_owned(x, depth + 1))),
+        PTy::Tuple(v) => v.iter().any(|x| dyn_default_owned(x, depth + 1)),
+        PTy::Slice(i) | PTy::Array(i, _) => dyn_default_owned(i, depth + 1),
+        _ => false,
+    }
+}
+
 /// The regions of a trait impl's head (RHeadSyn): None where it names no lifetime, binds none in a fn pointer type and
 /// declares no outlives, so that its regions are all its own
 pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::types::RHeadSyn>> {
@@ -1090,7 +1107,10 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
     let fn_ref = |t: &PTy| fn_ptr_ref(t, false, 0) || fn_ptr_param(t, false, &tps, 0);
     let targs = || tr.segs.last().into_iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(t) if fn_ref(t)));
-    if !generics_name_lt(g) && !names_lt(self_ty) && !path_names_lt(tr) && !fn_ref(self_ty) && !targs() {
+    // (or a trait object of the default lifetime outside a reference, `impl StaticTrait for Box<dyn Debug>`: 'static,
+    // which a goal's object must be too)
+    let dyn_static = dyn_default_owned(self_ty, 0);
+    if !generics_name_lt(g) && !names_lt(self_ty) && !path_names_lt(tr) && !fn_ref(self_ty) && !targs() && !dyn_static {
         return None;
     }
     // (`impl Tr for S<'_>`: each `'_` of the self type is a lifetime parameter of the impl of its own)
@@ -1127,7 +1147,7 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     s.bounds(g, &mut outlives, &mut ty_outlives);
     let bound = self_slots.iter().chain(trait_args.iter().flatten()).any(|&c| is_bound_code(c));
     let fn_param = fn_ptr_param(self_ty, false, &tps, 0) || last.args.iter().any(|a| matches!(a, GArg::Ty(t) if fn_ptr_param(t, false, &tps, 0)));
-    if !s.any && !bound && !fn_param && outlives.is_empty() {
+    if !s.any && !bound && !fn_param && outlives.is_empty() && !dyn_static {
         return None;
     }
     // (`T: 'this` of a type parameter: a trait obligation's regions of T outlive what 'this is there (`impl<'this, T>
