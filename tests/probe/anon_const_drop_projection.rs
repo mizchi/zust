@@ -10,9 +10,10 @@ struct Other(u8);
 // The same local name in a second const denotes a different type, with the impls reversed.
 const _: () = { struct Projection(u8); impl Drop for Other { fn drop(&mut self) { println!("other {}", self.project().0); } } impl Other { fn project(&self) -> Projection { Projection(self.0) } } };
 
+mod other { pub const answer: u8 = 10; }
 struct Tag;
 #[allow(non_upper_case_globals)]
-const _: () = { const answer: u8 = 7; fn value() -> u8 { answer } struct Data { value: u8, answer: u8 } impl Tag { fn get() -> u8 { let d = Data { value: value(), answer }; d.value + d.answer } } };
+const _: () = { const answer: u8 = 7; fn value() -> u8 { answer } struct Data { value: u8, answer: u8 } impl Tag { fn get() -> u8 { let d = Data { value: value(), answer }; d.value + d.answer + other::answer } } };
 
 fn main() {
     let mut h = Holder { list: vec![1u8, 2] };

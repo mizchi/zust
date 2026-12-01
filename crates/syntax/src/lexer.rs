@@ -3119,6 +3119,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                 && (tok(k - 3) == b"Self" || tok(k - 3).first().is_some_and(|c| c.is_ascii_uppercase()))
         };
         for (ri, r) in renames.iter().enumerate() {
+            let anon_local = lifted_anons.contains(&r.0);
             let mut k = r.0 + 1;
             while k < r.1 {
                 if let Some(&(def, _)) = renamed_imports.get(&ri) {
@@ -3127,13 +3128,14 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         k += 1;
                         continue;
                     }
-                    if scoped_use_ranges.iter().any(|&(start, end)| start <= k && k < end && k != start + 1)
-                        || k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":") {
+                    if scoped_use_ranges.iter().any(|&(start, end)| start <= k && k < end && k != start + 1) {
                         k += 1;
                         continue;
                     }
                 }
-                if toks[k].0 == 0 && tok(k) == r.2 && !no_item[k] && !member_decl[k] && !member_ref(k)
+                // A block-local item can start a path, but no module path leads into the block.
+                let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
+                if toks[k].0 == 0 && tok(k) == r.2 && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
                     && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) {
                     at.push((k, ri));
                 }
