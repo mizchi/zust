@@ -279,6 +279,9 @@ struct Inf<'p> {
     user: bool,
     /// Earliest numeric method call that requires a concrete receiver during method lookup.
     ambiguous_numeric: Option<(crate::parse::Pos, String)>,
+    /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
+    ordered_arguments: bool,
+    aggregate_expected: Option<(usize, Ty)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -338,13 +341,16 @@ pub fn infer_ctx_margs(
     gen_params: &[(String, Ty)],
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
 
-    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params)
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params, ordered);
+    let mut result = run(false);
+    if result.3.is_some() { result.3 = run(true).3; }
+    result
 }
 
 /// The concrete type before a static's pointee is coerced to a trait object.
 pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
     let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
-    let ((_, ty, _), _, _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
+    let ((_, ty, _), _, _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[], false);
     ty
 }
 
@@ -360,6 +366,7 @@ fn infer_block(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
+    ordered_arguments: bool,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
@@ -413,6 +420,8 @@ fn infer_block(
         prim_own: false,
         named_trait: None,
         ambiguous_numeric: None,
+        ordered_arguments,
+        aggregate_expected: None,
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -476,7 +485,7 @@ fn infer_block(
             s.into_of.push((v, *t));
         }
     }
-    let tail = s.block(body);
+    let tail = s.block_expected(body, if ordered_arguments { ret } else { None });
     let ret = s.ret;
     s.unify(tail, ret);
     s.finish_box_try_into();
@@ -1254,6 +1263,10 @@ impl Inf<'_> {
     }
 
     fn block(&mut self, b: &Block) -> u32 {
+        self.block_expected(b, None)
+    }
+
+    fn block_expected(&mut self, b: &Block, expected: Option<Ty>) -> u32 {
         self.scopes.push(vec![]);
         let mut res = None;
         let n = b.stmts.len();
@@ -1264,7 +1277,7 @@ impl Inf<'_> {
                     // (`let _: Rc<dyn Send> = Rc::new(x);`: the unsizing zustc does not do, set aside as typeck does)
                     let ann = ann.filter(|&t| !(matches!(pat, Pat::Wild) && self.prog.std_rc_of_dyn(t)));
                     let v = match init {
-                        Some(init) => self.expr(init),
+                        Some(init) => self.expr_expected(init, ann),
                         None => self.var(),
                     };
                     // (a fn pointer type with holes, `let x: fn(u32) -> _ = make();`: its parameters and result
@@ -1344,7 +1357,7 @@ impl Inf<'_> {
                             continue;
                         }
                     }
-                    let v = self.expr(e);
+                    let v = if i + 1 == n && !*semi { self.expr_expected(e, expected) } else { self.expr(e) };
                     if i + 1 == n && !*semi {
                         res = Some(v);
                     }
@@ -1357,6 +1370,65 @@ impl Inf<'_> {
         }
         self.scopes.pop();
         res.unwrap_or_else(|| self.known(Ty::Unit))
+    }
+
+    fn expr_expected(&mut self, e: &Expr, expected: Option<Ty>) -> u32 {
+        if !self.ordered_arguments { return self.expr(e); }
+        let mut x = e;
+        while let Expr::Paren(a) = x { x = a; }
+        let previous = self.aggregate_expected;
+        if matches!(x, Expr::Tuple(_) | Expr::Array(_) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..)) {
+            self.aggregate_expected = expected.map(|t| (x as *const Expr as usize, t));
+        }
+        let v = self.expr(e);
+        self.aggregate_expected = previous;
+        v
+    }
+
+    fn aggregate_type(&self, e: &Expr) -> Option<Ty> {
+        self.aggregate_expected.filter(|(p, _)| *p == e as *const Expr as usize).map(|(_, t)| t)
+    }
+
+    /// The written type arguments occupy the callee's named slots. Const arguments
+    /// also occupy a slot, while lifetimes and hidden impl Trait parameters do not.
+    fn written_call_args(&mut self, id: u32, args: &[GArg]) -> Option<Vec<(usize, u32)>> {
+        if !args.iter().any(|a| matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none())) { return None; }
+        let sig = &self.prog.sigs[id as usize];
+        let named = sig.generics.iter().enumerate().filter(|(_, (n, _))| {
+            !(n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(u8::is_ascii_digit))
+        }).map(|(i, _)| i);
+        let args = args.iter().filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)));
+        let skip = if sig.self_ty.is_some() || sig.impl_of.is_some() {
+            named.clone().count().saturating_sub(args.clone().count())
+        } else { usize::from(sig.trait_of.is_some()) };
+        Some(named.skip(skip).zip(args).filter_map(|(i, a)| match a {
+            GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none() => Some((i, self.ty_var(t))),
+            _ => None,
+        }).collect())
+    }
+
+    /// Apply each known parameter before looking at the next argument. The normal inference
+    /// path can unify them together; this ordering matters for the point of numeric lookup.
+    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, skip: usize, generics: &[GArg], callable: Option<u32>) -> Vec<u32> {
+        if !self.ordered_arguments || args.is_empty() {
+            return args.iter().map(|a| self.expr(a)).collect();
+        }
+        let prog = self.prog;
+        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].as_str())) {
+            let sig = &prog.sigs[f as usize];
+            let mut vars = vec![None; sig.generics.len()];
+            if let Some(written) = self.written_call_args(f, generics) {
+                for (i, v) in written { vars[i] = Some(v); }
+            }
+            sig.params.iter().skip(skip).map(|&t| self.known_g(t, &mut vars)).collect()
+        } else if let Some((ps, _)) = callable.and_then(|v| self.callable(v, args.len())) { ps } else { Vec::new() };
+        args.iter().enumerate().map(|(i, a)| {
+            let param = params.get(i).copied();
+            let expected = param.and_then(|v| self.resolve(v));
+            let v = self.expr_expected(a, expected);
+            if let Some(param) = param { self.unify(v, param); }
+            v
+        }).collect()
     }
 
     /// 式の型変数。値を作る式 (リテラル・構築・呼び出し) は結果の型も記録する
@@ -1787,16 +1859,20 @@ impl Inf<'_> {
             Expr::Tuple(xs) => {
                 let base = self.prog.tuple_base(xs.len());
                 let mut args = vec![];
+                let expected = self.aggregate_type(e);
                 for (i, x) in xs.iter().enumerate() {
-                    let v = self.expr(x);
+                    let field = match expected { Some(Ty::Struct(s)) => self.prog.structs[s as usize].fields.get(i).map(|f| f.1), _ => None };
+                    let v = self.expr_expected(x, field);
+                    if let Some(t) = field { let k = self.known(t); self.unify(v, k); }
                     args.push((i.to_string(), v));
                 }
                 self.adt_ctor(base, None, args)
             }
             Expr::Array(xs) => {
-                let el = self.var();
+                let element = match self.aggregate_type(e) { Some(Ty::Array(t, _)) => Some(*t), _ => None };
+                let el = match element { Some(t) => self.known(t), None => self.var() };
                 for x in xs {
-                    let v = self.expr(x);
+                    let v = self.expr_expected(x, element);
                     self.unify(el, v);
                 }
                 self.with(Shape::Arr(el, xs.len() as u32))
@@ -1820,7 +1896,7 @@ impl Inf<'_> {
             }
             Expr::Index(base, ix, _) => self.index(base, ix),
             Expr::For(_, p, it, body) => self.for_loop(p, it, body),
-            Expr::Block(_, _, b) => self.block(b),
+            Expr::Block(_, _, b) => self.block_expected(b, self.aggregate_type(e)),
             // (`T::BYTES` with T a type parameter: the type the impls' `BYTES` all have, `cur.add(2 * V::BYTES)`)
             Expr::Path(None, p)
                 if p.segs.len() == 2 && (self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) || p.segs[0].name == "Self") && self.prog.const_by_last.contains_key(&p.segs[1].name)
@@ -1979,8 +2055,16 @@ impl Inf<'_> {
             }
             Expr::Struct(p, fs, base) => {
                 let mut args = vec![];
+                let sid = if self.ordered_arguments {
+                    match self.aggregate_type(e).or_else(|| self.struct_by_turbofish(p).and_then(|s| self.variant_turbofish(p, s))) {
+                        Some(Ty::Struct(s)) => Some(s),
+                        _ => self.struct_by(p),
+                    }
+                } else { None };
                 for (n, x) in fs {
-                    let v = self.expr(x);
+                    let field = sid.and_then(|s| self.prog.field(s, n)).map(|(t, _)| t).filter(|&t| !self.prog.has_param(t));
+                    let v = self.expr_expected(x, field);
+                    if let Some(t) = field { let k = self.known(t); self.unify(v, k); }
                     args.push((n.clone(), v));
                 }
                 // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
@@ -2020,13 +2104,14 @@ impl Inf<'_> {
                 self.known(Ty::Unit)
             }
             Expr::If(c, t, els) => {
+                let expected = self.aggregate_type(e);
                 self.scopes.push(vec![]);
                 self.expr(c);
-                let t = self.block(t);
+                let t = self.block_expected(t, expected);
                 self.scopes.pop();
                 match els {
                     Some(x) => {
-                        let x = self.expr(x);
+                        let x = self.expr_expected(x, expected);
                         self.unify(t, x);
                         t
                     }
@@ -2046,7 +2131,8 @@ impl Inf<'_> {
             }
             Expr::Return(x, _) => {
                 if let Some(x) = x {
-                    let v = self.expr(x);
+                    let expected = if self.ordered_arguments { let ret = self.ret; self.resolve(ret) } else { None };
+                    let v = self.expr_expected(x, expected);
                     let ret = self.ret;
                     self.unify(v, ret);
                 }
@@ -2791,10 +2877,11 @@ impl Inf<'_> {
             Expr::Path(None, p) => self.fn_by(p),
             _ => None,
         };
-        let mut avs = vec![];
-        for a in args {
-            avs.push(self.expr(a));
-        }
+        let (generics, callable) = match f {
+            Expr::Path(None, p) => (p.segs.last().map_or(&[][..], |s| s.args.as_slice()), if self.ordered_arguments && callee.is_none() { ident(p).and_then(|n| self.lookup(n)) } else { None }),
+            _ => (&[][..], None),
+        };
+        let avs = self.argument_vars(args, callee, 0, generics, callable);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
@@ -2804,42 +2891,8 @@ impl Inf<'_> {
                 return self.with(Shape::Bx(avs[0]));
             }
         }
-        // (`tr::<u16>()`: the turbofish gives the callee's own type parameters, as the code generator reads them: a free
-        // fn's in order, a member's the last ones; an `impl Trait` argument's hidden parameter is not named)
-        if let (Some(id), Expr::Path(None, p)) = (callee, f) {
-            // (every argument but a lifetime has its slot: a const one (`f::<3, u8>`) is skipped but counted, also a
-            // `true` / `false` written as a type)
-            let tys: Vec<Option<&PTy>> = p.segs.last().map_or(vec![], |s| {
-                s.args
-                    .iter()
-                    .filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)))
-                    .map(|a| match a {
-                        GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none() => Some(t),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            if tys.iter().any(|t| t.is_some()) {
-                let sig = &self.prog.sigs[id as usize];
-                // (the hidden `impl Trait` parameters are `__impl` and digits, as the lowering's hidden_param has it)
-                let named: Vec<usize> = (0..sig.generics.len())
-                    .filter(|&k| {
-                        let n: &str = &sig.generics[k].0;
-                        !(n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(|c| c.is_ascii_digit()))
-                    })
-                    .collect();
-                let member = sig.self_ty.is_some() || sig.impl_of.is_some();
-                let start = if member { named.len().saturating_sub(tys.len()) } else { sig.trait_of.is_some() as usize };
-                let mut pre = vec![];
-                for (i, t) in tys.into_iter().enumerate() {
-                    let Some(t) = t else { continue };
-                    if let Some(&k) = named.get(start + i) {
-                        let v = self.ty_var(t);
-                        pre.push((k, v));
-                    }
-                }
-                self.pre_pv = pre;
-            }
+        if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
+            self.pre_pv = pre;
         }
         // (a parameter that is a fn pointer over the callee's type parameters, `f: fn(T) -> T`, and an argument that
         // is a fn item that is not generic: its signature gives them, `spawn(1 + 40, double)` with `fn double(isize)`)
@@ -3702,10 +3755,7 @@ impl Inf<'_> {
             }
             return rv;
         }
-        let mut avs = vec![];
-        for a in args {
-            avs.push(self.expr(a));
-        }
+        let mut avs = self.argument_vars(args, callee, 1, tf, None);
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
         if matches!(n, "zip" | "chain") && avs.len() == 1 {
             let mut base = self.resolve(avs[0]);
