@@ -5750,6 +5750,26 @@ impl Program {
         Some(id)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fnptr_default(&self, t: Ty, name: &str) -> Option<u32> {
+        let mut found = None;
+        for (pt, tr) in &self.fnptr_impls {
+            if !pt.map_or_else(|| self.has_kind_impl(t, tr), |pt| pt == t) {
+                continue;
+            }
+            let d = self.traits.get(tr).into_iter().flatten().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name));
+            if let Some(d) = d {
+                // (two traits' defaults of the name: not this lookup's to choose)
+                if found.is_some_and(|f| f != d) {
+                    return None;
+                }
+                found = Some(d);
+            }
+        }
+        found
+    }
+
     pub fn prim_method(&self, t: Ty, name: &str) -> Option<u32> {
         // (not a program's own `struct v128`, which is not the vector `tn` names)
         let direct = self.tn(t);
@@ -5825,6 +5845,13 @@ impl Program {
                 if let Some(&d) = self.traits.get(tr).into_iter().flatten().find(|&&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(name)) {
                     return Some(d);
                 }
+            }
+        }
+        // (a default method of a trait the program implements for a raw pointer, a fn pointer or `!`: `unpack` of
+        // `unsafe impl<'a> Unpack<'a> for *mut String` (fnptr_impls; normalize-under-binder/issue-62529-6))
+        if matches!(t, Ty::Ptr(..) | Ty::Fn(_) | Ty::Never) && !self.fnptr_impls.is_empty() {
+            if let Some(d) = self.fnptr_default(t, name) {
+                return Some(d);
             }
         }
         let mut found = None;
