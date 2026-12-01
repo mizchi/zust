@@ -2129,11 +2129,6 @@ impl Session {
         let mut deny_unused_alloc = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
-        // (unused_parens denied for the crate; or only by the attributes of items of the program's (marked); the
-        // crate's levels (parens::denied))
-        let mut deny_unused_parens = false;
-        let mut marked_parens = false;
-        let mut parens_levels = (1u8, false);
         let mut deny_trivial_casts = (false, false);
         let mut deny_unused_lifetimes = (false, false);
         let mut deny_mismatched_lts = false;
@@ -2275,24 +2270,6 @@ impl Session {
             deny_unused_alloc = lint("unused_allocation")
                 || (!levels.contains(&"unused_allocation") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             deny_unused_mut = lint("unused_mut") || (!levels.contains(&"unused_mut") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
-            // (unused_parens: the crate's level of it and whether `warnings` is denied, which makes it an error while it
-            // is at warn (parens::crate_levels, from the head's inner attributes in order). Read where the head denies
-            // something, or the attributes an item of the program's starts with do (`#[deny(unused_parens)] fn f`):
-            // those items are checked then, under the crate's levels)
-            let marked = || {
-                items[..user_src].iter().any(|it| {
-                    src.as_bytes().get(it.start) == Some(&b'#')
-                        && src.get(it.start..it.end).is_some_and(|t| {
-                            let head = leading_attrs(t);
-                            (head.contains("deny") || head.contains("forbid")) && (head.contains("unused") || head.contains("warnings"))
-                        })
-                })
-            };
-            if !levels.is_empty() || marked() {
-                parens_levels = parens::crate_levels(own_src0);
-                deny_unused_parens = parens::denied(parens_levels);
-                marked_parens = !deny_unused_parens && marked();
-            }
             for (k, n) in ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"].iter().enumerate() {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
             }
@@ -2302,12 +2279,15 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if deny_unused_parens || marked_parens {
+        if (own_src0.contains("unused") || own_src0.contains("warnings"))
+            && (own_src0.contains("deny") || own_src0.contains("forbid"))
+        {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(around) = parens::levels_around(own0) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens_levels, &around) {
+            let offset = src0.len() - own_src0.len();
+            if let Some(around) = parens::levels_around(own0, offset) {
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
                     return Err(e);
                 }
             }

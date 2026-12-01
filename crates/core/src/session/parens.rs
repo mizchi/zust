@@ -314,21 +314,26 @@ fn apply(at: &mut Levels, level: u8, names: u8) {
     }
 }
 
+/// A lint attribute's source position and the interval it governs, in original source bytes.
+#[derive(Clone, Copy)]
+pub(super) struct ScopedLevel {
+    attr: usize,
+    start: usize,
+    end: usize,
+    level: u8,
+    names: u8,
+}
+
 /// The first unnecessary parentheses in the crate's own fns (on its first `own_lines` lines; all of them at 0) and its
 /// consts' and statics' values, where the lint is denied: by the crate's levels, then those of the modules, impls and
-/// traits around (levels_around: line ranges), then the attributes in the item's text. `line:col: unnecessary
+/// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
 /// parentheses around ..`, at the `(`
-pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: usize, crate_levels: Levels, around: &[(usize, usize, u8, u8)]) -> Option<String> {
+pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
     // (the starts of the lines of the source as written, read once something is found)
     let mut lines0: Option<Vec<usize>> = None;
+    let scope_marked = !around.is_empty();
     for it in items.iter().filter(|it| own_lines == 0 || it.line <= own_lines) {
         let text = src.get(it.start..it.end).unwrap_or("");
-        // (the levels of the blocks it is in, or that are in it (a fn's inner attribute), outer ones first)
-        let mut base = crate_levels;
-        let last = it.line + text.matches('\n').count();
-        for &(_, _, level, names) in around.iter().filter(|r| r.0 <= last && it.line <= r.1) {
-            apply(&mut base, level, names);
-        }
         let body = text[super::leading_attrs(text).len()..].trim_start();
         // (past the visibility: `pub`, `pub(crate)`)
         let body = match body.strip_prefix("pub").map(str::trim_start) {
@@ -343,7 +348,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
             continue;
         }
         let attrs = if text.contains("unused") || text.contains("warnings") { super::lint_attrs(text, "unused_parens") } else { vec![] };
-        if !denied(base) && !attrs.iter().any(|a| a.2 > 0) {
+        if !denied(crate_levels) && !scope_marked && attrs.is_empty() {
             continue;
         }
         // (parentheses around types, of any item)
@@ -368,27 +373,44 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         if found.is_empty() && types.is_empty() {
             continue;
         }
-        // (at a place of the item's text: the levels around it, then each attribute that covers it, in order)
-        let denied_at = |o: usize| {
-            let mut at = base;
-            for &(_, _, level, names) in attrs.iter().filter(|a| a.0 <= o && o < a.1) {
-                apply(&mut at, level, names);
+        let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+        let first_col = it.start - src[..it.start].rfind('\n').map_or(0, |k| k + 1);
+        let original_at = |o: usize| {
+            let row = starts.partition_point(|&offset| offset <= o) - 1;
+            let column = o - starts[row] + if row == 0 { first_col } else { 0 };
+            l0.get(it.line - 1 + row).map(|&ls| ls + column)
+        };
+        // An item's outer attribute precedes an inner one in its body; a later statement attribute overrides both.
+        let local: Vec<_> = attrs.iter().filter_map(|&(a, z, level, names)| {
+            Some(ScopedLevel { attr: original_at(a)?, start: original_at(a)?, end: original_at(z)?, level, names })
+        }).collect();
+        let mut levels: Vec<_> = around.iter().chain(&local).collect();
+        levels.sort_by_key(|l| l.attr);
+        let denied_at = |pos: usize| {
+            let mut at = crate_levels;
+            for l in levels.iter().filter(|l| l.start <= pos && pos < l.end) {
+                apply(&mut at, l.level, l.names);
             }
             denied(at)
         };
-        let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
         // (the first of the item's: an expression's or a type's, whichever comes first in its text)
         let mut first: Option<(usize, &'static str)> = None;
         let mut placed = |o: usize, what: &'static str, first: &mut Option<(usize, &'static str)>| {
-            if first.is_some_and(|f| f.0 <= o) || !denied_at(o) {
+            if first.is_some_and(|f| f.0 <= o) {
                 return;
             }
             let abs = it.start + o;
             let ls = src[..abs].rfind('\n').map_or(0, |k| k + 1);
             let le = src[abs..].find('\n').map_or(src.len(), |k| abs + k);
             let line = it.line + text[..o].matches('\n').count();
-            let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
-            if l0.get(line - 1).is_some_and(|&s| src0[s..].split('\n').next() == Some(&src[ls..le])) {
+            let Some(&ls0) = l0.get(line - 1) else { return };
+            // Module flattening can blank a header or closing brace beside the item on this line.
+            // Verify the item's own part of the line at its original byte column.
+            let from = ls.max(it.start);
+            let to = le.min(it.end);
+            let original = ls0 + (abs - ls);
+            if src0.get(ls0 + (from - ls)..ls0 + (to - ls)) == Some(&src[from..to]) && denied_at(original) {
                 *first = Some((o, what));
             }
         };
@@ -460,16 +482,14 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
     at
 }
 
-/// The `allow` / `expect` / `warn` of the lint (of unused_parens, `unused` or `warnings`) that cover more than the item
+/// The levels of the lint (of unused_parens, `unused` or `warnings`) that cover more than the item
 /// or statement they are written on, which the items' text does not show, read from the source as written past its
 /// literals and comments: one on a `mod` (its header is gone from the flattened text), an `impl` or a `trait` (their
-/// members are items of their own), or an inner one past the crate's head. Each as the lines of the block it covers,
-/// its level and names (super::lint_attr), outer ones first. None where what one covers is not known (`#[allow(..)]
-/// mod x;`): the lint is left off then. A deny there is not followed (what it would report is missed, never more)
-pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
+/// members are items of their own), or an inner one past the crate's head. Each keeps the byte range of its block and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
+/// mod x;`): the lint is left off then. A deny on an out-of-line module is skipped
+pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
-    let line = |at: usize| 1 + b[..at].iter().filter(|&&c| c == b'\n').count();
     let skip = |i: usize| skip_space(b, i);
     let word = |i: usize, w: &str| b[i..].starts_with(w.as_bytes()) && !b.get(i + w.len()).is_some_and(|&c| id(c));
     // (the blocks open, and the attributes waiting for the end of theirs: where each is, its `{`, level and names)
@@ -487,7 +507,9 @@ pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
             b'{' => open.push(i),
             b'}' => {
                 let o = open.pop()?;
-                out.extend(waiting.iter().filter(|w: &&(usize, usize, u8, u8)| w.1 == o).map(|w| (w.0, line(o), line(i), w.2, w.3)));
+                out.extend(waiting.iter().filter(|w: &&(usize, usize, u8, u8)| w.1 == o).map(|w| ScopedLevel {
+                    attr: offset + w.0, start: offset + o, end: offset + i, level: w.2, names: w.3,
+                }));
             }
             b'#' if b.get(i + 1) == Some(&b'[') || (b.get(i + 1) == Some(&b'!') && b.get(i + 2) == Some(&b'[')) => {
                 let at = i;
@@ -495,7 +517,7 @@ pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
                 let close = super::attr_close(b, if inner { i + 2 } else { i + 1 })?;
                 i = close + 1;
                 let text: String = src0[if inner { at + 3 } else { at + 2 }..close].chars().filter(|c| !c.is_whitespace()).collect();
-                let lint = super::lint_attr(&text, "unused_parens").filter(|l| l.0 == 0);
+                let lint = super::lint_attr(&text, "unused_parens");
                 if inner {
                     match (lint, open.last()) {
                         (None, _) => {}
@@ -528,11 +550,16 @@ pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
                 // (its block: the first `{` on, before any `;`)
                 while j < b.len() && b[j] != b'{' {
                     if b[j] == b';' {
-                        return None;
+                        if level == 0 {
+                            return None;
+                        }
+                        break;
                     }
                     j = super::literal_or_comment_end(b, j).unwrap_or(j + 1).max(j + 1);
                 }
-                waiting.push((at, j, level, names));
+                if b.get(j) == Some(&b'{') {
+                    waiting.push((at, j, level, names));
+                }
                 continue;
             }
             c if !c.is_ascii_whitespace() => head = false,
@@ -543,8 +570,7 @@ pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
     if !open.is_empty() {
         return None;
     }
-    out.sort_by_key(|r| r.0);
-    Some(out.into_iter().map(|(_, a, z, level, names)| (a, z, level, names)).collect())
+    Some(out)
 }
 
 /// The `(`s of parenthesized types rustc finds unnecessary in an item's text (its offsets, in order): around a type in a

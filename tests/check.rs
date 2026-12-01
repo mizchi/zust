@@ -4420,7 +4420,7 @@ fn unused_parens_levels() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let e = |line: usize, col: usize, what: &str| Some((line, col, format!("unnecessary parentheses around {what}")));
     // (the review's finding each is for: 1 the crate's `warnings`, 2 an item's deny under the crate's allow, 4 strings
-    // and comments, 5 the lint and `warnings` apart, 6 modules, impls and traits)
+    // and comments, 5 the lint and `warnings` apart, 6 modules, impls and traits, 7 source scopes and activation)
     for (finding, src, want) in [
         (1, "#![deny(warnings)]\n#![allow(warnings)]\nfn main() { let _ = (1); }\n", None),
         (1, "#![deny(warnings)]\n#![warn(warnings)]\nfn main() { let _ = (1); }\n", None),
@@ -4447,6 +4447,14 @@ fn unused_parens_levels() {
         (6, "#![deny(warnings)]\n#[allow(warnings)]\nmod m {\n    pub fn f() { let _ = (1); }\n}\nfn main() { m::f(); }\n", None),
         (6, "#![deny(warnings)]\nstruct S;\n#[allow(warnings)]\nimpl S {\n    fn f() { let _ = (1); }\n}\nfn main() { S::f(); }\n", None),
         (6, "#![deny(warnings)]\nmod m {\n    #![allow(warnings)]\n    pub fn f() { let _ = (1); }\n}\nfn main() { m::f(); let _ = (2); }\n", e(6, 29, "assigned value")),
+        (7, "#![deny(unused_parens)]\n#[allow(unused_parens)]\nmod allowed {\n    fn f() { let _ = (1); }\n} fn main() { let _ = (2); }\n", e(5, 23, "assigned value")),
+        (7, "#![deny(unused_parens)]\n#[allow(unused_parens)] mod a { pub fn ok() { let _ = (1); } } mod b { pub fn bad() { let _ = (2); } }\nfn main() {}\n", e(2, 95, "assigned value")),
+        (7, "#[allow(unused_parens)] mod outer { #[deny(unused_parens)] mod inner { pub fn bad() { let _ = (1); } } }\nfn main() {}\n", e(1, 95, "assigned value")),
+        (7, "#[deny(unused_parens)] mod outer { #[allow(unused_parens)] mod inner { pub fn ok() { let _ = (1); } } pub fn bad() { let _ = (2); } }\nfn main() {}\n", e(1, 126, "assigned value")),
+        (7, "struct S;\n#[deny(unused_parens)] impl S { fn f() { let _ = (3); } }\nfn main() {}\n", e(2, 50, "assigned value")),
+        (7, "fn main() {\n    #[deny(unused_parens)]\n    let _ = (17);\n}\n", e(3, 13, "assigned value")),
+        (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    #[allow(unused_parens)] let _ = (1);\n    let _ = (2);\n}\n", e(5, 13, "assigned value")),
+        (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    let _ = (1);\n}\n", e(4, 13, "assigned value")),
     ] {
         let d = s.check(src);
         match want {
@@ -4454,6 +4462,9 @@ fn unused_parens_levels() {
             Some(w) => assert_eq!(d.first().map(|d| (d.line, d.col, d.msg.clone())), Some(w), "finding {finding}: {src:?}"),
         }
     }
+    let padded = format!("// {}\n#![deny(unused_parens)]\nfn main() {{ let _ = (1); }}", "x".repeat(4500));
+    let ds = s.check(&padded);
+    assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.clone())), e(3, 21, "assigned value"));
 }
 
 #[test]
