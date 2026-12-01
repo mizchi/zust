@@ -229,6 +229,12 @@ fn num_suffix(t: &str) -> (bool, String) {
     (float, suf.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExpectedSite {
+    Expr(*const Expr),
+    MethodReceiver(*const Expr),
+}
+
 struct Inf<'p> {
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
@@ -281,7 +287,7 @@ struct Inf<'p> {
     ambiguous_numeric: Option<(crate::parse::Pos, String)>,
     /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
     ordered_arguments: bool,
-    aggregate_expected: Option<(usize, Ty)>,
+    aggregate_expected: Option<(ExpectedSite, Ty)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -741,16 +747,6 @@ impl Inf<'_> {
             return None;
         }
         self.elem_of(v)
-    }
-
-    fn receiver_args(&mut self, id: u32, recv: u32, vars: &mut Vec<Option<u32>>) {
-        let sig = &self.prog.sigs[id as usize];
-        if sig.trait_of.is_some() {
-            vars[0] = Some(recv);
-        } else if let Some(st) = sig.self_ty {
-            let k = self.known_g(st, vars);
-            self.unify(k, recv);
-        }
     }
 
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
@@ -1377,6 +1373,25 @@ impl Inf<'_> {
         res.unwrap_or_else(|| self.known(Ty::Unit))
     }
 
+    fn receiver_args(&mut self, id: u32, recv: u32, vars: &mut Vec<Option<u32>>) {
+        let sig = &self.prog.sigs[id as usize];
+        if sig.trait_of.is_some() {
+            vars[0] = Some(recv);
+        } else if let Some(st) = sig.self_ty {
+            let k = self.known_g(st, vars);
+            self.unify(k, recv);
+        }
+    }
+
+    /// A trait impl on an integer or its autoref can resolve the call before integer fallback.
+    fn integer_trait_method(&self, method: &str) -> bool {
+        self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
+            // Generic declarations without a fixed receiver are left to ordinary method lookup.
+            tr.is_empty() || [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize]
+                .into_iter().any(|t| self.prog.implements(t, tr) || [false, true].into_iter().any(|m| self.prog.implements(Ty::Ref(m, intern(t)), tr)))
+        })
+    }
+
     fn expr_expected(&mut self, e: &Expr, expected: Option<Ty>) -> u32 {
         if !self.ordered_arguments { return self.expr(e); }
         let mut x = e;
@@ -1389,16 +1404,19 @@ impl Inf<'_> {
             }
         }
         let previous = self.aggregate_expected;
-        if matches!(x, Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::MethodCall(..)) {
-            self.aggregate_expected = expected.map(|t| (x as *const Expr as usize, t));
-        }
+        let site = match x {
+            Expr::MethodCall(recv, ..) => Some(ExpectedSite::MethodReceiver(recv.as_ref())),
+            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) => Some(ExpectedSite::Expr(x)),
+            _ => None,
+        };
+        self.aggregate_expected = site.zip(expected);
         let v = self.expr(e);
         self.aggregate_expected = previous;
         v
     }
 
     fn aggregate_type(&self, e: &Expr) -> Option<Ty> {
-        self.aggregate_expected.filter(|(p, _)| *p == e as *const Expr as usize).map(|(_, t)| t)
+        self.aggregate_expected.filter(|(p, _)| *p == ExpectedSite::Expr(e)).map(|(_, t)| t)
     }
 
     /// The written type arguments occupy the callee's named slots. Const arguments
@@ -2213,7 +2231,7 @@ impl Inf<'_> {
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
                 }
-                self.method_call(recv, name, tf, args, self.aggregate_type(e))
+                self.method_call(recv, name, tf, args)
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
@@ -2564,7 +2582,7 @@ impl Inf<'_> {
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if matches!(&**q, PTy::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
                 let target = self.ty_var(q);
-                let r = self.method_call(x, "try_into", &vec![], &[], expected);
+                let r = self.method_call(x, "try_into", &vec![], &[]);
                 let rb = self.prog.struct_index["Result"];
                 let ev = self.var();
                 let want = self.adt(rb, vec![target, ev]);
@@ -3242,18 +3260,10 @@ impl Inf<'_> {
         None
     }
 
-    /// A trait impl on an integer or its autoref can resolve the call before integer fallback.
-    fn integer_trait_method(&self, method: &str) -> bool {
-        self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
-            // Generic declarations without a fixed receiver are left to ordinary method lookup.
-            tr.is_empty() || [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize]
-                .into_iter().any(|t| self.prog.implements(t, tr) || [false, true].into_iter().any(|m| self.prog.implements(Ty::Ref(m, intern(t)), tr)))
-        })
-    }
-
-    fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> u32 {
+    fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        let expected = self.aggregate_expected.filter(|(site, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, t)| t);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
