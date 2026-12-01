@@ -1249,6 +1249,17 @@ const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } 
     }
 
     #[test]
+    fn anon_const_items_with_observable_names_keep_their_scope() {
+        let src = r##"struct A; struct B;
+const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };
+const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u8 { FLAG } } };"##;
+        let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
+        let out = hoist_nested_items(&flat).unwrap_or(flat);
+        assert!(out.contains("const _: () = { const N: usize = 7;"), "{out}");
+        assert!(out.contains("const _: () = { #[unsafe(no_mangle)] static FLAG"), "{out}");
+    }
+
+    #[test]
     fn lifted_foreign_statics_keep_their_link_symbols() {
         let src = r#"struct A; struct B;
 const _: () = { const N: u8 = 1; unsafe extern "C" { static X: u8; } impl A { fn get() -> u8 { unsafe { X + N } } } };
@@ -2444,8 +2455,28 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
         if outer_impl && depends_on_local {
             // A trait declaration or import can introduce methods without a reference to the trait name.
-            // Preserve the original block when lifting its items would change lexical resolution.
-            return Some(if scoped_traits { AnonBody::Keep } else { AnonBody::HoistTogether });
+            // Likewise, a linker symbol or a name observed by a macro cannot always be renamed as a Rust token.
+            let observes_names = scoped_traits || (k + 1..j).any(|q| {
+                if ident(q) {
+                    return matches!(tok(q), b"no_mangle" | b"stringify" | b"asm" | b"global_asm");
+                }
+                if toks[q].0 != 2 { return false; }
+                let lit = tok(q);
+                // Named format fields and widths can refer to block items, including unit constructors and
+                // helpers. Literal escapes can spell the delimiters or identifiers themselves.
+                if lit.windows(2).any(|w| matches!(w, b"\\x" | b"\\u")) { return true; }
+                lit.split(|&c| c == b'{').skip(1).any(|field| {
+                    let field = field.split(|&c| c == b'}').next().unwrap_or_default();
+                    field.split(|&c| !is_ident_cont(c)).any(|part| {
+                        // A zero-padding flag can precede a width name directly, as in "{:0N$}".
+                        let Some(start) = part.iter().position(|&c| is_ident_start(c)) else { return false };
+                        let word = &part[start..];
+                        names.contains(&word) || values.contains(&word) || (k + 1..j).any(|r| ident(r) && tok(r) == word
+                            && (matches!(tok(r - 1), b"fn" | b"static") || tok(r - 1) == b"mut" && r > k + 1 && tok(r - 2) == b"static"))
+                    })
+                })
+            });
+            return Some(if observes_names { AnonBody::Keep } else { AnonBody::HoistTogether });
         }
         i = end + 1;
     }
