@@ -8534,3 +8534,17 @@ fn part106_ref_mut_bindings_of_parameter_patterns() {
     errors_at("pub fn f5((ref mut v, _w): (u8, u8)) -> u8 { *v = 1; *v }\npub fn f6(ref mut x: u8) -> u8 { *x += 1; *x }\npub fn f7([ref mut a, _]: [u8; 2]) -> u8 { *a = 3; *a }\npub struct P { pub a: u8 }\npub fn f8(P { ref mut a }: P) -> u8 { *a = 4; *a }\npub fn g() -> u8 { let c = |(ref mut a, _b): (u8, u8)| { *a += 1; *a }; c((1, 2)) }\nfn main() {}\n", &[], "ref mut parameter patterns");
     errors_at("pub fn k(t: (u8, u8)) -> u8 { let (ref mut a, _) = t; *a += 1; *a }\nfn main() {}\n", &[(1, "not declared as mutable")], "ref mut of a local not mut");
 }
+
+#[test]
+fn part106_bounds_apart_in_lifetimes_only() {
+    // (two bounds of one trait on one type that differ in lifetimes only, as parameters' bounds or where clauses, on a
+    // struct, a fn or a trait's `Self` (lifetimes/issue-34979): E0283 at the first not under a binder of its own; the
+    // same bound twice, or other types, is not; each checked against rustc 1.97)
+    errors_at("pub trait Foo {}\nimpl<'a, T> Foo for &'a T {}\nstruct Ctx<'a>(&'a ())\nwhere\n    &'a (): Foo,\n    &'static (): Foo;\nfn main() {}\n", &[(5, "cannot satisfy")], "where clauses apart in lifetimes");
+    errors_at("pub trait Tr<'x> {}\npub fn f2<'a, T: Tr<'a> + Tr<'static>>(_t: T) {}\nfn main() {}\n", &[(2, "cannot satisfy `T: Tr<'a>`")], "bounds apart in lifetimes");
+    errors_at("pub trait Tr<'x> {}\npub fn f6<'a, T>(_t: T)\nwhere\n    T: for<'x> Tr<'x>,\n    T: Tr<'a>,\n{}\nfn main() {}\n", &[(5, "cannot satisfy `T: Tr<'a>`")], "one under a binder");
+    errors_at("pub trait Tr<'x> {}\npub trait Tr2<X> {}\npub fn f1<'a, T: Tr<'a> + Tr<'a>>(_t: T) {}\npub fn f4<T: Tr2<u8> + Tr2<u16>>(_t: T) {}\npub fn f8<'a, 'b, T: Tr2<&'a u8> + Tr2<&'b u16>>(_t: T) {}\nfn main() {}\n", &[], "bounds told apart");
+    // (one bound under binders of two names, `T: for<'a> Lifetime<'a>` and `for<'x> T: Lifetime<'x>`, is one bound
+    // (dropck/dropck_traits))
+    errors_at("pub trait Lifetime<'a> {}\npub struct Foo2<T: for<'a> Lifetime<'a>>(T) where for<'x> T: Lifetime<'x>;\nfn main() {}\n", &[], "one bound under two binders");
+}

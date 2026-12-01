@@ -270,6 +270,9 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()>
             })),
         }
     }
+    if let Some(e) = ambiguous_bounds(g) {
+        return Err(e);
+    }
     for (t, bs) in &g.preds {
         // (Bounds on anything other than type parameters are skipped)
         let PTy::Path(None, p) = t else { continue };
@@ -289,6 +292,97 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()>
         }
     }
     Ok(())
+}
+
+/// A text without its lifetimes, and the commas and angle brackets they leave (`Tr<'a>` and `Tr<'static>` are `Tr`,
+/// `&'a()` is `&()`)
+fn erase_lts(x: &str) -> String {
+    let mut out = String::with_capacity(x.len());
+    let mut it = x.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\'' {
+            while it.peek().is_some_and(|d| d.is_alphanumeric() || *d == '_') {
+                it.next();
+            }
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    loop {
+        let n = out.replace("<,", "<").replace(",,", ",").replace(",>", ">").replace("<>", "");
+        if n == out {
+            return out;
+        }
+        out = n;
+    }
+}
+
+/// E0283: two bounds of one trait on one type that differ in lifetimes only (`T: Tr<'a> + Tr<'b>`, `where &'a ():
+/// Foo, &'static (): Foo`, `for<'x> Tr<'x> + Tr<'a>`): rustc's selection does not tell where clauses apart by
+/// regions, so proving either is ambiguous. Reported at the first that is not under a binder of its own, as rustc does
+/// (lifetimes/issue-34979.rs). Not a bound with bindings or `Fn(..)` sugar
+fn ambiguous_bounds(g: &Generics) -> Option<String> {
+    let declared: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+    // ((subject, bound) erased, as written, where, whether under a binder of its own, as written with the binder's
+    // lifetimes by their order)
+    let mut seen: Vec<((String, String), String, crate::parse::Pos, bool, String)> = vec![];
+    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), bs.as_slice())) } else { None }).chain(g.preds.iter().map(|(t, bs)| (crate::parse::ty_text(t), bs.as_slice())));
+    for (subj, bs) in subjects {
+        if subj.starts_with('\'') {
+            continue;
+        }
+        for b in bs {
+            let Bound::Trait(false, p) = b else { continue };
+            let Some(last) = p.segs.last() else { continue };
+            if last.fn_args.is_some() || last.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) {
+                continue;
+            }
+            let bound = crate::parse::path_text(p);
+            let written = format!("{subj}: {bound}");
+            if !written.contains('\'') {
+                continue;
+            }
+            let key = (erase_lts(&subj), erase_lts(&bound));
+            // (the binder's lifetimes (none declared, nor 'static or '_) by their order: `for<'a> T: Lifetime<'a>` and
+            // `T: for<'x> Lifetime<'x>` are one bound (dropck/dropck_traits.rs))
+            let mut binder: Vec<&str> = vec![];
+            let mut norm = String::with_capacity(written.len());
+            let mut it = written.char_indices().peekable();
+            while let Some((i, c)) = it.next() {
+                if c != '\'' {
+                    norm.push(c);
+                    continue;
+                }
+                let mut j = i + 1;
+                while let Some(&(k, d)) = it.peek() {
+                    if d.is_alphanumeric() || d == '_' {
+                        j = k + d.len_utf8();
+                        it.next();
+                    } else {
+                        break;
+                    }
+                }
+                let l = &written[i..j];
+                if l == "'static" || l == "'_" || declared.contains(&l) {
+                    norm.push_str(l);
+                } else {
+                    let k = binder.iter().position(|b| *b == l).unwrap_or_else(|| {
+                        binder.push(l);
+                        binder.len() - 1
+                    });
+                    norm.push_str(&format!("'#{k}"));
+                }
+            }
+            let hr = !binder.is_empty();
+            if let Some((_, w0, at0, hr0, _)) = seen.iter().find(|s| s.0 == key && s.4 != norm) {
+                let (at, shown) = if *hr0 && !hr { (p.pos, written.clone()) } else { (*at0, w0.clone()) };
+                let m = format!("type annotations needed: cannot satisfy `{shown}` (E0283)");
+                return Some(if at.line != 0 { format!("{}:{}: {m}", at.line, at.col + 1) } else { m });
+            }
+            seen.push((key, written, p.pos, hr, norm));
+        }
+    }
+    None
 }
 
 /// The names of the concrete types bounded in the where clauses of an item (`where u64: Sized` → u64 is not a
