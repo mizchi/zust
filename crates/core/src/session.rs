@@ -3083,6 +3083,9 @@ impl Session {
         if let Some(e) = gat_static_lifetime_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = supertrait_lifetime_error(&src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
             return Err(e);
         }
@@ -15116,6 +15119,171 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
                 let line = src[..abs].matches('\n').count() + 1;
                 let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
                 return Some(format!("{line}:{col}: lifetime bound not satisfied: `{g}` asks `{arg}: 'static` (E0478)"));
+            }
+        }
+    }
+    None
+}
+
+/// E0803: an impl of a trait whose supertrait takes the trait's lifetimes (`trait T2<'x, 'y>: T1<'x>`), for a type of
+/// which the program's impls of the supertrait give it only with other lifetimes (`impl<'a, 'b> T2<'a, 'b> for S<'a,
+/// 'b>` asks `S<'a, 'b>: T1<'a>`, and `impl<'a, 'b> T1<'b> for S<'a, 'b>` gives T1 for the type's second lifetime): the
+/// two would have to be one, rustc's "cannot infer an appropriate lifetime .. due to conflicting requirements" at the
+/// self type (traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs). Read from the headers' texts, of traits and
+/// types with lifetime parameters only, and impls whose headers bound none of their lifetimes
+fn supertrait_lifetime_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    // (a header's text without whitespace but between two identifier characters, comments blanked)
+    fn norm(t: &str) -> String {
+        let t = blank_comments(t);
+        let w = |c: char| c.is_alphanumeric() || c == '_';
+        let cs: Vec<char> = t.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i].is_whitespace() {
+                let j = (i..cs.len()).find(|&j| !cs[j].is_whitespace()).unwrap_or(cs.len());
+                if out.chars().last().is_some_and(w) && cs.get(j).is_some_and(|&c| w(c)) {
+                    out.push(' ');
+                }
+                i = j;
+                continue;
+            }
+            out.push(cs[i]);
+            i += 1;
+        }
+        out
+    }
+    // (`Name<'a,'b>` or `Name`: the name and its lifetime arguments; None where an argument is no lifetime)
+    fn path_lts(t: &str) -> Option<(String, Vec<String>)> {
+        let t = t.trim();
+        let name: String = t.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if name.is_empty() {
+            return None;
+        }
+        let rest = t[name.len()..].trim();
+        if rest.is_empty() {
+            return Some((name, vec![]));
+        }
+        let inner = rest.strip_prefix('<')?.strip_suffix('>')?;
+        let args: Vec<String> = inner.split(',').map(|a| a.trim().to_string()).collect();
+        args.iter().all(|a| a.starts_with('\'') && a[1..].chars().all(|c| c.is_alphanumeric() || c == '_')).then_some((name, args))
+    }
+    // (traits: name, lifetime parameters, supertraits as (name, arguments))
+    let mut traits: Vec<(String, Vec<String>, Vec<(String, Vec<String>)>)> = vec![];
+    // (impls: trait name, its arguments, the self type's name, its arguments, the impl's lifetimes, the offset of the
+    // self type in src)
+    let mut impls: Vec<(String, Vec<String>, String, Vec<String>, Vec<String>, usize)> = vec![];
+    for it in &items[..user.min(items.len())] {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader | ItemKind::TraitHeader) {
+            continue;
+        }
+        let raw = src.get(it.start..it.end).unwrap_or("");
+        let head_raw = &raw[..raw.find('{').unwrap_or(raw.len())];
+        if !head_raw.contains('\'') {
+            continue;
+        }
+        let h = norm(head_raw);
+        let h = h.trim();
+        let h = h.strip_prefix("pub ").unwrap_or(h);
+        if let Some(r) = h.strip_prefix("trait ") {
+            if r.contains("where") {
+                continue;
+            }
+            let (head, sups) = match r.find(':') {
+                Some(c) if !r[c..].starts_with("::") => (&r[..c], &r[c + 1..]),
+                _ => continue,
+            };
+            let Some((name, params)) = path_lts(head) else { continue };
+            let mut ss = vec![];
+            for b in sups.split('+') {
+                if let Some(x) = path_lts(b).filter(|x| !x.1.is_empty()) {
+                    ss.push(x);
+                }
+            }
+            if !ss.is_empty() {
+                traits.push((name, params, ss));
+            }
+            continue;
+        }
+        let Some(r) = h.strip_prefix("impl") else { continue };
+        let (gens, r) = match r.strip_prefix('<') {
+            Some(g) => match g.find('>') {
+                Some(e) => (&g[..e], &g[e + 1..]),
+                None => continue,
+            },
+            None => ("", r),
+        };
+        // (an impl that bounds its lifetimes, or has a where clause: not read)
+        if gens.contains(':') || r.contains("where") {
+            continue;
+        }
+        let lts: Vec<String> = gens.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect();
+        if lts.iter().any(|l| !l.starts_with('\'')) {
+            continue;
+        }
+        // (`for` as a word: `T1<'b>for S<'a,'b>`, the text's spaces gone where no identifiers meet)
+        let Some(f) = r.match_indices("for ").map(|(i, _)| i).find(|&i| i > 0 && !r[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')) else { continue };
+        let (Some((tr, targs)), Some((st, sargs))) = (path_lts(&r[..f]), path_lts(&r[f + 4..])) else { continue };
+        // (the self type's place as written)
+        let at = head_raw.rfind(&format!("for {st}")).or_else(|| head_raw.rfind(" for").map(|k| k + 1)).map_or(it.start, |k| {
+            let k = k + 3;
+            it.start + k + head_raw[k..].len() - head_raw[k..].trim_start().len()
+        });
+        impls.push((tr, targs, st, sargs, lts, at));
+    }
+    if traits.is_empty() {
+        return None;
+    }
+    for (tr, targs, st, sargs, lts, at) in &impls {
+        let Some((_, params, sups)) = traits.iter().find(|t| &t.0 == tr) else { continue };
+        if params.len() != targs.len() {
+            continue;
+        }
+        let subst = |l: &str| -> String { params.iter().position(|p| p == l).map_or(l.to_string(), |k| targs[k].clone()) };
+        for (sup, sargs_t) in sups {
+            let req: Vec<String> = sargs_t.iter().map(|l| subst(l)).collect();
+            // (the impls of the supertrait for the self type's name)
+            let cands: Vec<&(String, Vec<String>, String, Vec<String>, Vec<String>, usize)> = impls.iter().filter(|c| &c.0 == sup && &c.2 == st && c.3.len() == sargs.len() && c.1.len() == req.len()).collect();
+            if cands.is_empty() {
+                continue;
+            }
+            let fits = |c: &(String, Vec<String>, String, Vec<String>, Vec<String>, usize)| -> Result<(), String> {
+                let mut bind: Vec<(String, String)> = vec![];
+                for (cl, sl) in c.3.iter().zip(sargs) {
+                    if c.4.contains(cl) {
+                        match bind.iter().find(|b| &b.0 == cl) {
+                            Some(b) if &b.1 != sl => return Err(sl.clone()),
+                            Some(_) => {}
+                            None => bind.push((cl.clone(), sl.clone())),
+                        }
+                    } else if cl != sl {
+                        return Err(sl.clone());
+                    }
+                }
+                for (dl, rl) in c.1.iter().zip(&req) {
+                    let got = if c.4.contains(dl) { bind.iter().find(|b| &b.0 == dl).map(|b| b.1.clone()) } else { Some(dl.clone()) };
+                    if let Some(g) = got {
+                        if &g != rl {
+                            return Err(if lts.contains(&g) { g } else { rl.clone() });
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let mut bad = None;
+            for c in &cands {
+                match fits(c) {
+                    Ok(()) => {
+                        bad = None;
+                        break;
+                    }
+                    Err(l) => bad = bad.or(Some(l)),
+                }
+            }
+            if let Some(l) = bad {
+                let line = src[..*at].matches('\n').count() + 1;
+                let col = at - src[..*at].rfind('\n').map_or(0, |p| p + 1) + 1;
+                return Some(format!("{line}:{col}: cannot infer an appropriate lifetime for lifetime parameter `{l}` due to conflicting requirements: `{st}` implements `{sup}` for other lifetimes (E0803)"));
             }
         }
     }
