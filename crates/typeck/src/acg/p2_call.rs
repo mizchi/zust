@@ -657,15 +657,17 @@ impl Cx<'_> {
     /// In a generic fn's instance, the U of its bound `T: Into<U>` whose T is t there (foldhash's `x.into() << n` with
     /// `T: Into<u128>`): what `x.into()` of a `x: T` converts to when nothing is expected of it (#256). None without
     /// such a bound, or with two that disagree
-    fn into_bound_target(&self, t: Ty) -> Option<Ty> {
+    fn into_bound_target(&self, recv: &Expr, t: Ty) -> Option<Ty> {
         if self.env.params.is_empty() {
             return None;
         }
         let sig = self.prog.sigs.get(self.root as usize)?;
+        // A and B can instantiate to the same concrete type with different Into targets.
+        let declared = self.gen_ty(recv, 0).filter(|t| matches!(t, Ty::Param(_))).unwrap_or(t);
         let mut found = None;
         for (i, (g, bs)) in sig.generics.iter().enumerate() {
             // (x's type as the type inference left it, the parameter (by its index alone), or as the instance makes it)
-            let hit = match t {
+            let hit = match declared {
                 Ty::Param(k) => k as usize == i,
                 _ => self.env.params.iter().any(|(n, it)| n == g && *it == t),
             };
@@ -1602,20 +1604,20 @@ impl Cx<'_> {
         }
         // `x.into()`: 期待型の `T::from(x)` (String は String::from、整数は広げるキャスト)
         if method == "into" && margs.is_empty() {
-            let recv_own = match self.peek(recv) {
-                Some(Ty::Struct(sid)) => self.prog.method(sid, "into").is_some(),
-                // (a `&S` whose S has an inherent `into(&self)`: rustc's probe takes it at the reference itself, before
-                // the blanket `Into` of `&S`, so the ordinary lookup calls it (its side effects too). Not one taking
-                // `self`, which is no candidate there, nor through two references)
-                Some(Ty::Ref(_, Ty::Struct(sid))) => {
-                    self.prog.method(*sid, "into").is_some_and(|id| self.prog.sigs[id as usize].has_self && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
-                }
+            let rt = self.peek(recv);
+            let recv_own = match rt {
+                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, "into").is_some_and(|id| {
+                    self.self_fits(id, Ty::Struct(sid)) && !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
+                }),
+                // Only a method taking this reference at this probe step precedes the blanket Into for it.
+                Some(Ty::Ref(m, Ty::Struct(sid))) => self.prog.self_method_of(*sid, "into").is_some_and(|id| {
+                    self.self_fits(id, Ty::Struct(*sid)) && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(rm, _)) if *rm == m)
+                }),
                 _ => false,
             };
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
             // (into its own type, std's `impl<T> From<T> for T`: the value itself. `true.into()` as the `bool` a
             // `T: Into<u64>` fn returns stays a bool, which the bound below must not make a u64)
-            let rt = self.peek(recv);
             if let (Some(t), Some(r), false) = (target, rt, recv_own) {
                 if t == r && !self.prog.has_param(t) {
                     return self.expr(recv, Some(t));
@@ -1625,7 +1627,7 @@ impl Cx<'_> {
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
                 (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_)) => Some(t),
-                (_, Some(r)) => self.into_bound_target(r).or(target),
+                (_, Some(r)) => self.into_bound_target(recv, r).or(target),
                 _ => target,
             };
             if !recv_own {
