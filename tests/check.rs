@@ -3572,16 +3572,41 @@ fn dependency_crate_import_can_shadow_the_std_crate() {
         exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
     };
     let helper = spec("helper", true);
-    std::fs::write(&helper.root, "pub fn write() {}").unwrap();
+    std::fs::write(&helper.root, "pub fn write() {} pub mod platform { pub fn write() {} } pub use crate::platform as api;").unwrap();
     for dep in ["helper", "renamed"] {
         let mut app = spec("app", false);
         app.deps.push("helper".into());
         if dep != "helper" { app.aliases.push((dep.into(), "helper".into())); }
-        let src = format!("use {dep} as std; use std::write; #[macro_export] macro_rules! write {{ () => {{}} }} fn main() {{ write(); }}");
-        std::fs::write(&app.root, src).unwrap();
-        let mut s = Session::new(Options { no_cache: true, ..Options::default() });
-        let checks = s.check_workspace(&[helper.clone(), app], &dir.join(dep), vec![]).unwrap();
-        assert!(checks.iter().all(|c| c.errors.iter().all(|e| !e.contains("E0255"))), "{dep}: {checks:?}");
+        for (suffix, conflict) in [("", false), ("::platform", false), ("::api", false), ("::write", true)] {
+            // Module reexports exercise the namespace check alone. Direct module imports also
+            // exercise value lookup at the call.
+            let call = if suffix == "::api" { "" } else { "write();" };
+            let src = format!("use {dep}{suffix} as std; use std::write;
+#[macro_export] macro_rules! write {{ () => {{}} }}
+fn main() {{ {call} }}");
+            std::fs::write(&app.root, src).unwrap();
+            for lib in [false, true] {
+                app.lib = lib;
+                let mut s = Session::new(Options { no_cache: true, ..Options::default() });
+                let checks = s.check_workspace(&[helper.clone(), app.clone()], &dir.join(dep), vec![]).unwrap();
+                if !conflict { assert!(checks.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{dep}{suffix} lib={lib}: {checks:?}"); }
+                assert_eq!(checks.iter().any(|c| c.errors.iter().any(|e| e.contains("E0255"))), conflict, "{dep}{suffix}: {checks:?}");
+            }
+        }
+    }
+    // A successful preparation that imported a dependency module must be invalidated if the
+    // dependency replaces it with a function. The unchanged consumer then imports std's macro.
+    let mut app = spec("cached_app", false);
+    app.deps.push("helper".into());
+    std::fs::write(&app.root, "use helper::name as std; use std::write;
+#[macro_export] macro_rules! write { () => {} }
+fn main() {}").unwrap();
+    let target = dir.join(format!("cache-{}", std::process::id()));
+    let mut s = Session::new(Options::default());
+    for (item, conflict) in [("pub mod name { pub fn write() {} }", false), ("pub fn name() {}", true)] {
+        std::fs::write(&helper.root, item).unwrap();
+        let checks = s.check_workspace(&[helper.clone(), app.clone()], &target, vec![]).unwrap();
+        assert_eq!(checks.iter().any(|c| c.errors.iter().any(|e| e.contains("E0255"))), conflict, "{item}: {checks:?}");
     }
 }
 

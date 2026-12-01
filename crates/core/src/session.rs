@@ -1248,11 +1248,14 @@ impl Session {
         if has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export") {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             let expanded = crate::macros::expand_cfg(src0, Some(&cfg))?;
-            let is_dependency = |name: &[u8]| self.ctx.deps.iter().any(|d| d.as_bytes() == name) || self.ctx.externs.iter().any(|entry| {
-                entry.split_once(':').is_some_and(|(owner, names)| owner == self.ctx.lib.as_deref().unwrap_or("")
-                    && names.split_once('=').is_some_and(|(alias, _)| alias.as_bytes() == name))
-            });
-            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition, &is_dependency) {
+            let dep_name = |_: &[u8], name: &[u8]| {
+                self.ctx.externs.iter().find_map(|entry| {
+                    let (owner, names) = entry.split_once(':')?;
+                    let (alias, actual) = names.split_once('=')?;
+                    (owner == self.ctx.lib.as_deref().unwrap_or("") && alias.as_bytes() == name).then_some(actual.as_bytes())
+                }).or_else(|| self.ctx.deps.iter().find(|d| d.as_bytes() == name).map(|d| d.as_bytes()))
+            };
+            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition, &[], &dep_name) {
                 return Err(e);
             }
         }
@@ -13273,18 +13276,18 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16, is_dependency: &dyn Fn(&[u8]) -> bool) -> Option<String> {
+fn export_beside_std_reexport<'a>(
+    original: &str, src: &'a str, edition: u16, interfaces: &[(&'a [u8], &'a str)],
+    dep_name: &dyn Fn(&[u8], &[u8]) -> Option<&'a [u8]>,
+) -> Option<String> {
     let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if exported.is_empty() || !src.contains("use") {
         return None;
     }
-    let b = src.as_bytes();
-    let toks = lexer::tokenize(b);
-    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
-    let close = delimiter_ends(b, &toks);
     let mut imports = vec![];
     let mut leaves = vec![];
-    // A local type path starts with `crate`; a path into an external crate starts with its name.
+    // Workspace paths start with an empty segment and the crate ID. The consumer has an empty ID.
+    // A standard-library path starts with its public crate name.
     // A visibility is the length of the ancestor path from which the binding is accessible.
     #[derive(Clone, PartialEq, Eq)]
     struct Binding<'a> {
@@ -13294,109 +13297,122 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16, is
     }
     type Bindings<'a> = FxMap<Vec<&'a [u8]>, Binding<'a>>;
     let mut declared = Bindings::default();
-    let mut module = vec![&b"crate"[..]];
-    let mut module_ends = vec![];
     let mut externs = vec![];
-    let mut depth = 0usize;
-    let mut k = 0;
-    let mut visibility = None;
-    while k < toks.len() {
-        let visible = visibility.take().unwrap_or(module.len());
-        match t(k) {
-            b"#" if t(k + 1) == b"[" => {
-                k = close[k + 1].saturating_add(1);
-                continue;
-            }
-            b"macro_rules" if t(k + 1) == b"!" && matches!(t(k + 3), b"{" | b"(" | b"[") => {
-                k = close[k + 3].saturating_add(1);
-                continue;
-            }
-            b"pub" if depth == module.len() - 1 => {
-                k += 1;
-                let mut ancestor = 1usize;
-                if t(k) == b"(" {
-                    let end = close[k].min(toks.len());
-                    for i in (k + 1..end).filter(|&i| toks[i].0 == 0) {
-                        match t(i) {
-                            b"in" | b"crate" => {}
-                            b"self" => ancestor = module.len(),
-                            b"super" => {
-                                if i == k + 1 || t(i - 1) == b"in" {
-                                    ancestor = module.len();
+    let consumer = &b""[..];
+    let collides = |dst: &[&[u8]]| matches!(dst, [b"", b"", name] if exported.iter().any(|n| n.as_bytes() == *name));
+    for (unit, text) in std::iter::once((consumer, src)).chain(interfaces.iter().copied()) {
+        let b = text.as_bytes();
+        let toks = lexer::tokenize(b);
+        let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
+        let close = delimiter_ends(b, &toks);
+        let mut module = vec![&b""[..], unit];
+        declared.insert(module.clone(), Binding { path: module.clone(), visible: 0, glob: false });
+        let mut module_ends = vec![];
+        let mut depth = 0usize;
+        let mut k = 0;
+        let mut visibility = None;
+        while k < toks.len() {
+            let visible = visibility.take().unwrap_or(module.len());
+            match t(k) {
+                b"#" if t(k + 1) == b"[" => {
+                    k = close[k + 1].saturating_add(1);
+                    continue;
+                }
+                b"macro_rules" if t(k + 1) == b"!" && matches!(t(k + 3), b"{" | b"(" | b"[") => {
+                    k = close[k + 3].saturating_add(1);
+                    continue;
+                }
+                b"pub" if depth == module.len() - 2 => {
+                    k += 1;
+                    let mut ancestor = 0usize;
+                    if t(k) == b"(" {
+                        ancestor = 2;
+                        let end = close[k].min(toks.len());
+                        for i in (k + 1..end).filter(|&i| toks[i].0 == 0) {
+                            match t(i) {
+                                b"in" | b"crate" => {}
+                                b"self" => ancestor = module.len(),
+                                b"super" => {
+                                    if i == k + 1 || t(i - 1) == b"in" {
+                                        ancestor = module.len();
+                                    }
+                                    ancestor = ancestor.saturating_sub(1).max(2);
                                 }
-                                ancestor = ancestor.saturating_sub(1).max(1);
+                                b"r" if t(i + 1) == b"#" => {}
+                                _ => ancestor += 1,
                             }
-                            b"r" if t(i + 1) == b"#" => {}
-                            _ => ancestor += 1,
                         }
+                        k = end.saturating_add(1);
                     }
-                    k = end.saturating_add(1);
+                    visibility = Some(ancestor.min(module.len()));
+                    continue;
                 }
-                visibility = Some(ancestor.min(module.len()));
-                continue;
-            }
-            b"unsafe" | b"auto" => visibility = Some(visible),
-            b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 1 => {
-                let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
-                module.push(t(n));
-                declared.insert(module.clone(), Binding { path: module.clone(), visible, glob: false });
-                if t(k) == b"mod" && t(n + 1) == b"{" {
-                    module_ends.push(close[n + 1]);
-                } else {
-                    module.pop();
+                b"unsafe" | b"auto" => visibility = Some(visible),
+                b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 2 => {
+                    let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
+                    module.push(t(n));
+                    declared.insert(module.clone(), Binding { path: module.clone(), visible, glob: false });
+                    if t(k) == b"mod" && t(n + 1) == b"{" {
+                        module_ends.push(close[n + 1]);
+                    } else {
+                        module.pop();
+                    }
                 }
-            }
-            b"extern" if depth == module.len() - 1 && t(k + 1) == b"crate" => {
-                let name = if t(k + 3) == b"as" { t(k + 4) } else { t(k + 2) };
-                let origin = if t(k + 2) == b"self" { &b"crate"[..] } else { t(k + 2) };
-                let mut dst = module.clone();
-                dst.push(name);
-                declared.insert(dst, Binding { path: vec![origin], visible, glob: false });
-                if depth == 0 {
-                    externs.push((name, origin));
-                }
-            }
-            b"use" if depth == module.len() - 1 => {
-                k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
-                for (name, path, at, module_only) in leaves.drain(..) {
+                b"extern" if depth == module.len() - 2 && t(k + 1) == b"crate" => {
+                    let name = if t(k + 3) == b"as" { t(k + 4) } else { t(k + 2) };
+                    let origin = if t(k + 2) == b"self" { &b"crate"[..] } else { t(k + 2) };
                     let mut dst = module.clone();
                     dst.push(name);
-                    imports.push((dst, path, at, module_only, visible));
+                    let path = if origin == b"crate" { module[..2].to_vec() }
+                        else if let Some(dep) = dep_name(unit, origin) { vec![b"", dep] } else { vec![origin] };
+                    declared.insert(dst, Binding { path, visible, glob: false });
+                    if depth == 0 {
+                        externs.push((unit, name, origin));
+                    }
                 }
-                continue;
-            }
-            b"!" if matches!(t(k + 1), b"{" | b"(" | b"[") => {
-                k = close[k + 1].saturating_add(1);
-                continue;
-            }
-            b"{" => depth += 1,
-            b"}" => {
-                depth = depth.saturating_sub(1);
-                if module_ends.last() == Some(&k) {
-                    module.pop();
-                    module_ends.pop();
+                b"use" if depth == module.len() - 2 => {
+                    k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
+                    for (name, path, at, module_only) in leaves.drain(..) {
+                        let mut dst = module.clone();
+                        dst.push(name);
+                        imports.push((dst, path, toks[at].1, module_only, visible));
+                    }
+                    continue;
                 }
+                b"!" if matches!(t(k + 1), b"{" | b"(" | b"[") => {
+                    k = close[k + 1].saturating_add(1);
+                    continue;
+                }
+                b"{" => depth += 1,
+                b"}" => {
+                    depth = depth.saturating_sub(1);
+                    if module_ends.last() == Some(&k) {
+                        module.pop();
+                        module_ends.pop();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            k += 1;
         }
-        k += 1;
-    }
-    let collides = |dst: &[&[u8]]| dst.len() == 2 && exported.iter().any(|n| n.as_bytes() == dst[1]);
-    if !imports.iter().any(|(dst, _, _, module_only, _)| !module_only && collides(dst)) {
-        return None;
+        // Most exporting crates do not explicitly import a conflicting name. Their dependencies
+        // need no indexing at all.
+        if unit == consumer && !imports.iter().any(|(dst, _, _, module_only, _)| !module_only && collides(dst)) {
+            return None;
+        }
     }
     // Resolve the module prefix one segment at a time. A module may itself be an import,
     // including one reexported under a new name. Only type-namespace bindings qualify.
     let resolve = |path: &[&'a [u8]], dst: &[&'a [u8]], types: &Bindings<'a>| {
         let external = path.strip_prefix(&[&b""[..]]);
         let path = external.unwrap_or(path);
-        let mut scope = if edition < 2018 { vec![&b"crate"[..]] } else { dst[..dst.len() - 1].to_vec() };
+        let mut scope = if edition < 2018 { dst[..2].to_vec() } else { dst[..dst.len() - 1].to_vec() };
         let mut segs = path.iter().copied();
         let Some(root) = segs.next() else { return scope };
         let mut p = match root {
-            b"crate" => vec![&b"crate"[..]],
+            b"crate" => dst[..2].to_vec(),
             b"self" => scope,
-            b"super" => { scope.pop(); scope }
+            b"super" => { if scope.len() > 2 { scope.pop(); } scope }
             _ => {
                 scope.push(root);
                 // An unqualified external crate name conflicts with a glob of the same name.
@@ -13405,8 +13421,8 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16, is
                 if (external.is_none() || edition < 2018) && scope != dst && local {
                     scope
                 } else {
-                    let name = externs.iter().find(|(n, _)| *n == root).map_or(root, |(_, n)| *n);
-                    if is_dependency(name) { vec![b"", name] } else { vec![name] }
+                    let name = externs.iter().find(|(unit, n, _)| *unit == dst[1] && *n == root).map_or(root, |(_, _, n)| *n);
+                    if let Some(dep) = dep_name(dst[1], name) { vec![b"", dep] } else { vec![name] }
                 }
             }
         };
@@ -13464,7 +13480,7 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16, is
             }
             if let Some(bound) = types.get(&p).filter(|b| accessible(b, &p, dst)) {
                 next.insert(dst.clone(), Binding { path: bound.path.clone(), visible: *visible, glob: false });
-            } else if is_std_type(&p) || matches!(p.as_slice(), [b"crate"] | [b"", _]) {
+            } else if is_std_type(&p) || matches!(p.as_slice(), [b"", _]) {
                 next.insert(dst.clone(), Binding { path: p.clone(), visible: *visible, glob: false });
             }
             if !module_only {
@@ -13488,7 +13504,7 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16, is
     })?;
     // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
     // including a definition passed through an item macro. A synthesized name can point at its import.
-    let (name, import_at) = (dst[1], toks[*at].1);
+    let (name, import_at) = (dst[2], *at);
     let raw = original.as_bytes();
     let raw_tokens = lexer::tokenize(raw);
     let word = |i: usize| raw_tokens.get(i).map_or(&b""[..], |&(_, a, e)| &raw[a..e]);
