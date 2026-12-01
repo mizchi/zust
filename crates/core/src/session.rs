@@ -14645,8 +14645,14 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
     // (a struct, an enum or a type alias that writes a qualified path: most programs have none, and nothing here is
     // parsed for them. The traits those paths name: only their impls are read)
     let qualified = |t: &str| t.contains(" as ") && t.contains("::");
+    // (an item's head without its visibility: `strip_prefix`, which a string pattern's searcher does not set up for each
+    // of the program's items)
+    fn head(t: &str) -> &str {
+        let h = t.trim_start();
+        h.strip_prefix("pub(crate) ").or_else(|| h.strip_prefix("pub ")).unwrap_or(h)
+    }
     let adt_like = |t: &str| {
-        let h = t.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+        let h = head(t);
         h.starts_with("type ") || h.starts_with("struct ") || h.starts_with("enum ")
     };
     let mut named: Vec<&str> = vec![];
@@ -14716,7 +14722,7 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
     // (the program's type aliases: name, lifetime and type parameters, value; read before the definitions, which may
     // come first and name them)
     let mut aliases: crate::fxhash::FxMap<String, (Vec<String>, Vec<String>, PTy)> = crate::fxhash::FxMap::default();
-    let head_of = |t: &str| t.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ").to_string();
+    let head_of = |t: &str| head(t).to_string();
     for i in 0..n {
         if items[i].kind != crate::lexer::ItemKind::Normal {
             continue;
