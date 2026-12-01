@@ -12752,6 +12752,12 @@ impl<T: ?Sized> ManuallyDrop<T> {
     }
 }
 
+impl<T: Clone> Clone for ManuallyDrop<T> {
+    fn clone(&self) -> Self {
+        ManuallyDrop::new(<T as Clone>::clone(&self.__md_value))
+    }
+}
+
 /// `std::pin::Pin` (no executor: nothing moves values behind the program's back, so a Pin is the pointer)
 #[derive(Clone, Copy)]
 pub struct Pin<P> {

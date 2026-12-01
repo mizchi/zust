@@ -2965,8 +2965,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if !iter_lib && is_iterator_trait(h as usize) {
                     continue;
                 }
-                // Comparison trait declarations only when the user impls one by hand (derives and bounds need no declaration)
-                if !cmp_impl && is_cmp_trait(h as usize) {
+                // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
+                if !cmp_impl && is_cmp_trait(h as usize) && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop")) {
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
@@ -3256,4 +3256,18 @@ fn try_lock_selects_from_with_an_inferred_error_type() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(selected.contains("impl<T> From<PoisonError<T>> for TryLockError<T>"));
     assert!(selected.contains("pub trait From {"));
+}
+
+#[cfg(test)]
+#[test]
+fn manually_drop_clone_selects_its_trait() {
+    let src = "use std::mem::ManuallyDrop; fn main() { let value = ManuallyDrop::new(1u8); let _ = value.clone(); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
+    assert!(selected.contains("pub trait Clone {"));
+
+    let src = "use std::mem::ManuallyDrop; fn main() { let _ = ManuallyDrop::new(1u8); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
+    assert!(!selected.contains("pub trait Clone {"));
 }
