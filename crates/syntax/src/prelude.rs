@@ -309,13 +309,15 @@ fn gated_impl(h: usize) -> Option<&'static str> {
     // (computed once per item, as is_iterator_trait)
     static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
     T.get_or_init(|| {
+        let mut ws = Vec::new();
         items()
             .iter()
             .map(|(it, _, _)| {
                 if !matches!(it.kind, ItemKind::ImplHeader) {
                     return None;
                 }
-                let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
+                ws.clear();
+                ws.extend(it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]));
                 match ws.as_slice() {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]

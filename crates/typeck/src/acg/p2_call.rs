@@ -3512,11 +3512,9 @@ impl Cx<'_> {
         }
         // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
         if matches!(t, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8)))) && gargs.is_empty() {
-            let mut args = vec![recv.clone()];
-            args.extend(margs.iter().cloned());
             for tr in ["Read", "BufRead"] {
                 if self.explicit_trait.as_ref().is_some_and(|(m, named)| m == method && named != tr) { continue; }
-                if let Some(call) = self.slice_io_ufcs(tr, method, &args) {
+                if let Some(call) = self.slice_io_ufcs(tr, method, recv, margs) {
                     return self.expr(&call, expected).map(Some);
                 }
             }
@@ -7108,11 +7106,10 @@ impl Cx<'_> {
     }
 
     /// Call the std implementation for `&[u8]` with its original `&mut Self` argument.
-    fn slice_io_ufcs(&self, tr: &str, method: &str, args: &[Expr]) -> Option<Expr> {
+    fn slice_io_ufcs(&self, tr: &str, method: &str, first: &Expr, rest: &[Expr]) -> Option<Expr> {
         if !matches!(tr, "Read" | "BufRead") || self.prog.user_traits.contains(tr) {
             return None;
         }
-        let first = args.first()?;
         let is_receiver = |ty| matches!(ty, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8))));
         if !self.peek(first).is_some_and(is_receiver) {
             // `&mut *pin` in an AsyncRead shim is a reference to the pinned slice, not to the Pin's pointer field.
@@ -7134,7 +7131,7 @@ impl Cx<'_> {
         if self.prog.overloads.contains_key(&name) {
             self.keep_overload.set(Some(id));
         }
-        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args.to_vec()))
+        Some(Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), std::iter::once(first).chain(rest).cloned().collect()))
     }
 
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
@@ -7157,7 +7154,7 @@ impl Cx<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = q.segs[0].name.clone();
                 let ms = q.segs[1].name.clone();
-                if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
+                if let Some((first, rest)) = cargs.split_first() && let Some(call) = self.slice_io_ufcs(&tr, &ms, first, rest) {
                     return Some(call);
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
