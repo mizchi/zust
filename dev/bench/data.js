@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796133754515,
+  "lastUpdate": 1796133759470,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -206778,6 +206778,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e7663f167d53f756fe966c5228e131dc700e9cb1"
         },
         "date": 1796130999073,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2014,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1613,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5667,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3a19110e8239735cbff813cf7b8dbb736624c499",
+          "message": "Region check part 97: false borrow errors of real crates (copies out of matched references, Copy captures, moves past shared borrows, two-phase reborrows) (higher-ranked bounds, 55) (#525)\n\nRegion check part 97: false borrow errors of real crates (copies out of matched references, Copy captures, moves past shared borrows, two-phase reborrows) (higher-ranked bounds, 55)",
+          "timestamp": "2026-12-01T22:51:46+09:00",
+          "tree_id": "fe5e5a6d87684ab77e36b5bc0b34ef4a8e69cce4",
+          "url": "https://github.com/mizchi/zust/commit/3a19110e8239735cbff813cf7b8dbb736624c499"
+        },
+        "date": 1796133758566,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
