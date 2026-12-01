@@ -3319,7 +3319,7 @@ impl Cx<'_> {
         };
         // A loan of an owned field with no references need not carry the root's other field loans.
         let inherits = self.bk.locals[l as usize].refs
-            && (quiet || p.proj.is_empty() || p.owned_len() < p.proj.len() || t.is_none_or(|t| self.bk_ty(t).1));
+            && (quiet || !self.bk_owned_field_without_references(&p, t));
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         if !quiet {
             self.bk.src(Src::Loan(ln));
@@ -3334,6 +3334,10 @@ impl Cx<'_> {
                 None => self.bk.src(Src::Local(l)),
             }
         }
+    }
+
+    pub(crate) fn bk_owned_field_without_references(&mut self, p: &BPlace, ty: Option<Ty>) -> bool {
+        matches!(p.proj.last(), Some(Proj::Field(_))) && p.owned_len() == p.proj.len() && ty.is_some_and(|t| !self.bk_ty(t).1)
     }
 
     /// A `&mut` local passed where a `&mut` is expected is reborrowed (`f(x)` is `f(&mut *x)`; where a `&` is, m false,
