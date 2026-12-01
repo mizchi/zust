@@ -7427,3 +7427,10 @@ fn part76_implied_bounds_of_normalized_impl_headers() {
     errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<(<&'a &'b () as GoodBye>::Forget, &'a &'b ())> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[], "implied by another type of the header");
     errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = (&'a (), &'b ()); }\nstruct Bar<'a, 'b>(&'a &'b ());\nimpl<'a, 'b> NeedsWf<'a, 'b> for Bar<'a, 'b> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[], "no reference to a reference, or a header without projections");
 }
+
+#[test]
+fn part76_review_cases() {
+    // (each checked with rustc 1.97)
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye> :: Forget> { type Assoc = &'a &'b (); }\nfn main() {}\n", &[(5, "reference has a longer lifetime than the data it references (E0491)")], "a projection written with spaces");
+    errors_at("struct Foo<T>(T);\ntrait GoodBye { type Forget; }\nimpl<T> GoodBye for T { type Forget = (); }\ntrait NeedsWf<'a, 'b> { type Assoc where 'b: 'a; }\nimpl<'a, 'b> NeedsWf<'a, 'b> for Foo<<&'a &'b () as GoodBye>::Forget> { type Assoc = &'a &'b () where 'b: 'a; }\nfn main() {}\n", &[], "an associated type's own where clause");
+}

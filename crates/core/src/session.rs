@@ -14645,12 +14645,13 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
         Some(format!("{}\n}}", src.get(h.start..end)?))
     };
     // (a value that names no lifetime nor type parameter: `()`, a number, bool, char, str, a tuple or a slice of them)
-    fn plain(t: &PTy, depth: u32) -> bool {
+    // (not a type parameter of the impl's that shadows a primitive's name, `impl<u8> GoodBye for u8`)
+    fn plain(t: &PTy, depth: u32, tps: &[&str]) -> bool {
         depth < 8
             && match t {
-                PTy::Path(None, p) => p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && (crate::types::Ty::prim(&p.segs[0].name).is_some() || p.segs[0].name == "str"),
-                PTy::Tuple(v) => v.iter().all(|x| plain(x, depth + 1)),
-                PTy::Slice(i) => plain(i, depth + 1),
+                PTy::Path(None, p) => p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() && !tps.contains(&p.segs[0].name.as_str()) && (crate::types::Ty::prim(&p.segs[0].name).is_some() || p.segs[0].name == "str"),
+                PTy::Tuple(v) => v.iter().all(|x| plain(x, depth + 1, tps)),
+                PTy::Slice(i) => plain(i, depth + 1, tps),
                 PTy::Never => true,
                 _ => false,
             }
@@ -14666,9 +14667,10 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
             any = true;
             let Some(text) = impl_text(i) else { return false };
             let Ok(file) = crate::parse::parse_file(&text) else { return false };
-            let Some(ItemKind::Impl(_, _, _, members)) = file.items.first().map(|i| &i.kind) else { return false };
+            let Some(ItemKind::Impl(g, _, _, members)) = file.items.first().map(|i| &i.kind) else { return false };
+            let tps: Vec<&str> = g.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
             let given = members.iter().find_map(|m| match &m.kind {
-                ItemKind::Type(name, mg, _, Some(v)) if name == x => Some(mg.params.is_empty() && plain(v, 0)),
+                ItemKind::Type(name, mg, _, Some(v)) if name == x => Some(mg.params.is_empty() && plain(v, 0, &tps)),
                 _ => None,
             });
             if given != Some(true) {
@@ -14724,8 +14726,11 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
         if it.kind != crate::lexer::ItemKind::ImplHeader {
             continue;
         }
+        // (a qualified path's `>::` and `as` however they are spaced: `<Q as Tr> :: X`)
         let Some(head) = src.get(it.start..it.end) else { continue };
-        if !head.contains(">::") || !head.contains(" as ") || head.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "where") {
+        let words = || head.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let squeezed: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+        if !squeezed.contains(">::") || !words().any(|w| w == "as") || words().any(|w| w == "where") {
             continue;
         }
         let Some(text) = impl_text(i) else { continue };
@@ -14759,7 +14764,9 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
         }
         for m in members {
             if let ItemKind::Type(_, mg, _, Some(v)) = &m.kind {
-                if !mg.params.is_empty() {
+                // (nor one with parameters or a where clause of its own, `type Assoc = &'a &'b () where 'b: 'a;`, whose
+                // bounds hold for its value)
+                if !mg.params.is_empty() || !mg.preds.is_empty() {
                     continue;
                 }
                 if let Some((pos, msg)) = k.check(v, false, 0) {
