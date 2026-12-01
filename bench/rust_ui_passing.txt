@@ -3378,6 +3378,7 @@ compile-fail	generic-associated-types/projection-bound-cycle-generic.rs
 compile-fail	generic-associated-types/shadowing.rs
 compile-fail	generic-associated-types/static-lifetime-tip-with-default-type.rs
 run-pass	generic-associated-types/streaming_iterator.rs
+compile-fail	generic-associated-types/trait-objects.rs
 compile-fail	generic-associated-types/type-param-defaults.rs
 check-pass	generic-associated-types/variance_constraints.rs
 compile-fail	generic-const-items/feature-gate-generic_const_items.rs
@@ -5670,6 +5671,7 @@ check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
 check-pass	object-lifetime/object-lifetime-default-trait-ref-lifetime-bound-on-assoc-ty.rs
+compile-fail	object-lifetime/object-lifetime-default-type-relative-gat.rs
 compile-fail	object-lifetime/undeclared-object-lifetime.rs
 compile-fail	offset-of/offset-of-arg-count.rs
 compile-fail	offset-of/offset-of-error-recovery.rs
@@ -8359,6 +8361,7 @@ compile-fail	traits/bound/not-on-bare-trait.rs
 compile-fail	traits/bound/not-on-struct.rs
 compile-fail	traits/bound/on-structs-and-enums-in-fns.rs
 compile-fail	traits/bound/on-structs-and-enums-in-impls.rs
+compile-fail	traits/bound/on-structs-and-enums-locals.rs
 run-pass	traits/bound/on-structs-and-enums-rpass.rs
 compile-fail	traits/bound/on-structs-and-enums-static.rs
 compile-fail	traits/bound/on-structs-and-enums.rs
@@ -9247,6 +9250,7 @@ compile-fail	variance/variance-use-invariant-struct-1.rs
 compile-fail	variants/variant-result-noresult-used-as-type.rs
 compile-fail	variants/variant-used-as-type.rs
 run-pass	view-types/regression-156016.rs
+compile-fail	wf/closure-wf.rs
 compile-fail	wf/conflicting-impls.rs
 compile-fail	wf/ice-hir-wf-check-anon-const-issue-122199.rs
 compile-fail	wf/ice-hir-wf-check-anon-const-issue-122989.rs
@@ -9262,10 +9266,12 @@ compile-fail	wf/range-expr-root-of-constant-issue-40749.rs
 check-pass	wf/unnormalized-projection-guides-inference.rs
 compile-fail	wf/wf-array-elem-sized.rs
 compile-fail	wf/wf-associated-const.rs
+compile-fail	wf/wf-complex-assoc-type.rs
 check-pass	wf/wf-dyn-in-hrtb-bound-issue-157122.rs
 compile-fail	wf/wf-dyn-incompatible.rs
 compile-fail	wf/wf-fn-def-check-sig-2.rs
 compile-fail	wf/wf-impl-associated-type-region.rs
+compile-fail	wf/wf-impl-associated-type-trait.rs
 compile-fail	wf/wf-impl-self-type.rs
 compile-fail	wf/wf-in-fn-type-arg.rs
 compile-fail	wf/wf-in-fn-type-ret.rs
