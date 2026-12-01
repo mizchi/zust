@@ -7660,6 +7660,7 @@ compile-fail	span/issue-24805-dropck-child-has-items-via-parent.rs
 compile-fail	span/issue-24805-dropck-trait-has-items.rs
 compile-fail	span/issue-24895-copy-clone-dropck.rs
 compile-fail	span/issue-25199.rs
+compile-fail	span/issue-26656.rs
 compile-fail	span/issue-29106.rs
 compile-fail	span/issue-29595.rs
 compile-fail	span/issue-34264.rs
@@ -8623,6 +8624,7 @@ compile-fail	traits/object/elaborated-predicates-unconstrained-late-bound.rs
 compile-fail	traits/object/enforce-supertrait-projection.rs
 run-pass	traits/object/exclusion.rs
 run-pass	traits/object/extern-c-trait-object-methods.rs
+run-pass	traits/object/generics.rs
 check-pass	traits/object/infer-shadows-implied-projection.rs
 build-pass	traits/object/inherent-method-on-dyn-with-rc-coercion.rs
 compile-fail	traits/object/issue-44454-1.rs
@@ -8692,6 +8694,7 @@ run-pass	traits/trait-implementation-for-usize-5321.rs
 check-pass	traits/trait-implementation-generic-access-6898.rs
 run-pass	traits/trait-implementation-restriction-5988.rs
 compile-fail	traits/trait-object-destructure.rs
+check-pass	traits/trait-object-lifetime-bounds-57156.rs
 run-pass	traits/trait-object-lifetime-bounds-7563.rs
 compile-fail	traits/trait-object-lifetime-default-note.rs
 run-pass	traits/trait-object-method-call-2935.rs
