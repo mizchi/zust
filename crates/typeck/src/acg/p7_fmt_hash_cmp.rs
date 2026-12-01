@@ -874,11 +874,17 @@ impl Cx<'_> {
                 let l = self.str_const("Any { .. }");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
             }
-            // &[T] / &mut [T]: the sequence of elements
+            // &[T] / &mut [T]: the sequence of elements (x: `&[T]` itself, as for `str`, when the glue is
+            // `__exr_debug::<[T]>` (`Rc<[T]>`'s Debug))
             Ty::Ref(_, Ty::Slice(e)) | Ty::Box(Ty::Slice(e)) => {
                 let p = self.b.ins().load(PTR, mf(), x, 0);
                 let n = self.b.ins().load(types::I64, mf(), x, 8);
                 self.fmt_list(f, p, n, **e, me)?;
+            }
+            Ty::Slice(e) if debug => {
+                let p = self.b.ins().load(PTR, mf(), x, 0);
+                let n = self.b.ins().load(types::I64, mf(), x, 8);
+                self.fmt_list(f, p, n, *e, me)?;
             }
             Ty::Array(e, n) => {
                 let n = self.b.ins().iconst(types::I64, n as i64);

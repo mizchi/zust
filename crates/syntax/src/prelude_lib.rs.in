@@ -10284,6 +10284,130 @@ impl<T: ?Sized> Drop for Arc<T> {
     }
 }
 
+// (a box for an Rc / Arc of n bytes at an alignment, its counts 1 and 0: the value's address)
+fn __rc_new_box(n: usize, align: usize) -> *mut u8 {
+    let off = __rc_off(align);
+    unsafe {
+        let b = __exr_malloc(off + n);
+        (b as *mut __RcHead).write(__RcHead { strong: 1, weak: 0 });
+        b.add(off)
+    }
+}
+
+// (`Rc::from("..")` / `Arc::from(s)`: the str's bytes in a box of their own)
+fn __rc_str(s: &str) -> *mut str {
+    let d = __rc_new_box(s.len(), 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), d, s.len());
+    }
+    core::ptr::slice_from_raw_parts_mut(d, s.len()) as *mut str
+}
+
+// (`Rc::from(&v[..])`: clones of the elements; `Rc::from(vec)`: the elements moved, the Vec left empty)
+fn __rc_slice_clone<T: Clone>(s: &[T]) -> *mut [T] {
+    let d = __rc_new_box(s.len() * core::mem::size_of::<T>(), core::mem::align_of::<T>()) as *mut T;
+    let mut i = 0;
+    while i < s.len() {
+        unsafe {
+            d.add(i).write(s[i].clone());
+        }
+        i += 1;
+    }
+    core::ptr::slice_from_raw_parts_mut(d, s.len())
+}
+
+fn __rc_vec<T>(v: Vec<T>) -> *mut [T] {
+    let n = v.len();
+    let d = __rc_new_box(n * core::mem::size_of::<T>(), core::mem::align_of::<T>()) as *mut T;
+    let mut i = 0;
+    for x in v {
+        unsafe {
+            d.add(i).write(x);
+        }
+        i += 1;
+    }
+    core::ptr::slice_from_raw_parts_mut(d, n)
+}
+
+impl From<&str> for Rc<str> {
+    fn from(s: &str) -> Rc<str> {
+        Rc { p: __rc_str(s) }
+    }
+}
+
+impl From<String> for Rc<str> {
+    fn from(s: String) -> Rc<str> {
+        Rc { p: __rc_str(&s) }
+    }
+}
+
+impl<T: Clone> From<&[T]> for Rc<[T]> {
+    fn from(s: &[T]) -> Rc<[T]> {
+        Rc { p: __rc_slice_clone(s) }
+    }
+}
+
+impl<T> From<Vec<T>> for Rc<[T]> {
+    fn from(v: Vec<T>) -> Rc<[T]> {
+        Rc { p: __rc_vec(v) }
+    }
+}
+
+impl From<&str> for Arc<str> {
+    fn from(s: &str) -> Arc<str> {
+        Arc { p: __rc_str(s) }
+    }
+}
+
+impl From<String> for Arc<str> {
+    fn from(s: String) -> Arc<str> {
+        Arc { p: __rc_str(&s) }
+    }
+}
+
+impl<T: Clone> From<&[T]> for Arc<[T]> {
+    fn from(s: &[T]) -> Arc<[T]> {
+        Arc { p: __rc_slice_clone(s) }
+    }
+}
+
+impl<T> From<Vec<T>> for Arc<[T]> {
+    fn from(v: Vec<T>) -> Arc<[T]> {
+        Arc { p: __rc_vec(v) }
+    }
+}
+
+impl<T: ?Sized> AsRef<T> for Rc<T> {
+    fn as_ref(&self) -> &T {
+        unsafe { &*self.p }
+    }
+}
+
+impl<T: ?Sized> AsRef<T> for Arc<T> {
+    fn as_ref(&self) -> &T {
+        unsafe { &*self.p }
+    }
+}
+
+// (`name.as_deref()` of an `Option<Arc<str>>`: the value each points to)
+impl<T: ?Sized> Option<Rc<T>> {
+    pub fn as_deref(&self) -> Option<&T> {
+        match self {
+            Some(r) => Some(unsafe { &*r.p }),
+            None => None,
+        }
+    }
+}
+
+impl<T: ?Sized> Option<Arc<T>> {
+    pub fn as_deref(&self) -> Option<&T> {
+        match self {
+            Some(r) => Some(unsafe { &*r.p }),
+            None => None,
+        }
+    }
+}
+
 impl<T: ?Sized> Debug for Arc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.as_ref(), f);

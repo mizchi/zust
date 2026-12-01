@@ -2010,9 +2010,17 @@ impl Cx<'_> {
             if self.vec_fields(sid).is_none() {
                 let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
                 if let Some(did) = self.prog.method(sid, m) {
-                    if matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, Ty::Slice(_))) {
+                    let ret = self.prog.sigs[did as usize].ret;
+                    if matches!(ret, Ty::Ref(_, Ty::Slice(_))) {
                         let d = self.keep_expr(mcall(paren(e), m, vec![]));
                         return self.indexable(d);
+                    }
+                    // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
+                    if self.prog.has_param(ret) {
+                        let d = self.keep_expr(mcall(paren(e), m, vec![]));
+                        if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Slice(_)))) {
+                            return self.indexable(d);
+                        }
                     }
                 }
             }
@@ -2093,6 +2101,19 @@ impl Cx<'_> {
         let bt = base_ty.map(|t| self.strip_refs(t));
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
+        // (`&s[a..b]` of a struct whose `Deref` is to `str` / a slice (`Rc<str>`, `Arc<[T]>`): `s.deref()[a..b]`)
+        if let (false, Some(Ty::Struct(sid))) = (is_string, bt) {
+            if self.vec_fields(sid).is_none() && self.prog.method(sid, "deref").is_some_and(|d| {
+                matches!(self.prog.sigs[d as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
+                    || self.prog.has_param(self.prog.sigs[d as usize].ret)
+            }) {
+                let m2 = if m && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+                let d = self.keep_expr(mcall(paren(base), m2, vec![]));
+                if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_)))) {
+                    return self.slice_range(d, rg, m);
+                }
+            }
+        }
         let str_fat = if is_string {
             let ne = mcall(paren(base), "as_str", vec![]);
             let ne = self.keep_expr(ne);

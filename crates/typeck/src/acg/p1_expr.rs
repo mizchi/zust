@@ -1315,6 +1315,45 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
+        // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
+        // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t) {
+            let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
+            if wb == gb && ws != gs && self.prog.is_prelude_rc(wb) {
+                let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
+                match (wa, ga) {
+                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g && self.dyn_coerces(g, w) => return Ok((Some(v), want)),
+                    (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
+                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
+                        return Ok((Some(fat), want));
+                    }
+                    (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
+                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let fat = self.make_fat(p, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (`*mut T` / `*const T` → `*const dyn Trait`, and `*mut [T; N]` → `*mut [T]`: the same pair as a reference's)
+        if let (Some(want @ Ty::Ptr(m2, wi)), Some(v), Ty::Ptr(m1, gi)) = (expected, v, t) {
+            if m1 || !m2 {
+                match (*wi, *gi) {
+                    (Ty::Dyn(tr), inner) if !inner.is_unsized() => {
+                        let fat = self.to_dyn(v, inner, tr.as_str(), SP)?;
+                        return Ok((Some(fat), want));
+                    }
+                    (Ty::Slice(we), Ty::Array(ge, n)) if we == ge => {
+                        let fat = self.make_fat(v, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // (`&ManuallyDrop<dyn Tr>` → `&dyn Tr`, unsized already: its deref, not an unsizing (syn's `NoDrop<dyn
         // IterTrait>`'s `&self.0`))
         if let (Some(want @ Ty::Ref(m2, wi @ Ty::Dyn(_))), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {

@@ -348,6 +348,11 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
+                    // as_deref: only for a program that names Rc / Arc with those)
+                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"From") => Some("__rc_from"),
+                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"AsRef") => Some("__rc_asref"),
+                    ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
                     // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
@@ -2831,6 +2836,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (the prelude's Cow impls From: `"x".into()` as a `Cow<str>`; NonNull's: `NonNull::from(&x)`)
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("from") || need.contains("into") || need.contains("From")) {
+        op_impls.push("From");
+        need.insert("__rc_from");
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("as_ref") || need.contains("AsRef")) {
+        op_impls.push("AsRef");
+        need.insert("__rc_asref");
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
+        need.insert("__rc_as_deref");
     }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
