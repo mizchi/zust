@@ -671,6 +671,16 @@ fn path_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
     }
 }
 
+fn bound_modifier(t: &[TokenTree], i: usize, edition: u16) -> bool {
+    punct_at(t, i, '?') || punct_at(t, i, '~') || punct_at(t, i, '!')
+        || word_at(t, i, "const") || edition >= 2018 && word_at(t, i, "async")
+}
+
+fn bound_started(t: &[TokenTree], i: usize, edition: u16) -> bool {
+    bound_modifier(t, i, edition) || word_at(t, i, "use") || word_at(t, i, "for")
+        || word_at(t, i, "dyn") || punct_at(t, i, '<') || punct_at(t, i, '+')
+}
+
 /// Where one bound at t[i..] ends: `'a`, `?Sized`, `for<'a> Fn(&'a u8)`, `(Tr)`, `use<'a>`, `~const Tr`
 fn bound_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
     if punct_at(t, i, '\'') && matches!(t.get(i + 1), Some(TokenTree::Ident(_))) {
@@ -680,7 +690,7 @@ fn bound_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
         return Some(i + 1);
     }
     let mut j = i;
-    while punct_at(t, j, '?') || punct_at(t, j, '~') || punct_at(t, j, '!') || word_at(t, j, "const") || edition >= 2018 && word_at(t, j, "async") {
+    while bound_modifier(t, j, edition) {
         j += 1;
     }
     if word_at(t, j, "use") {
@@ -697,18 +707,19 @@ fn bound_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
 /// it); only the first bound when not `plus`
 fn bounds_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> {
     let j = bound_end(t, i, edition)?;
-    Some(if plus { more_bounds(t, j, edition) } else { j })
+    if plus { more_bounds(t, j, edition) } else { Some(j) }
 }
 
 /// Where the `+ Bound`s from t[j] end (j itself when there is no `+`)
-fn more_bounds(t: &[TokenTree], mut j: usize, edition: u16) -> usize {
+fn more_bounds(t: &[TokenTree], mut j: usize, edition: u16) -> Option<usize> {
     while punct_at(t, j, '+') {
         match bound_end(t, j + 1, edition) {
             Some(e) => j = e,
-            None => return j + 1,
+            None if bound_started(t, j + 1, edition) => return None,
+            None => return Some(j + 1),
         }
     }
-    j
+    Some(j)
 }
 
 /// `fn(u8) -> u8`, `unsafe extern "C" fn()` from t[i]
@@ -745,7 +756,7 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> 
             return Some(j + 2);
         }
         if plus && punct_at(t, j, '+') {
-            return Some(more_bounds(t, j, edition));
+            return more_bounds(t, j, edition);
         }
         Some(j)
     };
@@ -754,7 +765,7 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> 
             // (a parenthesized bound goes on with more: `(Debug) + Send`; a tuple, `(u8, char)`, ends at its group)
             Delimiter::Parenthesis if plus && punct_at(t, i + 1, '+') => {
                 let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                Some(if !inner.is_empty() && bound_end(&inner, 0, edition) == Some(inner.len()) { more_bounds(t, i + 1, edition) } else { i + 1 })
+                if !inner.is_empty() && bound_end(&inner, 0, edition) == Some(inner.len()) { more_bounds(t, i + 1, edition) } else { Some(i + 1) }
             }
             Delimiter::Parenthesis => Some(i + 1),
             Delimiter::Bracket => {
@@ -768,7 +779,7 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> 
                 // expression, check that the parser consumes it, including its last operand.
                 if len.len() != 1 || !matches!(len[0], TokenTree::Literal(_) | TokenTree::Ident(_)) {
                     let ts: TokenStream = len.iter().cloned().collect();
-                    crate::parse::parse_expr(&ts.to_string()).ok()?;
+                    if !crate::parse::valid_expr_fragment(&ts.to_string()) { return None; }
                 }
                 Some(i + 1)
             }
@@ -805,7 +816,7 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> 
                     if let Some(end) = bounds_end(t, i + 1, plus, edition) { return Some(end); }
                     // A captured type may have an empty bound list. Once a bound
                     // modifier or an associated path has started, a failed parse commits.
-                    if word_at(t, i + 1, "async") || word_at(t, i + 1, "dyn") || punct_at(t, i + 1, '<') || punct_at(t, i + 1, '+') {
+                    if bound_started(t, i + 1, edition) {
                         None
                     } else { Some(i + 1) }
                 }
@@ -3855,7 +3866,6 @@ mod env_tests {
         assert!(flat.contains("structS<constN:usize={1}>;"), "{flat}");
     }
 
-    /// `#![recursion_limit]` is read from the crate's attribute, not from a comment or a string
     #[test]
     fn type_and_path_fragment_syntax() {
         let expand = |edition, kind: &str, input: &str| {
@@ -3863,10 +3873,10 @@ mod env_tests {
             let src = format!("macro_rules! pick {{ ($x:{kind}) => {{ selected }}; ($($t:tt)*) => {{ fallback }}; }} fn f() {{ pick!({input}); }}");
             super::expand_cfg(&src, Some(&cfg)).map(|s| s.unwrap().contains("selected"))
         };
-        for input in ["Vec<,>", "Vec<u8,,>", "Vec<Vec<,>>", "Vec<u8 u16>", "[u8; +]", "[u8; 1 +]"] {
+        for input in ["Vec<,>", "Vec<u8,,>", "Vec<Vec<,>>", "Vec<u8 u16>", "[u8; +]", "[u8; 1 +]", "[u8; std::<u8>::foo()+]", "impl ?", "dyn Send + for"] {
             assert!(expand(2021, "ty", input).is_err(), "{input}");
         }
-        for input in ["Vec<>", "Vec<u8,>", "Vec<Item: Copy + Send>", "Vec<fn(u8) -> u8>", "[u8; N + 1]"] {
+        for input in ["Vec<>", "Vec<u8,>", "Vec<Item: Copy + Send>", "Vec<fn(u8) -> u8>", "[u8; N + 1]", "[u8; std::<u8>::foo()]", "[u8; match v { (a, a) => 1 }]", "impl ?Sized", "impl Send +"] {
             assert_eq!(expand(2021, "ty", input), Ok(true), "{input}");
         }
         for name in ["async", "await", "dyn", "try"] {
@@ -3881,6 +3891,7 @@ mod env_tests {
         assert!(super::expand(repeated).unwrap_err().contains("ty` fragment"));
     }
 
+    /// `#![recursion_limit]` is read from the crate's attribute, not from a comment or a string
     #[test]
     fn recursion_limit_from_the_attribute_only() {
         assert_eq!(super::recursion_limit("// #![recursion_limit = \"0\"]\nfn main() {}"), 128);
