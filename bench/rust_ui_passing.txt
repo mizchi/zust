@@ -3027,6 +3027,7 @@ compile-fail	feature-gates/feature-gate-lang-items.rs
 compile-fail	feature-gates/feature-gate-large-assignments.rs
 compile-fail	feature-gates/feature-gate-lifetime-capture-rules-2024.rs
 compile-fail	feature-gates/feature-gate-link-enzyme-intrinsics-no-gate.rs
+compile-fail	feature-gates/feature-gate-link_cfg.rs
 compile-fail	feature-gates/feature-gate-linkage.rs
 compile-fail	feature-gates/feature-gate-log_syntax.rs
 compile-fail	feature-gates/feature-gate-log_syntax2.rs
@@ -3090,6 +3091,7 @@ compile-fail	feature-gates/feature-gate-unboxed-closures-ufcs-calls.rs
 check-pass	feature-gates/feature-gate-unqualified-local-imports.rs
 compile-fail	feature-gates/feature-gate-unsized_locals.rs
 compile-fail	feature-gates/feature-gate-unsized_tuple_coercion.rs
+compile-fail	feature-gates/feature-gate-used_with_arg.rs
 compile-fail	feature-gates/feature-gate-with_negative_coherence.rs
 compile-fail	feature-gates/feature-gate-x86_amx_intrinsics.rs
 compile-fail	feature-gates/feature-gate-xop_target_feature.rs
@@ -4375,6 +4377,7 @@ check-pass	lifetimes/unsafe-transmute-in-find-11740.rs
 compile-fail	lifetimes/unusual-rib-combinations.rs
 build-pass	limits/limit-huge-struct-derive-debug.rs
 compile-fail	link-native-libs/issue-109144.rs
+compile-fail	link-native-libs/issue-43925.rs
 compile-fail	link-native-libs/issue-43926.rs
 compile-fail	link-native-libs/link-attr-validation-early.rs
 compile-fail	linkage-attr/linkage4.rs
