@@ -29,7 +29,10 @@ struct Capture;
 const _: () = { const N: u8 = 7; impl Capture { fn get() -> u8 { N + N__h0 } } };
 struct Args;
 const _: () = { const N: u8 = 7; fn value() -> u8 { N } struct Data { value: u8 } impl Args { fn get(Data { value: x }: Data) -> u8 { x + value() } fn run() -> u8 { Self::get(Data { value: 2 }) } } };
+struct Bounds;
+const _: () = { type Data = u8; impl Bounds { fn get<T>() -> Data where T: Copy, Data: Copy { 7 } } };
 fn main() {
+    println!("bound {}", Bounds::get::<u8>());
     println!("args {} {}", Args::run(), Capture::get());
     let mut h = Holder { list: vec![1u8, 2] };
     h.project().list.push(3);

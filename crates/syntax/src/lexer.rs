@@ -2572,8 +2572,11 @@ fn hoist_field_label(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
         return false;
     }
     let mut depth = 0;
-    for j in (0..k).rev().filter(|&j| toks[j].0 == 1) {
+    for j in (0..k).rev() {
         match tok(j) {
+            // A comma can also introduce the next type predicate in an item signature.
+            b"where" if depth == 0 && !s[..toks[j].1].ends_with(b"r#") => return false,
+            b";" if depth == 0 => return false,
             b"}" | b")" | b"]" => depth += 1,
             b"{" | b"(" | b"[" if depth == 0 => return tok(j) == b"{",
             b"{" | b"(" | b"[" => depth -= 1,
