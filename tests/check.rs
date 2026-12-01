@@ -4417,3 +4417,17 @@ fn unused_parens_around_types() {
     assert_eq!(first("#![allow(dead_code)]\nstruct A { a: (u8) }\nfn main() {}\n"), None);
     assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\nstruct A { a: (u8,), b: (), c: (u8, u16) }\nfn f() -> u8 { 1u8 as u8 }\nfn main() {}\n"), None);
 }
+
+/// A constant's or a static's initializer is checked in a fn of its own (const_check_item): an error in it is at its place
+/// in the initializer, as rustc 1.97 reports it, not at the line the initializer starts on; a constant written in a fn
+/// (hoisted) keeps its line
+#[test]
+fn constant_errors_at_their_place() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col));
+    assert_eq!(first("fn f(x: u8) -> u8 { x }\nstatic Y: u8 = {\n    let a: u8 = 1;\n    f(\n        1u16\n    )\n};\nfn main() {}\n"), Some((5, 9)), "a static's block");
+    assert_eq!(first("const A: u8 = 1;\nconst C: u8 = 1u16;\nfn main() {}\n"), Some((2, 15)), "a constant's first line");
+    assert_eq!(first("pub const X: (u8, u16) = (1,\n    2u8);\nfn main() {}\n"), Some((2, 5)), "a constant's second line");
+    assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
+    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
+}

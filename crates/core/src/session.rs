@@ -419,12 +419,15 @@ pub const CONST_CHECK_FN: &str = "__zust_const_";
 /// `zustc check`: a fn for each constant and static of the program that binds its initializer to its type
 /// (`fn __zust_const_0() { let _zc: &'static str = ("x"); }`), so that the initializer is checked against the type where
 /// it is defined, used or not, as rustc checks every constant, with the inference of a fn's body: (the fns'
-/// text, the line of each initializer). None without one. Not one whose initializer defines items (a fn body would
-/// hoist them again). An enum's discriminants likewise, of its `#[repr(..)]` integer type or isize
-fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>, String)> {
+/// text, the line of each initializer, the fns' prefix, and where each initializer is: ConstPlace). None without one. Not
+/// one whose initializer defines items (a fn body would hoist them again). An enum's discriminants likewise, of its
+/// `#[repr(..)]` integer type or isize
+fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>, String, Vec<Option<ConstPlace>>)> {
     // (each probe's type and initializer, named at the end)
     let mut probes: Vec<(String, String)> = vec![];
     let mut lines = vec![];
+    // (where a constant's or a static's initializer starts as written: its line and column, not for one hoisted)
+    let mut starts: Vec<Option<(usize, usize)>> = vec![];
     // (an item hoisted out of a fn body: the line it was written on, prep::HOIST_MARK; looked for at the first)
     let marks: std::cell::OnceCell<Vec<(usize, usize)>> = std::cell::OnceCell::new();
     let written = |l: usize| crate::prep::hoisted_at(marks.get_or_init(|| crate::prep::hoist_marks(src)), l).unwrap_or(l);
@@ -526,6 +529,7 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
                 let skip = { let b = blank_comments(&text[at..]); b.len() - b.trim_start().len() };
                 probes.push((repr.unwrap_or("isize").to_string(), e.to_string()));
                 lines.push(written(it.line + text[..at + skip].matches('\n').count()));
+                starts.push(None);
             }
             continue;
         }
@@ -590,7 +594,16 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
         let skip = { let b = blank_comments(&text[at..]); b.len() - b.trim_start().len() };
         // (a `let` of the type: the coercions of a `let`, as a constant's initializer has)
         probes.push((ty_s, init.to_string()));
-        lines.push(written(it.line + text[..at + skip].matches('\n').count()));
+        let l = it.line + text[..at + skip].matches('\n').count();
+        lines.push(written(l));
+        // (the initializer's first character, right after the `=`: on the item's first line its column is the item's
+        // start's plus its own)
+        let line0 = it.line + text[..at].matches('\n').count();
+        let col0 = match text[..at].rfind('\n') {
+            Some(p) => at - p,
+            None => it.start - src[..it.start].rfind('\n').map_or(0, |p| p + 1) + at + 1,
+        };
+        starts.push((written(l) == l).then_some((line0, col0)));
     }
     if lines.is_empty() {
         return None;
@@ -598,10 +611,36 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
     // (the probes' names are theirs alone: `__zust_const_`, or `__zust_const1_` .. when the program writes that)
     let name = (0..).map(|n| if n == 0 { CONST_CHECK_FN.to_string() } else { format!("__zust_const{n}_") }).find(|p| !items.iter().any(|it| src[it.start..it.end].contains(p.as_str())))?;
     let mut body_out = String::new();
+    let mut places = vec![];
     for (k, (ty, init)) in probes.iter().enumerate() {
+        // (the probe's initializer from its third line: in the check's lines, which start at CONST_CHECK_LINE)
+        let first = CONST_CHECK_LINE + body_out.matches('\n').count() + 2;
+        places.push(starts[k].map(|(l, c)| ConstPlace { first, lines: init.matches('\n').count() + 1, line: l, col: c }));
         body_out.push_str(&format!("#[allow(dead_code, unused)] fn {name}{k}() {{\n    let _zc: {ty} = (\n{init}\n    );\n}}\n"));
     }
-    Some((body_out, lines, name))
+    Some((body_out, lines, name, places))
+}
+
+/// Where a probe's initializer (const_check_item) is: its first line among the check's and how many it has, and the line
+/// and column of its first character as written. An error at a place in it is at that place of the constant's
+#[derive(Clone, Copy, Debug)]
+struct ConstPlace {
+    first: usize,
+    lines: usize,
+    line: usize,
+    col: usize,
+}
+
+impl ConstPlace {
+    /// `line:col: msg` of the check's at its place in the constant, or None where it is not in the initializer
+    fn place(&self, e: &str) -> Option<(usize, usize)> {
+        let mut it = e.splitn(3, ':');
+        let (l, c) = (it.next()?.trim().parse::<usize>().ok()?, it.next()?.trim().parse::<usize>().ok()?);
+        if l < self.first || l >= self.first + self.lines {
+            return None;
+        }
+        Some(if l == self.first { (self.line, self.col + c - 1) } else { (self.line + l - self.first, c) })
+    }
 }
 
 /// 検査だけの印のキャッシュのキー (ビルドの Blob のキーと混ざらないように)
@@ -957,6 +996,8 @@ pub struct Session {
     checking: bool,
     /// The lines of the constants that the check's const_check_item reads, in its order
     const_lines: Vec<usize>,
+    /// and where their initializers are (ConstPlace), for an error's place in one
+    const_places: Vec<Option<ConstPlace>>,
     /// their fns' names' prefix (CONST_CHECK_FN, or another when the program writes that)
     const_fn: String,
     /// (an editor: zust-analyzer) record the types of the user's expressions in a check (Session::type_at)
@@ -1008,7 +1049,7 @@ struct ProgKeep {
 
 impl Session {
     pub fn new(opts: Options) -> Session {
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1152,7 +1193,7 @@ impl Session {
         let user_src = user;
         self.const_lines.clear();
         if self.checking {
-            if let Some((text, lines, name)) = const_check_item(&src, &items[..user]) {
+            if let Some((text, lines, name, places)) = const_check_item(&src, &items[..user]) {
                 if !src.ends_with('\n') {
                     src.push('\n');
                 }
@@ -1180,6 +1221,7 @@ impl Session {
                     items.splice(user..user, its);
                     user += n;
                     self.const_lines = lines;
+                    self.const_places = places;
                     self.const_fn = name;
                 }
             }
@@ -1947,7 +1989,13 @@ impl Session {
                 });
                 if let Some(d) = decl {
                     let dt = src.get(d.start..d.end).unwrap_or("");
-                    if !word(dt, "where") {
+                    // (a declaration whose generic list bounds its parameters, `type Y<'a: 'static>;`, may give what the
+                    // impl's `where 'a: 'static` asks: not compared)
+                    let inline = dt.trim_start().strip_prefix("type ").and_then(|r| {
+                        let r = r.trim_start()[name.len()..].trim_start();
+                        r.strip_prefix('<').map(|g| g.split('>').next().unwrap_or("").contains(':'))
+                    });
+                    if !word(dt, "where") && inline != Some(true) {
                         return Err(format!("{}:1: impl has stricter requirements than trait (E0276)", it.line));
                     }
                     // (both with a `where`: an outlives between the GAT's own lifetimes that the declaration's do not
@@ -3030,6 +3078,9 @@ impl Session {
         // (a GAT bound under a binder in a where clause, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
         // 'a`: a closure in the fn's body asks it of T for every 'a (generic-associated-types/collectivity-regression.rs))
         if let Some(e) = gat_hr_bound_value_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = gat_static_lifetime_error(&sums, &src, &items, user) {
             return Err(e);
         }
         if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
@@ -13825,7 +13876,11 @@ impl Session {
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
-                                        errs.push(format!("{l}:1: {}", &e[m..]));
+                                        // (at its place in the initializer, where the check's error has one in it)
+                                        match self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e)) {
+                                            Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {}", &e[m..])),
+                                            None => errs.push(format!("{l}:1: {}", &e[m..])),
+                                        }
                                     }
                                 }
                                 None => errs.push(const_err_line(e, src, &a.prog)),
@@ -14934,6 +14989,103 @@ fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     Ok(None)
+}
+
+/// E0478: a GAT whose lifetime must outlive 'static (`type Y<'a: 'static>;`), projected in a struct's field or a free
+/// fn's signature with a lifetime of the item's that is not known to (`f: <() as X>::Y<'a>` of `struct D<'a>`,
+/// generic-associated-types/unsatisfied-item-lifetime-bound.rs), at the projection. Read from the texts: GATs with one
+/// generic parameter, a lifetime bounded by 'static, of the program's traits; a lifetime the item bounds by 'static
+/// (`struct D<'a: 'static>`, `where 'a: 'static`) is fine
+fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut gats: Vec<String> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(_) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("'static") {
+            continue;
+        }
+        let t = blank_comments(raw);
+        let Some(r) = t.trim_start().strip_prefix("type ") else { continue };
+        let r = r.trim_start();
+        let name: String = r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some(g) = r[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let Some(g) = g.split('>').next() else { continue };
+        let g: String = g.chars().filter(|c| !c.is_whitespace()).collect();
+        // (`'a:'static`, alone)
+        if g.starts_with('\'') && !g.contains(',') && g.split_once(':').is_some_and(|(_, b)| b.split('+').any(|x| x == "'static")) {
+            gats.push(name);
+        }
+    }
+    if gats.is_empty() {
+        return None;
+    }
+    for ii in 0..user.min(items.len()) {
+        if items[ii].kind != ItemKind::Normal {
+            continue;
+        }
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        let t = blank_comments(raw);
+        let body = t.trim_start();
+        let body = body.strip_prefix("pub ").unwrap_or(body).trim_start();
+        // (a struct's whole text; a fn's header)
+        let scope = if body.starts_with("struct ") || body.starts_with("enum ") {
+            t.as_str()
+        } else if body.starts_with("fn ") {
+            &t[..t.find('{').unwrap_or(t.len())]
+        } else {
+            continue;
+        };
+        let b = scope.as_bytes();
+        for g in &gats {
+            for (i, _) in scope.match_indices(&format!("::{g}")) {
+                let after = i + 2 + g.len();
+                if b.get(after).is_some_and(|&c| id(c)) {
+                    continue;
+                }
+                let rest = scope[after..].trim_start();
+                let Some(r) = rest.strip_prefix('<') else { continue };
+                let arg = r.split(['>', ',']).next().unwrap_or("").trim();
+                if !arg.starts_with('\'') || arg == "'static" || arg == "'_" {
+                    continue;
+                }
+                // (a lifetime the item bounds by 'static)
+                let tight: String = scope.chars().filter(|c| !c.is_whitespace()).collect();
+                if tight.contains(&format!("{arg}:'static")) {
+                    continue;
+                }
+                // (the projection's start: `<T as X>` back to its `<`, or the path's first segment)
+                let mut s0 = i;
+                if i > 0 && b[i - 1] == b'>' {
+                    let mut d = 0i32;
+                    let mut j = i;
+                    while j > 0 {
+                        j -= 1;
+                        match b[j] {
+                            b'>' => d += 1,
+                            b'<' => {
+                                d -= 1;
+                                if d == 0 {
+                                    s0 = j;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    while s0 > 0 && id(b[s0 - 1]) {
+                        s0 -= 1;
+                    }
+                }
+                let abs = items[ii].start + s0;
+                let line = src[..abs].matches('\n').count() + 1;
+                let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
+                return Some(format!("{line}:{col}: lifetime bound not satisfied: `{g}` asks `{arg}: 'static` (E0478)"));
+            }
+        }
+    }
+    None
 }
 
 /// A GAT whose bound is under a binder of its own and names the GAT again (`type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;`),
