@@ -1598,10 +1598,33 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
-/// Whether src writes a char literal followed by `..`, with any spaces between (`'a' ..= 'z'`): the `'` that closes the
-/// literal (a lifetime has none)
-fn char_lit_range(src: &str) -> bool {
-    src.match_indices("..").any(|(i, _)| src[..i].trim_end().ends_with('\''))
+/// Whether src has a `for` whose iterator expression has a `..` (`for c in lo..=hi {`): between a `for`'s ` in ` and
+/// the next `{`
+fn for_over_range(src: &str) -> bool {
+    src.match_indices("for ").any(|(i, _)| {
+        let rest = &src[i + 4..];
+        let Some(k) = rest.find(" in ") else { return false };
+        let head = &rest[k + 4..];
+        head[..head.find('{').unwrap_or(head.len())].contains("..")
+    })
+}
+
+/// Whether src writes a char literal: `'`, one char or an escape, then `'` (a lifetime, `'a`, has no closing quote;
+/// a byte literal, `b'x'`, is no char)
+fn has_char_lit(src: &str) -> bool {
+    let b = src.as_bytes();
+    src.match_indices('\'').any(|(i, _)| {
+        if i > 0 && b[i - 1] == b'b' && (i < 2 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_')) {
+            return false;
+        }
+        let rest = &src[i + 1..];
+        let mut cs = rest.chars();
+        match cs.next() {
+            Some('\\') => rest.get(1..12).is_some_and(|r| r.contains('\'')),
+            Some('\'') | None => false,
+            Some(_) => cs.next() == Some('\''),
+        }
+    })
 }
 
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
@@ -2218,8 +2241,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_char_from_u8");
     }
     // (and a `for` over a range of chars, which is over their code points: `char::from_u32` of each)
-    // (a char literal before `..`, whatever the spaces: `'a' ..= 'z'`)
-    if need.contains("from_u32") || (sc.has("for ") && (char_lit_range(sc.src) || (need.contains("char") && sc.has("..")))) {
+    // (a range whose bounds are chars: a char literal anywhere, as a bound may be a variable bound to one (`let lo =
+    // 'a'; for c in lo..=hi`), or the type named)
+    if need.contains("from_u32") || (sc.has("for ") && sc.has("..") && for_over_range(sc.src) && (need.contains("char") || has_char_lit(sc.src))) {
         need.insert("__exr_char_from_u32_checked");
     }
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
