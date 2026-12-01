@@ -7658,3 +7658,11 @@ fn part87_where_clauses_of_fns_under_binders_of_their_own() {
     errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<'b, T>(_: &'b T) where for<'a> &'a T: Foo2<'b> {}\nfn f(x: &u32) { need(x); }\nfn main() {}\n", &[(4, "not general enough")], "a lifetime of the callee's");
     errors_at("trait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\ntrait Foo3<'x> {}\nimpl<'s, 'x> Foo3<'x> for &'s u32 {}\nfn need1<T>() where for<'a> &'a T: Any2<'a> {}\nfn need2<T>() where for<'a> &'a T: Foo2<'a> {}\nfn need3<T>() where for<'a> &'a T: Foo3<'static> {}\nfn need4<'b, T>(_: &'b T) where for<'a> &'a T: Foo2<'a> {}\nfn f() { need1::<u32>(); need2::<u32>(); need3::<u32>(); need4(&1u32); }\nfn main() { f() }\n", &[], "impls general enough");
 }
+
+#[test]
+fn part87_unsafe_fns_are_no_closures() {
+    // (an `unsafe fn` passed where a closure trait bounds the parameter, by value or behind a reference: E0277, as
+    // unboxed-closures/unboxed-closures-unsafe-extern-fn.rs; safe fns and calls of the unsafe one are fine. Checked with
+    // rustc 1.97)
+    errors_at("unsafe fn square(x: &isize) -> isize { *x * *x }\nfn safe(x: &isize) -> isize { *x }\nfn call_it<F: Fn(&isize) -> isize>(_: &F, _: isize) -> isize { 0 }\nfn call_it_once<F: FnOnce(&isize) -> isize>(_: F, _: isize) -> isize { 0 }\nfn a() { let _x = call_it(&safe, 22); let _y = call_it_once(safe, 1); let _z = unsafe { square(&2) }; }\nfn b() { let _x = call_it_once(square, 22); }\nfn main() { a() }\n", &[(6, "found `unsafe fn` `square` (E0277)")], "an unsafe fn as FnOnce");
+}

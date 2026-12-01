@@ -5097,6 +5097,20 @@ impl Cx<'_> {
             // `F: Fn(A) -> B` の引数にクロージャを渡すなら、A / B をクロージャの型の手がかりにする
             let fbt = self.fn_bound_with_text(&sig0, pt);
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
+            // (an `unsafe fn`, or one an `extern` block declares, passed where a closure trait bounds the parameter
+            // (`F: Fn(&isize) -> isize`, by value or behind `&` / `&mut`): it implements none of the closure traits
+            // (E0277, unboxed-closures/unboxed-closures-unsafe-extern-fn.rs))
+            if let (Some(x), true) = (&fbt, self.user_code) {
+                let inner = match strip_paren(a) {
+                    Expr::Ref(_, i) => strip_paren(i),
+                    e => e,
+                };
+                if let Some(f) = self.fn_item(inner).filter(|&f| self.prog.sigs[f as usize].is_unsafe) {
+                    let name = self.prog.names[f as usize].rsplit("::").next().unwrap_or("").to_string();
+                    let b = x.2.trim().replace(" (", "(").replace("( ", "(").replace(" )", ")").replace("& ", "&");
+                    return Err(self.at(super::borrowck::pos(a), format!("expected an `{b}` closure, found `unsafe fn` `{name}` (E0277)")));
+                }
+            }
             // (a closure made where nothing was expected, passed by name where a bound takes a reference (for any
             // region: `FnOnce(&u32)`): its parameter of one region is not general enough. Not the prelude's bounds,
             // which write no lifetimes)
