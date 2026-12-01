@@ -1908,6 +1908,7 @@ impl Session {
                 kh.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
+                kh.add(&crates[i].deps);
                 // (the expansion's cfg follows the target: `cfg(target_arch = "wasm32")` in a macro's output)
                 kh.add(&self.opts.backend_id());
                 add_crate_cfg(&mut kh, &crates[i]);
@@ -1964,7 +1965,10 @@ impl Session {
                             }
                             None => text.clone(),
                         };
-                        match export_beside_std_reexport(&text, &own, self.opts.edition) {
+                        let c = &crates[i];
+                        let is_dependency = |name: &[u8]| c.aliases.iter().any(|(alias, _)| alias.as_bytes() == name)
+                            || c.deps.iter().any(|d| d.as_bytes() == name && !c.aliases.iter().any(|(_, actual)| actual == d));
+                        match export_beside_std_reexport(&text, &own, self.opts.edition, &is_dependency) {
                             Some(err) => Err(err),
                             None => Ok(own),
                         }

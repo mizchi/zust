@@ -3564,6 +3564,28 @@ fn std_function_and_macro_reexports_in_check_and_build() {
 }
 
 #[test]
+fn dependency_crate_import_can_shadow_the_std_crate() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_dep_import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = |name: &str, lib| zustc::session::CrateSpec {
+        name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib,
+        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
+    };
+    let helper = spec("helper", true);
+    std::fs::write(&helper.root, "pub fn write() {}").unwrap();
+    for dep in ["helper", "renamed"] {
+        let mut app = spec("app", false);
+        app.deps.push("helper".into());
+        if dep != "helper" { app.aliases.push((dep.into(), "helper".into())); }
+        let src = format!("use {dep} as std; use std::write; #[macro_export] macro_rules! write {{ () => {{}} }} fn main() {{ write(); }}");
+        std::fs::write(&app.root, src).unwrap();
+        let mut s = Session::new(Options { no_cache: true, ..Options::default() });
+        let checks = s.check_workspace(&[helper.clone(), app], &dir.join(dep), vec![]).unwrap();
+        assert!(checks.iter().all(|c| c.errors.iter().all(|e| !e.contains("E0255"))), "{dep}: {checks:?}");
+    }
+}
+
+#[test]
 fn macro_reexport_respects_local_root_modules() {
     let mut session = Session::new(Options::default());
     for (import, local, conflict) in [
@@ -3577,7 +3599,14 @@ fn macro_reexport_respects_local_root_modules() {
         ("std::write", "mod inner { pub mod implementation { pub fn write() {} } pub use implementation as renamed; } use inner::renamed as std;", false),
         ("std::write", "mod inner { pub mod item { pub fn f() {} } pub use item::f as renamed; } use inner::renamed as std;", true),
         ("std::write", "mod inner { pub use ::std as renamed; } use inner::renamed as std;", true),
-        ("std::write", "mod inner { pub mod local { pub mod std { pub fn write() {} } } pub use local::*; } use inner::*;", false),
+        ("self::std::write", "mod inner { pub mod local { pub mod std { pub fn write() {} } } pub use local::*; } use inner::*;", false),
+        ("std::write", "mod inner { pub mod std { pub fn write() {} } } use inner::*;", true),
+        ("inner::write", "mod inner { pub use ::std::*; }", true),
+        ("inner::write", "mod leaf { pub use ::std::write; } mod inner { pub use crate::leaf::*; }", true),
+        ("::std::fmt::write", "mod leaf { pub use ::std::write; } use leaf::*;", false),
+        ("std::write", "mod hidden { mod std { pub fn write() {} } } use hidden::*;", true),
+        ("std::write", "mod hidden { use ::std::fmt as std; } use hidden::*;", true),
+        ("outer::write", "mod outer { mod inner { pub(in crate::outer) use ::std::write; } pub use inner::*; }", false),
         ("std::write", "use std;", true),
         ("platform::write", "use std as platform;", true),
         ("::std::{write}", "mod std { pub fn write() {} }", true),

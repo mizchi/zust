@@ -1248,7 +1248,11 @@ impl Session {
         if has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export") {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             let expanded = crate::macros::expand_cfg(src0, Some(&cfg))?;
-            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition) {
+            let is_dependency = |name: &[u8]| self.ctx.deps.iter().any(|d| d.as_bytes() == name) || self.ctx.externs.iter().any(|entry| {
+                entry.split_once(':').is_some_and(|(owner, names)| owner == self.ctx.lib.as_deref().unwrap_or("")
+                    && names.split_once('=').is_some_and(|(alias, _)| alias.as_bytes() == name))
+            });
+            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition, &is_dependency) {
                 return Err(e);
             }
         }
@@ -13269,7 +13273,7 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) -> Option<String> {
+fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16, is_dependency: &dyn Fn(&[u8]) -> bool) -> Option<String> {
     let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if exported.is_empty() || !src.contains("use") {
         return None;
@@ -13281,13 +13285,23 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
     let mut imports = vec![];
     let mut leaves = vec![];
     // A local type path starts with `crate`; a path into an external crate starts with its name.
-    let mut declared: FxMap<Vec<&[u8]>, Vec<&[u8]>> = FxMap::default();
+    // A visibility is the length of the ancestor path from which the binding is accessible.
+    #[derive(Clone, PartialEq, Eq)]
+    struct Binding<'a> {
+        path: Vec<&'a [u8]>,
+        visible: usize,
+        glob: bool,
+    }
+    type Bindings<'a> = FxMap<Vec<&'a [u8]>, Binding<'a>>;
+    let mut declared = Bindings::default();
     let mut module = vec![&b"crate"[..]];
     let mut module_ends = vec![];
     let mut externs = vec![];
     let mut depth = 0usize;
     let mut k = 0;
+    let mut visibility = None;
     while k < toks.len() {
+        let visible = visibility.take().unwrap_or(module.len());
         match t(k) {
             b"#" if t(k + 1) == b"[" => {
                 k = close[k + 1].saturating_add(1);
@@ -13297,10 +13311,35 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
                 k = close[k + 3].saturating_add(1);
                 continue;
             }
+            b"pub" if depth == module.len() - 1 => {
+                k += 1;
+                let mut ancestor = 1usize;
+                if t(k) == b"(" {
+                    let end = close[k].min(toks.len());
+                    for i in (k + 1..end).filter(|&i| toks[i].0 == 0) {
+                        match t(i) {
+                            b"in" | b"crate" => {}
+                            b"self" => ancestor = module.len(),
+                            b"super" => {
+                                if i == k + 1 || t(i - 1) == b"in" {
+                                    ancestor = module.len();
+                                }
+                                ancestor = ancestor.saturating_sub(1).max(1);
+                            }
+                            b"r" if t(i + 1) == b"#" => {}
+                            _ => ancestor += 1,
+                        }
+                    }
+                    k = end.saturating_add(1);
+                }
+                visibility = Some(ancestor.min(module.len()));
+                continue;
+            }
+            b"unsafe" | b"auto" => visibility = Some(visible),
             b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 1 => {
                 let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
                 module.push(t(n));
-                declared.insert(module.clone(), module.clone());
+                declared.insert(module.clone(), Binding { path: module.clone(), visible, glob: false });
                 if t(k) == b"mod" && t(n + 1) == b"{" {
                     module_ends.push(close[n + 1]);
                 } else {
@@ -13312,7 +13351,7 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
                 let origin = if t(k + 2) == b"self" { &b"crate"[..] } else { t(k + 2) };
                 let mut dst = module.clone();
                 dst.push(name);
-                declared.insert(dst, vec![origin]);
+                declared.insert(dst, Binding { path: vec![origin], visible, glob: false });
                 if depth == 0 {
                     externs.push((name, origin));
                 }
@@ -13322,7 +13361,7 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
                 for (name, path, at, module_only) in leaves.drain(..) {
                     let mut dst = module.clone();
                     dst.push(name);
-                    imports.push((dst, path, at, module_only));
+                    imports.push((dst, path, at, module_only, visible));
                 }
                 continue;
             }
@@ -13343,12 +13382,12 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
         k += 1;
     }
     let collides = |dst: &[&[u8]]| dst.len() == 2 && exported.iter().any(|n| n.as_bytes() == dst[1]);
-    if !imports.iter().any(|(dst, _, _, module_only)| !module_only && collides(dst)) {
+    if !imports.iter().any(|(dst, _, _, module_only, _)| !module_only && collides(dst)) {
         return None;
     }
     // Resolve the module prefix one segment at a time. A module may itself be an import,
     // including one reexported under a new name. Only type-namespace bindings qualify.
-    let resolve = |path: &[&'a [u8]], dst: &[&'a [u8]], types: &FxMap<Vec<&'a [u8]>, Vec<&'a [u8]>>| {
+    let resolve = |path: &[&'a [u8]], dst: &[&'a [u8]], types: &Bindings<'a>| {
         let external = path.strip_prefix(&[&b""[..]]);
         let path = external.unwrap_or(path);
         let mut scope = if edition < 2018 { vec![&b"crate"[..]] } else { dst[..dst.len() - 1].to_vec() };
@@ -13360,10 +13399,14 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
             b"super" => { scope.pop(); scope }
             _ => {
                 scope.push(root);
-                if (external.is_none() || edition < 2018) && scope != dst && types.contains_key(&scope) {
+                // An unqualified external crate name conflicts with a glob of the same name.
+                // rustc resolves the external path for its macro collision diagnostic.
+                let local = types.get(&scope).is_some_and(|b| !b.glob || !matches!(root, b"std" | b"core" | b"alloc"));
+                if (external.is_none() || edition < 2018) && scope != dst && local {
                     scope
                 } else {
-                    vec![externs.iter().find(|(n, _)| *n == root).map_or(root, |(_, n)| *n)]
+                    let name = externs.iter().find(|(n, _)| *n == root).map_or(root, |(_, n)| *n);
+                    if is_dependency(name) { vec![b"", name] } else { vec![name] }
                 }
             }
         };
@@ -13373,7 +13416,7 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
                 continue;
             }
             if let Some(bound) = types.get(&p) {
-                p = bound.clone();
+                p = bound.path.clone();
             }
             p.push(seg);
         }
@@ -13381,32 +13424,55 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
     };
     let is_std_type = |p: &[&[u8]]| matches!(p.first().copied(), Some(b"std" | b"core" | b"alloc"))
         && (std_path_ns(p) & 1 != 0 || matches!(p, [_, b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024"]));
+    let accessible = |binding: &Binding<'_>, p: &[&[u8]], dst: &[&[u8]]| dst[..dst.len() - 1].starts_with(&p[..binding.visible]);
     let mut types = declared.clone();
-    let mut macros = FxSet::default();
+    let mut macros = Bindings::default();
+    // A glob can contribute only if an explicit import eventually refers to the name.
+    let names: FxSet<_> = imports.iter().flat_map(|(_, path, _, _, _)| path.iter().copied())
+        .filter(|n| !matches!(*n, b"" | b"crate" | b"self" | b"super")).collect();
     for _ in 0..=imports.len() {
         let mut next = declared.clone();
-        let mut next_macros = FxSet::default();
-        for (dst, path, _, module_only) in &imports {
+        let mut next_macros = Bindings::default();
+        for (dst, path, _, module_only, visible) in &imports {
             let p = resolve(path, dst, &types);
             if dst.last() == Some(&&b"*"[..]) {
-                // A glob brings the module's type bindings into its caller. Explicit bindings take precedence.
-                let target = types.get(&p).unwrap_or(&p);
-                for (from, to) in &types {
-                    if from.len() == target.len() + 1 && from.starts_with(target) {
-                        let mut at = dst.clone();
-                        *at.last_mut().unwrap() = from[from.len() - 1];
-                        next.entry(at).or_insert_with(|| to.clone());
+                let target = types.get(&p).map_or(&p, |binding| &binding.path);
+                let scope = &dst[..dst.len() - 1];
+                let mut from = target.clone();
+                let mut at = scope.to_vec();
+                for &name in &names {
+                    from.push(name);
+                    at.push(name);
+                    for (current, output, external) in [
+                        (&types, &mut next, is_std_type(&from)),
+                        (&macros, &mut next_macros, std_macro_reexport(&from)),
+                    ] {
+                        if let Some(binding) = current.get(&from) {
+                            if scope.starts_with(&from[..binding.visible]) {
+                                output.entry(at.clone()).or_insert_with(|| Binding {
+                                    path: binding.path.clone(), visible: (*visible).max(binding.visible), glob: true,
+                                });
+                            }
+                        } else if external {
+                            output.entry(at.clone()).or_insert_with(|| Binding { path: from.clone(), visible: *visible, glob: true });
+                        }
                     }
+                    from.pop();
+                    at.pop();
                 }
                 continue;
             }
-            if let Some(bound) = types.get(&p) {
-                next.insert(dst.clone(), bound.clone());
-            } else if is_std_type(&p) || p == [b"crate".as_slice()] {
-                next.insert(dst.clone(), p.clone());
+            if let Some(bound) = types.get(&p).filter(|b| accessible(b, &p, dst)) {
+                next.insert(dst.clone(), Binding { path: bound.path.clone(), visible: *visible, glob: false });
+            } else if is_std_type(&p) || matches!(p.as_slice(), [b"crate"] | [b"", _]) {
+                next.insert(dst.clone(), Binding { path: p.clone(), visible: *visible, glob: false });
             }
-            if !module_only && (macros.contains(&p) || std_macro_reexport(&p)) {
-                next_macros.insert(dst.clone());
+            if !module_only {
+                if let Some(bound) = macros.get(&p).filter(|b| accessible(b, &p, dst)) {
+                    next_macros.insert(dst.clone(), Binding { path: bound.path.clone(), visible: *visible, glob: false });
+                } else if std_macro_reexport(&p) {
+                    next_macros.insert(dst.clone(), Binding { path: p, visible: *visible, glob: false });
+                }
             }
         }
         if next == types && next_macros == macros {
@@ -13415,7 +13481,11 @@ fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) ->
         types = next;
         macros = next_macros;
     }
-    let (dst, _, at, _) = imports.iter().find(|(dst, _, _, _)| collides(dst) && macros.contains(dst))?;
+    let (dst, _, at, _, _) = imports.iter().find(|(dst, path, _, module_only, _)| {
+        if *module_only || !collides(dst) { return false; }
+        let p = resolve(path, dst, &types);
+        macros.get(&p).is_some_and(|b| accessible(b, &p, dst)) || std_macro_reexport(&p)
+    })?;
     // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
     // including a definition passed through an item macro. A synthesized name can point at its import.
     let (name, import_at) = (dst[1], toks[*at].1);
