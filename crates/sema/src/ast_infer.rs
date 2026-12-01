@@ -1482,7 +1482,7 @@ impl Inf<'_> {
 
     /// Apply each known parameter before looking at the next argument. The normal inference
     /// path can unify them together; this ordering matters for the point of numeric lookup.
-    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>, expected: Option<Ty>) -> Vec<u32> {
+    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>, expected: Option<u32>) -> Vec<u32> {
         if !self.ordered_arguments || args.is_empty() {
             return args.iter().map(|a| self.expr(a)).collect();
         }
@@ -1498,11 +1498,11 @@ impl Inf<'_> {
             }
             if let Some(t) = expected {
                 let ret = self.known_g(sig.ret, &mut vars);
-                self.unify_written(ret, t);
+                self.unify(ret, t);
             }
             sig.params.iter().skip(usize::from(recv.is_some())).map(|&t| self.known_g(t, &mut vars)).collect()
         } else if let Some((ps, ret)) = callable.and_then(|v| self.callable(v, args.len())) {
-            if let Some(t) = expected { self.unify_written(ret, t); }
+            if let Some(t) = expected { self.unify(ret, t); }
             ps
         } else { Vec::new() };
         args.iter().enumerate().map(|(i, a)| {
@@ -1513,10 +1513,9 @@ impl Inf<'_> {
 
     /// Constructor fields share the same generic variables. A field can fix a type
     /// parameter for a later field, including when the constructor names a variant.
-    fn constructor_fields(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<Ty>) -> Vec<(String, u32)> {
+    fn constructor_fields(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<u32>) -> Vec<(String, u32)> {
         if !self.ordered_arguments { return Vec::new(); }
-        let v = self.var();
-        if let Some(t) = expected { self.unify_written(v, t); }
+        let v = expected.unwrap_or_else(|| self.var());
         if let Some(t) = self.variant_turbofish(p, sid) { self.unify_written(v, t); }
         self.pat_fields(v, sid, vi)
     }
@@ -1527,7 +1526,7 @@ impl Inf<'_> {
         v
     }
 
-    fn tuple_ctor_args(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<Ty>, args: &[Expr]) -> Vec<(String, u32)> {
+    fn tuple_ctor_args(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<u32>, args: &[Expr]) -> Vec<(String, u32)> {
         let fields = self.constructor_fields(p, sid, vi, expected);
         args.iter().enumerate().map(|(i, e)| {
             let param = fields.get(i).map(|f| f.1);
@@ -2164,20 +2163,21 @@ impl Inf<'_> {
             }
             Expr::Struct(p, fs, base) => {
                 let mut args = vec![];
+                // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
+                let prog = self.prog;
+                let aliased = || match p.segs.as_slice() {
+                    [s] if s.args.is_empty() => prog.alias_struct(&s.name),
+                    _ => None,
+                };
                 let fields = if self.ordered_arguments {
                     self.variant_by(p).map(|(s, v)| (s, Some(v)))
-                        .or_else(|| self.struct_by_turbofish(p).or_else(|| self.struct_by(p)).map(|s| (s, None)))
-                        .map(|(s, v)| self.constructor_fields(p, s, v, self.aggregate_type(e))).unwrap_or_default()
+                        .or_else(|| self.struct_by_turbofish(p).or_else(|| self.struct_by(p)).or_else(aliased).map(|s| (s, None)))
+                        .map(|(s, v)| self.constructor_fields(p, s, v, self.aggregate_var(e))).unwrap_or_default()
                 } else { Vec::new() };
                 for (n, x) in fs {
                     let param = fields.iter().find(|(name, _)| name == n).map(|f| f.1);
                     args.push((n.clone(), self.expr_for_param(x, param)));
                 }
-                // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
-                let aliased = || match p.segs.as_slice() {
-                    [s] if s.args.is_empty() => self.prog.alias_struct(&s.name),
-                    _ => None,
-                };
                 let v = if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
                 } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
@@ -2261,7 +2261,7 @@ impl Inf<'_> {
                 self.known(Ty::Never)
             }
             Expr::Continue(..) => self.known(Ty::Never),
-            Expr::Call(f, args) => self.call(f, args, self.aggregate_type(e)),
+            Expr::Call(f, args) => self.call(f, args, self.aggregate_var(e)),
             Expr::Closure(..) => self.closure(e),
             Expr::MethodCall(recv, name, tf, args, sp) => {
                 // These integer inherent methods need the receiver's type before their arguments
@@ -2623,7 +2623,7 @@ impl Inf<'_> {
         !self.prog.index.contains_key(n) || p.segs.len() >= 2
     }
 
-    fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<Ty>) -> u32 {
+    fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if matches!(&**q, PTy::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
@@ -3364,7 +3364,7 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
-        let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).and_then(|(_, _, t)| t);
+        let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
@@ -3432,7 +3432,7 @@ impl Inf<'_> {
     /// another method, method_call_rest's (the receiver inferred is kept for it, pre_recv)
     #[cold]
     #[inline(never)]
-    fn ref_impl_method(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], named: Option<&str>, expected: Option<Ty>) -> Option<u32> {
+    fn ref_impl_method(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], named: Option<&str>, expected: Option<u32>) -> Option<u32> {
         let prog = self.prog;
         let all = prog.ref_dispatch.get(n)?;
         let r = self.expr(recv);
@@ -3461,7 +3461,7 @@ impl Inf<'_> {
 
     /// The call of fn f the probe took for a receiver of type t (inferred, in pre_recv), through its derefs and the
     /// autoref: its arguments inferred against f's signature, with Self what the adjusted receiver makes it
-    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> Option<u32> {
+    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>) -> Option<u32> {
         let prog = self.prog;
         // (Self: the receiver through its derefs and the autoref, or what that points to for a `&self` / `&mut self`)
         let mut st = t;
@@ -3556,7 +3556,7 @@ impl Inf<'_> {
         }
     }
 
-    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> u32 {
+    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
         // (`it.flatten()` of the program's IntoIterator values: through their into_iter)

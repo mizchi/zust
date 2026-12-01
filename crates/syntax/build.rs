@@ -72,11 +72,13 @@ fn main() {
 fn append_unicode_tables(src: &mut String) {
     let mut alphanumeric = PropertyTable::default();
     let mut case = PropertyTable::default();
+    let mut debug_escape = PropertyTable::default();
     let mut uppercase = Vec::new();
     let mut lowercase = Vec::new();
     for (codepoint, c) in (0..=0x10FFFF).filter_map(|n| char::from_u32(n).map(|c| (n, c))) {
         alphanumeric.push(codepoint, u32::from(c.is_alphabetic()) | (u32::from(c.is_numeric()) << 1));
         case.push(codepoint, u32::from(c.is_uppercase()) | (u32::from(c.is_lowercase()) << 1));
+        debug_escape.push(codepoint, u32::from(c.escape_debug().next() == Some('\\')));
         if !c.is_ascii() {
             record_case_mapping(&mut uppercase, c, c.to_uppercase());
             record_case_mapping(&mut lowercase, c, c.to_lowercase());
@@ -87,6 +89,8 @@ fn append_unicode_tables(src: &mut String) {
     append_byte_table(src, "__EXR_CHAR_ALPHANUMERIC_PROPERTIES", &alphanumeric.data);
     append_byte_table(src, "__EXR_CHAR_CASE_INDEX", &case.index);
     append_byte_table(src, "__EXR_CHAR_CASE_PROPERTIES", &case.data);
+    append_byte_table(src, "__EXR_DEBUG_ESCAPE_INDEX", &debug_escape.index);
+    append_byte_table(src, "__EXR_DEBUG_ESCAPE_PROPERTIES", &debug_escape.data);
     append_case_table(src, "__EXR_CHAR_UPPERCASE", "__EXR_CHAR_UPPERCASE_MULTI", &uppercase);
     append_case_table(src, "__EXR_CHAR_LOWERCASE", "__EXR_CHAR_LOWERCASE_MULTI", &lowercase);
 }
