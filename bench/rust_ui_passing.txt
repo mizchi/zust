@@ -7495,6 +7495,7 @@ compile-fail	self/arbitrary-self-types-dyn-incompatible.rs
 compile-fail	self/arbitrary_self_type_mut_difference.rs
 compile-fail	self/arbitrary_self_types_needing_mut_pin.rs
 check-pass	self/arbitrary_self_types_pin_lifetime-async.rs
+check-pass	self/arbitrary_self_types_pin_lifetime.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait-async.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch-async.rs
