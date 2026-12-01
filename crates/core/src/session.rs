@@ -11666,14 +11666,36 @@ fn variant_binding_levels(src: &str) -> Vec<((u32, u32), (u32, u32), u8)> {
     let ts = crate::lexer::tokenize(b);
     let text = |k: usize| ts.get(k).map(|t| &src[t.1..t.2]);
     let mut blocks = Vec::new();
-    let mut ends = FxMap::default();
-    for (k, t) in ts.iter().enumerate() {
-        match &b[t.1..t.2] {
-            b"{" => blocks.push(k),
-            b"}" => if let Some(o) = blocks.pop() { ends.insert(o, t.2); },
-            _ => {}
+    let close = delimiter_ends(b, &ts);
+    // A function or module can have a generic list or where clause before its body.
+    // Commas in that header are part of the same item.
+    let item_end = |mut i: usize| -> Option<usize> {
+        while text(i) == Some("#") && text(i + 1) == Some("[") {
+            i = close.get(i + 1).copied()?.checked_add(1)?;
         }
-    }
+        if text(i) == Some("pub") {
+            i += 1;
+            if text(i) == Some("(") { i = close[i].checked_add(1)?; }
+        }
+        while matches!(text(i), Some("unsafe" | "async" | "default" | "const" | "extern")) {
+            if text(i) == Some("extern") && text(i + 1).is_some_and(|s| s.starts_with('"')) { i += 1; }
+            i += 1;
+        }
+        if !matches!(text(i), Some("fn" | "impl" | "mod" | "trait" | "struct" | "union" | "enum")) { return None; }
+        let mut angle = 0usize;
+        while let Some(t) = text(i) {
+            match t {
+                ";" if angle == 0 => return Some(ts[i].2),
+                "{" if angle == 0 => return ts.get(close[i]).map(|t| t.2),
+                "(" | "[" | "{" => i = *close.get(i)?,
+                "<" => angle += 1,
+                ">" if text(i.wrapping_sub(1)) != Some("-") => angle = angle.saturating_sub(1),
+                _ => {}
+            }
+            i = i.checked_add(1)?;
+        }
+        None
+    };
     let lines: Vec<_> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let pos = |at: usize| {
         let row = lines.partition_point(|&l| l <= at) - 1;
@@ -11700,9 +11722,9 @@ fn variant_binding_levels(src: &str) -> Vec<((u32, u32), (u32, u32), u8)> {
                 if let Some(l) = level.filter(|_| text(o + 2) == Some("(")
                     && (o + 3..next.saturating_sub(1)).any(|i| text(i) == Some("bindings_with_variant_name"))) {
                     let (start, stop) = if inner {
-                        blocks.last().and_then(|o| ends.get(o).map(|&e| (ts[*o].1, e))).unwrap_or((0, src.len()))
+                        blocks.last().and_then(|&o| ts.get(close[o]).map(|t| (ts[o].1, t.2))).unwrap_or((0, src.len()))
                     } else {
-                        (ts[k].1, scope_end(b, end + 1))
+                        (ts[k].1, item_end(next).unwrap_or_else(|| scope_end(b, end + 1)))
                     };
                     ranges.push((pos(start), pos(stop), l));
                 }

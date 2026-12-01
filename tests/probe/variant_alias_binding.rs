@@ -9,7 +9,16 @@ fn imported(c: Color) -> u8 {
 fn bound(c: Color) -> u8 {
     match c { selected => match selected { Color::red => 3, Color::Green => 4 } }
 }
+#[deny(bindings_with_variant_name)]
+mod generic {
+    use super::Color;
+    #[allow(bindings_with_variant_name)]
+    pub(super) fn bound<T, U>(c: Color) -> u8 where T: Copy, U: Copy {
+        match c { Green => match Green { Color::red => 1, Color::Green => 2 } }
+    }
+}
 fn main() {
+    println!("{}", generic::bound::<u8, u16>(Color::Green));
     use Color::red as selected;
     println!("{} {} {}", imported(Color::Green), bound(Color::red), stringify!(selected));
     match Color::red { Green => println!("{:?}", Green), _ => {} }
