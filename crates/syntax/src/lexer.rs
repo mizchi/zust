@@ -1260,6 +1260,15 @@ const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u
     }
 
     #[test]
+    fn lifting_items_leaves_labels_and_lifetimes_alone() {
+        let src = "struct A; const _: () = { const N: u8 = 3; fn done() {} impl A { fn get<'done>(x: &'done u8) -> &'done u8 { 'done: loop { break 'done; } let _ = N; x } } };";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("fn get<'done>(x: &'done u8) -> &'done u8"), "{out}");
+        assert!(out.contains("'done: loop { break 'done; }"), "{out}");
+        assert!(!out.contains("'done__"), "{out}");
+    }
+
+    #[test]
     fn lifted_foreign_statics_keep_their_link_symbols() {
         let src = r#"struct A; struct B;
 const _: () = { const N: u8 = 1; unsafe extern "C" { static X: u8; } impl A { fn get() -> u8 { unsafe { X + N } } } };
@@ -3747,7 +3756,9 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             while k < r.1 {
                 // A block-local item can start a path, but no module path leads into the block.
                 let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
-                if toks[k].0 == 0 && tok(k) == r.2 && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
+                // Labels and lifetime parameters have their own namespace, including raw labels.
+                let before = &s[..toks[k].1];
+                if toks[k].0 == 0 && tok(k) == r.2 && !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
                     && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) {
                     at.push((k, ri));
                 }
