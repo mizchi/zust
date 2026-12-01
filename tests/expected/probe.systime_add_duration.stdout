@@ -2,3 +2,8 @@
 1.5s
 500ms true
 true true
+SystemTime { tv_sec: -1, tv_nsec: 999999999 }
+true true true
+SystemTime { tv_sec: -2, tv_nsec: 999999999 } 1.000000001s
+true
+true true true
