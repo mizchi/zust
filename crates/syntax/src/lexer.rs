@@ -2442,6 +2442,49 @@ fn anon_glob(s: &[u8], toks: &[(u8, usize, usize)], open: usize) -> bool {
     false
 }
 
+/// Enum variant declarations are members of the enum. Their names stay put when a block or module item is renamed.
+fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
+    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
+    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
+    let mut variant_toks: Vec<usize> = vec![];
+    let mut k = 0;
+    while k + 1 < toks.len() {
+        if is_id(k, b"enum") && toks[k + 1].0 == 0 {
+            let mut j = k + 2;
+            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
+                j += 1;
+            }
+            if j < toks.len() && is_sym(j, b'{') {
+                let mut d = 0i32;
+                let mut expect = true;
+                let mut m = j;
+                while m < toks.len() {
+                    if is_sym(m, b'{') || is_sym(m, b'(') || is_sym(m, b'[') {
+                        d += 1;
+                    } else if is_sym(m, b'}') || is_sym(m, b')') || is_sym(m, b']') {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    } else if d == 1 {
+                        if is_sym(m, b',') {
+                            expect = true;
+                        } else if is_sym(m, b'#') {
+                            // 属性はそのまま
+                        } else if expect && toks[m].0 == 0 {
+                            variant_toks.push(m);
+                            expect = false;
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+        k += 1;
+    }
+    variant_toks
+}
+
 /// The token of the `}` that closes the `{` at token k (the last token when it is not closed)
 fn brace_close(s: &[u8], toks: &[(u8, usize, usize)], k: usize) -> usize {
     let mut d = 0i32;
@@ -3049,7 +3092,10 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
         let mut at: Vec<(usize, usize)> = vec![]; // (トークン, renames の番号)
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
-        let no_item = macro_ns_toks(&toks, s);
+        let mut no_item = macro_ns_toks(&toks, s);
+        if !lifted_anons.is_empty() {
+            for k in enum_variant_decls(s, &toks) { no_item[k] = true; }
+        }
         // (nor a primitive type's associated item or a method / field: `$i::MIN` beside a nested `const MIN`
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
@@ -4842,43 +4888,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
         }
     }
-    // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
-    let mut variant_toks: Vec<usize> = vec![];
-    let mut k = 0;
-    while k + 1 < toks.len() {
-        if is_id(k, b"enum") && toks[k + 1].0 == 0 {
-            let mut j = k + 2;
-            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
-                j += 1;
-            }
-            if j < toks.len() && is_sym(j, b'{') {
-                let mut d = 0i32;
-                let mut expect = true;
-                let mut m = j;
-                while m < toks.len() {
-                    if is_sym(m, b'{') || is_sym(m, b'(') || is_sym(m, b'[') {
-                        d += 1;
-                    } else if is_sym(m, b'}') || is_sym(m, b')') || is_sym(m, b']') {
-                        d -= 1;
-                        if d == 0 {
-                            break;
-                        }
-                    } else if d == 1 {
-                        if is_sym(m, b',') {
-                            expect = true;
-                        } else if is_sym(m, b'#') {
-                            // 属性はそのまま
-                        } else if expect && toks[m].0 == 0 {
-                            variant_toks.push(m);
-                            expect = false;
-                        }
-                    }
-                    m += 1;
-                }
-            }
-        }
-        k += 1;
-    }
+    let variant_toks = enum_variant_decls(s, &toks);
     // 書き換え
     // (飛ばすトークン (use 文・バリアント名)、定義の名前のトークン、取り込んだ名前の表 (先のものが勝つ))
     let mut skip: Vec<bool> = vec![false; toks.len()];

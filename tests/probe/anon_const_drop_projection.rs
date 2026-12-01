@@ -12,6 +12,8 @@ const _: () = { struct Projection(u8); impl Drop for Other { fn drop(&mut self) 
 
 mod other { pub const answer: u8 = 10; }
 struct Tag;
+struct VariantTag;
+const _: () = { const VALUE: u8 = 7; enum E { #[allow(non_camel_case_types)] VALUE, With(u8) } impl VariantTag { fn get() -> u8 { let _ = E::VALUE; match E::With(VALUE) { E::With(x) => x, E::VALUE => 0 } } } };
 #[allow(non_upper_case_globals)]
 const _: () = { const answer: u8 = 7; fn value() -> u8 { answer } struct Data { value: u8, answer: u8 } impl Tag { fn get() -> u8 { let d = Data { value: value(), answer }; d.value + d.answer + other::answer } } };
 
@@ -34,7 +36,7 @@ fn main() {
     h.project().list.push(3);
     drop(h);
     drop(Other(4));
-    println!("tag {}", Tag::get());
+    println!("tag {} {}", Tag::get(), VariantTag::get());
     println!("globs {} {} {} {}", First::get(), Second::get(), N, Shared::get());
     println!("end");
 }
