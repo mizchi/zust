@@ -88,6 +88,20 @@ pub fn vt_lit(f: u32) -> Option<u64> {
 pub type Sp = crate::parse::Pos;
 pub const SP: Sp = crate::parse::Pos { line: 0, col: 0 };
 
+/// Offsets from the parsed item's coordinates to the file's coordinates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ItemOrigin {
+    pub line_base: u32,
+    pub first_col: u32,
+}
+
+impl ItemOrigin {
+    pub fn diagnostic_pos(self, sp: Sp) -> (u32, u32) {
+        let col = sp.col + 1 + if sp.line == 1 { self.first_col } else { 0 };
+        (self.line_base + sp.line, col)
+    }
+}
+
 /// Whether an environment variable is set, read once for each flag: getenv scans the whole environment, and these are
 /// asked for each function, closure or temporary
 fn env_once(cell: &'static std::sync::OnceLock<bool>, name: &str) -> bool {
@@ -379,7 +393,7 @@ pub const TRAP_SITE_BASE: u8 = 5;
 pub const TRAP_SITE_MAX: usize = 245;
 
 /// 1 関数をコンパイルする。返り値は (Blob, 要求したインスタンス)
-pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_base: u32, inl: &Inline) -> R<(Compiled, Vec<u32>)> {
+pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline) -> R<(Compiled, Vec<u32>)> {
     // (a region check begun late (`'static` required where the gate left the function out) that met a local bound
     // before it began, with no tree: the function again, checked from its start)
     // (rerun out of band: the result is compile's own, returned as it is, not copied into another)
@@ -390,21 +404,21 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_b
         if user && prog.sigs[b as usize].impl_trait.is_some() {
             if let Some(d) = regionck::trait_decl_of(prog, b) {
                 if regionck::impl_sig_mismatch(prog, d, b) {
-                    return Err(format!("{}:1: `impl` item signature doesn't match `trait` item signature (E0308)", line_base + 1));
+                    return Err(format!("{}:{}: `impl` item signature doesn't match `trait` item signature (E0308)", origin.line_base + 1, origin.first_col + 1));
                 }
             }
         }
     }
     if inl.record.is_some() && insts.lock().unwrap().record_only.contains(&id) {
-        return compile_record_only(prog, insts, id, f, line_base, inl);
+        return compile_record_only(prog, insts, id, f, origin, inl);
     }
     let mut rerun = false;
-    let r = compile_once(prog, insts, id, f, line_base, inl, false, &mut rerun);
+    let r = compile_once(prog, insts, id, f, origin, inl, false, &mut rerun);
     if rerun && r.is_ok() {
         if regionck::debug() {
             eprintln!("regionck: {} again, checked from its start", f.sig.name);
         }
-        return compile_once(prog, insts, id, f, line_base, inl, true, &mut rerun);
+        return compile_once(prog, insts, id, f, origin, inl, true, &mut rerun);
     }
     r
 }
@@ -414,10 +428,10 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_b
 /// there made LLVM outline Cx's drop glue, +0.1% of a check with nothing recorded)
 #[cold]
 #[inline(never)]
-fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_base: u32, inl: &Inline) -> R<(Compiled, Vec<u32>)> {
+fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline) -> R<(Compiled, Vec<u32>)> {
     let n0 = insts.lock().unwrap().pending.len();
     let mut rerun = false;
-    let r = compile_once(prog, insts, id, f, line_base, inl, false, &mut rerun);
+    let r = compile_once(prog, insts, id, f, origin, inl, false, &mut rerun);
     let mut g = insts.lock().unwrap();
     // (what it requested: the instances pending since it began (a session that records checks one fn at a time))
     let new: Vec<u32> = g.pending.get(n0..).unwrap_or(&[]).to_vec();
@@ -426,7 +440,7 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
     drop(g);
     Ok(match r {
         Ok((c, req)) => (c, req),
-        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]),
+        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], data_relocs: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base: origin.line_base }, vec![]),
     })
 }
 
@@ -489,7 +503,8 @@ fn record_types(prog: &Program, inl: &Inline, body_id: u32, root: u32, line_base
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_base: u32, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
+fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
+    let line_base = origin.line_base;
     let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static), fnmut_ret, where_bound) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
@@ -559,7 +574,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
     }
     let mut cx = Cx {
         b: FunctionBuilder::new(&clif_sig(&sig)),
-        bk: borrowck::Bk { on: bk_level > 0, level: bk_level, line_base, fnmut_ret, ..Default::default() },
+        bk: borrowck::Bk { on: bk_level > 0, level: bk_level, origin, fnmut_ret, ..Default::default() },
         // (a function's own body, not a generic one's instance nor a closure's: see regionck)
         // (a generic function's instance: the generic signature, its type parameters' regions not followed)
         // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
@@ -584,7 +599,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, line_
         unsafe_ok: (!user_code || sig.is_unsafe) as u32,
         overflow_checks: prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks"))),
         traps: vec![],
-        line_base,
+        origin,
         fn_aliases: vec![],
         stmt_i: 0,
         loc_used: false,
@@ -1368,7 +1383,7 @@ pub struct Cx<'p> {
     pub const_hint: Option<Ty>,
     pub overflow_checks: bool,
     pub traps: Vec<(u32, u32)>,
-    pub line_base: u32,
+    pub origin: ItemOrigin,
     /// `let f1 = f;` with f a generic fn: f1 stands for the path f (each call picks its own instance)
     pub fn_aliases: Vec<(String, &'static Expr)>,
     /// the index of the statement being compiled in the innermost block, for errors that carry no position of their own
@@ -2596,10 +2611,10 @@ impl Cx<'_> {
     /// the file
     pub fn item_line_err(&self, e: String) -> String {
         let Some((l, rest)) = e.split_once(':') else { return e };
-        match l.parse::<u32>() {
-            Ok(l) if has_loc(&e) => format!("{}:{rest}", self.line_base + l),
-            _ => e,
-        }
+        let Some((c, msg)) = rest.split_once(':') else { return e };
+        let (Ok(line), Ok(col)) = (l.parse(), c.parse::<u32>()) else { return e };
+        let (line, col) = self.origin.diagnostic_pos(Sp { line, col: col.saturating_sub(1) });
+        format!("{line}:{col}:{msg}")
     }
 
     /// The message of a nested `impl Trait` that is an associated type binding of a bound whose binder lifetime the
@@ -2682,7 +2697,8 @@ impl Cx<'_> {
         if sp.line == 0 || has_loc(&m) {
             return m;
         }
-        format!("{}:{}: {m}", self.line_base + sp.line, sp.col + 1)
+        let (line, col) = self.origin.diagnostic_pos(sp);
+        format!("{line}:{col}: {m}")
     }
 
     /// Follow built-in reference dereferences, stopping at the target or a shared reference
