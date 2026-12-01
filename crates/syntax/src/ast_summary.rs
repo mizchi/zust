@@ -322,6 +322,24 @@ fn erase_lts(x: &str) -> String {
 /// regions, so proving either is ambiguous. Reported at the first that is not under a binder of its own, as rustc does
 /// (lifetimes/issue-34979.rs). Not a bound with bindings or `Fn(..)` sugar
 fn ambiguous_bounds(g: &Generics) -> Option<String> {
+    // (only where two trait bounds name one trait: most generics have none, and nothing is written out for them)
+    let mut names: Vec<&str> = vec![];
+    let bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(g.preds.iter().map(|(_, bs)| bs.as_slice()));
+    let mut twice = false;
+    for b in bounds.flatten() {
+        if let Bound::Trait(false, p) = b {
+            if let Some(last) = p.segs.last() {
+                if names.contains(&last.name.as_str()) {
+                    twice = true;
+                    break;
+                }
+                names.push(last.name.as_str());
+            }
+        }
+    }
+    if !twice {
+        return None;
+    }
     let declared: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
     // ((subject, bound) erased, as written, where, whether under a binder of its own, as written with the binder's
     // lifetimes by their order)
