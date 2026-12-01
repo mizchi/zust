@@ -7605,5 +7605,8 @@ fn part85_nested_impl_trait_in_higher_ranked_bindings() {
     // impl Sized>`): its hidden type, the associated type's value in the impl the result's hidden type selects, may
     // not name the binder's lifetime (E0700, impl-trait/nested-rpit-hrtb-2.rs). Each checked with rustc 1.97)
     errors_at("trait Trait<'a> { type Assoc; }\nimpl<'a> Trait<'a> for () { type Assoc = &'a str; }\nfn test() -> impl for<'a> Trait<'a, Assoc = impl Sized> {}\nfn main() {}\n", &[(3, "(E0700)")], "a value that names the binder's lifetime");
+    // (an associated type bound, `Assoc: Sized`, is no nested `impl Trait`, though the type is written alike
+    // (associated-type-bounds/higher-ranked.rs, a check-pass test))
+    errors_at("trait A<'a> { type Assoc: ?Sized; }\nimpl<'a> A<'a> for () { type Assoc = &'a (); }\nfn hello() -> impl for<'a> A<'a, Assoc: Sized> {\n    ()\n}\nfn main() {}\n", &[], "an associated type bound");
     errors_at("trait Trait<'a> { type Assoc; }\nstruct S;\nimpl<'a> Trait<'a> for S { type Assoc = u8; }\nfn t1() -> impl for<'a> Trait<'a, Assoc = impl Sized> { S }\nfn t3() -> impl for<'a> Trait<'a, Assoc = impl Sized + 'static> { S }\nfn main() {}\n", &[], "values that name none");
 }

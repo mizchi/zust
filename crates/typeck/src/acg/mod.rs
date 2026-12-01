@@ -2240,7 +2240,7 @@ impl Cx<'_> {
         // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
         // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
         // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
-        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+        if self.user_code && self.self_sid.is_none() && self.rg.closure.is_none() && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) && f.sig.quals.iter().any(|q| q == crate::parse::RET_BINDING_IMPL) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 if let Some(m) = self.nested_opaque_binder_capture(f, bs, sig.ret) {
                     let sp = crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default();

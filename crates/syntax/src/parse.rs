@@ -430,6 +430,9 @@ pub enum Bound {
     Lifetime(String),
 }
 
+/// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
+pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
+
 /// the initializer text of a `static X: T;` declared in an extern block
 pub const EXTERN_STATIC: &str = "__exr_extern_static";
 /// the initializer text Program keeps for such a static: this, then its line in the extern block, a space and the symbol
@@ -3407,9 +3410,17 @@ impl Parser {
         }
         self.in_params = in_params;
         self.expect_close(")")?;
+        let ret_at = self.i;
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
         if ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer) {
             return Err(self.err_plain(PLACEHOLDER_FN));
+        }
+        // (an associated type binding to an `impl Trait` in the result, `-> impl Tr<Assoc = impl Sized>`, which the
+        // type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own (regionck's
+        // nested_opaque_binder_capture))
+        let mut quals = quals;
+        if ret.is_some() && (ret_at..self.i.saturating_sub(1)).any(|k| self.toks.get(k).is_some_and(|t| t.kind == TokKind::Punct && t.text == "=") && self.toks.get(k + 1).is_some_and(|t| t.kind == TokKind::Ident && t.text == "impl")) {
+            quals.push(RET_BINDING_IMPL.to_string());
         }
         self.where_clause(&mut g)?;
         Ok(FnSig { name: name, generics: g, recv: recv, recv_ty: recv_ty, params: params, ret: ret, quals: quals })
