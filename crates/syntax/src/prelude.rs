@@ -2565,6 +2565,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.any_pre("open_range", &["..)"], &open_range) {
         need.insert("RangeFrom");
     }
+    // The expression `..` can be passed or bound without spelling its unit struct's name.
+    if sc.has("..") {
+        need.insert("RangeFull");
+    }
     // `{:e}` / `{:.3E}`: exponent notation
     if sc.any_pre("fmt_uses_exp", &["e}", "E}"], &fmt_uses_exp) {
         need.extend(["__exr_fmt_exp", "__exr_fmt_exp_int", "__exr_udiv128", "__exr_fmt_float"]);

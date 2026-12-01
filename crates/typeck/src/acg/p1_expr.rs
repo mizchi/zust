@@ -5131,17 +5131,14 @@ impl Cx<'_> {
             self.write(Place::Mem(a, off as i32, ft), lv);
             return Ok((Some(a), st));
         }
-        // `..b` / `..=b` (RangeTo / RangeToInclusive) and `..` (RangeFull), when the prelude has them
-        if start.is_none() {
-            let name = match (end, incl) {
-                (Some(_), false) => "RangeTo",
-                (Some(_), true) => "RangeToInclusive",
-                (None, _) => "RangeFull",
-            };
+        // A zero-sized struct value still has an address when bound, borrowed, or returned.
+        if start.is_none() && end.is_none() {
+            let ty = self.prog.range_full_ty().ok_or("RangeFull is missing from the prelude")?;
+            return Ok((Some(self.temp(ty)), ty));
+        }
+        if let (None, Some(hi)) = (start, end) {
+            let name = if incl { "RangeToInclusive" } else { "RangeTo" };
             if let Some(&base) = self.prog.struct_index.get(name) {
-                let Some(hi) = end else {
-                    return Ok((None, Ty::Struct(base)));
-                };
                 let et = match expected {
                     Some(Ty::Struct(sid)) if self.prog.base_of(sid) == base => self.prog.structs[sid as usize].args.first().copied(),
                     _ => None,

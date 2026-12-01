@@ -395,7 +395,7 @@ impl Cx<'_> {
                 Some(Expr::Range(Some(Box::new(start)), f("end"), true))
             }
             "RangeToInclusive" => Some(Expr::Range(None, f("end"), true)),
-            "RangeFull" => Some(Expr::Range(None, None, false)),
+            "RangeFull" | "__p_RangeFull" => Some(Expr::Range(None, None, false)),
             _ => None,
         }
     }
