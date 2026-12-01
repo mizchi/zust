@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796168649997,
+  "lastUpdate": 1796168654456,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -220876,6 +220876,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/033e5ca32ab5c78aa4dbd44c9b3921c818c10064"
         },
         "date": 1796167645948,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2022,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.46,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5692,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "622014792e9a716f6b58fa8c171379b7303c5617",
+          "message": "Merge pull request #617 from mizchi/codex/raw-pointer-references\n\nSupport optional references from raw pointer methods",
+          "timestamp": "2026-12-02T08:36:14+09:00",
+          "tree_id": "4bcde7eb769c8126decfe24171ddc2032b04f1cc",
+          "url": "https://github.com/mizchi/zust/commit/622014792e9a716f6b58fa8c171379b7303c5617"
+        },
+        "date": 1796168653489,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
