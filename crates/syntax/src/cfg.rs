@@ -544,31 +544,29 @@ pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut
 
 /// Also reports inserted bytes when a cfg_select! error message exceeds the space of the call.
 pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
-    let may_test = !c.test_harness && may_have_test_attr(src);
-    if !may_test && !src.contains("cfg") && !src.contains("extern crate") {
-        return None;
-    }
-    // (nothing the tokens below rewrite, and no `env` for the question of `env!`: its answer is no)
-    if !may_test && !may_configure(src) && !src.contains("env") {
+    if !src.contains("cfg") && !src.contains("extern crate") {
+        if c.test_harness || !may_have_test_attr(src) {
+            return None;
+        }
+    } else if !may_configure(src) && !src.contains("env") && (c.test_harness || !may_have_test_attr(src)) {
         *env = Some(false);
         return None;
     }
-    strip_relevant(src, c, may_test, env, externs, inserted)
+    strip_relevant(src, c, env, externs, inserted)
 }
 
-fn strip_relevant(src: &str, c: &CfgSet, may_test: bool, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
+fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_tokens(src, c, may_test, &mut select, &mut seen, externs);
+    let r = strip_tokens(src, c, &mut select, &mut seen, externs);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
             // (the chosen arm's `extern crate` items too: in place, while the expansion keeps the length)
             let mut more = vec![];
             let same = e.len() == src.len();
-            let may_test = !c.test_harness && may_have_test_attr(&e);
-            let r2 = strip_tokens(&e, c, may_test, &mut false, &mut false, &mut more).unwrap_or(e);
+            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more).unwrap_or(e);
             if same {
                 externs.extend(more);
                 externs.sort_unstable();
@@ -583,11 +581,11 @@ fn strip_relevant(src: &str, c: &CfgSet, may_test: bool, env: &mut Option<bool>,
 /// may_configure says so (a program whose `cfg` is a variable's name, and the tokens of its whole text read on
 /// every edit)
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
-    let may_test = !c.test_harness && may_have_test_attr(src);
-    if !may_test && ((!src.contains("cfg") && !src.contains("extern crate")) || !may_configure(src)) {
+    let configured = (src.contains("cfg") || src.contains("extern crate")) && may_configure(src);
+    if !configured && (c.test_harness || !may_have_test_attr(src)) {
         return None;
     }
-    strip_relevant(src, c, may_test, &mut None, externs, &mut |_, _| {})
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
@@ -716,8 +714,8 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_tokens(src: &str, c: &CfgSet, may_test: bool, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
-    if may_test {
+fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+    if !c.test_harness {
         strip_toks::<true>(src, c, select, env, externs)
     } else {
         strip_toks::<false>(src, c, select, env, externs)
@@ -735,19 +733,11 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             None => b"",
         }
     };
-    // Only module items can be listed by the harness. Preserve attributes on associated items for diagnostics.
+    // Only module items can be listed by the harness. Determine the scope when a test attribute is reached.
     let mut module_scopes = Vec::new();
+    let mut scopes_at = 0;
     let mut i = 0;
     while i < toks.len() {
-        if TRACK_TEST_ITEMS && toks[i].0 == 1 {
-            if t(i) == b"{" {
-                let module = i >= 2 && t(i - 2) == b"mod" && toks[i - 1].0 == 0
-                    || i >= 4 && t(i - 4) == b"mod" && t(i - 3) == b"r" && t(i - 2) == b"#" && toks[i - 1].0 == 0;
-                module_scopes.push(module);
-            } else if t(i) == b"}" {
-                module_scopes.pop();
-            }
-        }
         // `cfg!(p)` → `true` / `false`
         if t(i) == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
             let close = matching(s, &toks, i + 2);
@@ -840,14 +830,29 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         let rb = matching(s, &toks, lb);
         let name = t(lb + 1);
-        let inactive_test = TRACK_TEST_ITEMS && !inner && module_scopes.last().copied().unwrap_or(true)
+        let inactive_test = TRACK_TEST_ITEMS && !inner
             && (name == b"test" && rb == lb + 2
                 || name == b"cfg_attr" && t(lb + 2) == b"(" && t(rb) == b"]"
                     && src[toks[lb + 1].1..toks[rb - 1].2].contains("test")
                     && attribute_sets_test(&src[toks[lb + 1].1..toks[rb - 1].2], c));
         if inactive_test {
+            for j in scopes_at..i {
+                if toks[j].0 != 1 {
+                    continue;
+                }
+                match t(j) {
+                    b"{" => {
+                        let module = j >= 2 && t(j - 2) == b"mod" && toks[j - 1].0 == 0
+                            || j >= 4 && t(j - 4) == b"mod" && t(j - 3) == b"r" && t(j - 2) == b"#" && toks[j - 1].0 == 0;
+                        module_scopes.push(module);
+                    }
+                    b"}" => { module_scopes.pop(); }
+                    _ => {}
+                }
+            }
+            scopes_at = i;
             let head = item_head(s, &toks, rb + 1);
-            if t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
+            if module_scopes.last().copied().unwrap_or(true) && t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
                 let e = thing_end(s, &toks, rb + 1);
                 blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
                 changed = true;
