@@ -4386,17 +4386,29 @@ impl Program {
                         x2.push(c);
                     }
                 }
-                match self.structs[self.base_of(sid) as usize].name.as_str() {
-                    "Vec" => {
-                        if let Some(&e) = self.structs[sid as usize].args.first() {
-                            let en: String = self.tn(e).chars().filter(|c| !c.is_whitespace()).collect();
-                            if x2 == en || (x2 == format!("&{en}") && self.implements(e, "Copy")) {
-                                return true;
-                            }
+                let base = self.base_of(sid);
+                let name = self.structs[base as usize].name.as_str();
+                if self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+                    let args = self.structs[sid as usize].args.as_slice();
+                    let item_name = |t| self.tn(t).split_whitespace().collect::<String>();
+                    let valid_key = |key| match name {
+                        "HashSet" | "HashMap" => self.implements(key, "Eq") && self.implements(key, "Hash"),
+                        "BinaryHeap" | "BTreeSet" | "BTreeMap" => self.implements(key, "Ord"),
+                        _ => true,
+                    };
+                    match (name, args) {
+                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) if valid_key(e) => {
+                            let item = item_name(e);
+                            if x2 == item || (x2 == format!("&{item}") && self.implements(e, "Copy")) { return true; }
                         }
+                        ("HashMap" | "BTreeMap", &[k, v]) if valid_key(k) => {
+                            let (key, value) = (item_name(k), item_name(v));
+                            if x2 == format!("({key},{value})") || x2 == format!("(&{key},&{value})")
+                                && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
+                        }
+                        ("String", _) if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
+                        _ => {}
                     }
-                    "String" if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
-                    _ => {}
                 }
                 // (a program's own impls for the type: one whose argument is the bound's (`impl Extend<u8> for Bits`
                 // is no `Extend<bool>`), or one with the impl's parameters in it, which is taken to fit)

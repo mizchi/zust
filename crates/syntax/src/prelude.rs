@@ -2671,6 +2671,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
+        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque"].iter().any(|n| need.contains(n)) {
+            need.insert("copied");
+        }
+        if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
     }
     // (with an adapter chain, the next of its source (Range and so on) is needed too)
     if chain {

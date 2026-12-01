@@ -6332,42 +6332,71 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
     if uses.is_empty() {
         return;
     }
-    let imports = |e: &str, v: &str, std_side: Option<bool>| {
+    // A named import takes precedence over a wildcard, independent of declaration order.
+    let priority = |e: &str, v: &str, std_side: Option<bool>| {
         let word = |c: char| c.is_alphanumeric() || c == '_';
-        uses.iter().filter(|(_, s)| std_side.is_none_or(|w| w == *s)).any(|(t, _)| {
-            t.match_indices(&format!("{e}::")).any(|(i, m)| {
-                if t[..i].chars().next_back().is_some_and(word) {
-                    return false;
-                }
-                let rest = &t[i + m.len()..];
-                let leaf = |x: &str| x == "*" || x == v;
-                match rest.strip_prefix('{') {
-                    Some(r) => r.split('}').next().unwrap_or("").split(',').any(leaf),
-                    None => leaf(rest.split(|c: char| !word(c) && c != '*').next().unwrap_or("")),
-                }
-            })
-        })
+        let mut rank = 0;
+        for (text, side) in &uses {
+            if std_side.is_some_and(|w| w != *side) { continue; }
+            for (i, prefix) in text.match_indices(&format!("{e}::")) {
+                if text[..i].chars().next_back().is_some_and(word) { continue; }
+                let rest = &text[i + prefix.len()..];
+                let score = |leaf: &str| if leaf == v { 2 } else { u8::from(leaf == "*") };
+                let found = match rest.strip_prefix('{') {
+                    Some(r) => r.split('}').next().unwrap_or("").split(',').map(score).max().unwrap_or(0),
+                    None => score(rest.split(|c: char| !word(c) && c != '*').next().unwrap_or("")),
+                };
+                rank = rank.max(found);
+            }
+        }
+        rank
     };
-    let shadowed = std::mem::take(&mut prog.variant_shadowed);
-    for (v, pre) in &shadowed {
-        let Some(Some(own)) = prog.variant_names.get(v).copied() else { continue };
-        let pname = prog.structs[pre.0 as usize].name.as_str();
-        let pname = pname.strip_prefix("__p_").unwrap_or(pname);
-        let oname = prog.structs[own.0 as usize].name.as_str();
-        let same = pname == oname;
-        let pre_in = imports(pname, v, same.then_some(true));
-        let own_in = imports(oname, v, same.then_some(false));
-        match (pre_in, own_in) {
-            (true, false) => {
-                prog.variant_names.insert(v.clone(), Some(*pre));
-            }
-            (true, true) => {
-                prog.variant_names.insert(v.clone(), None);
-            }
-            _ => {}
+    let mut candidates: FxMap<&str, Vec<(u32, usize)>> = FxMap::default();
+    for (name, variant) in &prog.variant_shadowed {
+        candidates.entry(name.as_str()).or_default().push(*variant);
+    }
+    let mut ambiguous = FxSet::default();
+    for (&name, variants) in &mut candidates {
+        if let Some(Some(own)) = prog.variant_names.get(name) {
+            variants.push(*own);
+        } else {
+            ambiguous.insert(name);
         }
     }
-    prog.variant_shadowed = shadowed;
+    // The short-name table loses the candidates when two of the program's enums share
+    // a variant. Recover those user definitions only when an import can distinguish them.
+    if !ambiguous.is_empty() {
+        for (sid, &item) in prog.struct_item.iter().enumerate() {
+            if item >= prog.prelude_from { continue; }
+            let def = &prog.structs[sid];
+            if def.base.is_some() { continue; }
+            for (vi, variant) in def.variants.iter().enumerate() {
+                if ambiguous.contains(variant.name.as_str()) {
+                    candidates.get_mut(variant.name.as_str()).unwrap().push((sid as u32, vi));
+                }
+            }
+        }
+    }
+    for (name, variants) in candidates {
+        let mut highest = 0;
+        let mut winner = None;
+        for &(sid, vi) in &variants {
+            let enum_name = |id: u32| prog.structs[id as usize].name.strip_prefix("__p_").unwrap_or(&prog.structs[id as usize].name);
+            let enum_side = |id: u32| prog.struct_item[id as usize] >= prog.prelude_from;
+            let from_std = enum_side(sid);
+            let same_name = variants.iter().any(|&(other, _)| enum_side(other) != from_std && enum_name(other) == enum_name(sid));
+            let rank = priority(enum_name(sid), name, same_name.then_some(from_std));
+            if rank > highest {
+                highest = rank;
+                winner = Some((sid, vi));
+            } else if rank == highest {
+                winner = None;
+            }
+        }
+        if highest > 0 {
+            prog.variant_names.insert(name.to_string(), winner);
+        }
+    }
 }
 
 /// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash,

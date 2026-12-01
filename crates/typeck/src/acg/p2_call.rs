@@ -3224,12 +3224,26 @@ impl Cx<'_> {
             Some(Ty::Ref(true, _)) => return None,
             _ => {}
         }
+        let name = match strip_paren(recv) {
+            Expr::Path(None, p) => ident_of(p),
+            _ => None,
+        };
+        let declared = name
+            .filter(|&n| self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == n)) == Some(0))
+            .and_then(|n| self.generic_args.iter().find(|a| a.0 == n))
+            .map(|a| a.1.as_str());
+        let sig = &self.prog.sigs[self.root as usize];
+        let declared = declared.or_else(|| match self.gen_ty(recv, 0).map(|ty| self.strip_refs(ty)) {
+            Some(Ty::Param(i)) => sig.generics.get(i as usize).map(|g| g.0.as_str()),
+            _ => None,
+        });
         let (mut slice, mut itself) = (false, false);
-        for (pn, bs) in &self.prog.sigs[self.root as usize].generics {
-            let pt = self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
-            if !pt.is_some_and(|p| p == t || self.strip_refs(p) == base) {
-                continue;
-            }
+        for (pn, bs) in &sig.generics {
+            let matches_receiver = match declared {
+                Some(name) => name == pn,
+                None => self.env.params.iter().any(|(n, p)| n == pn && (*p == t || self.strip_refs(*p) == base)),
+            };
+            if !matches_receiver { continue; }
             for b in bs {
                 let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
                 if let Some(x) = b.strip_prefix("AsMut<") {
