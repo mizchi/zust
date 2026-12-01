@@ -7877,7 +7877,9 @@ fn part95_review_gat_checks_in_other_shapes() {
     errors_at("pub trait A {\n    type X<'a>: 'a;\n}\nimpl<'s> A for &'s () {\n    #[doc = \"a value\"]\n    type X<'a> =\n        &'s ();\n}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "an attribute");
     errors_at("pub trait A {\n    type X<'a>;\n}\nimpl A for \n    &u8 {\n    type X<'a> = () where Self: 'a;\n}\nfn main() {}\n", &[(6, "impl has stricter requirements than trait")], "a header over lines");
     errors_at("pub type Erased<'s> = ();\npub trait A<T> {\n    type X<'a> where Self: 'a;\n}\nimpl<'s> A<&'s ()> for Erased<'s> {\n    type X<'a> = ();\n}\npub trait B<'x, T> {\n    type X<'a> where Self: 'x;\n}\nimpl<'s, 't> B<'s, &'s &'t ()> for &'t () {\n    type X<'a> = ();\n}\nfn main() {}\n", &[], "an alias, the trait's arguments");
+}
 
+#[test]
 fn part96_implied_bounds_of_an_impls_self_type() {
     // (`&'a self` of `impl<K> M<K>` implies `K: 'a`, so a method's where clause may write `&'a K` (indexmap's
     // `binary_search_by`); without it, `&'a Self` in a bound needs `K: 'a` (E0309, rustc 1.97))
