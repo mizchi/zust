@@ -2696,7 +2696,7 @@ impl Session {
                 // (a generic fn's header that writes a binder in a where clause; the comments are blanked only then)
                 let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
                 let rh = raw.split('{').next().unwrap_or("");
-                if sig.generics.is_empty() || !rh.contains("for<") || !rh.contains("where") {
+                if sig.generics.is_empty() || !writes_binder(rh) || !rh.contains("where") {
                     continue;
                 }
                 let text = blank_comments(raw);
@@ -2742,7 +2742,7 @@ impl Session {
             }
             let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
             let rh = raw.split('{').next().unwrap_or("");
-            if !rh.contains("for<") || !rh.contains("where") || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
+            if !writes_binder(rh) || !rh.contains("where") || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
                 continue;
             }
             let text = blank_comments(raw);
@@ -2758,7 +2758,10 @@ impl Session {
             let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
             let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
             if raw.contains("Self") && raw.contains("where") && raw.contains("type") {
-                for (g, k) in gat_self_outlives(&blank_comments(raw)) {
+                // (a member that is an associated type's declaration, not a method whose body writes one's text)
+                let text = blank_comments(raw);
+                let Some(decl) = assoc_type_decl(&text) else { continue };
+                for (g, k) in gat_self_outlives(decl) {
                     gat_self.push((tr.rsplit("::").next().unwrap_or(tr).to_string(), g, k));
                 }
             }
@@ -14642,6 +14645,24 @@ fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
 }
 
 /// The where clause of an item's header text: (subject, bounds) of each predicate, split at depth 0 (None: no where)
+/// Whether a text writes a binder, `for<` or `for <` (a prefilter: the binder's parse decides)
+fn writes_binder(t: &str) -> bool {
+    t.match_indices("for").any(|(i, _)| t[i + 3..].trim_start().starts_with('<'))
+}
+
+/// A trait member's text that declares an associated type, after its attributes (`#[..] type Item<'a> where ..;`):
+/// that declaration, up to its `;`. None for a method or a constant
+fn assoc_type_decl(text: &str) -> Option<&str> {
+    let mut t = text.trim_start();
+    while let Some(r) = t.strip_prefix("#[") {
+        t = r[r.find(']')? + 1..].trim_start();
+    }
+    if !t.starts_with("type ") {
+        return None;
+    }
+    Some(&t[..t.find(';').map_or(t.len(), |e| e + 1)])
+}
+
 /// The trait a bound's text names, its last segment (`for<'a> Tr<'a>`: `Tr`)
 fn bound_text_trait(b: &str) -> &str {
     let mut b = b.trim();
