@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796160969985,
+  "lastUpdate": 1796160974782,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -217166,6 +217166,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8a11eaca6250332dac88e95cfab01a20d51d485b"
         },
         "date": 1796159639506,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2019,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.19,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1617,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5682,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b054b7916b4f706105470ba0100f569d995efe82",
+          "message": "Merge pull request #589 from mizchi/fix/inherent-implicit-sized\n\nHonor implicit Sized when resolving disjoint inherent impls",
+          "timestamp": "2026-12-02T06:18:09+09:00",
+          "tree_id": "8f56c1ded127f778a72c67b5ba8b4cb618c8ac35",
+          "url": "https://github.com/mizchi/zust/commit/b054b7916b4f706105470ba0100f569d995efe82"
+        },
+        "date": 1796160974080,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
