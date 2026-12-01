@@ -6064,10 +6064,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
         // (a type's place looks only at types: `*mut stat` beside `fn stat` is the struct a glob brings. Not a path a `(`
         //  follows, after its last segment: a call, `0 < dep::f()`)
-        let after = if !record_variant_paths.is_empty() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && is_sym(j + 3, b'<') {
+        let after = if j + 3 < toks.len() && !record_variant_paths.is_empty() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && is_sym(j + 3, b'<') {
             turbofish_end(&toks, s, j + 3).map_or(j + 1, |end| end + 1)
         } else { j + 1 };
-        let call = is_sym(after, b'(') || is_sym(after, b'!');
+        let call = after < toks.len() && (is_sym(after, b'(') || is_sym(after, b'!'));
         // (a call's name is a value (a fn, a tuple struct's constructor); a type's place, a type)
         // (and so is a tuple struct's or variant's field, `struct SysInfo(libc::sysinfo);`, and a struct literal's
         //  name, `libc::stat { .. }`, not in an `if` / `while` / `match` / `for` head, whose `{` opens the block: nix's
@@ -6084,7 +6084,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let want = if call {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
-            || (is_sym(after, b'{') && !in_cond_head(&toks, s, start))
+            || (after < toks.len() && is_sym(after, b'{') && !in_cond_head(&toks, s, start))
             || (field_like() && tuple_field_place(&toks, s, start, &variant_tok))
         {
             NS_TYPE
