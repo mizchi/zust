@@ -39,6 +39,15 @@ fn main() {
     f();
     println!("factory after");
 
+    let f = factory();
+    let outer = move || { f(); println!("outer after inner"); };
+    outer();
+    println!("outer after call");
+
+    let f = factory();
+    let implicit = || { f(); println!("implicit after inner"); };
+    implicit();
+
     let g = Guard("repeat");
     let mut count = 0;
     let mut repeat = move || { let _ = &g; count += 1; println!("{}", count); };

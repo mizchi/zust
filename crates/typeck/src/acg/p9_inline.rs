@@ -59,6 +59,7 @@ impl<'p> Cx<'p> {
         }
         let (body_id, env) = {
             let g = self.insts.lock().unwrap();
+            if g.get(target).is_some_and(|i| i.once) { return Ok(None); }
             (g.body_of(target), g.env(self.prog, target))
         };
         let Some(f) = self.inl.bodies.get(&body_id) else { return Ok(None) };

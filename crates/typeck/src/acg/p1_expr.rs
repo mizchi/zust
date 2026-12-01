@@ -3567,11 +3567,15 @@ impl Cx<'_> {
         }
         let mut caps = vec![];
         let mut copy_caps = vec![];
+        let mut capture_modes = Vec::with_capacity(cd.captures.len());
         for (i, n) in cd.captures.iter().enumerate() {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
-            let by_move = cd.moved.get(i).copied().unwrap_or(false);
+            let by_move = cd.moved.get(i).copied().unwrap_or(false) || matches!(t, Ty::Struct(_)) && crate::ast_closure::moves_capture_places(c, std::slice::from_ref(n), &|e, names, _| {
+                !names.is_empty() && self.call_moves_capture(e, n)
+            });
+            capture_modes.push(by_move);
             let ct = if by_move { t } else { Ty::Ptr(true, intern(t)) };
             sol[cd.n_parent + i] = Some(ct);
             caps.push((loc, t));
@@ -3586,7 +3590,7 @@ impl Cx<'_> {
         if self.bk_on() && self.bk.fnmut_exprs.contains(&(c as *const Expr as usize)) {
             let Expr::Closure(_, _, _, body, _) = c else { unreachable!() };
             for (i, n) in cd.captures.iter().enumerate() {
-                if !cd.moved.get(i).copied().unwrap_or(false) {
+                if !capture_modes[i] {
                     continue;
                 }
                 let immutable = self.lookup(n).and_then(|(loc, _)| self.bk.by_loc.get(&loc).copied()).is_some_and(|l| self.bk.locals[l as usize].mutable == Some(false));
@@ -3938,7 +3942,7 @@ impl Cx<'_> {
         let a = self.temp(st);
         let fields = prog.structs[sid as usize].fields.clone();
         for (i, ((loc, t), (_, ft, off))) in caps.into_iter().zip(fields).enumerate() {
-            if cd.moved.get(i).copied().unwrap_or(false) {
+            if capture_modes[i] {
                 let p = match loc {
                     Loc::Var(v) => Place::Var(v, t),
                     Loc::Zst(_) => Place::Zst(t),
@@ -5241,7 +5245,7 @@ impl Cx<'_> {
             bs.iter().any(|(t, _)| t == "FnOnce") && !bs.iter().any(|(t, _)| t == "Fn" || t == "FnMut"))
     }
 
-    fn consumes_closure(&self, func: &Expr, ty: Ty) -> bool {
+    pub(crate) fn consumes_closure(&self, func: &Expr, ty: Ty) -> bool {
         let Ty::Struct(sid) = ty else { return false };
         let base = self.prog.base_of(sid);
         let Some(cid) = self.prog.closure_of_struct.get(&base) else { return false };
@@ -5425,9 +5429,10 @@ impl Cx<'_> {
                     self.temps.last().copied()
                 };
                 let recv = (v, Ty::Ptr(true, intern(t)));
-                let r = self.call_fn(cid, Some(recv), &args, None, expected, SP);
+                let owns_env = owner.is_some() && matches!(raw_callee.1, Ty::Struct(_));
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
-                    self.emit_owned_drop(o);
+                    if owns_env { self.clear_flag(o.flag); } else { self.emit_owned_drop(o); }
                 }
                 self.rg.shared_clo = None;
                 self.rg_took_call(c);

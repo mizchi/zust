@@ -4065,6 +4065,11 @@ impl Cx<'_> {
         }
     }
 
+    pub(crate) fn call_moves_capture(&self, e: &Expr, name: &str) -> bool {
+        let Expr::Call(func, _) = e else { return false };
+        self.bk_rooted_at(func, name).is_some_and(|(_, t)| t.is_some_and(|t| self.consumes_closure(func, t)))
+    }
+
     /// A closure captures the local n: by value it is moved (or copied), by reference it is borrowed (mutably if the
     /// closure assigns it) and the closure holds the loan
     ///
@@ -4114,6 +4119,7 @@ impl Cx<'_> {
             let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &|e, names, pat| {
                 if names.is_empty() { return false; }
                 let (place, method) = match strip_paren(e) {
+                    Expr::Call(..) => return self.call_moves_capture(e, n),
                     Expr::MethodCall(recv, m, ..) => (&**recv, Some(m)),
                     place @ (Expr::Path(..) | Expr::Field(..)) => (place, None),
                     _ => return false,

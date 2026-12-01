@@ -2452,12 +2452,15 @@ impl Cx<'_> {
                 None => None,
             };
             let env = env.ok_or("closure without environment")?;
+            let first_capture = self.owned.len();
+            let owns_env = sig.symbol.ends_with("#once");
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
                 let a = if by_ref { self.b.ins().load(PTR, mf(), env, off as i32) } else { self.addr_plus(env, off as i32) };
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
                 if !by_ref {
+                    if owns_env { self.own_local(loc, t); }
                     let id = self.bk.locals.len() as u32;
                     self.bk_local(loc, &n, t);
                     if self.bk.locals.len() as u32 > id {
@@ -2476,6 +2479,10 @@ impl Cx<'_> {
                 self.rg_capture(ci, loc, t);
                 self.scopes.last_mut().unwrap().push((n, loc, t));
             }
+            // Locals unwind in reverse order. Environment fields drop in declaration order.
+            self.owned[first_capture..].reverse();
+            // Drop explicit arguments before the captures owned by the implicit self parameter.
+            self.owned.rotate_left(first_capture);
         }
         if self.is_main && self.prog.panic_handler.is_none() && self.prog.index.contains_key("__exr_rt_init") {
             let _ = self.call_named("__exr_rt_init", vec![Ty::Unit], &[], SP);

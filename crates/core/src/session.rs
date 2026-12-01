@@ -10973,7 +10973,7 @@ impl Session {
             Some(inst) => {
                 let mut h = KeyHasher::new();
                 h.add(&k);
-                h.add(&7u8);
+                h.add(&if inst.once { 8u8 } else { 7u8 });
                 for &t in &inst.args {
                     a.prog.hash_ty(t, &mut h);
                 }
