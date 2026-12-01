@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796167633705,
+  "lastUpdate": 1796167638202,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -135820,6 +135820,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 184.125,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "033e5ca32ab5c78aa4dbd44c9b3921c818c10064",
+          "message": "Merge pull request #615 from mizchi/codex/shlex-byte-join\n\nJoin borrowed and owned Cow slice elements",
+          "timestamp": "2026-12-02T08:16:10+09:00",
+          "tree_id": "0c158c83acde328414013bdb602d43c0fb5c650f",
+          "url": "https://github.com/mizchi/zust/commit/033e5ca32ab5c78aa4dbd44c9b3921c818c10064"
+        },
+        "date": 1796167637448,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.898,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.614,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.816,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 27.13,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.28,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.991,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.556,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 365.279,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 184.238,
             "unit": "MiB"
           }
         ]
