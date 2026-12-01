@@ -149,10 +149,17 @@ const m = await import('./app.js');
 const { render, jsx } = await import('react/jsx-runtime');
 console.log(m.demo());
 console.log(JSON.stringify(m.stats({ label: "a", values: [1, 2, 3, 4] })));
+console.log("empty", JSON.stringify(m.stats({ label: "empty", values: [] })));
+console.log("negative max", m.stats({ label: "negative", values: [-4, -2, -3] }).max);
+const assert = await import("node:assert/strict");
+for (const buckets of [-1, 0]) assert.throws(() => m.histogram([], buckets));
+assert.deepEqual(m.histogram([], 2), [0, 0]);
 console.log("callbacks left:", m.$cbs.size);
 console.log(render(jsx(m.App, { samples: [{ label: "b", values: [0.5, 0.25] }] })));
 let picked = null;
-m.Row({ sample: { label: "c", values: [1] }, onPick: (l) => { picked = l; } }).props.onClick();
+const button = m.Row({ sample: { label: "c", values: [1] }, onPick: (l) => { picked = l; } }).props.children;
+assert.equal(button.type, "button");
+button.props.onClick();
 console.log("picked", picked);
 "#,
     );
@@ -160,8 +167,10 @@ console.log("picked", picked);
         out,
         "map_sum 30, call_twice 63, HéLLO WöRLD!\n\
          {\"mean\":2.5,\"stddev\":1.118033988749895,\"max\":4}\n\
+         empty {\"mean\":0,\"stddev\":0,\"max\":0}\n\
+         negative max -2\n\
          callbacks left: 0\n\
-         <h1>SAMPLES!</h1><ul><li data-on=\"onClick\"><b>b</b> mean 0.375, stddev 0.125<div><span class=\"bar\" style=\"width:10px\">1</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:10px\">1</span></div></li></ul><p>picked: none</p>\n\
+         <h1>SAMPLES!</h1><ul><li><button type=\"button\" data-on=\"onClick\"><b>b</b> mean 0.375, stddev 0.125<span><span class=\"bar\" style=\"width:10px\">1</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:0px\">0</span><span class=\"bar\" style=\"width:10px\">1</span></span></button></li></ul><p>picked: none</p>\n\
          picked c\n"
     );
 }
