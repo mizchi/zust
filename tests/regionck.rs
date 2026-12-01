@@ -7610,3 +7610,13 @@ fn part85_nested_impl_trait_in_higher_ranked_bindings() {
     errors_at("trait A<'a> { type Assoc: ?Sized; }\nimpl<'a> A<'a> for () { type Assoc = &'a (); }\nfn hello() -> impl for<'a> A<'a, Assoc: Sized> {\n    ()\n}\nfn main() {}\n", &[], "an associated type bound");
     errors_at("trait Trait<'a> { type Assoc; }\nstruct S;\nimpl<'a> Trait<'a> for S { type Assoc = u8; }\nfn t1() -> impl for<'a> Trait<'a, Assoc = impl Sized> { S }\nfn t3() -> impl for<'a> Trait<'a, Assoc = impl Sized + 'static> { S }\nfn main() {}\n", &[], "values that name none");
 }
+
+#[test]
+fn part86_where_clauses_of_impls_under_binders_of_their_own() {
+    // (an impl's where clause on what is not a parameter, read from the header's text, with its subject's regions as
+    // written and its own binder's lifetimes placeholders (`impl<T> RefFoo for T where for<'a> &'a T: Foo<'static>`):
+    // an impl of Foo for `&'s u32` that needs `'s: 'static` is not general enough for it (nll/issue-54302-cases.rs). Each
+    // checked with rustc 1.97)
+    errors_at("trait Foo<'x> { fn foo(self) -> u8; }\ntrait Foo2<'x> {}\nimpl<'s, 'x> Foo<'x> for &'s u32 where &'s u32: Foo2<'x> { fn foo(self) -> u8 { 0 } }\nimpl<'x> Foo2<'x> for &'x u32 {}\ntrait RefFoo { fn ref_foo(&self) -> u8; }\nimpl<T> RefFoo for T where for<'a> &'a T: Foo<'static> { fn ref_foo(&self) -> u8 { 0 } }\nfn f(a: &u32) -> u8 { <u32 as RefFoo>::ref_foo(a) }\nfn main() {}\n", &[(7, "implementation of `Foo` is not general enough")], "a nested where clause that needs 'static");
+    errors_at("trait Foo<'x> { fn foo(self) -> u8; }\ntrait Foo2<'x> {}\nimpl<'s, 'x> Foo<'x> for &'s u32 where &'s u32: Foo2<'x> { fn foo(self) -> u8 { 0 } }\nimpl<'s, 'x> Foo2<'x> for &'s u32 {}\nimpl<'s, 'x> Foo<'x> for &'s i32 { fn foo(self) -> u8 { 1 } }\ntrait RefFoo { fn ref_foo(&self) -> u8; }\nimpl<T> RefFoo for T where for<'a> &'a T: Foo<'static> { fn ref_foo(&self) -> u8 { 2 } }\nfn f(a: &u32) -> u8 { <u32 as RefFoo>::ref_foo(a) }\nfn g(a: &i32) -> u8 { <i32 as RefFoo>::ref_foo(a) + a.ref_foo() }\ntrait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait UsesAny { fn u(&self) {} }\nimpl<T> UsesAny for T where for<'a> &'a T: Any2<'a> {}\nfn h(x: &u8) { <u8 as UsesAny>::u(x); x.u(); }\nfn main() { println!(\"{} {}\", f(&1), g(&2)); h(&3); }\n", &[], "impls general enough, a blanket impl under a binder");
+}
