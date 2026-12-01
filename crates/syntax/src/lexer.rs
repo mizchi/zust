@@ -1706,34 +1706,30 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
 /// `use crate::io::{BufRead, Error, ..};` in its gz module): the path from the module that import names,
 /// `std::io::Error`. Only for a name the program declares no module of; std's, core's and alloc's modules
 pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    if !src.contains("crate::") || !(src.contains("use std::") || src.contains("use core::") || src.contains("use alloc::")) {
-        return None;
-    }
-    // (only where some `crate::m::` names a lowercase m that a `use std / core / alloc ::` line names too: most crates
-    // write none, and the tokens of the whole text are not read for them)
-    let mut named: Vec<&str> = vec![];
-    for (i, _) in src.match_indices("crate::") {
-        let rest = &src[i + 7..];
-        let n = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        let m = &rest[..n];
-        if n > 0 && rest[n..].starts_with("::") && m.starts_with(|c: char| c.is_ascii_lowercase()) && !named.contains(&m) {
-            named.push(m);
+    // (first, in one pass over the text's `use `s, the lowercase names a `use std / core / alloc ::` imports (a module's:
+    // `use std::{error, io};`, `use std::io as sio;`); most texts import none, and nothing more is read for them. Then
+    // only where some `crate::m::` names one of them are the tokens read)
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut names: Vec<&str> = vec![];
+    for (i, _) in src.match_indices("use ") {
+        if i > 0 && word(b[i - 1]) {
+            continue;
+        }
+        let rest = &src[i + 4..];
+        if !(rest.starts_with("std::") || rest.starts_with("core::") || rest.starts_with("alloc::")) {
+            continue;
+        }
+        let line = &rest[..rest.find(';').unwrap_or(rest.len()).min(400)];
+        // (the names that end a path or an `as`: before `,` / `}` / the end)
+        for part in line.split(|c| c == ',' || c == '{' || c == '}') {
+            let last = part.trim().rsplit([':', ' ']).next().unwrap_or("");
+            if last.starts_with(|c: char| c.is_ascii_lowercase()) && last.bytes().all(word) && last != "self" && !names.contains(&last) {
+                names.push(last);
+            }
         }
     }
-    let imported = |m: &str| {
-        ["use std::", "use core::", "use alloc::"].iter().any(|u| {
-            src.match_indices(u).any(|(i, _)| {
-                let line = &src[i..src[i..].find(';').map_or(src.len(), |e| i + e)];
-                line.match_indices(m).any(|(k, _)| {
-                    let b = line.as_bytes();
-                    let before = k == 0 || !(b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_');
-                    let after = b.get(k + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
-                    before && after
-                })
-            })
-        })
-    };
-    if !named.iter().any(|m| imported(m)) {
+    if names.is_empty() || !names.iter().any(|m| src.contains(&format!("crate::{m}::"))) {
         return None;
     }
     let s = src.as_bytes();
