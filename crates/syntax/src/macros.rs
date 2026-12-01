@@ -663,7 +663,11 @@ fn path_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
                 j = ty_end(t, j + 2, false, edition)?;
             }
         }
-        if pair_at(t, j, ':', ':') && matches!(t.get(j + 2), Some(TokenTree::Ident(_))) {
+        if pair_at(t, j, ':', ':') {
+            // A glob or a brace starts a use tree. The captured path ends before it.
+            if punct_at(t, j + 2, '*') || matches!(t.get(j + 2), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace) {
+                return Some(j);
+            }
             j += 2;
             continue;
         }
@@ -678,7 +682,8 @@ fn bound_modifier(t: &[TokenTree], i: usize, edition: u16) -> bool {
 
 fn bound_started(t: &[TokenTree], i: usize, edition: u16) -> bool {
     bound_modifier(t, i, edition) || word_at(t, i, "use") || word_at(t, i, "for")
-        || word_at(t, i, "dyn") || punct_at(t, i, '<') || punct_at(t, i, '+')
+        || matches!(t.get(i), Some(TokenTree::Ident(id)) if !reserved_word(&id.to_string(), edition))
+        || pair_at(t, i, ':', ':') || punct_at(t, i, '<') || punct_at(t, i, '+')
 }
 
 /// Where one bound at t[i..] ends: `'a`, `?Sized`, `for<'a> Fn(&'a u8)`, `(Tr)`, `use<'a>`, `~const Tr`
@@ -3888,6 +3893,16 @@ mod env_tests {
             assert!(expand(2021, "path", name).is_err(), "{name}");
         }
         assert_eq!(expand(2015, "ty", "dyn + Send"), Ok(true));
+        for input in ["impl dyn", "Send + dyn", "dyn Send + dyn"] {
+            assert_eq!(expand(2021, "ty", input), Ok(false), "{input}");
+            assert!(expand(2015, "ty", input).is_err(), "{input}");
+        }
+        for input in ["A::*", "A::{B}", "Send + A::<B>::{}"] {
+            assert_eq!(expand(2021, "ty", input), Ok(false), "{input}");
+        }
+        for input in ["foo::", "impl foo::", "impl async::", "Send + async::"] {
+            assert!(expand(2015, "ty", input).is_err(), "{input}");
+        }
         assert_eq!(expand(2021, "ty", "async"), Ok(false));
         let repeated = "macro_rules! m { ($($t:ty)*) => { 1 }; (u8 impl async) => { 2 }; } fn f() { m!(u8 impl async); }";
         assert!(super::expand(repeated).unwrap_err().contains("ty` fragment"));
