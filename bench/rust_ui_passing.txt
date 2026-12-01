@@ -5713,6 +5713,7 @@ check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
 check-pass	object-lifetime/object-lifetime-default-trait-ref-lifetime-bound-on-assoc-ty.rs
+check-pass	object-lifetime/object-lifetime-default-trait-ref.rs
 compile-fail	object-lifetime/object-lifetime-default-type-relative-gat.rs
 compile-fail	object-lifetime/undeclared-object-lifetime.rs
 compile-fail	offset-of/offset-of-arg-count.rs
