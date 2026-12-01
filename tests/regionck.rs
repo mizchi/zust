@@ -7629,3 +7629,32 @@ fn part86_where_clauses_of_impls_under_binders_of_their_own() {
     errors_at("trait Tr<T> { fn f() {} }\nimpl<T> Tr<&'static T> for u8 {}\nfn g<'s>(_: &'s u8) { <u8 as Tr<&'s u8>>::f() }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "a trait argument that must be 'static");
     errors_at("trait Tr<T> { fn f() {} }\nimpl<'x, T> Tr<&'x T> for u8 {}\nfn g<'s>(_: &'s u8) { <u8 as Tr<&'s u8>>::f() }\nfn main() {}\n", &[], "a trait argument of any lifetime");
 }
+
+#[test]
+fn part87_higher_ranked_bounds_of_impl_trait_results() {
+    // (an `impl Trait` result's bound that binds a lifetime of its own (`-> impl for<'a> MyTrait<&'a str>`): its hidden
+    // type's impl must hold for every such lifetime, reported at the value returned. Each checked with rustc 1.97)
+    errors_at("trait MyTrait<T> {}\nstruct Foo;\nimpl MyTrait<&'static str> for Foo {}\nfn foo() -> impl for<'a> MyTrait<&'a str> {\n    Foo\n}\nfn main() {}\n", &[(5, "implementation of `MyTrait` is not general enough")], "an impl for 'static of a type argument");
+    errors_at("trait MyTrait<'x> {}\nstruct Foo;\nimpl MyTrait<'static> for Foo {}\nfn foo() -> impl for<'a> MyTrait<'a> {\n    Foo\n}\nfn main() {}\n", &[(5, "implementation of `MyTrait` is not general enough")], "an impl for 'static of a lifetime argument");
+    errors_at("trait Tr<'x> {}\nimpl<'c> Tr<'c> for &'c u8 {}\nfn e<'b>(x: &'b u8) -> impl for<'a> Tr<'a> + 'b { x }\nfn main() {}\n", &[(3, "implementation of `Tr` is not general enough")], "a hidden type whose impl needs its own lifetime");
+    errors_at("trait Tr<'x> {}\ntrait MyTrait<T> {}\ntrait Tb<'x> { type Assoc; }\nstruct Foo;\nimpl<'x> Tr<'x> for Foo {}\nimpl<T> MyTrait<T> for Foo {}\nimpl<'x> Tb<'x> for Foo { type Assoc = (); }\nimpl<'a, 'c> Tr<'a> for &'c u8 {}\nstruct S;\nfn o1() -> impl for<'a> Tr<'a> { Foo }\nfn o2() -> impl for<'a> MyTrait<&'a str> { Foo }\nfn o3<'b>(x: &'b u8) -> impl for<'a> Tr<'a> + 'b { x }\nfn o4() -> impl for<'a> Tb<'a, Assoc = ()> { Foo }\nimpl S { fn m(&self) -> impl for<'a> Tr<'a> + '_ { Foo } }\nfn o5(b: bool) -> impl for<'a> Tr<'a> { if b { return Foo; } Foo }\nfn main() { let _ = (o1(), o2(), o3(&1), o4(), S.m(), o5(true)); }\n", &[], "impls general enough");
+}
+
+#[test]
+fn part87_nested_impl_trait_through_another_fns_result() {
+    // (a result whose value is another fn's `impl Trait` that does not bind the associated type: the nested `impl
+    // Sized` is the projection, of the binder's lifetime (E0700 at the value, rfcs/impl-trait/higher-ranked-regions-diag.rs);
+    // one that binds it is not)
+    errors_at("trait Trait<E> { type Assoc; }\nstruct Foo;\nimpl<'a> Trait<&'a ()> for Foo { type Assoc = (); }\nfn foo() -> impl for<'a> Trait<&'a ()> { Foo }\nfn bar() -> impl for<'a> Trait<&'a (), Assoc = impl Sized> { foo() }\nfn main() {}\n", &[(5, "(E0700)")], "a projection of the binder's lifetime");
+    errors_at("trait Trait<E> { type Assoc; }\nstruct Foo;\nimpl<'a> Trait<&'a ()> for Foo { type Assoc = (); }\nfn foo() -> impl for<'a> Trait<&'a (), Assoc = ()> { Foo }\nfn bar() -> impl for<'a> Trait<&'a (), Assoc = impl Sized> { foo() }\nfn foo2() -> impl for<'a> Trait<&'a ()> { Foo }\nfn baz() -> impl for<'a> Trait<&'a ()> { foo2() }\nfn main() {}\n", &[], "a bound that binds the associated type");
+}
+
+#[test]
+fn part87_where_clauses_of_fns_under_binders_of_their_own() {
+    // (a fn's where clause on a type under a binder of its own (`fn need<T>() where for<'a> &'a T: Foo2<'static>`): an
+    // obligation of each call, the binder's lifetimes placeholders. Each checked with rustc 1.97)
+    errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<T>() where for<'a> &'a T: Foo2<'static> {}\nfn f() { need::<u32>(); }\nfn main() {}\n", &[(4, "implementation of `Foo2` is not general enough")], "an impl for one lifetime");
+    errors_at("trait Foo<'x> {}\ntrait Foo2<'x> {}\nimpl<'s, 'x> Foo<'x> for &'s u32 where &'s u32: Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<T>() where for<'a> &'a T: Foo<'static> {}\nfn f() { need::<u32>(); }\nfn main() {}\n", &[(6, "implementation of `Foo` is not general enough")], "through an impl's where clause");
+    errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nfn need<'b, T>(_: &'b T) where for<'a> &'a T: Foo2<'b> {}\nfn f(x: &u32) { need(x); }\nfn main() {}\n", &[(4, "not general enough")], "a lifetime of the callee's");
+    errors_at("trait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\ntrait Foo3<'x> {}\nimpl<'s, 'x> Foo3<'x> for &'s u32 {}\nfn need1<T>() where for<'a> &'a T: Any2<'a> {}\nfn need2<T>() where for<'a> &'a T: Foo2<'a> {}\nfn need3<T>() where for<'a> &'a T: Foo3<'static> {}\nfn need4<'b, T>(_: &'b T) where for<'a> &'a T: Foo2<'a> {}\nfn f() { need1::<u32>(); need2::<u32>(); need3::<u32>(); need4(&1u32); }\nfn main() { f() }\n", &[], "impls general enough");
+}

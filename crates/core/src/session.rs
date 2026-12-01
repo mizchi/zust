@@ -2683,6 +2683,51 @@ impl Session {
             where_all.insert(ii, all);
         }
         let read_all = |ii: usize| -> bool { where_all.get(&ii).copied().unwrap_or(true) };
+        // (a fn's where clauses on what is not a parameter under a binder of their own, `fn need<T>() where for<'a> &'a
+        // T: Foo<'static>`, from its header's text: obligations of its calls, the binder's lifetimes placeholders
+        // (Program::fn_where_hr))
+        if !prog.tdb.lt_traits.is_empty() {
+            for id in 0..prog.sigs.len() {
+                let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
+                let sig = &prog.sigs[id];
+                if sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
+                    continue;
+                }
+                // (a generic fn's header that writes a binder in a where clause; the comments are blanked only then)
+                let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+                let rh = raw.split('{').next().unwrap_or("");
+                if sig.generics.is_empty() || !rh.contains("for<") || !rh.contains("where") {
+                    continue;
+                }
+                let text = blank_comments(raw);
+                let head = text.split('{').next().unwrap_or("");
+                let Some(preds) = where_preds(head) else { continue };
+                let gn: Vec<String> = sig.generics.iter().map(|g| g.0.clone()).collect();
+                let gn: Vec<&str> = gn.iter().map(|g| g.as_str()).collect();
+                let lts: Vec<String> = sig.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+                let mut out = vec![];
+                for (subj, bounds) in &preds {
+                    if !subj.trim_start().starts_with("for") {
+                        continue;
+                    }
+                    let Some((body, codes, binder)) = crate::regions::where_subject_codes(subj, &lts, &gn, &[]) else { continue };
+                    if binder.is_empty() || gn.contains(&body.trim()) {
+                        continue;
+                    }
+                    let Some(ty) = crate::ast_summary::ty_of_text(&body, None).and_then(|t| prog.resolve_g(&t, &gn).ok()) else { continue };
+                    let bs: Vec<&str> = bounds.iter().map(|b| b.trim()).filter(|b| !b.starts_with('\'') && !b.starts_with('?') && !b.starts_with("for")).collect();
+                    for mut p in crate::traits::preds_of(&prog, ty, &bs, &gn) {
+                        if prog.tdb.lt_traits.contains(&p.tr) {
+                            p.hr = Some(Box::new((codes.clone(), binder.clone())));
+                            out.push(p);
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    prog.fn_where_hr.insert(id as u32, out);
+                }
+            }
+        }
         // (the auto traits among the program's traits' supertraits, which the summaries leave out: `trait Foo: Send`,
         // `trait Foo where Self: Sync`, from the header's text)
         if !prog.tdb.user.is_empty() {
@@ -3098,6 +3143,19 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let Some(ii) = prog.item_of[id as usize] else { continue };
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
+            // (the traits its bounds name, with the associated types each binds (Program::opaque_binds))
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                if !prog.opaque_binds.contains_key(&id) {
+                    let mut v = vec![];
+                    for b in bs {
+                        let crate::parse::Bound::Trait(false, p) = b else { continue };
+                        let Some(seg) = p.segs.last() else { continue };
+                        let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
+                        v.push((seg.name.clone(), names));
+                    }
+                    prog.opaque_binds.insert(id, v);
+                }
+            }
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
             if sig.is_generic() {

@@ -85,6 +85,10 @@ pub struct Rg {
     /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
     /// hidden type must be one of them or 'static (rustc's member constraints, E0700)
     pub member_lts: Option<Vec<String>>,
+    /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
+    /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
+    /// lifetime (rg_opaque_obligations)
+    pub opaque_hr: Vec<String>,
     pub began_late: bool,
     pub rerun: bool,
     /// Nesting of call_fn (this and what follows: where lowering is, written whether the check is on or not)
@@ -707,7 +711,7 @@ pub(crate) fn bound_trait(b: &str) -> &str {
 }
 
 /// The lifetimes a bound names, in order, but `'static`, `'_` and those a type within it binds (`for<'b> fn(&'b u32)`)
-fn bound_names(b: &str) -> Vec<String> {
+pub(crate) fn bound_names(b: &str) -> Vec<String> {
     let nested = nested_binder_lts(b);
     let mut lts: Vec<String> = vec![];
     let cs: Vec<char> = b.chars().collect();
@@ -2903,7 +2907,7 @@ impl Cx<'_> {
         // (or one whose fn pointer type names a lifetime it binds more than once: `x: for<'a> fn(Inv<&'a u8>, Inv<&'a
         // u8>)`, whose binder a flow may not split (rel_fn_binders))
         let names_bound_twice = |r: &RSigSyn| r.slots.iter().any(|cs| cs.iter().enumerate().any(|(i, &c)| c >= R_BOUND_N && cs[i + 1..].contains(&c)));
-        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice);
+        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {
@@ -4315,7 +4319,8 @@ impl Cx<'_> {
             return;
         }
         let sig0 = &prog.sigs[id as usize];
-        if !sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.tdb.lt_traits.contains(bound_trait(b)))) {
+        let fw = prog.fn_where_hr.get(&id);
+        if fw.is_none() && !sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.tdb.lt_traits.contains(bound_trait(b)))) {
             return;
         }
         let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
@@ -4348,6 +4353,32 @@ impl Cx<'_> {
                 }
                 self.rg_obligation(t, tree, b, pr.args.as_deref(), conc.as_deref(), &gn, targs, &scope, sp, 0);
             }
+        }
+        // (its where clauses on what is not a parameter under a binder of their own (Program::fn_where_hr): their
+        // subjects' regions as written, of the callee's lifetimes at the call, the binder's a placeholder each)
+        let (Some(ws), Some(all)) = (fw, all.as_ref()) else { return };
+        for w in ws {
+            let Some((codes, binder)) = w.hr.as_deref() else { continue };
+            let wt = prog.subst(w.ty, all);
+            if prog.has_param(wt) || prog.holds_placeholder(wt, 0) {
+                continue;
+            }
+            let v0 = self.rg.n;
+            let mut lv = lts.to_vec();
+            let mut wscope = scope.clone();
+            for l in binder {
+                let v = self.rg.var();
+                self.rg.univ.push((v, format!("{l}{HR_MARK}{}", w.tr)));
+                self.rg.hr.push((v, v0, sp, w.tr.clone()));
+                lv.push(v);
+                wscope.push((l.clone(), v));
+            }
+            let Some(wtree) = self.rg.instantiate(prog, w.ty, Some(codes), &lv, targs, &mut |me| me.var()) else { continue };
+            let conc: Option<Vec<Ty>> = w.args.as_ref().map(|a| a.iter().map(|&x| prog.subst(x, all)).collect());
+            if conc.as_ref().is_some_and(|a| a.iter().any(|&x| prog.holds_placeholder(x, 0))) {
+                continue;
+            }
+            self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &gn, targs, &wscope, sp, 0);
         }
     }
 
@@ -4501,6 +4532,43 @@ impl Cx<'_> {
             let Some(wtree) = wtree else { continue };
             let conc: Option<Vec<Ty>> = w.args.as_ref().map(|a| a.iter().map(|&x| prog.subst(x, all)).collect());
             self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &[], &ptrees, &wscope, sp, depth + 1);
+        }
+    }
+
+    /// The bounds of an `impl Trait` result that bind lifetimes of their own (Rg::opaque_hr): obligations of its hidden
+    /// type t (rg_obligation), each of those lifetimes a placeholder, as a call's bound makes them. An impl of t's that
+    /// holds for some of them only (`impl MyTrait<&'static str> for Foo` of `-> impl for<'a> MyTrait<&'a str> { Foo }`)
+    /// is "implementation of `MyTrait` is not general enough", reported at the value returned (sp)
+    pub(crate) fn rg_opaque_obligations(&mut self, t: Ty, sp: Sp) {
+        let prog = self.prog;
+        let bs = std::mem::take(&mut self.rg.opaque_hr);
+        if prog.has_param(t) || prog.holds_placeholder(t, 0) || holds_closure(prog, t, 0) {
+            return;
+        }
+        // (a result whose tree the signature does not give (`-> impl for<'a> Tr<'a> + 'b`): one of its own, which the
+        // values returned flow to (rg_ret))
+        let tree = match self.rg.ret.clone() {
+            Some(tr) => tr,
+            None if count(prog, t, 0) == Some(0) => vec![],
+            None => match self.rg.fresh(prog, t) {
+                Some(tr) => {
+                    self.rg.ret = Some(tr.clone());
+                    tr
+                }
+                None => return,
+            },
+        };
+        let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+        for b in &bs {
+            let Some(mut pr) = crate::traits::preds_of(prog, t, &[b.as_str()], &[]).pop() else { continue };
+            // (arguments with a tuple in them, which pred_of leaves for `Fn(..)` sugar)
+            if pr.args.is_none() && b.find('<').is_some_and(|i| b.find('(').is_some_and(|j| j > i)) {
+                pr.args = crate::ast_summary::bound_args(b).and_then(|(_, a)| a.iter().map(|x| prog.resolve_g(x, &[]).ok()).collect());
+            }
+            if pr.args.as_ref().is_some_and(|a| a.iter().any(|&x| prog.has_param(x) || prog.holds_placeholder(x, 0))) {
+                continue;
+            }
+            self.rg_obligation(t, &tree, b, pr.args.as_deref(), pr.args.as_deref(), &[], &[], &scope, sp, 0);
         }
     }
 

@@ -4773,7 +4773,7 @@ impl Cx<'_> {
         // (a callee that requires 'static (`fn f<T: 'static>`, `&'static T`): checked from its arguments on
         // (`f(&g())`: the temporary))
         // (or whose bounds are of traits an impl of which has regions to relate: the trait obligations they make)
-        let lt_bound = || !self.prog.tdb.lt_traits.is_empty() && sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| self.prog.tdb.lt_traits.contains(super::regionck::bound_trait(b))));
+        let lt_bound = || !self.prog.tdb.lt_traits.is_empty() && (sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| self.prog.tdb.lt_traits.contains(super::regionck::bound_trait(b)))) || self.prog.fn_where_hr.contains_key(&id));
         // (or whose result's type has a struct or an enum that bounds a type parameter by 'static: what it requires of
         // the result's regions is the caller's to prove, rg_call)
         let ret_static = || self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) && super::regionck::has_static_bound_adt(self.prog, sig0.ret, 0);
