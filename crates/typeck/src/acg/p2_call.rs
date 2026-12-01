@@ -1074,6 +1074,13 @@ impl Cx<'_> {
             }
             return self.expr(ne, expected);
         }
+        // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: `__exr_cell_slice_of(s)`, zustc having no `Cell<[T]>`)
+        if method == "as_slice_of_cells" && margs.is_empty() && self.prog.index.contains_key("__exr_cell_slice_of") {
+            if let Some(x) = crate::ast_infer::cell_from_mut_arg(recv) {
+                let ne = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_cell_slice_of")), vec![x.clone()]));
+                return self.expr(ne, expected);
+            }
+        }
         // `let b: Box<_> = 22.into();` (`From<T> for Box<T>`): `Box::new(22)`
         // (the target annotated, or inferred from a later use: `let b = v.into(); consume(b)`)
         let into_box = if method == "into" && margs.is_empty() { expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()).filter(|t| matches!(t, Ty::Box(_))) } else { None };
@@ -2724,7 +2731,12 @@ impl Cx<'_> {
             }
             _ => true,
         };
-        let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && (matches!(recv_ty, Ty::Ref(true, _)) && holds_args() || !stores.is_empty());
+        // (not a `&mut self` method whose signature keeps its arguments out of self: none of their regions is one of the
+        // self type's own or is declared to outlive one, and none is a type parameter's. `fn new_output_buffer<'b>(&'b
+        // mut self, local: &'b mut [u8]) -> Out<'b>` of a `CallbackOut<'a>` (miniz_oxide): 'b is the reference's, so
+        // local stays out of self)
+        let kept_out = matches!(recv_ty, Ty::Ref(true, _)) && stores.is_empty() && self.args_kept_out_of_self(id);
+        let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && !kept_out && (matches!(recv_ty, Ty::Ref(true, _)) && holds_args() || !stores.is_empty());
         // (the arguments stored: their loans flow out of the call, as a result's that borrows them)
         let stores0 = std::mem::replace(&mut self.bk.store_args, stores);
         if into_recv {
@@ -4691,6 +4703,29 @@ impl Cx<'_> {
         Ok((iid, g.sig(self.prog, iid).clone()))
     }
 
+    /// Whether the program's `&mut self` method id cannot store what its arguments borrow in self, by its signature's
+    /// regions: each argument region is 'static, elided (a fresh one), or a lifetime of the fn's own that is not in
+    /// the self type and is in no declared outlives; no argument names a type parameter
+    pub(crate) fn args_kept_out_of_self(&self, id: u32) -> bool {
+        use crate::types::{R_ELIDED, R_STATIC};
+        let s = &self.prog.sigs[id as usize];
+        if !s.has_self || !matches!(s.params.first(), Some(Ty::Ref(true, _))) || !self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
+            return false;
+        }
+        let Some(r) = s.regions.as_deref() else { return false };
+        let n = s.params.len();
+        if n < 2 || r.slots.len() < n || s.params[1..].iter().any(|&t| self.prog.has_param(t)) {
+            return false;
+        }
+        let inner: &[u8] = r.slots[0].get(1..).unwrap_or(&[]);
+        let fine = |a: u8| {
+            a == R_STATIC
+                || a == R_ELIDED
+                || (a >= r.outer && a < R_STATIC && !inner.contains(&a) && !r.outlives.iter().any(|&(x, y)| x == a || y == a))
+        };
+        r.slots[1..n].iter().flatten().all(|&a| fine(a))
+    }
+
     /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
     pub(crate) fn pick_overload(&self, id: u32, recv: Option<Ty>, args: &[&Expr], expected: Option<Ty>) -> u32 {
         if self.keep_overload.get() == Some(id) {
@@ -4740,6 +4775,27 @@ impl Cx<'_> {
             };
             same_self = cands.iter().copied().filter(|&c| self.prog.sigs[c as usize].self_ty == own.self_ty || unify(c)).collect();
             if same_self.len() <= 1 {
+                // (an instance the argument picks, where the path names the type without arguments: `Formatter::from(self)`
+                // with `From<&ast::Error> for Formatter<ast::ErrorKind>` beside `From<&hir::Error> for
+                // Formatter<hir::ErrorKind>` (regex-syntax's error.rs), the one whose parameter the argument fits)
+                if let (None, false, [a]) = (recv, own.has_self, args) {
+                    if let Some(at) = self.peek(a).filter(|&t| !self.prog.has_param(t)) {
+                        let fits = |c: u32| {
+                            let cs = &self.prog.sigs[c as usize];
+                            cs.params.len() == 1 && self.prog.match_ty(cs.params[0], at, &mut vec![None; cs.generics.len()])
+                        };
+                        let base = |t: Option<Ty>| match t {
+                            Some(Ty::Struct(s)) => Some(self.prog.base_of(s)),
+                            _ => None,
+                        };
+                        if base(own.self_ty).is_some() && !fits(id) {
+                            let alt: Vec<u32> = cands.iter().copied().filter(|&c| c != id && base(self.prog.sigs[c as usize].self_ty) == base(own.self_ty) && fits(c)).collect();
+                            if let [c] = alt[..] {
+                                return c;
+                            }
+                        }
+                    }
+                }
                 return id;
             }
             &same_self

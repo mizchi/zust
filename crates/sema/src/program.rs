@@ -2374,9 +2374,21 @@ impl Program {
         let mut state = vec![0u8; sdefs.len()]; // 0 not done, 1 in progress, 2 done
         // (what each generic struct holds by value, for all the layouts)
         let mut held = HeldMemo::default();
+        // (an enum whose discriminant names a variant of an enum laid out later, `None = ffi::MZ_NO_FLUSH as isize`
+        // with `MZ_NO_FLUSH = MZFlush::None as isize` of a dependency's enum (flate2's FlushCompress), or a type that
+        // holds such an enum, generic or not: tried again after the others, while that helps. The type, and each it was
+        // laying out on the way, is tried from scratch; what was settled stays)
+        let late = |e: &String| e.contains("unsupported path in constant");
+        let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
-                p.layout(id, &sdefs, items, &mut state, &mut held)?;
+                match p.layout(id, &sdefs, items, &mut state, &mut held) {
+                    Err(e) if late(&e) => {
+                        state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
+                        deferred.push((id, e));
+                    }
+                    r => r?,
+                }
             }
         }
         // (then the associated types whose definitions name a generic struct (`impl<R: D> A<R> for AT { type AS =
@@ -2410,7 +2422,33 @@ impl Program {
             }
         }
         for id in 0..sdefs.len() {
-            p.layout(id, &sdefs, items, &mut state, &mut held)?;
+            if deferred.iter().any(|d| d.0 == id) {
+                continue;
+            }
+            match p.layout(id, &sdefs, items, &mut state, &mut held) {
+                Err(e) if late(&e) => {
+                    state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
+                    deferred.push((id, e));
+                }
+                r => r?,
+            }
+        }
+        while !deferred.is_empty() {
+            let n0 = deferred.len();
+            let mut again = vec![];
+            for (id, _) in deferred {
+                match p.layout(id, &sdefs, items, &mut state, &mut held) {
+                    Err(e) if late(&e) => {
+                        state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
+                        again.push((id, e));
+                    }
+                    r => r?,
+                }
+            }
+            if again.len() == n0 {
+                return Err(again.swap_remove(0).1);
+            }
+            deferred = again;
         }
         // Instances made midway through layout (`RefCell<Node>` in `Node`) were computed with types whose size was
         // not settled yet, so they are redone once everything is settled
@@ -6739,7 +6777,7 @@ impl Program {
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
     /// error, `!` and `<<` keep its bits (`!0u8` is 255, so `!0u8 as u16` is 255)
-    fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
+    pub(crate) fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
         match e {
@@ -7168,7 +7206,7 @@ impl Program {
                 let u = if bits < 128 { (v as u128) & ((1u128 << bits) - 1) } else { v as u128 };
                 let u32t = Some(It::U32);
                 // (an argument is its parameter's type: `pow`'s exponent a u32, `min` / `max`'s the receiver's)
-                let aw = if m == "pow" { u32t } else { t };
+                let aw = if matches!(m.as_str(), "pow" | "rotate_left" | "rotate_right") { u32t } else { t };
                 let a: Vec<i128> = args.iter().map(|x| Ok(self.eval_t(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
                 Ok(match (m.as_str(), a.as_slice()) {
                     ("ilog10", []) if (unsigned && u != 0) || (!unsigned && v > 0) => {
@@ -7213,6 +7251,20 @@ impl Program {
                         Some(it) => (it.check(v.checked_abs())?, t),
                         None => (v.checked_abs().ok_or("overflow in constant")?, t),
                     },
+                    // (bit patterns at the receiver's width, as a value of its type again: miniz_oxide's
+                    // `(i as u16).reverse_bits()` in a static's table)
+                    ("reverse_bits", []) if t.is_some() => (t.unwrap().wrap((u.reverse_bits() >> (128 - bits)) as i128), t),
+                    ("swap_bytes", []) if t.is_some() => (t.unwrap().wrap((u.swap_bytes() >> (128 - bits)) as i128), t),
+                    ("rotate_left" | "rotate_right", [k]) if t.is_some() => {
+                        let k = (*k as u32) % bits;
+                        let k = if m == "rotate_left" { k } else { (bits - k) % bits };
+                        let mask = if bits < 128 { (1u128 << bits) - 1 } else { u128::MAX };
+                        let r = if k == 0 { u } else { ((u << k) | (u >> (bits - k))) & mask };
+                        (t.unwrap().wrap(r as i128), t)
+                    }
+                    ("wrapping_add", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_add(*b)), t),
+                    ("wrapping_sub", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_sub(*b)), t),
+                    ("wrapping_mul", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_mul(*b)), t),
                     _ => return Err(format!("unsupported method `{m}` in constant")),
                 })
             }
@@ -11556,7 +11608,7 @@ pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u32> {
 }
 
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one
-fn is_bool_expr(e: &crate::parse::Expr) -> bool {
+pub(crate) fn is_bool_expr(e: &crate::parse::Expr) -> bool {
     use crate::parse::Expr;
     match strip_parens(e) {
         Expr::Path(None, p) => p.segs.len() == 1 && matches!(p.segs[0].name.as_str(), "true" | "false"),
@@ -11576,7 +11628,7 @@ fn strip_parens(e: &crate::parse::Expr) -> &crate::parse::Expr {
 }
 
 /// A value as a literal: with its type's suffix when it has one (`255u8`), so that it keeps the type
-fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate::parse::Expr {
+pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate::parse::Expr {
     use crate::parse::Expr;
     let sfx = t.map(|it| it.name()).unwrap_or("");
     // (a u128 past i128::MAX is held as a negative bit pattern: its literal is the unsigned value)

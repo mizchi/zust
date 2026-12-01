@@ -242,6 +242,22 @@ impl<T: ?Sized> Option<Box<T>> {
     }
 }
 
+// (an `Option<Vec<T>>`'s: its slice (regex-syntax's `self.literals.as_deref()`))
+impl<T> Option<Vec<T>> {
+    pub fn as_deref<G>(&self) -> Option<&[T]> {
+        match self {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Option<&mut [T]> {
+        match self {
+            Some(v) => Some(v.as_mut_slice()),
+            None => None,
+        }
+    }
+}
+
 // (an `Option<String>`'s: its `&str`)
 impl Option<String> {
     pub fn as_deref<G>(&self) -> Option<&str> {
@@ -1311,6 +1327,10 @@ impl<T> Vec<T> {
     }
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+    // (`v.spare_capacity_mut()`: the capacity past the length, as slots not written yet (flate2's mem))
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.len) as *mut MaybeUninit<T>, self.cap - self.len) }
     }
 }
 
@@ -13812,6 +13832,18 @@ impl<T> OnceLock<T> {
         }
         Err(v)
     }
+}
+
+// (a cell has its value's layout: `Cell::from_mut(&mut n)` is the same place as a cell; of a slice,
+// `Cell::from_mut(s).as_slice_of_cells()` (miniz_oxide's inflate) is `__exr_cell_slice_of(s)`, zustc having no
+// `Cell<[T]>`)
+impl<T> Cell<T> {
+    pub fn from_mut(t: &mut T) -> &Cell<T> {
+        unsafe { &*(t as *mut T as *const Cell<T>) }
+    }
+}
+pub fn __exr_cell_slice_of<T>(s: &mut [T]) -> &[Cell<T>] {
+    unsafe { &*(s as *mut [T] as *const [Cell<T>]) }
 }
 
 impl<T> Cell<T> {

@@ -2311,6 +2311,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("from") && need.contains("char") {
         need.insert("__exr_char_from_u8");
     }
+    // (`Cell::from_mut(s).as_slice_of_cells()`: the slice's helper)
+    if sc.has("as_slice_of_cells") {
+        need.extend(["__exr_cell_slice_of", "Cell"]);
+    }
     if need.contains("from_u32") {
         need.insert("__exr_char_from_u32_checked");
     }

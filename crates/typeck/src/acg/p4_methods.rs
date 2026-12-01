@@ -225,12 +225,44 @@ impl Cx<'_> {
                         (Some(e), _) => ("__drain", (**e).clone()),
                         (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
+                    // (a place's bounds are evaluated before it is borrowed, as rustc's two-phase borrow of the
+                    // receiver: `self.bytes.drain(..self.len() - len)` (regex-syntax's literal.rs). Only a place whose
+                    // evaluation runs nothing the bounds could change or see, a variable's own fields through
+                    // references: `rows[next(&mut i)]` and a field through a type's own `Deref` (`w.data` of a `W:
+                    // DerefMut`) are evaluated first, as rustc does)
+                    fn fields_of_var(cx: &Cx<'_>, e: &Expr) -> bool {
+                        match e {
+                            Expr::Path(None, _) => true,
+                            Expr::Paren(b) => fields_of_var(cx, b),
+                            Expr::Field(b, f, _) => {
+                                let own = match cx.peek(b).map(|t| cx.strip_refs(t)) {
+                                    Some(Ty::Struct(sid)) => cx.prog.structs[sid as usize].fields.iter().any(|x| x.0 == *f),
+                                    _ => false,
+                                };
+                                own && fields_of_var(cx, b)
+                            }
+                            _ => false,
+                        }
+                    }
+                    let mut stmts = vec![];
+                    let (lo, hi) = if !local && place && fields_of_var(self, r) {
+                        let mut bind = |n: &str, e: Expr| {
+                            if matches!(e, Expr::Lit(..)) || rg_end.is_none() && n == "__exr_drain_hi" {
+                                return e;
+                            }
+                            stmts.push(Stmt::Let(Pat::Ident(false, false, n.to_string(), None), None, Some(e), None, Default::default()));
+                            path_expr(n)
+                        };
+                        (bind("__exr_drain_lo", lo), bind("__exr_drain_hi", hi))
+                    } else {
+                        (lo, hi)
+                    };
                     let call: Expr = mcall(recv, m, vec![lo, hi]);
                     let e: Expr = if local {
                         call
                     } else {
                         let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
-                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default())];
+                        stmts.push(Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default()));
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };

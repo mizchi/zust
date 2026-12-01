@@ -2437,6 +2437,23 @@ impl Inf<'_> {
                 return r;
             }
         }
+        // (`u16::try_from(x)` of a number or a char: `x.try_into()` into that integer type, as the lowering makes it, so
+        // that a method of its value is the integer's (flate2's `(u16::try_from(n).expect(..)).to_le_bytes()`). Not
+        // where the program implements TryFrom for that type)
+        if let (Expr::Path(None, p), [x]) = (f, args) {
+            if p.segs.len() == 2 && p.segs[1].name == "try_from" && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.struct_index.contains_key("Result") {
+                if let Some(t) = Ty::from_suffix(&p.segs[0].name).filter(|t| t.is_int()) {
+                    if !self.prog.index.contains_key(&format!("{}::try_from", p.segs[0].name)) {
+                        let r = self.method_call(x, "try_into", &vec![], &[]);
+                        let rb = self.prog.struct_index["Result"];
+                        let (tv, ev) = (self.known(t), self.var());
+                        let want = self.adt(rb, vec![tv, ev]);
+                        self.unify(r, want);
+                        return r;
+                    }
+                }
+            }
+        }
         // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
         // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
         // x's own type)
@@ -2981,9 +2998,16 @@ impl Inf<'_> {
         let prog = self.prog;
         let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
         let s0 = &prog.sigs[id as usize];
+        // (also, for a path call (no receiver), impls for other instances of the type: `Formatter::from(self)` with
+        // `From<&ast::Error> for Formatter<ast::ErrorKind>` beside `From<&hir::Error> for Formatter<hir::ErrorKind>`
+        // (regex-syntax's error.rs), the instance the argument picks)
+        let same_ty = |t: Option<Ty>| {
+            t == s0.self_ty
+                || skip == 0 && matches!((t, s0.self_ty), (Some(Ty::Struct(a)), Some(Ty::Struct(b))) if prog.base_of(a) == prog.base_of(b))
+        };
         let same = |c: &u32| {
             let s = &prog.sigs[*c as usize];
-            s.has_self == s0.has_self && s.self_ty == s0.self_ty && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
+            s.has_self == s0.has_self && same_ty(s.self_ty) && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
         };
         let Some(cands) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1 && c.iter().all(same)) else {
             return id;
@@ -3154,6 +3178,19 @@ impl Inf<'_> {
     }
 
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+        // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
+        // `__exr_cell_slice_of(s)`)
+        if n == "as_slice_of_cells" && args.is_empty() && self.prog.index.contains_key("__exr_cell_slice_of") {
+            if let (Some(x), Some(&cb)) = (cell_from_mut_arg(recv), self.prog.struct_index.get("Cell")) {
+                let xv = self.expr(x);
+                let d = self.deref_expr(xv);
+                if let Some(el) = self.elem_of(d) {
+                    let c = self.adt(cb, vec![el]);
+                    let sl = self.with(Shape::Slc(c));
+                    return self.with(Shape::Ref(false, sl));
+                }
+            }
+        }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
@@ -3495,6 +3532,24 @@ impl Inf<'_> {
                     self.box_try_into.push((t, el));
                     return self.adt(rb, vec![t, r]);
                 }
+            }
+        }
+        // (a Vec's `drain(range)`: the lowering's `__drain`, an `IntoIter<T>` (regex-syntax's `lits.as_mut().map(|lits|
+        // lits.drain(..))`, a closure whose result nothing else tells))
+        if n == "drain" && args.len() == 1 && matches!(&args[0], Expr::Range(..)) && self.prog.struct_index.contains_key("IntoIter") {
+            let r = self.expr(recv);
+            let d = self.deref_expr(r);
+            let vec = matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+            if let (true, Some(el)) = (vec, self.elem_of(d)) {
+                if let Expr::Range(lo, hi, _) = &args[0] {
+                    for x in lo.iter().chain(hi.iter()) {
+                        let v = self.expr(x);
+                        let k = self.known(Ty::Usize);
+                        self.unify(v, k);
+                    }
+                }
+                let ib = self.prog.struct_index["IntoIter"];
+                return self.adt(ib, vec![el]);
             }
         }
         // (`copy_within(a..=b, d)` of a slice, an array or a Vec: a range of usize and a usize, the range as written)
@@ -4098,6 +4153,21 @@ impl Inf<'_> {
         if n == "collect" {
             self.collects.push((rv, r));
         }
+        // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
+        // rustc's `Extend` impls give them; the prelude's `unzip<A, B>` does not say so, and a use that coerces an
+        // element (`classify(g)` of a `&&str` as a `&str`) then decided it (convert_case's split))
+        if n == "unzip" && args.is_empty() && self.prog.struct_index.contains_key("Vec") {
+            if let Some(item) = self.assoc_var(rv, "Item") {
+                let (a, b) = (self.var(), self.var());
+                let tb = self.prog.tuple_base(2);
+                let pair = self.adt(tb, vec![a, b]);
+                self.unify(item, pair);
+                let vb = self.prog.struct_index["Vec"];
+                let (va, vb2) = (self.adt(vb, vec![a]), self.adt(vb, vec![b]));
+                let res = self.adt(tb, vec![va, vb2]);
+                self.unify(r, res);
+            }
+        }
         r
     }
 
@@ -4651,3 +4721,15 @@ fn lets_in_expr(e: &Expr, out: &mut Vec<*const Stmt>) {
 /// Whether type inference has met a range value where a range is read (`s[r]`, `b.get(r)`, #304): the lowering looks
 /// for one only then (set before the lowering of the fn that has it; it stays set)
 pub static RANGE_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `Cell::from_mut(x)` (also `std::cell::Cell::from_mut(x)`): x
+pub fn cell_from_mut_arg(e: &Expr) -> Option<&Expr> {
+    let mut e = e;
+    while let Expr::Paren(i) = e {
+        e = i;
+    }
+    let Expr::Call(f, args) = e else { return None };
+    let Expr::Path(None, p) = &**f else { return None };
+    let n = p.segs.len();
+    (n >= 2 && p.segs[n - 1].name == "from_mut" && p.segs[n - 2].name == "Cell" && args.len() == 1).then(|| &args[0])
+}
