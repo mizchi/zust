@@ -110,6 +110,20 @@ fn effects() {
 }
 
 #[test]
+fn wasm_wrapper_bindings() {
+    let d = out_dir("wasm-wrapper-bindings");
+    let src = d.join("bindings.zsc");
+    std::fs::write(&src, r#"
+        export wasm fn delete(xs: &[i32], xs_n: i32) -> Vec<i32> { vec![xs[0], xs_n] }
+        @wasm export fn result(r: i32, delete: i32) -> Array<i32> { [r, delete] }
+    "#).unwrap();
+    let o = zsc(&src, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = node(&d, "const m = await import('./bindings.js'); console.log(JSON.stringify([m.delete$([2], 3), m.result(5, 7)]));");
+    assert_eq!(got.trim(), "[[2,3],[5,7]]");
+}
+
+#[test]
 fn app_with_wasm() {
     let d = build("app");
     let out = node(
