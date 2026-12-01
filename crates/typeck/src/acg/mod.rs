@@ -1918,7 +1918,7 @@ impl Cx<'_> {
         } else { false };
         let Expr::Path(None, path) = e else { return None };
         let (loc, ty) = self.lookup(ident_of(path)?)?;
-        if reborrow && !matches!(ty, Ty::Ref(..)) { return None; }
+        if !matches!(ty, Ty::Ref(_, Ty::Dyn(_))) && (reborrow || !matches!(ty, Ty::Box(Ty::Dyn(_)))) { return None; }
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
     }
@@ -2006,7 +2006,7 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) => s,
             _ => return false,
         };
-        let Some((name, args)) = dyn_type_arguments(obj) else { return false };
+        let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return false };
         let (lifetimes, types) = args.split_at(args.iter().take_while(|l| l.starts_with('\'')).count());
         if lifetimes.iter().any(|&l| l != "'_") { return false; }
         if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) { return false; }
@@ -4715,7 +4715,11 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
 fn dyn_lifetime_texts(mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
     loop {
         match (pat, value) {
-            (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => return Some((p, v)),
+            (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => {
+                let (pattern, send, sync) = crate::types::dyn_autos(p);
+                let (value, actual_send, actual_sync) = crate::types::dyn_autos(v);
+                return ((!send || actual_send) && (!sync || actual_sync)).then_some((pattern, value));
+            }
             (Ty::Ref(m, p), Ty::Ref(n, v)) | (Ty::Ptr(m, p), Ty::Ptr(n, v)) if m == n => { pat = *p; value = *v; }
             (Ty::Box(p), Ty::Box(v)) => { pat = *p; value = *v; }
             _ => return None,

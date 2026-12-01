@@ -8487,6 +8487,11 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     let bare = "trait T<'a> {} trait Api { fn visit<'a>(&self, x: &T<'a>); } struct S; impl Api for S { fn visit<'b>(&self, x: &T<'b>) {} } fn main() {}";
     assert!(check_ed(bare, 2018).is_empty());
     assert!(!check_ed(&bare.replace("x: &T<'b>", "x: &T<'static>"), 2018).is_empty());
+    let auto = "trait T<'a> {}\nfn take<'a>(_: &(dyn T<'a> + Send)) {}\n";
+    errors_at(&format!("{auto}fn f(x: &(dyn T + Send)) {{ take(x); }}\nfn main() {{}}"), &[], "elided argument before an auto trait");
+    errors_at(&format!("{auto}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "the required auto trait is absent");
+    let fresh = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn get<'a>(_: &dyn T<'a>) -> Option<&'a u8> { None }\n";
+    errors_at(&format!("{fresh}fn f(s: &S) -> Option<&'static u8> {{ let x: &dyn T = s; let y = x; get(y) }}\nfn main() {{}}"), &[], "concrete unsizing introduces a selectable lifetime");
     let boxed = "trait T<'a> {}\nfn id<'a>(x: Box<dyn T<'a>>) -> Box<dyn T<'a>> { x }\n";
     errors_at(&format!("{boxed}fn f(x: Box<dyn T<'_>>) {{ let _ = id(x); }}\nfn main() {{}}"), &[], "trait object returned and discarded");
     errors_at(&format!("{boxed}fn f<'b>(x: Box<dyn T<'b>>) -> Box<dyn T<'b>> {{ id(x) }}\nfn main() {{}}"), &[], "return carries the caller's named trait argument");
