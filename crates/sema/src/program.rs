@@ -294,6 +294,8 @@ pub struct GenericConst {
     pub self_ty: Ty,
     pub params: Vec<String>,
     pub value_ty: Option<Ty>,
+    /// The initializer itself names an impl parameter or `Self`.
+    pub init_uses_params: bool,
 }
 
 /// The impl block of an associated const of a group (Program::const_groups)
@@ -2505,11 +2507,12 @@ impl Program {
                     let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
                     if !gn.is_empty() && only_tys {
                         let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
-                        if (value_ty.is_some() || gn.iter().chain(&["Self"]).any(|w| names_word(e, w)))
+                        let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
+                        if (value_ty.is_some() || init_uses_params)
                             && let Some(self_ty) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok())
                         {
                             let params = gn.iter().map(|g| g.to_string()).collect();
-                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty });
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, init_uses_params });
                         }
                     }
                 }

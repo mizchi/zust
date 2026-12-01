@@ -73,7 +73,10 @@ fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a str)> {
     }
     let (key, &ci) = prog.const_index.get_key_value(format!("{}::{}", ty.name, name.name).as_str())?;
     let c = &prog.consts[ci as usize];
-    (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !prog.const_generics.contains_key(&ci)).then_some((ci, key.as_str()))
+    // Promotion already supplies the concrete value type. It is the initializer
+    // that must be independent of the impl's type parameters.
+    let init_uses_params = prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params);
+    (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !init_uses_params).then_some((ci, key.as_str()))
 }
 
 /// A literal's text as bytes, each CR LF a LF: rustc reads a source file with its line ends normalized, so a string that

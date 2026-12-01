@@ -17,7 +17,18 @@ impl<K, V, S: EmptyStore<K, V>> Map<K, V, S> {
     }
 }
 
+struct Promotable<T>(T);
+
+impl<T> Promotable<T> {
+    const EMPTY: Option<Box<T>> = None;
+}
+
+fn promoted() -> &'static Option<Box<()>> {
+    &Promotable::EMPTY
+}
+
 fn main() {
+    assert!(promoted().is_none());
     let direct = Vec::<(u16, u64)>::EMPTY;
     let inferred: Vec<(u8, u32)> = Vec::EMPTY;
     let map = Map::<u16, u64>::new();
