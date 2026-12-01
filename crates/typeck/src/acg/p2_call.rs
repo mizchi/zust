@@ -1918,6 +1918,8 @@ impl Cx<'_> {
         // (the reference the struct is reached through last, for self_method_at: None by value, a Box or a deref; a
         // reference value that is not a place (`(&mut s).f()`) is taken off here already)
         let mut wrap: Option<bool> = None;
+        // (whether a `&` was among the references taken off: `r.count()` with `r: &&mut I` cannot take the inner `&mut`)
+        let mut shared_layer = false;
         let mut p = if is_place_expr(recv) {
             self.place(recv)?
         } else {
@@ -1951,6 +1953,7 @@ impl Cx<'_> {
                     }
                     if let Ty::Ref(m, _) = t {
                         wrap = Some(m);
+                        shared_layer |= !m;
                     }
                     Place::Mem(v, 0, *i)
                 }
@@ -2027,6 +2030,7 @@ impl Cx<'_> {
                     Ty::Struct(_) => wrap,
                     _ => None,
                 };
+                shared_layer |= matches!(p.ty(), Ty::Ref(false, _));
                 p = match p {
                     Place::Mem(a, o, Ty::Struct(sid)) => break (a, o, sid),
                     Place::Mem(a, o, rt @ (Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))) => {
@@ -2285,7 +2289,11 @@ impl Cx<'_> {
         // whose by-value methods (the trait's defaults) take the reference itself, Self = `&mut I`. So the adapter
         // advances what r points to, as does `iter.into_iter().sum()` of a generic fn given `&mut it`, and
         // `it.by_ref().take(2)`)
-        if through_ref && !via_deref && derefs == 0 && wrap == Some(true) {
+        // (not through a `&`, among the references taken off or in the receiver's place (`self.it.count()` in a `&self`
+        // method with `it: &mut I`): the `&mut` cannot be reborrowed from behind it (rustc's E0596), and the by-value
+        // method moves out (E0507, below))
+        let behind_shared = || shared_layer || (self.bk_on() && self.bk_place(recv).is_some_and(|(bp, _)| bp.proj.contains(&borrowck::Proj::Shr)));
+        if through_ref && !via_deref && derefs == 0 && wrap == Some(true) && !behind_shared() {
             let sg = &self.prog.sigs[id as usize];
             let default = sg.has_body && sg.impl_trait.is_none() && sg.trait_of.as_deref() == Some("Iterator") && matches!(sg.params.first(), Some(Ty::Param(0)));
             // (also a type parameter's placeholder, whose `next` is its bound's: `$v.count()` of `v: &mut L` written by a

@@ -5216,6 +5216,25 @@ impl Cx<'_> {
         false
     }
 
+    /// What the closures of an iterator chain whose results its items are capture by reference (bk_direct's `holds`)
+    fn bk_chain_caps(&self, e: &Expr, out: &mut Vec<Src>) {
+        let mut e = e;
+        for _ in 0..16 {
+            while let Expr::Paren(x) = e {
+                e = x;
+            }
+            let Expr::MethodCall(r, name, _, args, _) = e else { return };
+            if matches!(name.as_str(), "map" | "filter" | "filter_map" | "flat_map" | "take_while" | "skip_while" | "map_while" | "inspect" | "scan") {
+                for a in args {
+                    if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
+                        out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                    }
+                }
+            }
+            e = r;
+        }
+    }
+
     fn bk_held(&self, e: &Expr, out: &mut Vec<Src>) {
         match e {
             Expr::Paren(x) | Expr::MethodCall(x, ..) => self.bk_held(x, out),
@@ -5323,6 +5342,16 @@ impl Cx<'_> {
                         }
                         if copies {
                             self.bk_held(recv, out);
+                            // (the copies are the closures' results, which hold what they capture by reference:
+                            // `v.iter().map(|&e| &v[e as usize]).collect()`, `v.iter().find_map(|&e| v.get(e as usize))`)
+                            if !adapter {
+                                self.bk_chain_caps(recv, out);
+                            }
+                            if name == "find_map" {
+                                if let Some(ls) = args.first().and_then(|a| self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize))) {
+                                    out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                                }
+                            }
                         }
                     } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| matches!(t, Ty::Struct(s) if is_view(self.prog, s))) {
                         // (a view of a str / slice (`s.chars()`, `s.split(',')`): it holds what the receiver does)
