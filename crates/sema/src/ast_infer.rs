@@ -851,6 +851,27 @@ impl Inf<'_> {
                 }
             }
         }
+        // (a fn pointer type with holes, `fn(u32) -> _`: its parameters and result variables, which later uses decide
+        // (`let y: u8 = x(22)`))
+        if let PTy::Fn(ps, r) = t {
+            fn infers(t: &PTy, depth: u32) -> bool {
+                depth < 12
+                    && match t {
+                        PTy::Infer => true,
+                        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => infers(i, depth + 1),
+                        PTy::Tuple(v) => v.iter().any(|x| infers(x, depth + 1)),
+                        PTy::Fn(ps, r) => ps.iter().any(|x| infers(x, depth + 1)) || infers(r, depth + 1),
+                        PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if infers(x, depth + 1))),
+                        _ => false,
+                    }
+            }
+            if ps.iter().chain(std::iter::once(&**r)).any(|x| infers(x, 0)) {
+                let vs: Vec<u32> = ps.iter().chain(std::iter::once(&**r)).map(|x| self.ty_var(x)).collect();
+                let st = self.adt_args.len() as u32;
+                self.adt_args.extend(vs);
+                return self.with(Shape::Fnp(st, ps.len() as u32));
+            }
+        }
         if let Some(k) = self.parse_ty(t) {
             return self.known(k);
         }
@@ -1201,6 +1222,16 @@ impl Inf<'_> {
                     let v = match init {
                         Some(init) => self.expr(init),
                         None => self.var(),
+                    };
+                    // (a fn pointer type with holes, `let x: fn(u32) -> _ = make();`: its parameters and result
+                    // variables, which the uses decide (`let y: u8 = x(22)`))
+                    let fn_holes = matches!(ann_ty, Some(PTy::Fn(..))) && ann.is_some_and(|t| self.prog.has_param(t));
+                    let ann = if fn_holes {
+                        let av = self.ty_var(ann_ty.as_ref().unwrap());
+                        self.unify(v, av);
+                        None
+                    } else {
+                        ann
                     };
                     // (注釈が完全な型なら変数はその型: `let s: &[T] = &v;` の強制変換で初期値の型と違ってよい)
                     let v = match ann {

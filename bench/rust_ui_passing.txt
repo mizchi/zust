@@ -3492,6 +3492,7 @@ check-pass	higher-ranked/region-leak-rc-and-mut-ptr.rs
 compile-fail	higher-ranked/structually-relate-aliases.rs
 compile-fail	higher-ranked/subtype/placeholder-pattern-fail.rs
 check-pass	higher-ranked/subtype/placeholder-pattern.rs
+check-pass	higher-ranked/subtype/return-static.rs
 check-pass	higher-ranked/subtyping-fn-ptr-coercion.rs
 run-pass	higher-ranked/trait-bounds/assoc-type-projection-method.rs
 check-pass	higher-ranked/trait-bounds/complex.rs
