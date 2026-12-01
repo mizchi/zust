@@ -1,1 +1,1 @@
-[]
+[{"pr": 512, "title": "T0: regex-syntax to 7 errors — slices through &Box<[T]>, Borrow bounds, char ranges, zip of &Self (#256 #265)", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "fa441c70", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
