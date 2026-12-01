@@ -978,6 +978,25 @@ impl Cx<'_> {
             return err(SP, "cannot reverse an unbounded range");
         }
         let hint = self.peek(lo_e).or_else(|| end.as_ref().and_then(|h| self.peek(h)));
+        // (a range of chars, `for ch in r.start()..=r.end()` (regex-syntax): over their code points, the surrogates
+        // skipped as std's Step for char skips them, `for __exr_cu in (lo as u32)..=(hi as u32)` with each one's char)
+        if hint == Some(Ty::Char) && !enumerate {
+            let Expr::For(label, _, _, _) = f else { unreachable!() };
+            let cu = |e: &Expr| Expr::Cast(Box::new(Expr::Paren(Box::new(e.clone()))), Box::new(crate::parse::Ty::Path(None, path_of("u32"))));
+            let hi = match end {
+                Some(h) => cu(h),
+                None => Expr::Lit("1114111u32".into(), Default::default()),
+            };
+            let rg2 = Expr::Range(Some(Box::new(cu(lo_e))), Some(Box::new(hi)), *closed || end.is_none());
+            let it = if rev { mcall(Expr::Paren(Box::new(rg2)), "rev", vec![]) } else { rg2 };
+            let conv = crate::parse::parse_expr("match char::from_u32(__exr_cu) { Some(c) => c, None => continue }")?;
+            let mut stmts = vec![Stmt::Let((**fpat).clone(), None, Some(conv), None, Default::default())];
+            stmts.extend(fbody.stmts.iter().cloned());
+            let lp = Expr::For(label.clone(), Box::new(Pat::Ident(false, false, "__exr_cu".into(), None)), Box::new(it), crate::parse::Block { stmts, spos: Default::default() });
+            let lp: &Expr = self.keep_expr(lp);
+            self.pending_label = None;
+            return self.for_inner(lp);
+        }
         let (lo, lt) = self.expr(lo_e, hint)?;
         if !lt.is_int() {
             return err(SP, "range bounds must be integers");

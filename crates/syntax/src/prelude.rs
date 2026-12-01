@@ -2211,7 +2211,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("from") && need.contains("char") {
         need.insert("__exr_char_from_u8");
     }
-    if need.contains("from_u32") {
+    // (and a `for` over a range of chars, which is over their code points: `char::from_u32` of each)
+    if need.contains("from_u32") || (sc.has("for ") && (sc.has("'..") || (need.contains("char") && sc.has("..")))) {
         need.insert("__exr_char_from_u32_checked");
     }
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
