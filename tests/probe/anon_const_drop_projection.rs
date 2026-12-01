@@ -13,6 +13,8 @@ const _: () = { struct Projection(u8); impl Drop for Other { fn drop(&mut self) 
 mod other { pub const answer: u8 = 10; }
 struct Tag;
 struct VariantTag;
+struct Shadow;
+const _: () = { struct Data { x: u8 } impl Shadow { fn get() -> u8 { let Data = 7u8; let _: Option<Data> = None; let _: Vec<Option<Data>> = Vec::<Option<Data>>::new(); Data } } };
 struct Destructure;
 const _: () = { struct Data { value: u8 } struct Pair(u8); struct Flag; enum Kind { Value(u8) } impl Destructure { fn get() -> u8 { let Data { value } = Data { value: 7 }; let Pair(x) = Pair(2); let Flag = Flag; let Kind::Value(y) = Kind::Value(3); value + x + y } } };
 const _: () = { const VALUE: u8 = 7; enum E { #[allow(non_camel_case_types)] VALUE, With(u8) } impl VariantTag { fn get() -> u8 { let _ = E::VALUE; match E::With(VALUE) { E::With(x) => x, E::VALUE => 0 } } } };
@@ -40,6 +42,6 @@ fn main() {
     drop(Other(4));
     println!("tag {} {}", Tag::get(), VariantTag::get());
     println!("globs {} {} {} {}", First::get(), Second::get(), N, Shared::get());
-    println!("pattern {}", Destructure::get());
+    println!("pattern {} {}", Destructure::get(), Shadow::get());
     println!("end");
 }
