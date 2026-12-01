@@ -4297,11 +4297,17 @@ impl Cx<'_> {
                             (it == tr0 && self.self_fits(i, args[0])) || (it.is_none() && !user)
                         }))
                 }
-                // (only an impl of the trait the call named: `A::m(&0.0f32)` is not B's `f32::m`)
-                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) => self.prog.index.get(&format!("{}::{m}", self.prog.tn(t))).copied().filter(|&i| {
-                    let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-                    it.is_none() || it == sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim())
-                }),
+                t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..)) => {
+                    let owner = match t {
+                        Ty::Slice(_) => "__slice".into(),
+                        Ty::Array(..) => "__array".into(),
+                        t => self.prog.tn(t),
+                    };
+                    let name = format!("{owner}::{m}");
+                    self.trait_candidate_where(&name, tr0.unwrap_or(""), |i| self.self_fits(i, t))
+                        .or_else(|| self.prog.index.get(&name).copied().filter(|&i|
+                            self.prog.sigs[i as usize].impl_trait.is_none() && !self.prog.tdb.user.contains(tr0.unwrap_or(""))))
+                }
                 // (an impl of the trait for a Box type, `impl ParseQuote for Box<Pat>` (syn): `Box::m`, the one of the
                 // trait whose self type is the call's)
                 t @ Ty::Box(_) => {
@@ -4319,6 +4325,8 @@ impl Cx<'_> {
                 t @ Ty::Ref(_, inner) => {
                     let owner = match *inner {
                         Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].name.clone(),
+                        Ty::Slice(_) => "__slice".into(),
+                        Ty::Array(..) => "__array".into(),
                         it => self.prog.tn(it),
                     };
                     let f = format!("{owner}::__ref_{m}");
@@ -7137,7 +7145,12 @@ impl Cx<'_> {
                 if let Some(call) = self.slice_io_ufcs(&tr, &ms, cargs) {
                     return Some(call);
                 }
-                if self.prog.has_user_blanket_impl(&tr) {
+                if self.prog.has_user_blanket_impl(&tr) || (self.prog.trait_method_shares_builtin_name(&tr, &ms)
+                    && self.peek(&cargs[0]).is_some_and(|t| {
+                        let t = self.strip_refs(t);
+                        t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))
+                    }))
+                {
                     return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {

@@ -5470,6 +5470,12 @@ impl Program {
         self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
     }
 
+    /// A dot call could select a builtin with this name before the trait named by the path.
+    pub fn trait_method_shares_builtin_name(&self, tr: &str, method: &str) -> bool {
+        self.tdb.user.contains(tr) && (crate::ast_infer::is_builtin_scalar_method(method)
+            || self.user_trait_methods(method).iter().any(|(name, _)| name == tr))
+    }
+
     /// How trait tr declares its method m to take self (`&self`: Some(Some(false)), `&mut self`: Some(Some(true)),
     /// `self`: Some(None)); None when tr declares no method m taking self
     pub fn trait_recv_kind(&self, tr: &str, m: &str) -> Option<Option<bool>> {
