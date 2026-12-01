@@ -18,7 +18,11 @@ impl Take for bool { fn wrapping_add(self, a: u8, b: u8) -> u8 { a + b } }
 fn first<T>(p: (u8, T)) -> u8 { p.0 }
 fn from_slice(p: &[(u8, u8)]) -> u8 { p[0].1 }
 fn from_array(p: &[(u8, u8); 2]) -> u8 { p[0].1 }
+struct Fields<A, B> { a: A, b: B }
+fn field_arg<T>(p: Fields<u8, T>) -> u8 { p.a }
 fn main() {
+    let n = 6;
+    println!("{}", field_arg(Fields { a: n, b: n.wrapping_add(1) }));
     let n = 1;
     let m = 2;
     let l = 3;
