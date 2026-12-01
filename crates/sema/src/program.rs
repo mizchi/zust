@@ -307,31 +307,6 @@ fn anon_const(n: &str) -> bool {
     n == "_" || n.ends_with("::_") || (n.len() > 3 && n.ends_with("___"))
 }
 
-/// A constant's declared type, when it is an integer type written as one or as an alias of one (`u8`, `type L = u16`)
-fn early_int_ty(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> Option<Ty> {
-    let mut t = t.clone();
-    for _ in 0..16 {
-        t = match t {
-            TySyn::Prim(p) if It::of_ty(p).is_some() => return Some(p),
-            TySyn::Named(n) => match aliases.get(&n) {
-                Some((g, a)) if g.is_empty() => a.clone(),
-                _ => return None,
-            },
-            // (a generic alias whose body is a parameter or a type: `type Id<T> = T;` makes `Id<i8>` an i8)
-            TySyn::App(n, args) => match aliases.get(&n) {
-                Some((g, TySyn::Named(p))) if g.len() == args.len() => match g.iter().position(|x| x == p) {
-                    Some(i) => args[i].clone(),
-                    None => TySyn::Named(p.clone()),
-                },
-                Some((g, a)) if g.len() == args.len() => a.clone(),
-                _ => return None,
-            },
-            _ => return None,
-        }
-    }
-    None
-}
-
 /// The names of core::arch's vector type t (`Ty::Vec(128)`: `__m128i`, `__m128`, `__m128d`, `v128`), which an impl
 /// may use for it
 pub fn vector_names(t: Ty) -> &'static [&'static str] {
@@ -2230,7 +2205,7 @@ impl Program {
                 }
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
-                let early = early_int_ty(t, &p.aliases).unwrap_or(Ty::Unit);
+                let early = p.early_int_ty(t).unwrap_or(Ty::Unit);
                 if early == Ty::Unit && matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..)) {
                     p.early_syn.insert(p.consts.len() as u32, t.clone());
                 }
@@ -4792,6 +4767,56 @@ impl Program {
         self.alias_defaults.insert(n.to_string(), ds.to_vec());
     }
 
+    /// Determine an integer width before layouts and the full type resolver are available.
+    /// Follow just the alias body and the arguments it actually uses. An explicit argument
+    /// keeps its caller's bindings. A default can see the earlier parameters of its alias.
+    fn early_int_ty<'a>(&'a self, mut ty: &'a TySyn) -> Option<Ty> {
+        struct Binding<'a> {
+            name: &'a str,
+            value: &'a TySyn,
+            value_scope: Option<usize>,
+            parent: Option<usize>,
+        }
+
+        let mut bindings: Vec<Binding<'a>> = Vec::new();
+        let mut scope: Option<usize> = None;
+        for _ in 0..16 {
+            'resolve_param: while let TySyn::Named(name) = ty {
+                let mut current = scope;
+                while let Some(i) = current {
+                    let binding = &bindings[i];
+                    if binding.name == name {
+                        ty = binding.value;
+                        scope = binding.value_scope;
+                        continue 'resolve_param;
+                    }
+                    current = binding.parent;
+                }
+                break;
+            }
+            let (name, args) = match ty {
+                TySyn::Prim(p) => return It::of_ty(*p).map(|_| *p),
+                TySyn::Named(n) => (n, &[][..]),
+                TySyn::App(n, args) => (n, args.as_slice()),
+                _ => return None,
+            };
+            let (params, body) = self.aliases.get(name)?;
+            if args.len() > params.len() { return None; }
+            let caller = scope;
+            scope = None;
+            for (i, param) in params.iter().enumerate() {
+                let (value, value_scope) = match args.get(i) {
+                    Some(arg) => (arg, caller),
+                    None => (self.alias_defaults.get(name)?.get(i)?.as_ref()?, scope),
+                };
+                bindings.push(Binding { name: param, value, value_scope, parent: scope });
+                scope = Some(bindings.len() - 1);
+            }
+            ty = body;
+        }
+        None
+    }
+
     /// Resolve omitted arguments in declaration order. A default can refer to an earlier
     /// parameter through its resolved argument. Other names come from the declaration's scope.
     #[cold]
@@ -7024,7 +7049,7 @@ impl Program {
             (TySyn::Tuple(xs), Some(k)) => xs.get(k)?,
             _ => return None,
         };
-        early_int_ty(e, &self.aliases).and_then(It::of_ty)
+        self.early_int_ty(e).and_then(It::of_ty)
     }
 
     /// e's integer type as written, without evaluating it (a suffix, a cast, a constant's declared type, `u8::MAX`,
