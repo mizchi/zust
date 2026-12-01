@@ -6149,6 +6149,16 @@ impl Cx<'_> {
                 let seg = p.segs[0].clone();
                 let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
+            } else if n >= 3
+                && qs.is_none()
+                && self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
+                && !(p.segs[n - 2].args.is_empty() && self.prog.bare_by_defaults(&p.segs[n - 2].name))
+            {
+                // `P::E::inject(&())` (P::E an associated type of a type parameter, a concrete type in the instance,
+                // `Fam<usize>`): the generic impl's type arguments from that type, as of `T::dec(r)`
+                // (normalize-under-binder/issue-62529-1)
+                let ty = crate::parse::Ty::Path(None, Path { global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
+                self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             }
         }
         // (a trait's default fn called through a type (`S::f()` / `<S as Tr>::f()`): Self is that type)

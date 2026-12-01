@@ -8232,3 +8232,11 @@ fn part101_type_parameters_of_fn_pointers_solved_by_closures() {
     // lines 3, 10 and 14))
     errors_at("pub struct D<O>(fn(u8) -> O);\npub fn a() -> String {\n    let c = D::<String>(|_| 3);\n    c.0(1)\n}\npub fn g<O>(f: fn(u8) -> O) -> O {\n    f(1)\n}\npub fn h() -> u8 {\n    g::<u8>(|_| \"x\")\n}\npub fn k() -> i32 {\n    let y = 2;\n    let c = D(|_| y);\n    c.0(1)\n}\nfn main() {}\n", &[(3, "mismatched types"), (10, "mismatched types"), (14, "mismatched types")], "mismatched");
 }
+
+#[test]
+fn part102_paths_through_associated_types_of_type_parameters() {
+    // (`P::E::inject(&())` in an instance where P::E is `Fam<usize>`, of `impl<T: 'static> Inject for Fam<T>`: the impl's
+    // type arguments come from that type, as `T::dec(r)`'s do (normalize-under-binder/issue-62529-1, rustc 1.97 accepts
+    // it))
+    errors_at("use std::marker::PhantomData;\npub trait Inject {\n    fn inject(_: &()) -> u8;\n}\npub struct Fam<T>(PhantomData<T>);\nimpl<T: 'static> Inject for Fam<T> {\n    fn inject(_: &()) -> u8 {\n        1\n    }\n}\npub trait Execute {\n    type E: Inject;\n    fn execute(self, v: u8);\n}\npub struct W<Q>(PhantomData<Q>);\nimpl<Q: Inject> Execute for W<Q> {\n    type E = Q;\n    fn execute(self, _v: u8) {}\n}\npub fn task<P: Execute>(p: P) {\n    let q = P::E::inject(&());\n    p.execute(q);\n}\npub fn main2() {\n    task(W::<Fam<usize>>(PhantomData));\n}\nfn main() {}\n", &[], "assoc path");
+}
