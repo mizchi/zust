@@ -713,6 +713,7 @@ impl Cx<'_> {
             match root {
                 Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
                 Expr::Field(base, ..) | Expr::Index(base, ..) => root = strip_paren(base),
+                Expr::Unary(op, base, _) if op == "*" => root = strip_paren(base),
                 _ => break false,
             }
         };

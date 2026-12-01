@@ -100,7 +100,17 @@ impl core::ops::Index<Alternate> for [[Counter; 1]] {
 impl core::ops::IndexMut<Alternate> for [[Counter; 1]] {
     fn index_mut(&mut self, _: Alternate) -> &mut [Counter; 1] { &mut self[1] }
 }
+impl core::ops::Index<Alternate> for [Box<Counter>] {
+    type Output = Box<Counter>;
+    fn index(&self, _: Alternate) -> &Box<Counter> { &self[0] }
+}
+impl core::ops::IndexMut<Alternate> for [Box<Counter>] {
+    fn index_mut(&mut self, _: Alternate) -> &mut Box<Counter> { &mut self[1] }
+}
 fn main() {
+    let mut boxed = [Box::new(Counter(10)), Box::new(Counter(20))];
+    (*boxed[Alternate]).update();
+    println!("{} {}", boxed[0].value(), boxed[1].value());
     let mut rows = [[Counter(10)], [Counter(20)]];
     rows[Alternate][0].update();
     println!("{} {}", rows[Alternate][0].value(), rows[1][0].value());
