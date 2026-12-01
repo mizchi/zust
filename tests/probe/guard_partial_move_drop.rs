@@ -13,7 +13,18 @@ fn consume(take: bool) {
     println!("end {take}");
 }
 
+fn read(take: bool) {
+    let pair = (S(3), S(4));
+    match pair {
+        (x, _) if take => println!("read {}", x.0),
+        _ => {}
+    }
+    println!("end read {take}");
+}
+
 fn main() {
     consume(false);
     consume(true);
+    read(false);
+    read(true);
 }

@@ -397,12 +397,14 @@ impl Cx<'_> {
                 self.or_group_types(g, &arm.pat, &mut group_tys)?;
             }
             let moved = (self.owned_binds > ob).then(|| self.pat_parts(place, pv0));
-            let owned_end = self.owned.len();
-            // Guard bindings can read their values. The scrutinee still owns them on
-            // every exit from the guard, including an early return.
-            if arm.guard.is_some() && moved.is_some() {
-                for j in owned_start..owned_end { self.clear_flag(self.owned[j].flag); }
-            }
+            // The scrutinee owns the bindings until the guard succeeds, including on early
+            // return. Splitting the scrutinee may insert owners before these bindings.
+            let binding_flags: Vec<_> = if arm.guard.is_some() && moved.is_some() {
+                self.owned[owned_start..].iter().map(|owner| owner.flag).collect()
+            } else {
+                Vec::new()
+            };
+            for &flag in &binding_flags { self.clear_flag(flag); }
             if moved.is_none() && self.bk.pat_moves > pm {
                 self.deref_move_check(scrut)?;
             }
@@ -536,9 +538,9 @@ impl Cx<'_> {
                 let result = self.release_outer(scrut, sflag);
                 self.rel_parts = None;
                 result?;
-                if arm.guard.is_some() {
+                if !binding_flags.is_empty() {
                     let one = self.b.ins().iconst(types::I8, 1);
-                    for j in owned_start..owned_end { self.b.ins().stack_store(one, self.owned[j].flag, 0); }
+                    for flag in binding_flags { self.b.ins().stack_store(one, flag, 0); }
                 }
             }
             // (an arm that takes the whole scrutinee moves it: its drop holds nothing on this arm's path)
