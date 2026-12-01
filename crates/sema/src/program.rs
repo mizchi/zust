@@ -5994,14 +5994,17 @@ impl Program {
                 };
                 if self.has_param(bt) {
                     // (with its trait, when another trait has an associated type of the name too: `<T as
-                    // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known)
+                    // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
+                    // `Owned` too, which also has a built-in impl.
                     let name = match tr {
-                        Some(tr) if self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC),
+                        Some(tr) if n == "Owned" || (self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1) => {
+                            format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
+                        }
                         _ => n.to_string(),
                     };
                     Ty::Assoc(intern_assoc(AssocTy { base: bt, name }))
                 } else {
-                    match tr.and_then(|tr| self.assoc_of_trait(bt, n, tr)).or_else(|| self.assoc_of_with(bt, n, std_impls)) {
+                    match self.assoc_of_qualified(bt, n, tr, std_impls) {
                         Some(t) => t,
                         None => {
                             return Err(format!(
@@ -8584,10 +8587,14 @@ impl Program {
     }
 
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
-    /// two traits give one of that name for t; None when only one does (assoc_of answers then)
+    /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
+    /// since the built-in `str: ToOwned` need not appear in the impl list.
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
+        if t == Ty::Str && name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
+            return self.struct_index.get("String").copied().map(Ty::Struct);
+        }
         let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
-        if self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
+        if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
             return None;
         }
         let of_tr = |a: &&AssocDef| a.trait_name == tr && fits(a);
@@ -8634,9 +8641,17 @@ impl Program {
         DEPTH.with(|d| d.set(d.get() + 1));
         // (`#tr:Tr:Abi`, of a qualified path with a parameter that is known now: Tr's impl gives it)
         let (name, tr) = crate::ast_types::split_trait_assoc(name);
-        let r = tr.and_then(|tr| self.assoc_of_trait(t, name, tr)).or_else(|| self.assoc_of0(t, name, std_impls));
+        let r = self.assoc_of_qualified(t, name, tr, std_impls);
         DEPTH.with(|d| d.set(d.get() - 1));
         r
+    }
+
+    fn assoc_of_qualified(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
+        let qualified = tr.and_then(|tr| self.assoc_of_trait(t, name, tr));
+        if name == "Owned" && tr.is_some() {
+            return qualified;
+        }
+        qualified.or_else(|| self.assoc_of0(t, name, std_impls))
     }
 
     fn assoc_of0(&self, t: Ty, name: &str, std_impls: bool) -> Option<Ty> {
@@ -8759,6 +8774,8 @@ impl Program {
             ("Output", Ty::Ref(_, i)) if prim(*i) => Some(*i),
             ("Target", Ty::Ref(_, i) | Ty::Box(i)) => Some(*i),
             ("Item" | "IntoIter", t) => self.std_into_iter_assoc(t, name),
+            // The built-in str::to_owned produces the prelude's String.
+            ("Owned", Ty::Str) => self.struct_index.get("String").copied().map(Ty::Struct),
             // (`<String as Deref>::Target` is str, `<Vec<T> as Deref>::Target` is [T]: their Deref is the compiler's)
             ("Target", Ty::Struct(sid)) if self.structs[sid as usize].name == "String" && self.structs[sid as usize].base.is_none() => Some(Ty::Str),
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
