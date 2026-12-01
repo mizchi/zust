@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-01 15:19 UTC on `61edb8c`: 74 of 273 crates build (28.9% of their downloads); 727 errors in 153 packages.
+Survey of 2026-12-01 15:32 UTC on `c721853`: 74 of 273 crates build (28.9% of their downloads); 727 errors in 153 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -32,13 +32,13 @@ Survey of 2026-12-01 15:19 UTC on `61edb8c`: 74 of 273 crates build (28.9% of th
 | 9 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.4% | 0 |
 | 10 | conflicting implementations of trait `…` for type `…` | none yet | 1.4% | 3 |
 | 11 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 0 |
-| 12 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.2% | 0 |
+| 12 | cannot capture `…` here | none yet | 1.2% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.6% | 34 | prelude: value `cast_mut` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.4% | 34 | prelude: value `cast_mut` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.1% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 5.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
