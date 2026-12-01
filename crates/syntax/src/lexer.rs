@@ -5445,16 +5445,19 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     for i in &block_imports {
         interest.insert(name_hash(&i.2));
     }
-    // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
-    // is the local)
-    let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
-    let renamed_names: Vec<&[u8]> = renamed
-        .iter()
-        .map(|r| r.1.as_slice())
-        .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| i.1.as_slice()))
-        .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| i.2.as_slice()))
-        .collect();
-    let local_tok = local_binding_tokens(s, &toks, &renamed_names, &|_| false);
+    let local_tok;
+    {
+        // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
+        // is the local)
+        let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
+        let renamed_names: Vec<&[u8]> = renamed
+            .iter()
+            .map(|r| r.1.as_slice())
+            .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| i.1.as_slice()))
+            .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| i.2.as_slice()))
+            .collect();
+        local_tok = local_binding_tokens(s, &toks, &renamed_names, &|_| false);
+    }
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
