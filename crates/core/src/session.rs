@@ -13258,7 +13258,7 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport(src: &str, edition: u16) -> Option<String> {
+fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> {
     let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if exported.is_empty() || !src.contains("use") {
         return None;
@@ -13268,7 +13268,10 @@ fn export_beside_std_reexport(src: &str, edition: u16) -> Option<String> {
     let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
     let close = delimiter_ends(b, &toks);
     let mut imports = vec![];
-    let mut locals = vec![];
+    // A local type path starts with `crate`; a path into an external crate starts with its name.
+    let mut locals: crate::fxhash::FxSet<Vec<&[u8]>> = Default::default();
+    let mut module = vec![&b"crate"[..]];
+    let mut module_ends = vec![];
     let mut externs = vec![];
     let mut definitions = vec![];
     let mut depth = 0usize;
@@ -13289,9 +13292,15 @@ fn export_beside_std_reexport(src: &str, edition: u16) -> Option<String> {
                 export_attr = false;
                 continue;
             }
-            b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == 0 => {
+            b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 1 => {
                 let n = if t(k + 1) == b"r" && t(k + 2) == b"#" { k + 3 } else { k + 1 };
-                locals.push(t(n));
+                module.push(t(n));
+                locals.insert(module.clone());
+                if t(k) == b"mod" && t(n + 1) == b"{" {
+                    module_ends.push(close[n + 1]);
+                } else {
+                    module.pop();
+                }
             }
             b"extern" if depth == 0 && t(k + 1) == b"crate" => {
                 let name = if t(k + 3) == b"as" { t(k + 4) } else { t(k + 2) };
@@ -13308,42 +13317,62 @@ fn export_beside_std_reexport(src: &str, edition: u16) -> Option<String> {
                 continue;
             }
             b"{" => depth += 1,
-            b"}" => depth = depth.saturating_sub(1),
+            b"}" => {
+                depth = depth.saturating_sub(1);
+                if module_ends.last() == Some(&k) {
+                    module.pop();
+                    module_ends.pop();
+                }
+            }
             _ => {}
         }
         export_attr = false;
         k += 1;
     }
+    let mut bindings: crate::fxhash::FxMap<&[u8], Vec<&[u8]>> = Default::default();
+    let resolve = |path: &[&'a [u8]], binding: Option<&[u8]>, bindings: &crate::fxhash::FxMap<&'a [u8], Vec<&'a [u8]>>| -> Vec<&'a [u8]> {
+        let external = path.strip_prefix(&[&b""[..]]);
+        let local_root = external.is_none() || edition < 2018;
+        let path = external.unwrap_or(path);
+        let Some((&root, tail)) = path.split_first() else { return vec![] };
+        let mut out = if root == b"crate" || root == b"self" {
+            vec![&b"crate"[..]]
+        } else if local_root && locals.contains([&b"crate"[..], root].as_slice()) {
+            vec![&b"crate"[..], root]
+        } else if let Some(bound) = bindings.get(root).filter(|_| local_root && binding != Some(root)) {
+            bound.clone()
+        } else {
+            vec![externs.iter().find(|(n, _)| *n == root).map_or(root, |(_, n)| if *n == b"self" { &b"crate"[..] } else { *n })]
+        };
+        out.extend_from_slice(tail);
+        out
+    };
+    // Only types and modules can resolve a path's root. A function imported as `std`
+    // shares its spelling with the external crate without hiding it.
+    for _ in 0..=imports.len() {
+        let mut next = crate::fxhash::FxMap::default();
+        for (name, path, _, _) in &imports {
+            let p = resolve(path, Some(name), &bindings);
+            let is_type = match p.first().copied() {
+                Some(b"crate") => locals.contains(&p) || p.len() == 1,
+                Some(b"std" | b"core" | b"alloc") => std_path_ns(&p) & 1 != 0 || matches!(p.as_slice(),
+                    [_, b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024"]),
+                _ => false,
+            };
+            if is_type {
+                next.insert(*name, p);
+            }
+        }
+        if next == bindings {
+            break;
+        }
+        bindings = next;
+    }
+    let (name, _, at, _) = imports.iter().find(|(name, path, _, module_only)| {
+        !*module_only && exported.iter().any(|n| n.as_bytes() == *name) && std_macro_reexport(&resolve(path, Some(name), &bindings))
+    })?;
     // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
     // including a definition passed through an item macro. A synthesized name can point at its import.
-    let (name, _, at, _) = imports.iter().find(|(name, path, _, module_only)| {
-        if *module_only || !exported.iter().any(|n| n.as_bytes() == *name) {
-            return false;
-        }
-        let mut path = path.clone();
-        // Resolve the root after collecting all crate-level bindings, including later declarations.
-        for _ in 0..=imports.len() {
-            let absolute = path.first() == Some(&&b""[..]);
-            if absolute {
-                path.remove(0);
-            }
-            let Some(&root) = path.first() else { return false };
-            if !absolute || edition < 2018 {
-                if locals.contains(&root) {
-                    return false;
-                }
-                if let Some((_, alias, _, _)) = imports.iter().find(|(n, p, _, _)| *n == root && p.as_slice() != [root]) {
-                    path.splice(..1, alias.iter().copied());
-                    continue;
-                }
-            }
-            if let Some((_, krate)) = externs.iter().find(|(n, _)| *n == root) {
-                path[0] = krate;
-            }
-            return std_macro_reexport(&path);
-        }
-        false
-    })?;
     let (name, import_at) = (*name, toks[*at].1);
     let at = definitions.into_iter().find(|(n, _)| *n == name).map(|(_, at)| at).or_else(|| {
         (0..toks.len()).find(|&i| t(i) == b"macro_rules" && t(i + 1) == b"!" && t(i + 2) == name).map(|i| toks[i].1)
