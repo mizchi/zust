@@ -2588,6 +2588,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
     // 入れ子のアイテムの名前と、それを含む関数の本体 (開き括弧のトークン位置)。閉じた本体の (開き, 閉じ)
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
+    let mut pattern_items = Vec::new();
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
     // (an item's scope is its innermost block, `{ struct Bar; } { struct Bar; }` two: the `{` before its statement,
@@ -2881,7 +2882,11 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         }
                         _ => HOIST_NS_BOTH,
                     };
-                    nested_names.push((tok(nk).to_vec(), block_of(k), ns));
+                    let block = block_of(k);
+                    if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
+                        pattern_items.push((tok(nk), block));
+                    }
+                    nested_names.push((tok(nk).to_vec(), block, ns));
                 }
                 // (an extern block's functions: names of the block's function, renamed like its other items when
                 // another function's block declares the name too; the declaration then keeps its symbol, link_name)
@@ -3028,6 +3033,15 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
             }
             let nk = if k + 1 < toks.len() && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
             if nk >= toks.len() || toks[nk].0 != 0 || !renames.iter().any(|r| r.2.as_slice() == tok(nk)) {
+                continue;
+            }
+            // A constructor or a path in a pattern refers to the item, including on subsequent
+            // lines. Bare constants and unit constructors also take precedence over bindings.
+            let constructor = nk + 1 < toks.len() && matches!(tok(nk + 1), b"{" | b"(")
+                || nk + 2 < toks.len() && is_sym(nk + 1, b":") && is_sym(nk + 2, b":");
+            let item_pattern = pattern_items.iter().any(|&(name, block)| name == tok(nk)
+                && renames.iter().any(|r| r.0 == block && r.0 < nk && nk < r.1 && r.2 == name));
+            if constructor || item_pattern {
                 continue;
             }
             local_toks[nk] = true;
