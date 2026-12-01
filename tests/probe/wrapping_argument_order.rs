@@ -10,7 +10,18 @@ fn by_ref(pair: &(u8, u8)) -> u8 { pair.1 }
 struct TuplePair<T>(T, T);
 enum E<T> { Pair(T, T) }
 
+struct Callback { f: fn(u8, u8) -> u8 }
+fn sum(a: u8, b: u8) -> u8 { a + b }
+trait Take { fn wrapping_add(self, a: u8, b: u8) -> u8; }
+impl Take for bool { fn wrapping_add(self, a: u8, b: u8) -> u8 { a + b } }
+
 fn main() {
+    let callbacks = Callback { f: sum };
+    let n = 2;
+    let first = (callbacks.f)(n, n.wrapping_add(1));
+    let m = 3;
+    let second = true.wrapping_add(m, m.wrapping_add(1));
+    println!("{} {}", first, second);
     let from_closure: fn() -> (u8, u8) = || { let n = 6; (n, n.wrapping_add(1)) };
     let n = 7;
     let from_break: (u8, u8) = loop { break (n, n.wrapping_add(1)); };

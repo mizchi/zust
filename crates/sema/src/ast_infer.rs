@@ -1459,7 +1459,10 @@ impl Inf<'_> {
                 self.unify_written(ret, t);
             }
             sig.params.iter().skip(usize::from(recv.is_some())).map(|&t| self.known_g(t, &mut vars)).collect()
-        } else if let Some((ps, _)) = callable.and_then(|v| self.callable(v, args.len())) { ps } else { Vec::new() };
+        } else if let Some((ps, ret)) = callable.and_then(|v| self.callable(v, args.len())) {
+            if let Some(t) = expected { self.unify_written(ret, t); }
+            ps
+        } else { Vec::new() };
         args.iter().enumerate().map(|(i, a)| {
             let param = params.get(i).copied();
             self.expr_for_param(a, param)
@@ -2928,10 +2931,16 @@ impl Inf<'_> {
             Expr::Path(None, p) => self.fn_by(p),
             _ => None,
         };
-        let (generics, callable) = match f {
-            Expr::Path(None, p) => (p.segs.last().map_or(&[][..], |s| s.args.as_slice()), if self.ordered_arguments && callee.is_none() { ident(p).and_then(|n| self.lookup(n)) } else { None }),
-            _ => (&[][..], None),
+        let generics = match f {
+            Expr::Path(None, p) => p.segs.last().map_or(&[][..], |s| s.args.as_slice()),
+            _ => &[],
         };
+        let callable = if self.ordered_arguments && callee.is_none() {
+            match f {
+                Expr::Path(None, p) => ident(p).and_then(|n| self.lookup(n)),
+                _ => Some(self.expr(f)),
+            }
+        } else { None };
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
@@ -2978,7 +2987,7 @@ impl Inf<'_> {
             }
         }
         if callee.is_none() {
-            let fv = self.expr(f);
+            let fv = callable.unwrap_or_else(|| self.expr(f));
             return match self.callable(fv, avs.len()) {
                 Some((ps, r)) => {
                     for (a, p) in avs.into_iter().zip(ps) {
@@ -3303,7 +3312,7 @@ impl Inf<'_> {
             if let Some(t) = if prim_like(&mut self.s) { self.resolve(r) } else { None }.filter(|t| !self.prog.has_param(*t)) {
                 match self.prog.prim_probe(t, n, named.as_deref()) {
                     Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => {
-                        if let Some(v) = self.apply_pick(t, f, derefs, autoref, tf, args) {
+                        if let Some(v) = self.apply_pick(t, f, derefs, autoref, tf, args, expected) {
                             return v;
                         }
                     }
@@ -3320,7 +3329,7 @@ impl Inf<'_> {
         // (a method of an impl for references to a type parameter that rustc's probe takes: that impl's fn, or the
         // trait's default with Self the reference, as the code generator's ref_impl_pick (#144))
         if !self.prog.ref_dispatch.is_empty() && self.prog.ref_dispatch.contains_key(n) {
-            if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref()) {
+            if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref(), expected) {
                 return r;
             }
             let r = self.method_call_rest(recv, n, tf, args, expected);
@@ -3335,7 +3344,7 @@ impl Inf<'_> {
     /// another method, method_call_rest's (the receiver inferred is kept for it, pre_recv)
     #[cold]
     #[inline(never)]
-    fn ref_impl_method(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], named: Option<&str>) -> Option<u32> {
+    fn ref_impl_method(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], named: Option<&str>, expected: Option<Ty>) -> Option<u32> {
         let prog = self.prog;
         let all = prog.ref_dispatch.get(n)?;
         let r = self.expr(recv);
@@ -3359,12 +3368,12 @@ impl Inf<'_> {
         }
         let gens = self.gen_root.and_then(|r| prog.sigs.get(r as usize)).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let (f, derefs, autoref) = prog.ref_impl_walk(all, t, n, param, k, gens, named, &|x| prog.ref_own_method(x, n))?;
-        self.apply_pick(t, f, derefs, autoref, tf, args)
+        self.apply_pick(t, f, derefs, autoref, tf, args, expected)
     }
 
     /// The call of fn f the probe took for a receiver of type t (inferred, in pre_recv), through its derefs and the
     /// autoref: its arguments inferred against f's signature, with Self what the adjusted receiver makes it
-    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr]) -> Option<u32> {
+    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> Option<u32> {
         let prog = self.prog;
         // (Self: the receiver through its derefs and the autoref, or what that points to for a `&self` / `&mut self`)
         let mut st = t;
@@ -3384,8 +3393,8 @@ impl Inf<'_> {
             };
         }
         self.pre_recv = None;
-        let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
         let sv = self.known(st);
+        let avs = self.argument_vars(args, Some(f), Some(sv), tf, None, expected);
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(Some(f), avs, sv);
         self.turbofish = None;
