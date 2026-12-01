@@ -176,6 +176,8 @@ type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
 
 thread_local! {
+    // Active only while recovering the source declaration of a failed scalar initializer.
+    static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -868,6 +870,8 @@ pub struct Program {
     pub panic_handler: Option<u32>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
+    /// Anonymous values are checked at their declarations and have no name for lookup.
+    pub anonymous_consts: Vec<ConstDef>,
     pub const_index: FxMap<String, u32>,
     /// Associated consts (`S::N`) by their last name (`N`) (for over-approximating references)
     pub const_by_last: FxMap<String, Vec<u32>>,
@@ -1875,6 +1879,7 @@ impl Program {
             impls: HashSet::default(),
             panic_handler: None,
             consts: vec![],
+            anonymous_consts: vec![],
             const_index: FxMap::default(),
             derived_peq: FxSet::default(),
             derived: FxMap::default(),
@@ -2467,9 +2472,14 @@ impl Program {
         }
         // The types of consts / statics
         let mut k = 0;
-        for (it, sm) in items.iter().zip(sums) {
+        for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
+                    if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
+                        if let Ok(ty) = p.resolve(t) {
+                            p.anonymous_consts.push(ConstDef { item: ii as u32, name: n.clone(), expr: e.clone(), ty, stat: None });
+                        }
+                    }
                     continue;
                 }
                 // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
@@ -6314,6 +6324,17 @@ impl Program {
         Ok(self.const_int_t(name, depth)?.0)
     }
 
+    /// Recover the declaration that produced E0080 while evaluating an initializer.
+    pub fn const_error_origin(&self, evaluate: impl FnOnce() -> Option<String>) -> Option<(String, Option<&ConstDef>)> {
+        CONST_ERROR_ROOT.with(|root| {
+            let previous = root.replace(Some(None));
+            let error = evaluate();
+            let index = root.replace(previous).flatten();
+            let error = error.filter(|e| e.ends_with("(E0080)"))?;
+            Some((error, index.map(|i| &self.consts[i as usize])))
+        })
+    }
+
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
     /// consts), and whether it is another constant's (parsed from that constant's text)
     fn const_part(&self, b: &crate::parse::Expr, depth: u32, pick: &dyn Fn(&crate::parse::Expr) -> Option<crate::parse::Expr>) -> R<(crate::parse::Expr, bool)> {
@@ -6635,7 +6656,14 @@ impl Program {
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
         // (its places are in its initializer's text, not the source's)
-        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(unplaced)?;
+        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
+            if e.ends_with("(E0080)") {
+                CONST_ERROR_ROOT.with(|root| {
+                    if root.get() == Some(None) { root.set(Some(Some(ci))); }
+                });
+            }
+            unplaced(e)
+        })?;
         Ok(match decl {
             Some(it) => (it.wrap(v), Some(it)),
             None => (v, t),

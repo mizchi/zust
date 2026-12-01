@@ -1984,6 +1984,9 @@ compile-fail	consts/const-eval/array-len-mismatch-type.rs
 compile-fail	consts/const-eval/const-eval-overflow-2.rs
 compile-fail	consts/const-eval/const-eval-overflow-3.rs
 compile-fail	consts/const-eval/const-eval-overflow-3b.rs
+compile-fail	consts/const-eval/const-eval-overflow2.rs
+compile-fail	consts/const-eval/const-eval-overflow2b.rs
+compile-fail	consts/const-eval/const-eval-overflow2c.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
 check-pass	consts/const-eval/const_prop_errors.rs
 check-pass	consts/const-eval/const_signed_pat.rs

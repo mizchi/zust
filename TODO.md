@@ -78,7 +78,6 @@ invariants.
 |---|---|
 | `unsafe_fn_pointer` | fn pointer types do not record `unsafe`, so calling an `unsafe fn` pointer needs no unsafe block |
 | `cve_2019_12083_error_type_id` | an impl may define a method its trait does not declare (E0407). zustc has no downcast, so no type confusion follows |
-| `const_overflow` | overflow in a const (E0080) is found only when it is evaluated at run time (a panic) |
 
 ### Runtime
 
