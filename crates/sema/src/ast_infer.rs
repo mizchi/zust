@@ -1892,6 +1892,7 @@ impl Inf<'_> {
 
     fn expr_inner(&mut self, e: &Expr) -> u32 {
         match e {
+            Expr::Range(None, None, false) => match self.prog.range_full_ty() { Some(ty) => self.known(ty), None => self.var() },
             Expr::Range(a, b, incl) => {
                 let name = if *incl {
                     "RangeInclusive"
@@ -1905,7 +1906,6 @@ impl Inf<'_> {
                 let name = match (a, b, *incl) {
                     (None, Some(_), false) if self.prog.struct_index.contains_key("RangeTo") => "RangeTo",
                     (None, Some(_), true) if self.prog.struct_index.contains_key("RangeToInclusive") => "RangeToInclusive",
-                    (None, None, _) if self.prog.struct_index.contains_key("RangeFull") => "RangeFull",
                     _ => name,
                 };
                 let el = self.var();
@@ -1914,7 +1914,6 @@ impl Inf<'_> {
                     self.unify(el, xv);
                 }
                 match self.prog.struct_index.get(name) {
-                    Some(&b) if name == "RangeFull" => self.known(Ty::Struct(b)),
                     Some(&b) => self.adt(b, vec![el]),
                     None => self.var(),
                 }
@@ -4359,7 +4358,7 @@ impl Inf<'_> {
         };
         let b = self.prog.base_of(sid) as usize;
         if !(self.prog.struct_item.get(b).is_some_and(|&i| i >= self.prog.prelude_from)
-            && matches!(self.prog.structs[b].name.as_str(), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive" | "RangeFull"))
+            && matches!(crate::prelude::unrenamed(&self.prog.structs[b].name), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive" | "RangeFull"))
         {
             return false;
         }

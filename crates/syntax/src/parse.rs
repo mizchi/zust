@@ -2442,10 +2442,6 @@ impl Parser {
                 return Ok(Expr::Ref(false, Box::new(inner)));
             }
             self.i += 1;
-            // (`&..` / `&..0`: a reference to a range)
-            if self.tok(0).is_some_and(|t| t.text.as_bytes()[0] == b'.') && self.punct_at(0, "..") {
-                return self.ref_range(ss);
-            }
             if self.is_ident("raw") && (self.peek_ident(1, "const") || self.peek_ident(1, "mut")) {
                 self.i += 1;
                 let m = self.eat_ident("mut");
@@ -2455,6 +2451,10 @@ impl Parser {
                 return Ok(Expr::RawRef(m, Box::new(self.unary_expr(ss)?)));
             }
             let m = self.eat_ident("mut");
+            // A range without a lower bound can be borrowed directly, as in `&mut ..`.
+            if self.tok(0).is_some_and(|t| t.text.as_bytes()[0] == b'.') && self.punct_at(0, "..") {
+                return self.ref_range(ss, m);
+            }
             let e = self.unary_expr(ss)?;
             return Ok(Expr::Ref(m, Box::new(e)));
         }
@@ -2463,8 +2463,8 @@ impl Parser {
 
     #[cold]
     #[inline(never)]
-    fn ref_range(&mut self, ss: bool) -> R<Expr> {
-        Ok(Expr::Ref(false, Box::new(self.range_expr(ss)?)))
+    fn ref_range(&mut self, ss: bool, mutable: bool) -> R<Expr> {
+        Ok(Expr::Ref(mutable, Box::new(self.range_expr(ss)?)))
     }
 
     fn call_args(&mut self) -> R<Vec<Expr>> {

@@ -7745,6 +7745,14 @@ impl Program {
         self.structs.any_placeholder.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The type of the expression `..`, including when a local RangeFull shadows the prelude name.
+    pub fn range_full_ty(&self) -> Option<Ty> {
+        ["__p_RangeFull", "RangeFull"].iter().find_map(|name| {
+            let sid = *self.struct_index.get(*name)?;
+            self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.prelude_from).then_some(Ty::Struct(sid))
+        })
+    }
+
     fn manually_drop_payload(&self, ty: Ty) -> Option<Ty> {
         let Ty::Struct(sid) = ty else { return None };
         let base = self.base_of(sid);
