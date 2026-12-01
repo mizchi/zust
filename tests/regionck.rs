@@ -8061,7 +8061,7 @@ fn escapes() -> impl FnOnce() -> u8 {
     wrap(|| local)
 }
 fn main() { let _ = escapes()(); }
-"#, &[(1, "E0373")], "FnOnce wrapper holds a callback borrowing a local");
+"#, &[(4, "borrows `local`")], "FnOnce wrapper holds a callback borrowing a local");
     errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
 }
 
