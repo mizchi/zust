@@ -3016,6 +3016,11 @@ impl Session {
         }
         // (E0277 / E0271: a non-generic fn's `-> impl Tr` return: the type its body gives holds Tr, by the trait solver
         // (`fn test() -> impl Test { () }` with no `impl Test for ()`))
+        // (a fn pointer type's binder lifetime as a GAT's argument where the GAT asks `T: 'a` of it: T outlives every
+        // lifetime, so 'static (generic-associated-types/issue-91139.rs))
+        if let Some(e) = gat_binder_outlives_error(&sums, &src, &items, user)? {
+            return Err(e);
+        }
         if let Some(e) = opaque_bound_error(&prog, &src, &items[..user.min(items.len())])? {
             return Err(e);
         }
@@ -14663,6 +14668,191 @@ fn assoc_type_decl(text: &str) -> Option<&str> {
         return None;
     }
     Some(&t[..t.find(';').map_or(t.len(), |e| e + 1)])
+}
+
+/// The GATs a trait member's text declares with `where X: 'l` on one of their lifetimes, X `Self` or an identifier
+/// (`type Type<'a> where T: 'a;`): (name, X, the lifetime's position among the GAT's lifetimes)
+fn gat_type_outlives(text: &str) -> Vec<(String, String, usize)> {
+    let mut out = vec![];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(k) = text[i..].find("type ") {
+        let at = i + k;
+        i = at + 5;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+            continue;
+        }
+        let rest = &text[i..];
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some(gl) = rest[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let Some(close) = gl.find('>') else { continue };
+        let lts: Vec<&str> = gl[..close].split(',').map(|x| x.trim()).filter(|x| x.starts_with('\'')).map(|x| x.split(':').next().unwrap_or(x).trim()).collect();
+        let end = gl[close..].find(';').map_or(gl.len(), |e| close + e);
+        let Some(w) = gl[close..end].find("where") else { continue };
+        for pred in gl[close + w + 5..end].split(',') {
+            let Some((x, r)) = pred.split_once(':') else { continue };
+            let x = x.trim();
+            if x.is_empty() || !x.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            for l in r.split('+') {
+                if let Some(p) = lts.iter().position(|y| *y == l.trim()) {
+                    out.push((name.clone(), x.to_string(), p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The type parameters a trait header's text declares, in order (`trait Foo<'a, T: Clone, U>`: T, U)
+fn trait_type_params(head: &str, tr: &str) -> Vec<String> {
+    let Some(at) = head.find(&format!("trait {tr}")) else { return vec![] };
+    let Some(g) = head[at + 6 + tr.len()..].trim_start().strip_prefix('<') else { return vec![] };
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let mut out = vec![];
+    for c in g.chars() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' if depth > 0 => depth -= 1,
+            '>' => break,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    out.push(cur);
+    out.iter().map(|p| p.trim()).filter(|p| !p.starts_with('\'') && !p.is_empty() && !p.starts_with("const ")).map(|p| p.split(|c: char| c == ':' || c == '=').next().unwrap_or(p).trim().to_string()).collect()
+}
+
+/// A `let` annotation whose fn pointer type binds a lifetime that is a GAT's argument where the GAT asks `T: 'a` of it
+/// (`let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T)` with `type Type<'a> where T: 'a`): the binder makes it hold for
+/// every lifetime, so T outlives 'static; a type parameter of the fn's without that bound "does not live long enough",
+/// as rustc reports (generic-associated-types/issue-91139.rs). A lifetime in a fn pointer type that is none of the fn's
+/// own (nor 'static) is the fn pointer's
+fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> R<Option<String>> {
+    use crate::parse::{GArg, GParam, Stmt, Ty as P};
+    if !writes_binder(src) && !src.contains("fn(") {
+        return Ok(None);
+    }
+    // ((trait, GAT), the subject: None for Self, else the trait's type parameter's index, the lifetime's position)
+    let mut gats: Vec<(String, String, Option<usize>, usize)> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(h) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("where") || !raw.contains("type") {
+            continue;
+        }
+        let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        let hraw = blank_comments(src.get(items[h as usize].start..items[h as usize].end).unwrap_or(""));
+        let tps = trait_type_params(&hraw, tr);
+        let text = blank_comments(raw);
+        let Some(decl) = assoc_type_decl(&text) else { continue };
+        for (g, x, k) in gat_type_outlives(decl) {
+            let subj = if x == "Self" { None } else { match tps.iter().position(|p| *p == x) { Some(i) => Some(i), None => continue } };
+            gats.push((tr.to_string(), g, subj, k));
+        }
+    }
+    if gats.is_empty() {
+        return Ok(None);
+    }
+    for ii in 0..user.min(items.len()) {
+        if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+            continue;
+        }
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("fn(") || !raw.contains("let") || !raw.contains("::") {
+            continue;
+        }
+        let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
+        // (the fn's type parameters that outlive 'static)
+        let statics: Vec<&str> = f
+            .sig
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| if let GParam::Ty(n, bs, _) = p { bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")).then_some(n.as_str()) } else { None })
+            .chain(f.sig.generics.preds.iter().filter_map(|(t, bs)| match t {
+                P::Path(None, p) if p.segs.len() == 1 && bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) => Some(p.segs[0].name.as_str()),
+                _ => None,
+            }))
+            .collect();
+        let tparams: Vec<&str> = f.sig.generics.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).filter(|n| !statics.contains(n)).collect();
+        if tparams.is_empty() {
+            continue;
+        }
+        fn walk<'t>(t: &'t P, in_fn: bool, own: &[&str], tparams: &[&str], gats: &[(String, String, Option<usize>, usize)], out: &mut Option<String>) {
+            if out.is_some() {
+                return;
+            }
+            match t {
+                P::Fn(ps, r) => {
+                    for x in ps.iter().chain(std::iter::once(&**r)) {
+                        walk(x, true, own, tparams, gats, out);
+                    }
+                }
+                P::Path(q, p) => {
+                    if let (true, Some(q), true) = (in_fn, q, p.segs.len() >= 2) {
+                        let (ts, gs) = (&p.segs[p.segs.len() - 2], &p.segs[p.segs.len() - 1]);
+                        let glts: Vec<&str> = gs.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.as_str()) } else { None }).collect();
+                        let targs: Vec<&P> = ts.args.iter().filter_map(|a| if let GArg::Ty(x) = a { Some(x) } else { None }).collect();
+                        for (tr, g, subj, k) in gats {
+                            if *tr != ts.name || *g != gs.name {
+                                continue;
+                            }
+                            let Some(l) = glts.get(*k) else { continue };
+                            if *l == "'static" || own.contains(l) {
+                                continue;
+                            }
+                            let st = match subj {
+                                None => Some(&**q),
+                                Some(i) => targs.get(*i).copied(),
+                            };
+                            if let Some(P::Path(None, sp)) = st {
+                                if sp.segs.len() == 1 && sp.segs[0].args.is_empty() && tparams.contains(&sp.segs[0].name.as_str()) {
+                                    *out = Some(sp.segs[0].name.clone());
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(q) = q {
+                        walk(q, in_fn, own, tparams, gats, out);
+                    }
+                    for a in p.segs.iter().flat_map(|s| s.args.iter()) {
+                        if let GArg::Ty(x) = a {
+                            walk(x, in_fn, own, tparams, gats, out);
+                        }
+                    }
+                }
+                P::Ref(_, _, i) | P::Ptr(_, i) | P::Slice(i) | P::Array(i, _) => walk(i, in_fn, own, tparams, gats, out),
+                P::Tuple(v) => {
+                    for x in v {
+                        walk(x, in_fn, own, tparams, gats, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for st in &f.block.stmts {
+            let Stmt::Let(_, Some(ann), _, _, lp) = st else { continue };
+            let mut out = None;
+            walk(ann, false, &own, &tparams, &gats, &mut out);
+            if let Some(n) = out {
+                // (at the annotation, or the `let` where the type has no position of its own (a fn pointer type))
+                let at = crate::wf::pos_of(ann).filter(|p| p.line > 0).unwrap_or(*lp);
+                let line = items[ii].line + (at.line as usize).max(1) - 1;
+                return Ok(Some(format!("{line}:{}: `{n}` does not live long enough (the fn pointer type's binder makes a GAT's `{n}: 'a` hold for every lifetime 'a, so `{n}: 'static`)", at.col + 1)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The trait a bound's text names, its last segment (`for<'a> Tr<'a>`: `Tr`)

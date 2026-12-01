@@ -7689,3 +7689,13 @@ fn part89_where_clauses_of_methods_under_binders_of_their_own() {
     errors_at("trait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nstruct S;\nimpl S {\n    fn need<T>(&self) where for<'a> &'a T: Foo2<'static> {}\n}\ntrait Tr { fn need2<T>(&self) where for<'a> &'a T: Foo2<'static> {} }\nimpl Tr for S {}\nfn f(s: &S) { s.need::<u32>(); }\nfn g(s: &S) { s.need2::<u32>(); }\nfn h(s: &S) { S::need::<u32>(s); }\nfn main() {}\n", &[(9, "implementation of `Foo2` is not general enough"), (10, "not general enough"), (11, "not general enough")], "methods of an impl and a trait");
     errors_at("trait Any2<'a> {}\nimpl<'a, T: ?Sized> Any2<'a> for T {}\ntrait Foo2<'x> {}\nimpl<'x> Foo2<'x> for &'x u32 {}\nstruct W<T>(T);\nimpl<T> W<T> {\n    fn m<U>(&self) where for<'a> &'a U: Any2<'a> {}\n    fn n<U>(&self) where for<'a> &'a U: Foo2<'a> {}\n}\ntrait Tr { fn t<U>(&self) where for<'a> &'a U: Any2<'a> {} }\nimpl<T> Tr for W<T> {}\nfn f(w: &W<u8>) { w.m::<u32>(); w.n::<u32>(); w.t::<u32>(); W::<u8>::m::<u8>(w); }\nfn main() { f(&W(1)) }\n", &[], "impls general enough, generic impls");
 }
+
+#[test]
+fn part89_gat_where_clauses_under_fn_pointer_binders() {
+    // (a fn pointer type's binder lifetime as a GAT's argument where the GAT asks `T: 'a` of it (`let _: for<'a>
+    // fn(<() as Foo<T>>::Type<'a>, &'a T)` with `type Type<'a> where T: 'a`): T outlives every lifetime, so 'static
+    // (generic-associated-types/issue-91139.rs). A 'static parameter, a concrete argument, a lifetime of the fn's are
+    // fine. Each checked with rustc 1.97)
+    errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\nfn foo<T>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn main() {}\n", &[(4, "`T` does not live long enough")], "a type parameter under the binder");
+    errors_at("trait Foo<T> { type Type<'a> where T: 'a; }\nimpl<T> Foo<T> for () { type Type<'a> = () where T: 'a; }\ntrait Lend { type Item<'a> where Self: 'a; }\nfn ok<T: 'static>() {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok2<T>() {\n    let _: for<'a> fn(<() as Foo<u8>>::Type<'a>, &'a T) = |_, _| ();\n}\nfn ok3<'b, T>() where T: 'b {\n    let _: fn(<() as Foo<T>>::Type<'b>) = |_| ();\n}\nfn ok4<T>() where T: 'static {\n    let _: for<'a> fn(<() as Foo<T>>::Type<'a>) = |_| ();\n}\nfn main() {}\n", &[], "'static parameters, concrete arguments, the fn's lifetimes");
+}
