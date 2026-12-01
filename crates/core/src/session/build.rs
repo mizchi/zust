@@ -311,7 +311,7 @@ impl Session {
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
         let mut rep = BuildReport::default();
-        let a = self.analyze(src).map_err(|e| self.unhoist_analysis_err(src, e))?;
+        let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
         let obj = self.compile_object(&a, src, &mut rep, Some(&mut tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;

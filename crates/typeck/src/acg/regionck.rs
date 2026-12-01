@@ -1991,6 +1991,26 @@ impl RgSt {
             }
             (Ty::Ptr(_, a), Ty::Ptr(m, b)) => self.co(prog, *a, *b, sub, sup, (i, j), if m { v.then(Var::Inv) } else { v }, sp, depth + 1),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Array(a, _), Ty::Slice(b)) => self.co(prog, *a, *b, sub, sup, (i, j), v, sp, depth + 1),
+            // Unsizing the tail of a struct preserves its other arguments and lifetimes.
+            // Their regions follow the same variance as in a relation between equal types.
+            (Ty::Struct(a), Ty::Struct(b)) if prog.base_of(a) == prog.base_of(b) && !is_closure(prog, a) => {
+                let (sa, base, tuple) = adt(prog, a);
+                let sb = &prog.structs[b as usize];
+                if sa.args.len() != sb.args.len() { return false; }
+                let n = lts_of(prog, base);
+                let variance = self.variance(prog, base);
+                for k in 0..n {
+                    let (Some(&x), Some(&y)) = (sub.get(*i), sup.get(*j)) else { return false };
+                    self.constrain(x, y, v.then(variance[k]), sp);
+                    *i += 1;
+                    *j += 1;
+                }
+                for (k, (&x, &y)) in sa.args.iter().zip(&sb.args).enumerate() {
+                    let w = if tuple { Var::Co } else { variance.get(n + k).copied().unwrap_or(Var::Inv) };
+                    if !self.co(prog, x, y, sub, sup, (i, j), v.then(w), sp, depth + 1) { return false; }
+                }
+                true
+            }
             (_, Ty::Dyn(_)) => {
                 let Some(c) = count(prog, from, 0) else { return false };
                 let (Some(xs), Some(&y)) = (sub.get(*i..*i + c), sup.get(*j)) else { return false };

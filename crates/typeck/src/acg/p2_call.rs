@@ -313,7 +313,7 @@ impl Cx<'_> {
     /// (t derefed k / 3 times, then taken by value, `&` or `&mut`), `Ok(None)` for an inherent method or none
     #[cold]
     #[inline(never)]
-    fn method_pick(&self, t: Ty, name: &str) -> Result<Option<(&str, usize)>, ()> {
+    fn method_pick(&self, t: Ty, name: &str, derived: Option<&'static str>) -> Result<Option<(&str, usize)>, ()> {
         let base = self.strip_refs(t);
         // (the candidates, in order: t and each type it derefs to, each followed by its `&` and `&mut`. The method is
         // the one at the first candidate any method takes; only those there compete: `A::foo(&self)` beats
@@ -355,6 +355,11 @@ impl Cx<'_> {
                     Some(tr) if !st.2.contains(&tr) => st.2.push(tr),
                     Some(_) => {}
                 }
+            }
+        }
+        if let Some(tr) = derived {
+            if let Some(i) = steps.iter().position(|&s| s == Ty::Ref(false, intern(base))) {
+                add(&mut st, i, Some(tr));
             }
         }
         let key = format!("{}::{name}", self.ty_key(base));
@@ -806,7 +811,7 @@ impl Cx<'_> {
                 ts.contains(&k).then_some(t)
             });
             if let Some(t) = maybe {
-                match self.method_pick(t, method) {
+                match self.method_pick(t, method, None) {
                     Err(()) => return err(SP, "multiple applicable items in scope (E0034)"),
                     // (the one trait's at the first candidate: the call is lowered as written, with that trait named
                     // for its lookup (as `Tr::m(x)` names it), so its receiver's borrow, its position and its type
@@ -1631,7 +1636,7 @@ impl Cx<'_> {
         // (`a.eq(&b)` / `a.lt(&b)` .. of a type whose PartialEq / PartialOrd is derived: the comparison `a == b`, which the
         // derive gives; not when the type has a method of the name)
         if margs.len() == 1 && matches!(&*method, "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
-            if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected)? {
+            if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
             }
         }
@@ -3430,18 +3435,24 @@ impl Cx<'_> {
     /// orderings) is derived and which has no method of the name: `a == b` (b the argument through its `&`)
     #[cold]
     #[inline(never)]
-    fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>) -> R<Option<V>> {
-        let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) else { return Ok(None) };
+    fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
+        let Some(rt) = self.peek(recv) else { return Ok(None) };
+        let Ty::Struct(sid) = self.strip_refs(rt) else { return Ok(None) };
         let base = self.prog.base_of(sid);
         let want = if matches!(method, "eq" | "ne") { "PartialEq" } else { "PartialOrd" };
-        if self.prog.method(sid, method).is_some() || !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) {
-            return Ok(None);
-        }
-        // (nor a call that names another trait, `Other::eq(&a, &b)`, nor one a trait of the program's default method of
-        // the name may take, `trait Other { fn eq(self, _: &Self) -> bool { false } }` with `impl Other for S {}`)
-        let named_other = self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == method && tr.rsplit("::").next() != Some(want));
-        if named_other || self.prog.self_default_method(sid, method).is_some() {
-            return Ok(None);
+        if !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) { return Ok(None); }
+        let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr));
+        if named.is_some_and(|tr| tr != want) { return Ok(None); }
+        let other = self.prog.method(sid, method).is_some() || self.prog.self_default_method(sid, method).is_some();
+        if named.is_none() && other {
+            // Probe the derived shared receiver alongside explicit implementations and
+            // default methods. An earlier by-value candidate still wins.
+            if !self.user_code || self.prog.has_mods { return Ok(None); }
+            match self.method_pick(rt, method, Some(want)) {
+                Err(()) => return err(pos, "multiple applicable items in scope (E0034)"),
+                Ok(Some((tr, _))) if tr == want => {}
+                _ => return Ok(None),
+            }
         }
         let op = match method {
             "eq" => "==",
