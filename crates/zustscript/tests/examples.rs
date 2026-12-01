@@ -854,10 +854,10 @@ fn options_same_in_js_and_wasm() {
         let o = compare_build(&src, &d, flags);
         assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(d.join("options_wasm.wasm").exists(), flags.is_empty());
-        outs.push(node(&d, "const m = await import('./options_wasm.js'); console.log(JSON.stringify([m.ratio(12, 3, 2), m.ratio(1, 0, 1), m.quarter(8), m.quarter(6), m.quarter(3), m.code(4, 0), m.code(8, 2), m.chosen(1), m.chosen(0)]));"));
+        outs.push(node(&d, "const m = await import('./options_wasm.js'); console.log(JSON.stringify([m.ratio(12, 3, 2), m.ratio(1, 0, 1), m.quarter(8), m.quarter(6), m.quarter(3), m.code(4, 0), m.code(8, 2), m.chosen(1), m.chosen(0), m.fallback_width(true), m.fallback_width(false)]));"));
     }
     assert_eq!(outs[0], outs[1], "wasm and JS differ");
-    assert_eq!(outs[0], "[{\"TAG\":\"Ok\",\"_0\":2},{\"TAG\":\"Err\",\"_0\":\"ByZero\"},{\"TAG\":\"Some\",\"_0\":2},{\"TAG\":\"None\"},{\"TAG\":\"None\"},-1,4,2,-1]\n");
+    assert_eq!(outs[0], "[{\"TAG\":\"Ok\",\"_0\":2},{\"TAG\":\"Err\",\"_0\":\"ByZero\"},{\"TAG\":\"Some\",\"_0\":2},{\"TAG\":\"None\"},{\"TAG\":\"None\"},-1,4,2,-1,5,1]\n");
 }
 
 /// tests/control.zsc: `return` (from a loop, a `match` arm in a `let`, an argument, a block's value) and `loop`
@@ -1032,6 +1032,15 @@ fn patterns_in_js() {
     let o = zsc(&root().join("tests/patterns_js.zsc"), &d, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(node(&d, "const m = await import('./patterns_js.js'); console.log(m.run());"), "ann:30 a@x - 1 8 -1 exit help colon ? over 2 none\n");
+    let result = node(&d, r#"
+        const m = await import('./patterns_js.js');
+        const big = 9007199254740993n;
+        console.log(m.wide(big), m.wide(-big), m.wide(big - 1n),
+          m.rounded(Math.fround(0.1)), m.rounded(Math.fround(-0.1)), m.rounded(0.2),
+          m.rounded(Infinity), m.rounded(-Infinity), m.rounded(1 + 2 ** -23), m.rounded(1),
+          String(m.pair(big, 42n)), String(m.pair(17n, big)));
+    "#);
+    assert_eq!(result, "1 -1 0 1 1 0 2 -2 3 0 42 17\n");
     let js = std::fs::read_to_string(d.join("patterns_js.js")).unwrap();
     assert!(js.contains("  const { name, age } = u;\n"), "{js}");
     assert!(js.contains("    const x = (e.TAG === \"Click\") ? e._0 : e._1;\n"), "{js}");

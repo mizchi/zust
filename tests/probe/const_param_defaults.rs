@@ -43,6 +43,12 @@ impl FromStr for Oid {
     }
 }
 
+// A bare Oid takes the global DEFAULT_MAX. Only an explicit argument uses the
+// same-named parameter in this function.
+fn shadow<const DEFAULT_MAX: usize>(a: Oid, b: Oid<DEFAULT_MAX>) -> (Oid, Oid<DEFAULT_MAX>) {
+    (a, b)
+}
+
 fn first(o: &Oid) -> u8 {
     o.bytes[0]
 }
@@ -137,6 +143,8 @@ fn make() -> Slot {
 fn main() {
     let o: Oid = "abc".parse().unwrap();
     println!("{} {} {}", o.len(), o.cap(), first(&o));
+    let (a, b) = shadow::<7>(o, Oid { len: 0, bytes: [0; 7] });
+    println!("{} {}", a.cap(), b.cap());
     let p = Oid::new("xy").unwrap();
     println!("{:?}", p);
     let q: Oid<2> = Oid { len: 1, bytes: [7, 8] };

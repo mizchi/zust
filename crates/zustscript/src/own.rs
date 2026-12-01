@@ -270,7 +270,7 @@ pub fn pat_names(p: &Pat) -> Vec<String> {
             Pat::Record(_, fs, _, _) => fs.iter().for_each(|f| go(&f.1, out)),
             // (each alternative binds the same names)
             Pat::Or(alts) => alts.iter().take(1).for_each(|p| go(p, out)),
-            Pat::Wild | Pat::Lit(_) => {}
+            Pat::Wild | Pat::Lit(..) => {}
         }
     }
     go(p, &mut out);

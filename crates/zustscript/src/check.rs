@@ -145,7 +145,7 @@ pub struct FnSig {
 pub struct Info {
     pub callee: HashMap<Id, Callee>,
     pub builtin: HashMap<Id, Builtin>,
-    /// the numeric type of each arithmetic operator, unary minus and integer literal (decided once the function is
+    /// the numeric type of each arithmetic operator, unary minus and numeric literal in an expression or pattern (decided once the function is
     /// inferred); a cast's (from, to)
     pub num: HashMap<Id, Ty>,
     /// the type `json_encode` / `json_decode` converts, at its callee's id
@@ -1217,8 +1217,8 @@ impl Checker {
         match p {
             Pat::Wild => {}
             Pat::Bind(n) => binds.push((n.clone(), t.clone())),
-            Pat::Lit(l) => {
-                let lt = self.lit_ty(l);
+            Pat::Lit(l, id) => {
+                let lt = self.lit_ty(l, *id);
                 self.unify(pos, &lt, t);
             }
             Pat::Tuple(ps) => {
@@ -1337,7 +1337,7 @@ impl Checker {
             }
             Ty::Bool => {
                 for b in [true, false] {
-                    if !pats.iter().any(|p| matches!(p, Pat::Lit(Lit::Bool(x)) if *x == b)) {
+                    if !pats.iter().any(|p| matches!(p, Pat::Lit(Lit::Bool(x), _) if *x == b)) {
                         self.err(pos, format!("non-exhaustive match: `{b}` not covered"));
                     }
                 }
@@ -1408,7 +1408,7 @@ impl Checker {
                     let subs: Vec<&Pat> = match (r[0], c) {
                         (p, _) if wild(p) => vec![&Pat::Wild; fields.len()],
                         (Pat::Variant(_, v, subs, _), Some(c)) if v == c && subs.len() == fields.len() => subs.iter().collect(),
-                        (Pat::Lit(Lit::Bool(b)), Some(c)) if b.to_string() == *c => vec![],
+                        (Pat::Lit(Lit::Bool(b), _), Some(c)) if b.to_string() == *c => vec![],
                         (Pat::Tuple(ps), None) if ps.len() == fields.len() => ps.iter().collect(),
                         (Pat::Record(_, fs, _, _), None) => rec_fields.iter().map(|f| fs.iter().find(|x| x.0 == *f).map_or(&Pat::Wild, |x| &x.1)).collect(),
                         _ => return None,
@@ -1434,13 +1434,7 @@ impl Checker {
     fn infer_kind(&mut self, e: &Expr, expect: Option<&Ty>) -> Ty {
         let pos = e.pos;
         match &e.kind {
-            EK::Lit(l) => {
-                let t = self.lit_ty(l);
-                if matches!(l, Lit::Int(_) | Lit::Float(_)) {
-                    self.nums.push((e.id, t.clone()));
-                }
-                t
-            }
+            EK::Lit(l) => self.lit_ty(l, e.id),
             EK::Var(n) => {
                 if let Some((idx, t)) = self.lookup_idx(n) {
                     self.check_capture(pos, idx, n);
@@ -2332,14 +2326,18 @@ impl Checker {
         inner
     }
 
-    fn lit_ty(&mut self, l: &Lit) -> Ty {
-        match l {
+    fn lit_ty(&mut self, l: &Lit, id: Id) -> Ty {
+        let ty = match l {
             Lit::Int(_) => self.fresh_int(),
             Lit::Float(_) => self.fresh_float(),
             Lit::Str(_) => Ty::Str,
             Lit::Bool(_) => Ty::Bool,
             Lit::Unit => Ty::Unit,
+        };
+        if matches!(l, Lit::Int(_) | Lit::Float(_)) {
+            self.nums.push((id, ty.clone()));
         }
+        ty
     }
 
     fn variant(&mut self, id: Id, pos: Pos, en: Option<&String>, v: &str) -> Ty {

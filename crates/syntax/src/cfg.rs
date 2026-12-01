@@ -406,6 +406,10 @@ pub(crate) fn cfg_if_not_taken(src: &str, c: &CfgSet) -> Vec<(usize, usize)> {
 /// whole call (the rest blanked, newlines kept, so lines and columns stay). Nested calls in the chosen arm are
 /// expanded too; not inside `macro_rules!` (a predicate there may be a metavariable, expanded first)
 pub fn expand_select(src: &str, c: &CfgSet) -> Option<String> {
+    expand_select_noting(src, c, &mut |_, _| {})
+}
+
+pub(crate) fn expand_select_noting(src: &str, c: &CfgSet, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     if !src.contains("cfg_select") {
         return None;
     }
@@ -496,6 +500,7 @@ pub fn expand_select(src: &str, c: &CfgSet) -> Option<String> {
                         out[a..a + w.len()].copy_from_slice(w);
                     } else {
                         out.splice(a..a, w.iter().copied());
+                        inserted(a, w.len());
                     }
                 }
             }
@@ -523,6 +528,11 @@ pub fn strip_noting_env(src: &str, c: &CfgSet, env: &mut Option<bool>) -> Option
 /// [`strip_noting_env`], and the byte ranges of the `extern crate x;` items it blanks: those of the configured text (not
 /// in an item or module a false `#[cfg]` takes away, nor in a macro's input), whose names the duplicate check reads
 pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+    strip_noting_insertions(src, c, env, externs, &mut |_, _| {})
+}
+
+/// Also reports inserted bytes when a cfg_select! error message exceeds the space of the call.
+pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     if !src.contains("cfg") && !src.contains("extern crate") {
         return None;
     }
@@ -537,7 +547,7 @@ pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut
     let r = strip_toks(src, c, &mut select, &mut seen, externs);
     *env = Some(seen);
     if select {
-        if let Some(e) = expand_select(r.as_deref().unwrap_or(src), c) {
+        if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
             // (the chosen arm's `extern crate` items too: in place, while the expansion keeps the length)
             let mut more = vec![];
             let same = e.len() == src.len();

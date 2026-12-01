@@ -5,7 +5,7 @@
 use crate::ast_closure;
 use crate::ast_types::tysyn;
 use crate::lexer::{ItemKind as LexKind, SrcItem};
-use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, parse_file};
+use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, derive_names, parse_file};
 use crate::types::{
     AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
 };
@@ -27,29 +27,6 @@ fn has_attr(attrs: &[String], name: &str) -> bool {
         let c = compact(a);
         c == format!("#[{name}]") || c.starts_with(&format!("#[{name}(")) || c.starts_with(&format!("#[{name}=")) || c == format!("#[unsafe({name})]")
     })
-}
-
-/// The names in `#[derive(A, B)]` (only single-identifier ones)
-/// (also as std's prelude writes it, `#[::core::prelude::v1::derive(::core::clone::Clone, ::core::marker::Copy)]`, as
-/// libc 0.2's `s!` does: a std trait by its path is its name)
-fn derive_names(attrs: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for a in attrs {
-        let c = compact(a);
-        let Some(rest) = c.strip_prefix("#[") else { continue };
-        let rest = rest.strip_prefix("::").unwrap_or(rest);
-        let rest = ["core::prelude::v1::", "std::prelude::v1::"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
-        let Some(inner) = rest.strip_prefix("derive(").and_then(|x| x.strip_suffix(")]")) else { continue };
-        for part in inner.split(',') {
-            let p = part.strip_prefix("::").unwrap_or(part);
-            let std_path = ["core::", "std::", "alloc::"].iter().any(|r| p.starts_with(r));
-            let name = if std_path { p.rsplit("::").next().unwrap_or(p) } else { p };
-            if !name.is_empty() && name.chars().all(|ch| ch == '_' || ch.is_alphanumeric()) {
-                out.push(name.to_string());
-            }
-        }
-    }
-    out
 }
 
 /// The std crate a derive's path names `name` right under, `#[derive(core::name)]` / `#[derive(::std::name)]`
@@ -954,7 +931,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret_from: ret_from(sig),
         regions: {
             let otp: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
-            crate::regions::sig_regions(lifted_sig.as_ref().unwrap_or(sig), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
+            let base = lifted_sig.as_ref().unwrap_or(sig);
+            // (a trait impl's `Self::Item`: its regions are those of the impl's value, which this item does not see. Not
+            // read (R_UNKNOWN), rather than taken as an ADT that elides its lifetimes, which would tie them to `&mut self`)
+            let masked = owner.filter(|o| !o.is_trait && o.impl_trait.is_some()).and_then(|_| mask_self_assoc(base));
+            crate::regions::sig_regions(masked.as_ref().unwrap_or(base), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
         },
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
@@ -1883,6 +1864,118 @@ fn path_names(t: &PTy, depth: u32) -> Vec<String> {
         _ => {}
     }
     out
+}
+
+/// Whether closure c calls its capture n (`n(..)`, in a closure in it too), a parameter of the fn sig whose type is a
+/// type parameter (or an `impl Trait`) bounded by `FnOnce` and by neither `Fn` nor `FnMut`: the call takes it by value,
+/// so the closure holds it by value, as rustc infers (`self.get_or_try_init(|| Ok(f()))` of once_cell)
+fn calls_fn_once_param(c: &Expr, n: &str, sig: &PSig) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_name(p) == Some(n)) {
+        return false;
+    }
+    let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return false };
+    // (not a `Copy` one: calling it copies it, which a borrow does (`F: FnOnce() + Copy`))
+    let once_only = |bs: &[Bound]| {
+        let names: Vec<&str> = bs.iter().filter_map(|b| if let Bound::Trait(false, p) = b { p.segs.last().map(|s| s.name.as_str()) } else { None }).collect();
+        names.contains(&"FnOnce") && !names.iter().any(|x| matches!(*x, "Fn" | "FnMut" | "Copy"))
+    };
+    let bounded = match ty {
+        PTy::Impl(bs) => once_only(bs),
+        PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+            let tp = p.segs[0].name.as_str();
+            let mut bs: Vec<Bound> = vec![];
+            for g in &sig.generics.params {
+                if let GParam::Ty(x, b, _) = g {
+                    if x == tp {
+                        bs.extend(b.iter().cloned());
+                    }
+                }
+            }
+            for (subj, b) in &sig.generics.preds {
+                if matches!(subj, PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == tp && q.segs[0].args.is_empty()) {
+                    bs.extend(b.iter().cloned());
+                }
+            }
+            once_only(&bs)
+        }
+        _ => false,
+    };
+    if !bounded {
+        return false;
+    }
+    fn calls(e: &Expr, n: &str, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if let Expr::Call(f, _) = e {
+            if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n) {
+                return true;
+            }
+        }
+        let mut found = false;
+        ast_closure::each_child_pub(e, &mut |x| found = found || calls(x, n, depth + 1));
+        found
+    }
+    calls(body, n, 0)
+}
+
+/// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
+/// or None when it writes none. Not one behind a reference (`-> &Self::Output` of an `Index` impl): its regions are
+/// elided from `&self` as before, so that the reference itself is still checked (E0515 of `&Test { .. }`)
+fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
+    // (not a generic associated type with arguments, `Self::Out<'a>`: its lifetimes are read, so that `Self::Out<'a>`
+    // and `Self::Out<'b>` stay apart)
+    fn is_self_assoc(t: &PTy) -> bool {
+        matches!(t, PTy::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Self" && p.segs[0].args.is_empty() && p.segs[1].args.is_empty())
+    }
+    fn has(t: &PTy, depth: u32) -> bool {
+        depth < 16
+            && (is_self_assoc(t)
+                || match t {
+                    PTy::Slice(i) | PTy::Array(i, _) => has(i, depth + 1),
+                    PTy::Tuple(ts) => ts.iter().any(|t| has(t, depth + 1)),
+                    PTy::Fn(ps, r) => ps.iter().any(|t| has(t, depth + 1)) || has(r, depth + 1),
+                    PTy::Path(None, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if has(t, depth + 1)))),
+                    _ => false,
+                })
+    }
+    fn mask(t: &mut PTy, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        if is_self_assoc(t) {
+            *t = PTy::Infer;
+            return;
+        }
+        match t {
+            PTy::Slice(i) | PTy::Array(i, _) => mask(i, depth + 1),
+            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| mask(t, depth + 1)),
+            PTy::Fn(ps, r) => {
+                ps.iter_mut().for_each(|t| mask(t, depth + 1));
+                mask(r, depth + 1);
+            }
+            PTy::Path(None, p) => {
+                for s in &mut p.segs {
+                    for a in &mut s.args {
+                        if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a {
+                            mask(t, depth + 1);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !sig.params.iter().any(|(_, t)| has(t, 0)) && !sig.ret.as_ref().is_some_and(|t| has(t, 0)) {
+        return None;
+    }
+    let mut s = sig.clone();
+    s.params.iter_mut().for_each(|(_, t)| mask(t, 0));
+    if let Some(r) = &mut s.ret {
+        mask(r, 0);
+    }
+    Some(s)
 }
 
 /// An impl's associated type's value against the lifetime bounds its trait's declaration gives it (`type Value:
@@ -3010,7 +3103,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for n in &caps {
-            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns));
+            moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || calls_fn_once_param(c, n, sig_ast));
             // (a parameter that is a shared reference (`h: &T`, `&self`), used only through a deref of it: edition 2021
             // captures `*h` by reference, the same as a copy of h, which the closure may then hold past the fn. Not
             // where the fn's body binds the name again)
@@ -4349,7 +4442,8 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 }
             },
         };
-        vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src });
+        let is_default = item.enum_default == Some(vs.len());
+        vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
     let d = derive_names(&item.attrs);
     if !d.is_empty() {

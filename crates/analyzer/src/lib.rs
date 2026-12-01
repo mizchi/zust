@@ -91,12 +91,14 @@ pub enum Ev {
     Eof,
     /// The workspace's plan is ready, or could not be made (the documents are then checked alone)
     Planned(Result<(), String>),
-    /// Files to show, with their errors; the version (and opening, Doc::opening) of each open document the check read
-    /// (a result for an older one than the document's is dropped: the check of the newer one follows); and the types of
-    /// the checked crates' files (None: a file they no longer read, its table dropped)
-    Shown(Vec<(PathBuf, Vec<ws::Diag>)>, Vec<(PathBuf, Value, u64)>, HashMap<PathBuf, Option<ws::Types>>),
-    /// Files no crate of the workspace reads (checked alone)
-    NotOwned(Vec<PathBuf>),
+    /// One worker batch. A close invalidates the whole overlay, including results for sibling files.
+    Checked {
+        close_generation: u64,
+        versions: Vec<(PathBuf, Value, u64)>,
+        not_owned: Vec<PathBuf>,
+        shown: Option<ws::CheckResult>,
+        accepted: std::sync::mpsc::Sender<bool>,
+    },
     /// A request is done
     Done,
 }
@@ -122,10 +124,13 @@ struct WsLink {
     ev: std::sync::mpsc::Sender<Ev>,
     rx: Option<std::sync::mpsc::Receiver<Ev>>,
     sync: bool,
+    /// Changes when a close removes a possible input to an in-flight check.
+    close_generation: u64,
 }
 
 /// Check the crates of these files, with these texts in place of their files
 struct WsReq {
+    close_generation: u64,
     changed: Vec<PathBuf>,
     overlay: Vec<(PathBuf, String)>,
     /// The versions of the overlay's documents, and their openings (Doc::opening)
@@ -144,28 +149,43 @@ fn ws_worker(manifest: PathBuf, rx: std::sync::mpsc::Receiver<WsReq>, ev: std::s
             return;
         }
     };
+    let mut retry = Vec::new();
     while let Ok(mut r) = rx.recv() {
-        let mut n = 1;
-        while let Ok(m) = rx.try_recv() {
-            for p in m.changed {
-                if !r.changed.contains(&p) {
-                    r.changed.push(p);
+        let mut changed = std::mem::take(&mut retry);
+        let mut n = 0;
+        loop {
+            n += 1;
+            for p in r.changed {
+                if !changed.contains(&p) {
+                    changed.push(p);
                 }
             }
-            r.overlay = m.overlay;
-            r.versions = m.versions;
-            n += 1;
+            match rx.try_recv() {
+                Ok(next) => r = next,
+                Err(_) => break,
+            }
         }
+        let previous = w.published();
         // (a file no crate read at the last look: look again, a `mod` may have been added since)
-        if r.changed.iter().any(|p| !w.owns(p)) {
+        if changed.iter().any(|p| !w.owns(p)) {
             w.refresh(None, &r.overlay);
         }
-        let (own, not): (Vec<PathBuf>, Vec<PathBuf>) = r.changed.into_iter().partition(|p| w.owns(p));
-        if !not.is_empty() {
-            let _ = ev.send(Ev::NotOwned(not));
+        let (own, not_owned): (Vec<_>, Vec<_>) = changed.iter().cloned().partition(|p| w.owns(p));
+        let shown = w.check_since(&own, &r.overlay, &previous);
+        let (accepted, answer) = std::sync::mpsc::channel();
+        let batch = Ev::Checked { close_generation: r.close_generation, versions: r.versions, not_owned, shown, accepted };
+        if ev.send(batch).is_err() {
+            return;
         }
-        if let Some((v, types)) = w.check(&own, &r.overlay) {
-            let _ = ev.send(Ev::Shown(v, r.versions, types));
+        match answer.recv() {
+            Ok(true) => {}
+            Ok(false) => {
+                // The client never saw this batch's updates or clears. Retry its files along with
+                // the close request, relative to the last diagnostics and module tree it did see.
+                w.restore_published(previous);
+                retry = changed;
+            }
+            Err(_) => return,
         }
         for _ in 0..n {
             let _ = ev.send(Ev::Done);
@@ -197,7 +217,7 @@ impl Server {
             shutdown: false,
             ws: {
                 let (ev, rx) = std::sync::mpsc::channel();
-                WsLink { state: WsState::Off, manifest: None, tx: None, ev, rx: Some(rx), sync: true }
+                WsLink { state: WsState::Off, manifest: None, tx: None, ev, rx: Some(rx), sync: true, close_generation: 0 }
             },
         }
     }
@@ -209,14 +229,14 @@ impl Server {
         (self.ws.ev.clone(), self.ws.rx.take().expect("run_async once"))
     }
 
-    /// The path of a document of the workspace that crate checks cover (None: it is checked alone)
+    /// A path eligible for the workspace overlay, including modules with a custom extension.
     fn ws_path(&self, uri: &str) -> Option<PathBuf> {
         if !matches!(self.ws.state, WsState::Idle | WsState::On) {
             return None;
         }
         let p = uri_path(uri)?;
         let root = self.root.as_ref()?;
-        (ws::norm(&p).starts_with(ws::norm(root)) && p.extension().is_some_and(|e| e == "rs")).then_some(p)
+        ws::norm(&p).starts_with(ws::norm(root)).then_some(p)
     }
 
     /// Asks the worker to check the crates of `p` (starting it first), with the open documents of the workspace
@@ -237,7 +257,7 @@ impl Server {
                 overlay.push((q, d.text.clone()));
             }
         }
-        let sent = self.ws.tx.as_ref().is_some_and(|t| t.send(WsReq { changed: vec![p], overlay, versions }).is_ok());
+        let sent = self.ws.tx.as_ref().is_some_and(|t| t.send(WsReq { close_generation: self.ws.close_generation, changed: vec![p], overlay, versions }).is_ok());
         if !self.ws.sync || !sent {
             return vec![];
         }
@@ -267,11 +287,17 @@ impl Server {
                 let uris: Vec<String> = self.docs.keys().filter(|u| uri_path(u).is_some_and(|q| root.as_ref().is_some_and(|r| ws::norm(&q).starts_with(r)))).cloned().collect();
                 uris.into_iter().filter_map(|u| self.check_alone(&u)).collect()
             }
-            Ev::NotOwned(ps) => {
-                let uris: Vec<String> = ps.iter().map(|p| path_uri(p)).filter(|u| self.docs.contains_key(u)).collect();
-                uris.into_iter().filter_map(|u| self.check_alone(&u)).collect()
-            }
-            Ev::Shown(v, versions, types) => {
+            Ev::Checked { close_generation, versions, not_owned, shown, accepted } => {
+                let current = close_generation == self.ws.close_generation;
+                let _ = accepted.send(current);
+                if !current {
+                    return vec![];
+                }
+                let mut out = Vec::new();
+                for p in not_owned {
+                    out.extend(self.check_alone(&path_uri(&p)));
+                }
+                let Some((v, types)) = shown else { return out };
                 // (the types of the open documents the check read as they are now)
                 for (f, t) in types {
                     let Some(doc) = self.docs.iter_mut().find(|(u, _)| uri_path(u).is_some_and(|q| ws::norm(&q) == f)).map(|x| x.1) else { continue };
@@ -290,12 +316,13 @@ impl Server {
                         }
                     }
                 }
-                self.shown(v, versions)
+                out.extend(self.shown(v, versions));
+                out
             }
         }
     }
 
-    /// Ev::Shown's diagnostics: publishDiagnostics of each file
+    /// A crate check's diagnostics: publishDiagnostics of each file
     fn shown(&mut self, v: Vec<(PathBuf, Vec<ws::Diag>)>, versions: Vec<(PathBuf, Value, u64)>) -> Vec<String> {
         v.into_iter()
                 .filter_map(|(f, ds)| {
@@ -453,8 +480,14 @@ impl Server {
             }
             "textDocument/didClose" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
-                self.docs.remove(&uri);
-                vec![publish(&uri, Value::Null, vec![])]
+                let mut out = vec![publish(&uri, Value::Null, vec![])];
+                if self.docs.remove(&uri).is_some() && self.ws.state == WsState::On {
+                    if let Some(path) = self.ws_path(&uri) {
+                        self.ws.close_generation += 1;
+                        out.extend(self.ws_request(path));
+                    }
+                }
+                out
             }
             _ if id.is_some() => vec![
                 json!({
@@ -496,7 +529,7 @@ impl Server {
         doc.table = false;
         doc.ws_table = None;
         self.layout = None;
-        match self.ws_path(&uri) {
+        match self.ws_path(&uri).filter(|p| p.extension().is_some_and(|e| e == "rs")) {
             Some(p) => {
                 if let Some(d) = self.docs.get_mut(&uri) {
                     d.pending = true;

@@ -12,6 +12,7 @@
 //! not the user's code), and neither is a crate that cannot be checked because a dependency cannot be read.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zust_core::fxhash::{FxMap as HashMap, FxSet as HashSet};
 use zust_core::session::{CrateSpec, Options, Session};
@@ -29,6 +30,8 @@ pub struct Diag {
     pub msg: String,
 }
 
+pub type CheckResult = (Vec<(PathBuf, Vec<Diag>)>, HashMap<PathBuf, Option<Types>>);
+
 pub struct Ws {
     /// The workspace's directory: a crate's file names are relative to it
     pub dir: PathBuf,
@@ -36,7 +39,7 @@ pub struct Ws {
     /// The crates the plan already found an error in (their check has it)
     failed: Vec<(String, String)>,
     /// The workspace's crates that are checked (test crates), by name → the files each reads
-    files_of: HashMap<String, Vec<PathBuf>>,
+    files_of: HashMap<String, Arc<[PathBuf]>>,
     /// Their indices in `crates`
     checked: Vec<usize>,
     /// A file → the checked crates that read it
@@ -44,6 +47,13 @@ pub struct Ws {
     out: PathBuf,
     s: Session,
     /// The files last shown with errors (an empty list clears them)
+    shown: HashSet<PathBuf>,
+}
+
+/// File membership and diagnostics at the last check the client accepted. Share the file lists
+/// with the worker so retaining them during a check does not copy every workspace path.
+pub(crate) struct Published {
+    files_of: HashMap<String, Arc<[PathBuf]>>,
     shown: HashSet<PathBuf>,
 }
 
@@ -71,6 +81,16 @@ impl Ws {
         Ok(w)
     }
 
+    pub(crate) fn published(&self) -> Published {
+        Published { files_of: self.files_of.clone(), shown: self.shown.clone() }
+    }
+
+    pub(crate) fn restore_published(&mut self, published: Published) {
+        self.files_of = published.files_of;
+        self.shown = published.shown;
+        self.index_owners();
+    }
+
     /// Finds again which files the checked crates read (all of them, or those named), with `overlay` read in place
     /// of its files: a `mod b;` added or taken out since the plan
     pub fn refresh(&mut self, only: Option<&[String]>, overlay: &[(PathBuf, String)]) {
@@ -89,7 +109,7 @@ impl Ws {
                 Ok((_, map)) => map.inputs.iter().map(|p| norm(p)).collect::<Vec<_>>(),
                 // (a file it cannot read now, such as a `mod b;` whose file is not written yet: what it read before)
                 Err(_) => match self.files_of.get(&c.name) {
-                    Some(v) => v.clone(),
+                    Some(v) => v.to_vec(),
                     None => vec![],
                 },
             };
@@ -97,12 +117,16 @@ impl Ws {
             if !fs.contains(&root) {
                 fs.push(root);
             }
-            self.files_of.insert(c.name.clone(), fs);
+            self.files_of.insert(c.name.clone(), fs.into());
         }
+        self.index_owners();
+    }
+
+    fn index_owners(&mut self) {
         self.owners.clear();
         for &i in &self.checked {
             let name = &self.crates[i].name;
-            for f in self.files_of.get(name).map(Vec::as_slice).unwrap_or(&[]) {
+            for f in self.files_of.get(name).map(AsRef::as_ref).unwrap_or_default() {
                 self.owners.entry(f.clone()).or_default().push(name.clone());
             }
         }
@@ -118,7 +142,12 @@ impl Ws {
     /// before, and those with errors now; and the types of those crates' files (each one's, none too; None for a file
     /// they read before and no longer do, whose table is not theirs now). None when no checked crate reads any of
     /// `changed`
-    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<(Vec<(PathBuf, Vec<Diag>)>, HashMap<PathBuf, Option<Types>>)> {
+    pub fn check(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)]) -> Option<CheckResult> {
+        self.check_since(changed, overlay, &self.published())
+    }
+
+    /// Module discovery may already have advanced past the tree the client last saw.
+    pub(crate) fn check_since(&mut self, changed: &[PathBuf], overlay: &[(PathBuf, String)], previous: &Published) -> Option<CheckResult> {
         let mut only: Vec<String> = vec![];
         for p in changed {
             for c in self.owners.get(&norm(p)).map(Vec::as_slice).unwrap_or(&[]) {
@@ -149,8 +178,8 @@ impl Ws {
         };
         // (the module tree may have changed with the edit: which files these crates read now. A file they read before
         // and was shown with errors is cleared, also when it left their module trees)
-        let before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).filter(|f| self.shown.contains(f)).collect();
-        let read_before: Vec<PathBuf> = only.iter().flat_map(|c| self.files_of.get(c).cloned().unwrap_or_default()).collect();
+        let read_before: Vec<PathBuf> = only.iter().flat_map(|c| previous.files_of[c].iter().cloned()).collect();
+        let before = read_before.iter().filter(|f| previous.shown.contains(*f)).cloned().collect::<Vec<_>>();
         self.refresh(Some(&only), overlay);
         let mut types: HashMap<PathBuf, Option<Types>> = self.types_of(&only).into_iter().map(|(f, t)| (f, Some(t))).collect();
         // (a file these crates no longer read (its `mod` taken out), unless another crate reads it)
@@ -177,7 +206,7 @@ impl Ws {
         let open: HashSet<PathBuf> = overlay.iter().map(|(p, _)| norm(p)).collect();
         let mut show: Vec<PathBuf> = vec![];
         for c in &only {
-            for f in self.files_of.get(c).map(Vec::as_slice).unwrap_or(&[]) {
+            for f in self.files_of.get(c).map(AsRef::as_ref).unwrap_or_default() {
                 if (open.contains(f) || self.shown.contains(f) || found.contains_key(f)) && !show.contains(f) {
                     show.push(f.clone());
                 }
@@ -206,7 +235,7 @@ impl Ws {
     fn types_of(&mut self, only: &[String]) -> HashMap<PathBuf, Types> {
         let mut out: HashMap<PathBuf, Types> = HashMap::default();
         for c in only {
-            for f in self.files_of.get(c).map(Vec::as_slice).unwrap_or(&[]) {
+            for f in self.files_of.get(c).map(AsRef::as_ref).unwrap_or_default() {
                 out.entry(f.clone()).or_default();
             }
         }

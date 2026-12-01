@@ -348,6 +348,10 @@ pub struct Bk {
     /// What such a closure borrows reaches no value but the closure and what holds it: a call's result of a type that
     /// cannot hold it does not hold them (`v.iter().filter(|i| i.starts_with(&prefix)).collect::<Vec<&str>>()`)
     pub confined: HashMap<u32, u32>,
+    /// Of confined's loans, those of a capture of a Copy type that holds references, which the body only reads as a
+    /// value: by the loan, the captured local. A result that cannot hold the closure holds what the local holds, not
+    /// the loan (`Some(1).map(|x| (e, x))` with `e: &'static str` returned)
+    pub confined_as: HashMap<u32, u32>,
     /// The use in a closure's body of the place a capture loan borrows itself (the first, not a part's: `p` of
     /// `println!("{:?}", p)` where `p.x += 5` makes the loan mutable), by the loan: where rustc reports its E0597
     pub cap_path_at: HashMap<u32, Sp>,
@@ -932,8 +936,14 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             if container {
                 return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));
             }
-            // (the program's own, with no parameter that a closure or a borrow could be put in)
-            !prelude && bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()) && prog.closure_of_struct.get(&base).is_none()
+            // (the program's own, with no parameter that a closure or a borrow could be put in; or with lifetime
+            // parameters only, whose fields cannot hold a closure (`struct Name<'a> { source: &'a str }`): a borrow
+            // of a closure needs a field that could be one)
+            !prelude
+                && bs.generics.is_empty()
+                && prog.closure_of_struct.get(&base).is_none()
+                && (prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty())
+                    || bs.fields.iter().chain(bs.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1)))
         }
         Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
         t => t.is_int(),
@@ -2008,15 +2018,26 @@ impl Bk {
                     let mut ls = self.resolve(srcs, st);
                     // (a value copied out of what a reference points to: not the loan of the place it was read from,
                     // what that place holds)
+                    // (through references too: what the place a reborrow `*r` of the scrutinee holds stands for is
+                    // what r holds, the loan of the place r borrows, which holds U values itself (`match r { Linked
+                    // { next } => *next }` of `r = &mut self.state`))
                     if let Some(mask) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
                         let mut out = Vec::with_capacity(ls.len());
-                        for ln in ls {
+                        let mut todo: Vec<u32> = ls;
+                        let mut seen: Vec<u32> = vec![];
+                        while let Some(ln) = todo.pop() {
                             if mask.get(ln as usize).copied().unwrap_or(false) {
-                                out.extend_from_slice(st.held(self.loans[ln as usize].place.local));
+                                if seen.contains(&ln) || seen.len() > 64 {
+                                    continue;
+                                }
+                                seen.push(ln);
+                                todo.extend_from_slice(st.held(self.loans[ln as usize].place.local));
                             } else {
                                 out.push(ln);
                             }
                         }
+                        out.sort_unstable();
+                        out.dedup();
                         ls = out;
                     }
                     if let Ev::Flow(..) = e {
@@ -2396,6 +2417,9 @@ impl Bk {
                         || prefix(&lo.place.proj, &p.proj)
                         || union_overlap(&p.proj, &lo.place.proj)
                 }
+                // (moving a value out does not touch what a shared reference in it points to: `let raw = &s.m.raw;
+                // mem::forget(s);` with `m: &'a M`, rustc's ignore_borrow. The loan's region still bounds raw)
+                Acc::Move => overlap(&lo.place, p) && !(prefix(&p.proj, &lo.place.proj) && lo.place.proj[p.proj.len()..].contains(&Proj::Shr)),
                 _ => overlap(&lo.place, p),
             };
             if !conflict {
@@ -2866,7 +2890,37 @@ impl Cx<'_> {
                 self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
             }
         }
-        let srcs = self.bk_frame_end();
+        // (what the scrutinee holds reaches the match's value through the bindings, which hold it (bk.scrut): not
+        // passed on to the enclosing frame, so that a value copied out through a binding (`next => *next` of
+        // `match &mut self.state`) holds what the copy holds, not the scrutinee's loan (anyhow's Chain::next_back))
+        let mut srcs = self.bk_frame_end_quiet();
+        // (`match &s { B::Owned(v) => v, .. }` with `s: &B`: a pattern that does not bind the whole goes through both
+        // references, so its bindings reborrow `*s` as when `s` is matched (rustc's `&**tmp`), not the loan of s, which
+        // is gone when the fn returns (rustls-pki-types' BytesInner::as_ref))
+        if let Expr::Ref(false, inner) = strip_paren(e) {
+            if let Some((p, Some(Ty::Ref(false, _)))) = self.bk_place(inner).filter(|_| super::is_place_expr(inner)) {
+                fn outer(q: &Pat) -> bool {
+                    match q {
+                        Pat::Or(v, _) => v.iter().any(outer),
+                        Pat::Ident(..) => true,
+                        Pat::Ref(_, x) => matches!(&**x, Pat::Ident(true, ..) | Pat::Ident(_, _, _, Some(_))) || matches!(&**x, Pat::Or(..) if outer(x)),
+                        _ => false,
+                    }
+                }
+                if !pats.iter().any(|q| outer(q)) {
+                    let at = srcs.iter().position(|s| matches!(s, Src::Loan(l) if self.bk.loans[*l as usize].place == p && !self.bk.loans[*l as usize].mutable));
+                    if let Some(i) = at {
+                        let mut q = p.clone();
+                        q.proj.push(Proj::Shr);
+                        let sp = err_pos(e);
+                        let ln = self.bk.loans.len() as u32;
+                        self.bk.loans.push(Loan { place: q.clone(), mutable: false, sp, at: sp, quiet: true, capture: false });
+                        self.bk_ev(Ev::Acc(q, Acc::Borrow(ln), sp));
+                        srcs[i] = Src::Loan(ln);
+                    }
+                }
+            }
+        }
         // (the temporary its `ref` bindings borrow holds what the value holds, but its own loan)
         if let Some(id) = temp_holds {
             let held: Vec<Src> = srcs.iter().copied().filter(|s| !matches!((s, own_loan), (Src::Loan(l), Some(o)) if *l == o)).collect();
@@ -3300,7 +3354,7 @@ impl Cx<'_> {
             return;
         }
         let quiet = std::mem::take(&mut self.bk.no_loan_src);
-        let Some((p, _)) = self.bk_place(e) else { return };
+        let Some((p, t)) = self.bk_place(e) else { return };
         let ln = self.bk.loans.len() as u32;
         self.bk.loan_of.insert(e as *const Expr as usize, ln);
         self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: false, capture: false });
@@ -3311,12 +3365,15 @@ impl Cx<'_> {
             (Ty::Ref(_, u @ Ty::Ref(false, _)), Some(Proj::Deref(_) | Proj::Shr), Some(Proj::Deref(_) | Proj::Shr)) if self.bk.level >= 2 => Some(*u),
             _ => None,
         };
+        // A loan of an owned field with no references need not carry the root's other field loans.
+        let inherits = self.bk.locals[l as usize].refs
+            && (quiet || !self.bk_owned_field_without_references(&p, t));
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         if !quiet {
             self.bk.src(Src::Loan(ln));
         }
         // (reborrowing through a reference also carries the loans the reference holds)
-        if self.bk.locals[l as usize].refs {
+        if inherits {
             match through_shared {
                 Some(u) => {
                     let c = self.bk_copy_out_of(l, u);
@@ -3325,6 +3382,10 @@ impl Cx<'_> {
                 None => self.bk.src(Src::Local(l)),
             }
         }
+    }
+
+    pub(crate) fn bk_owned_field_without_references(&mut self, p: &BPlace, ty: Option<Ty>) -> bool {
+        matches!(p.proj.last(), Some(Proj::Field(_))) && p.owned_len() == p.proj.len() && ty.is_some_and(|t| !self.bk_ty(t).1)
     }
 
     /// A `&mut` local passed where a `&mut` is expected is reborrowed (`f(x)` is `f(&mut *x)`; where a `&` is, m false,
@@ -3353,18 +3414,24 @@ impl Cx<'_> {
         // live there conflicts (`let v = &*x; take(x); use(v)` is E0502))
         // (a call's (two_phase): held until the call is made, as an argument `&x` is. A `&mut` one is reserved
         // until then, a shared loan, and taken at the call (Bk::arg_acts))
-        if !self.rg.on {
-            if two_phase && m {
-                self.bk.loans.push(Loan { place: p.clone(), mutable: false, sp, at: sp, quiet: false, capture: false });
-                self.bk.reserved.push(ln);
-                self.bk_ev(Ev::Acc(p.clone(), Acc::Borrow(ln), sp));
-                self.bk_call_temp(&[Src::Loan(ln)], true);
-                let tid = *self.bk.call_temps.last()?;
-                let real = self.bk.loans.len() as u32;
-                self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
-                self.bk.arg_acts.push((Ev::Acc(p, Acc::Borrow(real), sp), tid));
-                return Some(real);
+        // (with the region check too: `CursorMut::new(self, self.head, 0)` in a generic impl, whose `self.head` is read
+        // while the reborrow of `*self` is reserved (cordyceps' List::cursor_front_mut))
+        if two_phase && m {
+            self.bk.loans.push(Loan { place: p.clone(), mutable: false, sp, at: sp, quiet: false, capture: false });
+            self.bk.reserved.push(ln);
+            self.bk_ev(Ev::Acc(p.clone(), Acc::Borrow(ln), sp));
+            self.bk_call_temp(&[Src::Loan(ln)], true);
+            let tid = *self.bk.call_temps.last()?;
+            let real = self.bk.loans.len() as u32;
+            self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk.arg_acts.push((Ev::Acc(p, Acc::Borrow(real), sp), tid));
+            if self.rg.on {
+                self.bk.loan_of.insert(a as *const Expr as usize, real);
+                self.bk.implicit.push(real);
             }
+            return Some(real);
+        }
+        if !self.rg.on {
             self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: false, capture: false });
             self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
             if two_phase {
@@ -3391,6 +3458,16 @@ impl Cx<'_> {
         self.bk_ev(Ev::Def(id, vec![Src::Local(x)]));
         self.bk.copy_out.push((id, u));
         id
+    }
+
+    /// A `U` copied out of a place that srcs reach (a binding by value through a reference, `mut next` of a pattern
+    /// matched through `&mut`): a hidden local that holds srcs, copied out of as by bk_copy_out_of. Returns the copy
+    pub(crate) fn bk_copy_out_srcs(&mut self, srcs: Vec<Src>, u: Ty) -> u32 {
+        let h = self.bk.locals.len() as u32;
+        self.bk.locals.push(Local { name: "<copy>".into(), ty: u, copy: true, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(h, true));
+        self.bk_ev(Ev::Def(h, srcs));
+        self.bk_copy_out_of(h, u)
     }
 
     /// `*x` of a value x: `&U` with U a `Copy` type holding references, copied out (srcs: what x holds). A loan of a
@@ -3440,7 +3517,17 @@ impl Cx<'_> {
         }
         match t {
             Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.ty_holds(*i, u, depth + 1),
-            Ty::Struct(sid) => self.prog.structs[sid as usize].args.iter().any(|&a| self.ty_holds(a, u, depth + 1)),
+            // (by its type arguments; and a struct or enum of the program by its fields, which a lifetime parameter
+            // alone does not show (`W<'a> { next: Option<&'a u8> }` holds an `Option<&u8>`))
+            Ty::Struct(sid) => {
+                let st = &self.prog.structs[sid as usize];
+                if st.args.iter().any(|&a| self.ty_holds(a, u, depth + 1)) {
+                    return true;
+                }
+                let base = self.prog.base_of(sid);
+                let prelude = self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                !prelude && (st.fields.iter().any(|f| self.ty_holds(f.1, u, depth + 1)) || st.variants.iter().any(|v| v.fields.iter().any(|f| self.ty_holds(f.1, u, depth + 1))))
+            }
             _ => false,
         }
     }
@@ -3911,8 +3998,10 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`Iterator::next`: an item never borrows the iterator itself)
-        if i == 0 && sig.has_self && self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("::next") || n.ends_with("::next_back")) {
+        // (`Iterator::next`: an item never borrows the iterator itself; nor does `NonNull::as_ref` / `as_mut`'s
+        // result, of a lifetime of its own, the pointer (`let head = self.head?; Some(head.as_ref())`, cordyceps'
+        // List::front))
+        if i == 0 && sig.has_self && self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("::next") || n.ends_with("::next_back") || n.ends_with("NonNull::as_ref") || n.ends_with("NonNull::as_mut")) {
             return false;
         }
         // (a prelude view (`v.iter()`, `s.chars()`) borrows the receiver: the prelude writes no lifetimes)
@@ -4878,6 +4967,15 @@ impl Cx<'_> {
         }
     }
 
+    /// What a value that cannot hold a closure holds of s: nothing of a confined loan, or what the captured local
+    /// holds of one in confined_as (Bk::confined)
+    fn bk_unconfined(&self, s: Src) -> Option<Src> {
+        match s {
+            Src::Loan(ln) if self.bk.confined.contains_key(&ln) => self.bk.confined_as.get(&ln).map(|&l| Src::Local(l)),
+            _ => Some(s),
+        }
+    }
+
     /// The local named n (just bound from init) holds what the frame collected
     pub(crate) fn bk_def_named(&mut self, n: &str, srcs: &[Src], init: &Expr) {
         if !self.bk_on() || srcs.is_empty() {
@@ -4894,7 +4992,7 @@ impl Cx<'_> {
                 // not what the closures whose results hold no reference borrow (Bk::confined))
                 let ty = self.bk.locals[l as usize].ty;
                 if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty, 0) {
-                    let kept: Vec<Src> = srcs.iter().copied().filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    let kept: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
                     self.bk_ev(Ev::Def(l, kept));
                 } else {
                     self.bk_ev(Ev::Def(l, srcs.to_vec()));
@@ -5060,6 +5158,36 @@ impl Cx<'_> {
     /// holds)
     /// e is an iterator made by `copied` / `cloned` of an iterator, through adapters that hold it (`v.iter().copied()`,
     /// `v.iter().cloned().filter(..)`): its items are copies
+    /// A closure that takes its items' referents by value: every parameter a `&pat` binding by value (`|&e| (e, 1)`),
+    /// or one parameter dereferenced as the whole body (`|e| *e`). What it makes holds what the items point to, not the
+    /// items' references (Bk's `copies`)
+    pub(crate) fn clo_copies_out(c: &Expr) -> bool {
+        fn by_value(p: &Pat) -> bool {
+            match p {
+                Pat::Ident(by_ref, _, _, sub) => !*by_ref && sub.as_deref().is_none_or(by_value),
+                Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) | Pat::Or(v, _) => v.iter().all(by_value),
+                Pat::Struct(_, fs, _) => fs.iter().all(|f| by_value(&f.1)),
+                Pat::Ref(..) => false,
+                _ => true,
+            }
+        }
+        let Expr::Closure(_, ps, _, body, _) = strip_paren(c) else { return false };
+        if ps.is_empty() {
+            return false;
+        }
+        if ps.iter().all(|(p, _)| matches!(p, Pat::Ref(false, q) if by_value(q))) {
+            return true;
+        }
+        let mut b: &Expr = body;
+        while let Expr::Block(None, _, blk) = b {
+            match blk.stmts.as_slice() {
+                [crate::parse::Stmt::Expr(x, false)] => b = x,
+                _ => break,
+            }
+        }
+        matches!((ps.as_slice(), strip_paren(b)), ([(Pat::Ident(false, _, n, None), _)], Expr::Unary(op, x, _)) if op == "*" && matches!(strip_paren(x), Expr::Path(None, xp) if ident_of(xp).is_some_and(|xn| xn == n)))
+    }
+
     fn bk_copies_items(&self, e: &Expr) -> bool {
         let mut e = e;
         for _ in 0..16 {
@@ -5077,9 +5205,34 @@ impl Cx<'_> {
             if matches!(name.as_str(), "copied" | "cloned") {
                 return true;
             }
+            // (an adapter whose closure takes the items' referents by value: `.map(|&e| e)`)
+            if let Expr::MethodCall(_, _, _, args, _) = e {
+                if matches!(name.as_str(), "map" | "filter_map" | "map_while") && args.first().is_some_and(Self::clo_copies_out) {
+                    return true;
+                }
+            }
             e = r;
         }
         false
+    }
+
+    /// What the closures of an iterator chain whose results its items are capture by reference (bk_direct's `holds`)
+    fn bk_chain_caps(&self, e: &Expr, out: &mut Vec<Src>) {
+        let mut e = e;
+        for _ in 0..16 {
+            while let Expr::Paren(x) = e {
+                e = x;
+            }
+            let Expr::MethodCall(r, name, _, args, _) = e else { return };
+            if matches!(name.as_str(), "map" | "filter" | "filter_map" | "flat_map" | "take_while" | "skip_while" | "map_while" | "inspect" | "scan") {
+                for a in args {
+                    if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
+                        out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                    }
+                }
+            }
+            e = r;
+        }
     }
 
     fn bk_held(&self, e: &Expr, out: &mut Vec<Src>) {
@@ -5179,12 +5332,26 @@ impl Cx<'_> {
                         // iterator, the adapter holds the iterator, and so its borrow (`s.0.iter().copied()`); what
                         // is taken out of it (`.next()`, `.collect()`, through other adapters) is the copies)
                         let adapter = self.peek(e).zip(rt).is_some_and(|(t, r)| self.ty_holds(t, r, 0));
-                        let copies = matches!(name.as_str(), "copied" | "cloned") || self.bk_copies_items(recv);
+                        // (or a closure taking the items' referents by value makes the result: `.find_map(|&e| Some(e))`,
+                        // `.map(|&e| (e, 1))`)
+                        let copies = matches!(name.as_str(), "copied" | "cloned")
+                            || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while") && args.first().is_some_and(Self::clo_copies_out))
+                            || self.bk_copies_items(recv);
                         if adapter || !copies {
                             self.bk_direct(recv, out);
                         }
                         if copies {
                             self.bk_held(recv, out);
+                            // (the copies are the closures' results, which hold what they capture by reference:
+                            // `v.iter().map(|&e| &v[e as usize]).collect()`, `v.iter().find_map(|&e| v.get(e as usize))`)
+                            if !adapter {
+                                self.bk_chain_caps(recv, out);
+                            }
+                            if name == "find_map" {
+                                if let Some(ls) = args.first().and_then(|a| self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize))) {
+                                    out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                                }
+                            }
                         }
                     } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| matches!(t, Ty::Struct(s) if is_view(self.prog, s))) {
                         // (a view of a str / slice (`s.chars()`, `s.split(',')`): it holds what the receiver does)
@@ -5202,7 +5369,7 @@ impl Cx<'_> {
                 // (a result that cannot hold a closure (`collect()`'s `Vec<&str>`): not what the closures of the chain
                 // whose results hold no reference borrow (Bk::confined))
                 if out.len() > n0 && !self.bk.confined.is_empty() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t, 0)) {
-                    let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
                     out.extend(tail);
                 }
             }
