@@ -2709,6 +2709,13 @@ impl Session {
         }
         // (E0277: a static is reachable from every thread, so its type must be Sync. After the auto traits of the
         // program's traits' supertraits are known: a `&dyn Stage` of `trait Stage: Sync` is Sync)
+        // (E0478: an impl's associated type's value well formed by what the impl's header implies)
+        if !prog.assoc_regions.is_empty() {
+            if let Some((ii, m)) = crate::acg::regionck::assoc_value_wf(&prog) {
+                let line = items.get(ii as usize).map_or(0, |it| it.line);
+                return Err(format!("{line}:1: {m}"));
+            }
+        }
         if let Some((ci, tn)) = crate::acg::static_not_sync(&prog) {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
             return Err(format!("{line}:1: `{tn}` cannot be shared between threads safely: the type of a `static` must be Sync (E0277)"));

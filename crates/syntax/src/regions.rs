@@ -1171,7 +1171,10 @@ pub fn impl_head(g: &Generics, self_ty: &PTy, tr: &Path) -> Option<Box<crate::ty
     let targs = || tr.segs.last().into_iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(t) if fn_ref(t)));
     // (or a trait object of the default lifetime outside a reference, `impl StaticTrait for Box<dyn Debug>`: 'static,
     // which a goal's object must be too)
-    let dyn_static = dyn_default_owned(self_ty, 0);
+    // (a trait's type argument too, `impl DebugWith<dyn DebugContext> for Foo`: the trait's parameter has no lifetime
+    // bound, so its object is 'static, which a call of the trait's method with the impl's argument asks of what it
+    // passes (nll/issue-54779-anon-static-lifetime.rs))
+    let dyn_static = dyn_default_owned(self_ty, 0) || tr.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if dyn_default_owned(t, 1))));
     if !generics_name_lt(g) && !names_lt(self_ty) && !path_names_lt(tr) && !fn_ref(self_ty) && !targs() && !dyn_static {
         return None;
     }

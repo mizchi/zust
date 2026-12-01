@@ -778,6 +778,70 @@ pub(crate) fn has_static_bound_adt(prog: &Program, t: Ty, depth: u32) -> bool {
     }
 }
 
+/// t has a type of two lifetimes or more in it (`BarImpl<'a, 'b>`), whose definition may require one to outlive the
+/// other (assoc_value_wf)
+fn has_lts_adt(prog: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match t {
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => has_lts_adt(prog, *i, depth + 1),
+        Ty::Struct(s) => prog.adt_regions.get(&prog.base_of(s)).is_some_and(|r| r.lts.len() >= 2) || prog.structs[s as usize].args.iter().any(|&a| has_lts_adt(prog, a, depth + 1)),
+        _ => false,
+    }
+}
+
+/// An impl's associated type's value is well formed by what the impl's header implies and declares: `type Bar =
+/// BarImpl<'a, 'b>` with `struct BarImpl<'a, 'b>(&'b mut FooImpl<'a, 'b>)`, whose field needs 'a: 'b, in `impl<'a,
+/// 'b> Foo for FooImpl<'a, 'b>` with `struct FooImpl<'a, 'b>(PhantomData<&'a &'b ()>)`, which implies 'b: 'a only,
+/// is not (E0478, regions/lifetime-not-long-enough-suggestion-regression-test-124563.rs). The item of the first value
+/// of the program's that is not, with the message. Only a value with a type of two lifetimes or more in it (a
+/// reference's own is wf.rs's, E0491). The impl's type parameters stand for `()`, a type with no regions: what they
+/// must outlive is not checked here. Not an impl whose trait's type arguments have regions, which imply bounds too
+pub fn assoc_value_wf(prog: &Program) -> Option<(u32, String)> {
+    let mut keys: Vec<u32> = prog.assoc_regions.keys().copied().collect();
+    keys.sort_unstable();
+    for ai in keys {
+        let Some(&ii) = prog.assoc_items.get(ai as usize) else { continue };
+        let a = &prog.assocs[ai as usize];
+        if ii >= prog.prelude_from || a.ngat != 0 || !has_lts_adt(prog, a.value, 0) {
+            continue;
+        }
+        if a.trait_args.as_ref().is_some_and(|ts| ts.iter().any(|&t| count(prog, t, 0) != Some(0))) {
+            continue;
+        }
+        let (codes, self_slots, outlives, trait_lts) = &prog.assoc_regions[&ai];
+        let n = codes.iter().chain(self_slots).chain(trait_lts).chain(outlives.iter().flat_map(|(x, y)| [x, y])).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
+        let mut rg = RgSt::default();
+        let lts: Vec<u32> = (0..n)
+            .map(|i| {
+                let v = rg.var();
+                rg.univ.push((v, format!("'{i}")));
+                v
+            })
+            .collect();
+        // (the impl's type parameters as `()`: a type with no regions, in the definitions' fields too)
+        let unit = vec![Ty::Unit; a.ngen];
+        let (self_ty, value) = (prog.subst(a.self_ty, &unit), prog.subst(a.value, &unit));
+        let targs: Vec<Option<RT>> = vec![];
+        // (what the self type implies; without its tree, what the value needs is not known to fail)
+        let Some(st) = rg.instantiate(prog, self_ty, Some(self_slots), &lts, &targs, &mut |me| me.var()) else { continue };
+        rg.implied(prog, self_ty, &st, 0);
+        for &(x, y) in outlives {
+            let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
+            if let (Some(x), Some(y)) = (m(x), m(y)) {
+                rg.known.push((x, y));
+            }
+        }
+        let Some(vt) = rg.instantiate(prog, value, Some(codes), &lts, &targs, &mut |me| me.var()) else { continue };
+        rg.wf(prog, value, &vt, Sp::default());
+        if rg.check().is_some() {
+            return Some((ii, "lifetime bound not satisfied (E0478)".to_string()));
+        }
+    }
+    None
+}
+
 /// A placeholder instance (zustc check of a generic fn nothing calls) in a program one of whose own structs or enums
 /// bounds a type parameter by 'static (`struct Static<T: 'static>(T)`): its types' well-formedness may need T: 'static
 /// (`None::<Static<T>>`, E0310), so its region check is on with the placeholder's region alone
@@ -4766,6 +4830,32 @@ impl Cx<'_> {
             sol
         };
         let mut targs: Vec<Option<RT>> = sol.iter().map(|t| t.and_then(|t| rg.fresh(prog, t))).collect();
+        // (a default method of a trait, called on a type whose impl's head gives the trait's type arguments regions
+        // (`impl DebugWith<dyn DebugContext> for Foo`: the object's default lifetime, 'static): the trait's type
+        // parameters' trees are the head's, which the arguments must meet (nll/issue-54779-anon-static-lifetime.rs))
+        if !ph_self && sig0.impl_of.is_none() {
+            if let (Some(tr), Some(&Some(st))) = (sig0.trait_of.as_deref(), sol.first()) {
+                if prog.tdb.lt_traits.contains(tr) && !prog.holds_placeholder(st, 0) {
+                    let n = prog.trait_ngen.get(tr).copied().unwrap_or(1).saturating_sub(1);
+                    let args: Option<Vec<Ty>> = (1..1 + n).map(|i| sol.get(i).copied().flatten()).collect();
+                    if let Some((c, isol)) = args.as_deref().and_then(|a| prog.tdb.select(prog, st, tr, Some(a))) {
+                        if let (Some(h), Some(ha)) = (c.head.as_deref(), c.args.as_deref()) {
+                            if ha.len() == n && h.trait_args.len() == n {
+                                let hl: Vec<u32> = h.lts.iter().map(|_| rg.var()).collect();
+                                let ptrees: Vec<Option<RT>> = isol.iter().map(|x| x.and_then(|t| rg.fresh(prog, t))).collect();
+                                for (i, (&hx, hc)) in ha.iter().zip(&h.trait_args).enumerate() {
+                                    let Some(Some(t)) = sol.get(1 + i).copied() else { continue };
+                                    let tr = rg.instantiate(prog, hx, Some(hc), &hl, &ptrees, &mut |me| me.var());
+                                    if let (Some(tr), Some(slot)) = (tr.filter(|tr| count(prog, t, 0) == Some(tr.len())), targs.get_mut(1 + i)) {
+                                        *slot = Some(tr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (a method of a placeholder's bound's trait: the trait's type arguments as the bound writes them, with their
         // regions (`F: FnLike<&'a isize, &'a isize>`: the function's 'a, both). A lifetime the function does not name is
         // the bound's own (`for<'a> FnLike<..>`): one fresh region for the call, which its arguments share)
