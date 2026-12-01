@@ -8032,3 +8032,14 @@ fn part97_mut_receivers_that_cannot_hold_an_arguments_borrow() {
     // for, still holds it (E0597))
     errors_at("pub struct P {\n    n: Vec<&'static str>,\n}\nimpl P {\n    pub fn add(&mut self, s: &'static str) {\n        self.n.push(s);\n    }\n}\npub fn b() {\n    let mut p = P { n: vec![] };\n    let s = String::from(\"a\");\n    p.add(&s);\n}\npub struct Q<'a> {\n    v: Vec<&'a str>,\n}\nimpl<'a> Q<'a> {\n    pub fn add(&mut self, s: &'a str) {\n        self.v.push(s);\n    }\n    pub fn len(&self) -> usize {\n        self.v.len()\n    }\n}\npub fn c() -> usize {\n    let mut q = Q { v: vec![] };\n    {\n        let s = String::from(\"a\");\n        q.add(&s);\n    }\n    q.len()\n}\nfn main() {}\n", &[(12, "`s` does not live long enough"), (29, "`s` does not live long enough")], "a lifetime");
 }
+
+#[test]
+fn part97_two_phase_reborrows_in_generic_impls_and_nonnull_as_ref() {
+    // (an implicit reborrow of `&mut self` passed to a fn is two-phase with the region check on too: `self.head` is
+    // read while it is reserved (cordyceps' `CursorMut::new(self, self.head, 0)` in `impl<T> List<T>`); and
+    // `NonNull::as_ref`'s result, of a lifetime of its own, does not borrow the pointer (cordyceps' List::front, rustc
+    // 1.97 accepts each))
+    errors_at("use core::ptr::NonNull;\npub struct List<T> {\n    head: Option<NonNull<T>>,\n}\npub struct CursorMut<'a, T> {\n    list: &'a mut List<T>,\n    cur: Option<NonNull<T>>,\n    i: usize,\n}\nimpl<'a, T> CursorMut<'a, T> {\n    fn new(list: &'a mut List<T>, cur: Option<NonNull<T>>, i: usize) -> Self {\n        Self { list, cur, i }\n    }\n}\nimpl<T> List<T> {\n    pub fn cursor_front_mut(&mut self) -> CursorMut<'_, T> {\n        CursorMut::new(self, self.head, 0)\n    }\n    pub fn front(&self) -> Option<&T> {\n        let head = self.head?;\n        let r = unsafe { head.as_ref() };\n        Some(r)\n    }\n}\nfn main() {}\n", &[], "two-phase");
+    // (a write or a `&mut` of the place while it is reserved still conflicts (E0506, E0499))
+    errors_at("pub struct L1<T> {\n    head: Option<T>,\n    n: usize,\n}\npub struct C1<'a, T> {\n    l: &'a mut L1<T>,\n    h: usize,\n}\nimpl<'a, T> C1<'a, T> {\n    fn new(l: &'a mut L1<T>, h: usize) -> Self {\n        C1 { l, h }\n    }\n    fn two(l: &'a mut L1<T>, _m: &mut usize) -> Self {\n        C1 { l, h: 0 }\n    }\n}\nimpl<T> L1<T> {\n    pub fn a(&mut self) -> C1<'_, T> {\n        C1::new(self, { self.n = 1; 0 })\n    }\n    pub fn b(&mut self) -> C1<'_, T> {\n        C1::two(self, &mut self.n)\n    }\n}\nfn main() {}\n", &[(19, "cannot assign to `self.n` because it is borrowed"), (22, "cannot borrow `*self` as mutable more than once at a time")], "reserved");
+}

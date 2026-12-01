@@ -3414,18 +3414,24 @@ impl Cx<'_> {
         // live there conflicts (`let v = &*x; take(x); use(v)` is E0502))
         // (a call's (two_phase): held until the call is made, as an argument `&x` is. A `&mut` one is reserved
         // until then, a shared loan, and taken at the call (Bk::arg_acts))
-        if !self.rg.on {
-            if two_phase && m {
-                self.bk.loans.push(Loan { place: p.clone(), mutable: false, sp, at: sp, quiet: false, capture: false });
-                self.bk.reserved.push(ln);
-                self.bk_ev(Ev::Acc(p.clone(), Acc::Borrow(ln), sp));
-                self.bk_call_temp(&[Src::Loan(ln)], true);
-                let tid = *self.bk.call_temps.last()?;
-                let real = self.bk.loans.len() as u32;
-                self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
-                self.bk.arg_acts.push((Ev::Acc(p, Acc::Borrow(real), sp), tid));
-                return Some(real);
+        // (with the region check too: `CursorMut::new(self, self.head, 0)` in a generic impl, whose `self.head` is read
+        // while the reborrow of `*self` is reserved (cordyceps' List::cursor_front_mut))
+        if two_phase && m {
+            self.bk.loans.push(Loan { place: p.clone(), mutable: false, sp, at: sp, quiet: false, capture: false });
+            self.bk.reserved.push(ln);
+            self.bk_ev(Ev::Acc(p.clone(), Acc::Borrow(ln), sp));
+            self.bk_call_temp(&[Src::Loan(ln)], true);
+            let tid = *self.bk.call_temps.last()?;
+            let real = self.bk.loans.len() as u32;
+            self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+            self.bk.arg_acts.push((Ev::Acc(p, Acc::Borrow(real), sp), tid));
+            if self.rg.on {
+                self.bk.loan_of.insert(a as *const Expr as usize, real);
+                self.bk.implicit.push(real);
             }
+            return Some(real);
+        }
+        if !self.rg.on {
             self.bk.loans.push(Loan { place: p.clone(), mutable: m, sp, at: sp, quiet: false, capture: false });
             self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
             if two_phase {
@@ -3992,8 +3998,10 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`Iterator::next`: an item never borrows the iterator itself)
-        if i == 0 && sig.has_self && self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("::next") || n.ends_with("::next_back")) {
+        // (`Iterator::next`: an item never borrows the iterator itself; nor does `NonNull::as_ref` / `as_mut`'s
+        // result, of a lifetime of its own, the pointer (`let head = self.head?; Some(head.as_ref())`, cordyceps'
+        // List::front))
+        if i == 0 && sig.has_self && self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("::next") || n.ends_with("::next_back") || n.ends_with("NonNull::as_ref") || n.ends_with("NonNull::as_mut")) {
             return false;
         }
         // (a prelude view (`v.iter()`, `s.chars()`) borrows the receiver: the prelude writes no lifetimes)
