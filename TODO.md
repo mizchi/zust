@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-01 22:59 UTC on `00698e3`: 93 of 273 crates build (36.5% of their downloads); 687 errors in 139 packages.
+Survey of 2026-12-01 23:26 UTC on `37dc5ea`: 93 of 273 crates build (36.5% of their downloads); 687 errors in 139 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
