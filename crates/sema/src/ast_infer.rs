@@ -982,6 +982,23 @@ impl Inf<'_> {
     /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
     fn finish_box_try_into(&mut self) {
         for (t, el) in std::mem::take(&mut self.box_try_into) {
+            // (an array whose element is not known yet, `<[_; 2]>::try_from(v)`: its element variable itself)
+            let r = self.find(t);
+            let arr = match self.shape[r as usize] {
+                Some(Shape::Arr(e, _)) => Some(e),
+                Some(Shape::Bx(b)) => {
+                    let rb = self.find(b);
+                    match self.shape[rb as usize] {
+                        Some(Shape::Arr(e, _)) => Some(e),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(e) = arr {
+                self.unify(el, e);
+                continue;
+            }
             match self.resolve(t) {
                 Some(Ty::Box(Ty::Array(e, _))) => {
                     let k = self.known(**e);

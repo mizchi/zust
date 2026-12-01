@@ -18335,27 +18335,31 @@ impl Display for CharTryFromError {
     }
 }
 
+// (each source its own error, as std's impls: a u8's is Infallible, a u32's CharTryFromError)
 pub trait __CharCode {
-    fn __code(self) -> u32;
+    type Err;
+    fn __char(self) -> Result<char, Self::Err>;
 }
 
 impl __CharCode for u8 {
-    fn __code(self) -> u32 {
-        self as u32
+    type Err = Infallible;
+    fn __char(self) -> Result<char, Infallible> {
+        Ok(self as char)
     }
 }
 
 impl __CharCode for u32 {
-    fn __code(self) -> u32 {
-        self
+    type Err = CharTryFromError;
+    fn __char(self) -> Result<char, CharTryFromError> {
+        match __exr_char_from_u32_checked::<()>(self) {
+            Some(c) => Ok(c),
+            None => Err(CharTryFromError(())),
+        }
     }
 }
 
-fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, CharTryFromError> {
-    match __exr_char_from_u32_checked::<()>(x.__code()) {
-        Some(c) => Ok(c),
-        None => Err(CharTryFromError(())),
-    }
+fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, T::Err> {
+    x.__char()
 }
 
 fn __exr_is_space<G>(b: u8) -> bool {

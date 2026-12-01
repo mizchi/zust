@@ -4456,8 +4456,9 @@ impl Program {
             // `B: Into<Vec<u8>>` given a `&str`))
             if plain(x).starts_with("Vec<") {
                 let from = match t {
-                    Ty::Ref(_, Ty::Str) => Some("Vec<u8>".to_string()),
-                    Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => Some(format!("Vec<{}>", self.tn(**e))),
+                    Ty::Ref(false, Ty::Str) => Some("Vec<u8>".to_string()),
+                    // (`From<&[T]>` / `From<&[T; N]>` ask `T: Clone`)
+                    Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) if self.implements(**e, "Clone") => Some(format!("Vec<{}>", self.tn(**e))),
                     Ty::Struct(sid) if self.structs[self.base_of(sid) as usize].name == "String" => Some("Vec<u8>".to_string()),
                     _ => None,
                 };
