@@ -8292,3 +8292,13 @@ fn part103_where_clauses_that_a_shared_reference_is_an_iterator() {
     // (an impl of the program's for a reference, `&mut I`, the fn's own clause, and a caller's clause on its parameter)
     errors_at("pub struct MyIter(u8);\nimpl<'a> Iterator for &'a MyIter { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\nfn need<I>(_: I) where for<'b> &'b I: Iterator {}\nfn needm<I>(_: I) where for<'b> &'b mut I: Iterator {}\npub fn own<I>(_: I) where for<'b> &'b I: Iterator {}\npub fn fwd<T>(t: T) where for<'b> &'b T: Iterator { need(t) }\npub fn a() { need(MyIter(1)); needm(std::iter::empty::<u8>()); needm(vec![1u8].into_iter()); }\nfn main() {}\n", &[], "reference iterators given");
 }
+
+#[test]
+fn part103_closure_trait_objects_under_binders() {
+    // (`dyn for<'b> Fn(&'b u8) -> u8` is `dyn Fn(&u8) -> u8`, and a higher-ranked one is a subtype of its instances
+    // (`&dyn Fn(&'static i32) -> &'static i32`): codegen/issue-55976, codegen/sub-principals-in-codegen; each checked
+    // against rustc 1.97)
+    errors_at("pub fn a() -> u8 {\n    let f: Box<dyn for<'b> Fn(&'b u8) -> u8> = Box::new(|x| *x);\n    let g: Box<dyn Fn(&u8) -> u8> = f;\n    g(&1)\n}\npub fn b() -> i32 {\n    let subtype: &(dyn for<'a> Fn(&'a i32) -> &'a i32) = &|x| x;\n    let supertype: &(dyn Fn(&'static i32) -> &'static i32) = subtype;\n    *supertype(&3)\n}\nfn type_error<T>(_selector: for<'a> fn(&'a Vec<Box<dyn for<'b> Fn(&'b u8)>>) -> &'a Vec<Box<dyn Fn(T)>>) {}\npub fn c() { type_error(|x| &x); }\nfn main() {}\n", &[], "dyn binders");
+    // (an instance is no higher-ranked one, and `for<'b> Fn(&'b u8, &'b u8)` is not `Fn(&u8, &u8)`: rustc's E0308)
+    errors_at("pub fn a(supertype: &(dyn Fn(&'static i32) -> &'static i32)) -> i32 {\n    let back: &(dyn Fn(&i32) -> &i32) = supertype;\n    *back(&1)\n}\npub fn b(f: Box<dyn for<'b> Fn(&'b u8, &'b u8) -> u8>) -> u8 {\n    let g: Box<dyn Fn(&u8, &u8) -> u8> = f;\n    g(&1, &2)\n}\nfn main() {}\n", &[(2, "mismatched types"), (6, "mismatched types")], "dyn binders apart");
+}
