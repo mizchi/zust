@@ -8489,6 +8489,12 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a, ()> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar<()>> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetimes for the callee's");
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m5(b: &dyn Bar<'_, u8>) -> u8 { g(b) }\nfn main() {}\n", &[(3, "mismatched types")], "elided dyn lifetimes, other type argument");
     errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
+    let borrows = "trait T<'a> {}\nfn get<'a>(_: &dyn T<'a>) -> Option<&'a u8> { None }\n";
+    errors_at(&format!("{borrows}fn f<'o>(x: &'o dyn T) -> Option<&'o u8> {{ get(x) }}\nfn main() {{}}"), &[], "unnamed argument reaches the result");
+    errors_at(&format!("{borrows}fn f(x: &dyn T<'_>) {{ let _ = get(x); }}\nfn main() {{}}"), &[], "discarding a result with a fixed unnamed lifetime");
+    errors_at(&format!("{borrows}fn f(x: &dyn T) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "unnamed result cannot escape");
+    errors_at(&format!("{borrows}fn f<'b>(x: &dyn T<'b>) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "named result cannot escape");
+    errors_at(&format!("{borrows}fn f(x: Box<dyn T<'_>>) -> Option<&'static u8> {{ get(&*x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "reborrowing a boxed object keeps its argument lifetime");
     let shared = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{shared}pub fn f(a: &dyn T, b: &dyn T) {{ take(a, b) }}\nfn main() {{}}\n"), &[(3, "mismatched types")], "distinct unnamed input lifetimes");
     errors_at(&format!("{shared}pub fn f(a: &dyn T) {{ take(a, a) }}\nfn main() {{}}\n"), &[], "repeated use of one unnamed input");
@@ -8523,6 +8529,8 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     errors_at("pub trait Trait<'a> { fn short(&self) -> isize; }\nimpl<'s> Trait<'s> for (isize, isize) { fn short(&self) -> isize { self.1 } }\npub trait MakerTrait { fn mk() -> Self; }\nimpl<'t> MakerTrait for Box<dyn Trait<'t> + 'static> {\n    fn mk() -> Box<dyn Trait<'t> + 'static> {\n        let tup: Box<(isize, isize)> = Box::new((4, 5));\n        tup as Box<dyn Trait>\n    }\n}\npub fn f<'a>(t: &'a (isize, isize)) -> &'a dyn Trait<'a> { let o: &dyn Trait = t; o }\npub fn g() -> Box<dyn for<'b> Fn(&'b u8, &'b u8)> { let b: Box<dyn Fn(&u8, &u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[], "elided dyn lifetimes of the fn's");
     errors_at("trait T<'a> {}\npub fn f(v: Box<dyn T<'_>>) -> Box<dyn T<'static>> { v }\nfn main() {}\n", &[(2, "mismatched types")], "an unnamed input lifetime is fixed");
     errors_at("trait T<'a> {}\npub fn f<'a>(v: &'a dyn T) -> &'a dyn T<'static> { let local = v; local }\nfn main() {}\n", &[(2, "mismatched types")], "a local copied from an elided input");
+    errors_at("trait T<'a> {}\nstruct S; impl<'a> T<'a> for S {}\nfn f<'a>(s: &'a S) -> &'a dyn T<'a> { let x: &dyn T<'_> = s; x }\nfn main() {}\n", &[], "explicit inference at concrete unsizing");
+    assert!(check_ed("trait T<'a> {}\nfn f<'a>(s: &'a mut T<'a>) -> &'a mut dyn T<'a> { s }\nfn main() {}\n", 2015).is_empty());
     let obj = "trait T<'a,'b> {}\nstruct S;\n";
     let body = "pub fn f<'a,'b>(s: &'a S) -> &'a dyn T<'a,'b> { let x: &dyn T = s; x }\nfn main() {}\n";
     errors_at(&format!("{obj}impl<'a,'b> T<'a,'b> for S {{}}\n{body}"), &[], "each trait lifetime is independently selectable");

@@ -1911,6 +1911,7 @@ impl Cx<'_> {
 
     /// All arguments must agree on a single instantiation of the callee's lifetimes.
     fn callee_dyn_instance(&mut self, id: u32, t: Ty, want: Ty, bindings: &mut Vec<(&'static str, &'static str)>, sp: Sp, args: &[&Expr], slot: usize, skip: usize) -> bool {
+        let t = match (want, t) { (Ty::Ref(false, _), Ty::Ref(true, inner)) => Ty::Ref(false, inner), _ => t };
         let Some((pattern, actual)) = dyn_lifetime_texts(want, t) else { return false };
         let prog = self.prog;
         let Some(regions) = prog.sigs[id as usize].regions.as_deref() else { return false };
@@ -1990,7 +1991,8 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) => s,
             _ => return false,
         };
-        let name = obj.trim();
+        let Some((name, args)) = dyn_type_arguments(obj) else { return false };
+        if args.iter().any(|&l| l != "'_") { return false; }
         if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) { return false; }
         let expr = strip_paren(e);
         let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
@@ -2007,7 +2009,7 @@ impl Cx<'_> {
         };
         let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, name, None) else { return false };
         let Some(head) = clause.head.as_ref() else { return false };
-        !head.trait_lts.is_empty() && head.self_slots.iter().all(|&s| s == crate::types::R_ELIDED_ADT) && head.outlives.is_empty() && head.ty_outlives.is_empty()
+        !head.trait_lts.is_empty() && (args.is_empty() || args.len() == head.trait_lts.len()) && head.self_slots.iter().all(|&s| s == crate::types::R_ELIDED_ADT) && head.outlives.is_empty() && head.ty_outlives.is_empty()
             && head.trait_args.is_empty() && head.trait_lts.iter().enumerate().all(|(i, &lt)| {
                 (lt as usize) < head.lts.len() && !head.trait_lts[..i].contains(&lt)
             })
@@ -4752,7 +4754,7 @@ fn elided_call_lifetime(r: &crate::types::RSigSyn, code: u8, position: usize, ar
                 }
                 i += n as usize + 2;
             } else {
-                if slots[i] == code { return false; }
+                if idx + 1 != r.slots.len() && slots[i] == code { return false; }
                 i += 1;
             }
         }

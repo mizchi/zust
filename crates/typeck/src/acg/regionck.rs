@@ -160,6 +160,8 @@ fn empty_st() -> &'static RgSt {
 pub struct RgSt {
     /// Immutable local trait objects made from an impl that accepts arbitrary trait lifetimes.
     pub fresh_dyn_locals: Vec<Loc>,
+    /// Fixed unnamed trait arguments of local values, by their position in the trait.
+    dyn_lifetimes: Vec<(Loc, usize, u32)>,
     /// A closure's body (Rg::closure is set)
     pub in_closure: bool,
     /// Region variables made (0 is `'static`)
@@ -4986,6 +4988,54 @@ impl Cx<'_> {
         }
     }
 
+    /// Relate the lifetime arguments of a trait object to the regions used in
+    /// the callee's result. The ordinary object tree holds its bound, not its trait arguments.
+    fn dyn_result_inputs(&mut self, sig: &crate::program::FnSig, args: &[&Expr], skip: usize, trees: &[(Option<(Option<Ty>, RT)>, Sp)], lts: &[u32]) {
+        let Some(rs) = sig.regions.as_deref() else { return };
+        let Some(result) = rs.slots.last().filter(|r| !r.is_empty()) else { return };
+        for (i, &arg) in args.iter().enumerate() {
+            let index = i + skip;
+            if !rs.slots.get(index).is_some_and(|p| p.contains(&R_DYN_ARGS)) { continue; }
+            let local = match super::strip_paren(arg) {
+                Expr::Path(None, path) => super::ident_of(path).and_then(|n| self.lookup(n)),
+                _ => None,
+            };
+            let tree = trees[index].0.as_ref();
+            let Some(ty) = local.map(|l| l.1).or_else(|| tree.and_then(|t| t.0)).or_else(|| self.peek(arg)) else { continue };
+            let formal = sig.params[index];
+            let ty = match (formal, ty) { (Ty::Ref(false, _), Ty::Ref(true, t)) => Ty::Ref(false, t), _ => ty };
+            let Some((pat, actual)) = super::dyn_lifetime_texts(formal, ty) else { continue };
+            let Some((tr, pattern)) = super::dyn_type_arguments(pat) else { continue };
+            let Some((other, values)) = super::dyn_type_arguments(actual) else { continue };
+            if tr != other { continue; }
+            for (pos, name) in pattern.iter().take_while(|s| s.starts_with('\'')).enumerate() {
+                let Some(code) = rs.lts.iter().position(|l| l == name) else { continue };
+                if !result.contains(&(code as u8)) { continue; }
+                let given = values.get(pos).filter(|s| s.starts_with('\'')).copied().unwrap_or("'_");
+                let loc = local.map(|l| l.0);
+                let fixed = match given {
+                    "'static" => Some(STATIC),
+                    "'_" => None,
+                    name => self.rg.lt_names.iter().position(|l| l == name).and_then(|k| self.rg.lts.get(k).copied()),
+                };
+                let cached = loc.and_then(|loc| self.rg.dyn_lifetimes.iter().find(|&&(l, p, _)| l == loc && p == pos).map(|x| x.2));
+                let actual = fixed.or(cached).unwrap_or_else(|| {
+                    let v = self.rg.var();
+                    if !loc.is_some_and(|l| self.rg.fresh_dyn_locals.contains(&l)) {
+                        self.rg.univ.push((v, "'_".into()));
+                        if matches!(ty, Ty::Ref(..)) && let Some(&outer) = tree.and_then(|t| t.1.first()) {
+                            self.rg.known.push((v, outer));
+                        }
+                    }
+                    if let Some(l) = loc { self.rg.dyn_lifetimes.push((l, pos, v)); }
+                    v
+                });
+                self.rg.edge(lts[code], actual, trees[index].1);
+                self.rg.edge(actual, lts[code], trees[index].1);
+            }
+        }
+    }
+
     /// A call of id (generic signature sig0, type arguments sol, instance's parameter types params) with these
     /// arguments (the receiver's tree is rg.recv): relate the arguments to the parameters, and keep the result's tree
     #[allow(clippy::too_many_arguments)]
@@ -5357,6 +5407,7 @@ impl Cx<'_> {
             }
             atrees.push((t.map(|x| (Some(x.0), x.1)), super::borrowck::pos(a)));
         }
+        self.dyn_result_inputs(sig0, args, has_recv as usize, &atrees, &lts);
         if defer_obligations {
             let mut targs2 = targs.clone();
             for gi in 0..sol.len() {

@@ -19,6 +19,35 @@ pub type R<T> = Result<T, String>;
 /// `zustc --test`'s entry point (zust_syntax::test_harness): the program's `main` when it is there
 pub const TEST_ENTRY: &str = "__zust_test_entry";
 
+/// A pre-2021 bare trait path keeps its lifetime arguments in the region summary.
+/// Once its name resolves to a trait, use the same type and slots as an explicit dyn object.
+fn bare_sig_lifetimes(syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+    let (name, offset) = match (syn, *ty) {
+        (TySyn::Ref(_, inner), Ty::Ref(_, Ty::Dyn(n))) if matches!(&**inner, TySyn::Named(_)) => (n, 1),
+        (TySyn::Ptr(_, inner), Ty::Ptr(_, Ty::Dyn(n))) if matches!(&**inner, TySyn::Named(_)) => (n, 0),
+        (TySyn::App(b, args), Ty::Box(Ty::Dyn(n))) if b == "Box" && matches!(args.as_slice(), [TySyn::Named(_)]) => (n, 1),
+        _ => return,
+    };
+    let Some(codes) = slots.get(offset..).filter(|c| !c.is_empty()) else { return };
+    let names: Option<Vec<&str>> = codes.iter().map(|&c| match c {
+        R_STATIC => Some("'static"), R_ELIDED => Some("'_"), _ => lts.get(c as usize).map(String::as_str),
+    }).collect();
+    let Some(names) = names else { return };
+    let Some(text) = crate::parse::norm_tokens(&format!("{name}<{}>", names.join(", "))) else { return };
+    let mut named = Vec::new();
+    for &code in codes {
+        if (code as usize) < lts.len() && !named.contains(&code) { named.push(code); }
+    }
+    let inner = intern(Ty::Dyn(intern_str(&text)));
+    *ty = match ty { Ty::Ref(m, _) => Ty::Ref(*m, inner), Ty::Ptr(m, _) => Ty::Ptr(*m, inner), _ => Ty::Box(inner) };
+    slots.truncate(offset);
+    slots.push(R_DYN_DEFAULT);
+    if !named.is_empty() && named.len() < 16 {
+        slots.extend([R_DYN_ARGS, named.len() as u8]);
+        slots.extend(named);
+    }
+}
+
 /// The character collections that `str::split` accepts as a pattern.
 pub fn is_split_chars_pattern(ty: Ty) -> bool {
     matches!(ty, Ty::Array(Ty::Char, _) | Ty::Ref(false, Ty::Array(Ty::Char, _) | Ty::Slice(Ty::Char)))
@@ -2930,6 +2959,14 @@ impl Program {
                         std::sync::Arc::new(r)
                     }),
                 });
+                if p.edition < 2021 {
+                    let f = p.sigs.last_mut().unwrap();
+                    if let Some(r) = f.regions.as_mut().and_then(std::sync::Arc::get_mut) {
+                        for ((syn, ty), slots) in ss.params.iter().zip(&mut f.params).chain(std::iter::once((&ss.ret, &mut f.ret))).zip(&mut r.slots) {
+                            bare_sig_lifetimes(syn, ty, slots, &r.lts);
+                        }
+                    }
+                }
                 if ss.panic_handler {
                     p.panic_handler = Some(p.names.len() as u32 - 1);
                 }
