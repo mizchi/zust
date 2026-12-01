@@ -1242,6 +1242,9 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
+        if let Some(e) = export_beside_std_reexport(src0) {
+            return Err(e);
+        }
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
                 return Err(e);
@@ -1265,14 +1268,6 @@ impl Session {
             // (a doc comment the source ends in, read from its end as written)
             if let Some(e) = crate::lexer::doc_at_end(src0) {
                 return Err(e);
-            }
-            // (E0255: a `#[macro_export]` macro of a name a `pub use` of std's at the crate root brings into the
-            // macro namespace too (`pub use std::panic;`), at the macro)
-            let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
-            if !exported.is_empty() {
-                if let Some(e) = export_beside_std_reexport(src0, &exported) {
-                    return Err(e);
-                }
             }
             // (E0428: two `#[macro_export]` macros of one name, at the second)
             if let Some(n) = crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take()) {
@@ -8996,6 +8991,26 @@ fn reserved_word(w: &[u8]) -> bool {
     )
 }
 
+fn delimiter_ends(b: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
+    // (each open bracket's match)
+    let mut close = vec![usize::MAX; toks.len()];
+    let mut stack: Vec<usize> = vec![];
+    for k in 0..toks.len() {
+        if toks[k].0 == 1 {
+            match b[toks[k].1] {
+                b'(' | b'[' | b'{' => stack.push(k),
+                b')' | b']' | b'}' => {
+                    if let Some(o) = stack.pop() {
+                        close[o] = k;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    close
+}
+
 fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], injected: bool) -> Option<String> {
     // (a few scans: a program without these has its other duplicates found when its items are collected)
     // (2015's injected `std` meets an item or import of that name: `struct std;`, `use x as std;`, `enum std {`)
@@ -9033,22 +9048,7 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     };
     let n = toks.len();
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
-    // (each open bracket's match)
-    let mut close = vec![usize::MAX; n];
-    let mut stack: Vec<usize> = vec![];
-    for k in 0..n {
-        if toks[k].0 == 1 {
-            match b[toks[k].1] {
-                b'(' | b'[' | b'{' => stack.push(k),
-                b')' | b']' | b'}' => {
-                    if let Some(o) = stack.pop() {
-                        close[o] = k;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let close = delimiter_ends(b, toks);
     let line_of = |k: usize| b[..toks[k].1].iter().filter(|&&c| c == b'\n').count() + 1;
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     // (`r#foo` is the name `foo`: the tokens split it into `r`, `#`, `foo`)
@@ -13254,42 +13254,79 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport(src0: &str, exported: &[String]) -> Option<String> {
-    const STD_MACROS: &[&str] = &[
-        "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "vec", "format", "print", "println", "eprint",
-        "eprintln", "write", "writeln", "todo", "unimplemented", "unreachable", "matches", "dbg", "concat", "stringify", "line", "file", "column", "env",
-        "include", "include_str", "include_bytes", "compile_error", "format_args", "thread_local",
-    ];
-    // (the crate root's `pub use std::..::name;` / `pub use core::..::name as other;`: at a line's start)
-    let mut names: Vec<&str> = vec![];
-    for line in src0.lines() {
-        let Some(r) = line.strip_prefix("pub use ") else { continue };
-        let r = r.trim_end().trim_end_matches(';').trim();
-        let r = r.strip_prefix("::").unwrap_or(r);
-        if !(r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::")) || r.contains(['{', '*']) {
-            continue;
-        }
-        let (path, alias) = match r.split_once(" as ") {
-            Some((p, a)) => (p.trim(), Some(a.trim())),
-            None => (r, None),
-        };
-        let last = path.rsplit("::").next().unwrap_or("");
-        if STD_MACROS.contains(&last) {
-            names.push(alias.unwrap_or(last));
-        }
-    }
-    if names.is_empty() {
+fn export_beside_std_reexport(src: &str) -> Option<String> {
+    let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if exported.is_empty() || !src.contains("use") {
         return None;
     }
-    // (the exported macros the expansion read, at their `macro_rules!` in the source as written)
-    let name = exported.iter().find(|n| names.contains(&n.as_str()))?;
-    let at = src0.match_indices("macro_rules!").map(|(k, _)| k).find(|&k| {
-        let r = src0[k + 12..].trim_start();
-        r.starts_with(name.as_str()) && r[name.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-    })?;
-    let line = 1 + src0[..at].matches('\n').count();
-    let col = at - src0[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
-    Some(format!("{line}:{col}: the name `{name}` is defined multiple times (E0255)"))
+    let b = src.as_bytes();
+    let toks = lexer::tokenize(b);
+    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
+    let close = delimiter_ends(b, &toks);
+    let mut imports = vec![];
+    let mut definitions = vec![];
+    let mut depth = 0usize;
+    let mut export_attr = false;
+    let mut k = 0;
+    while k < toks.len() {
+        match t(k) {
+            b"#" if t(k + 1) == b"[" => {
+                export_attr |= t(k + 2) == b"macro_export";
+                k = close[k + 1].saturating_add(1);
+                continue;
+            }
+            b"macro_rules" if t(k + 1) == b"!" && matches!(t(k + 3), b"{" | b"(" | b"[") => {
+                if export_attr && exported.iter().any(|n| n.as_bytes() == t(k + 2)) {
+                    definitions.push((t(k + 2), toks[k].1));
+                }
+                k = close[k + 3].saturating_add(1);
+                export_attr = false;
+                continue;
+            }
+            b"use" if depth == 0 => {
+                let mut leaves = vec![];
+                k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
+                for (name, path, _, module_only) in leaves {
+                    if !module_only && std_macro_reexport(&path) {
+                        imports.push(name);
+                    }
+                }
+                export_attr = false;
+                continue;
+            }
+            b"!" if matches!(t(k + 1), b"{" | b"(" | b"[") => {
+                k = close[k + 1].saturating_add(1);
+                export_attr = false;
+                continue;
+            }
+            b"{" => depth += 1,
+            b"}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        export_attr = false;
+        k += 1;
+    }
+    let (name, at) = definitions.into_iter().find(|(n, _)| imports.contains(n))?;
+    let line = src[..at].bytes().filter(|&c| c == b'\n').count() + 1;
+    let col = src[..at].rsplit('\n').next()?.chars().count() + 1;
+    Some(format!("{line}:{col}: the name `{}` is defined multiple times (E0255)", std::str::from_utf8(name).ok()?))
+}
+
+fn std_macro_reexport(path: &[&[u8]]) -> bool {
+    let (root, name) = match path {
+        [root, name] => (*root, *name),
+        [root @ (b"std" | b"core"), b"prelude", b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024", name] => (*root, *name),
+        _ => return false,
+    };
+    match (root, name) {
+        (b"std" | b"alloc", b"vec" | b"format") => true,
+        (b"std", b"print" | b"println" | b"eprint" | b"eprintln" | b"dbg" | b"thread_local") => true,
+        (b"std" | b"core", name) => matches!(name,
+            b"panic" | b"assert" | b"assert_eq" | b"assert_ne" | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne"
+            | b"write" | b"writeln" | b"todo" | b"unimplemented" | b"unreachable" | b"matches" | b"concat" | b"stringify"
+            | b"line" | b"file" | b"column" | b"env" | b"include" | b"include_str" | b"include_bytes" | b"compile_error" | b"format_args"),
+        _ => false,
+    }
 }
 
 /// A type an impl's header names that nothing declares (`impl A<B> {}`): "cannot find type `B` in this scope" (rustc

@@ -3532,6 +3532,38 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn std_function_and_macro_reexports_in_check_and_build() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.rs");
+    let crates = [zustc::session::CrateSpec {
+        name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, exe: Some("app".into()),
+        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
+    }];
+    for (path, name, conflict) in [
+        ("std::fmt::write", "write", false),
+        ("std::fmt::format", "format", false),
+        ("std::fmt::write as w", "w", false),
+        ("std::write", "write", true),
+        ("::core::{write as w}", "w", true),
+        ("std::prelude::v1::write", "write", true),
+    ] {
+        let src = format!("pub use {path};\n#[macro_export]\nmacro_rules! {name} {{ () => {{}} }}\nfn main() {{}}\n");
+        std::fs::write(&source, &src).unwrap();
+        let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+        let expected = conflict.then(|| format!("the name `{name}` is defined multiple times (E0255)"));
+        session.keep_for_edits();
+        for text in [&src, &src.replace("fn main() {}", "fn main() { let _ = 0; }")] {
+            assert_eq!(session.check(text).first().map(|d| d.msg.clone()), expected, "check {path}");
+        }
+        let err = session.build_path(&source, "main.rs", &dir.join("app")).err();
+        assert_eq!(err, expected.as_ref().map(|msg| format!("3:1: {msg}")), "build {path}");
+        let workspace = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+        assert_eq!(workspace[0].errors, expected.iter().map(|s| format!("main.rs:3:1: {s}")).collect::<Vec<_>>(), "workspace {path}");
+    }
+}
+
+#[test]
 fn use_paths_with_a_lone_colon_or_a_bad_token_in_a_list() {
     // (rustc 1.100, at its line and column: `use std:fs::File;` is "expected `::`, found `:`" at the `:`, and
     // `use x::{A. B};` "expected one of `,`, `::`, `as`, or `}`, found `.`" at the `.`)

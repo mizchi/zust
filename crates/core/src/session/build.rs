@@ -1953,7 +1953,14 @@ impl Session {
                     full.push_str(marker);
                     full.push_str(&dd);
                     let cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
-                    match crate::macros::expand_with(&full, Some(&cfg), &pms) {
+                    crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
+                    let expanded = crate::macros::expand_with(&full, Some(&cfg), &pms).and_then(|expanded| {
+                        match export_beside_std_reexport(&text) {
+                            Some(err) => Err(err),
+                            None => Ok(expanded),
+                        }
+                    });
+                    match expanded {
                         Ok(Some(t)) => match t.find(marker) {
                             Some(k) => t[..k].to_string(),
                             None => t,
