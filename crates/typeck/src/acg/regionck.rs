@@ -158,6 +158,8 @@ fn empty_st() -> &'static RgSt {
 /// What the region check of a function tracks (Rg::st)
 #[derive(Default)]
 pub struct RgSt {
+    /// Immutable local trait objects made from an impl that accepts arbitrary trait lifetimes.
+    pub fresh_dyn_locals: Vec<Loc>,
     /// A closure's body (Rg::closure is set)
     pub in_closure: bool,
     /// Region variables made (0 is `'static`)

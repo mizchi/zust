@@ -6341,7 +6341,7 @@ impl Cx<'_> {
             };
             // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
             // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
-            let t = if self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp) { pt } else { t };
+            let t = if self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp, args, k, skip) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }

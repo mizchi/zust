@@ -820,6 +820,9 @@ pub struct Program {
     pub trait_lt_supers: FxMap<String, (Vec<String>, Vec<String>)>,
     /// What a trait's `Self` must outlive (`trait Tr<'a>: 'a`): "static", or the index of the trait's lifetime parameter
     pub trait_self_outlives: FxMap<String, Vec<String>>,
+    /// For a trait's type parameter with a single lifetime bound, its default
+    /// object lifetime is that lifetime argument of the enclosing trait.
+    pub trait_object_defaults: FxMap<String, Vec<(usize, u8)>>,
     /// The program (not the prelude) has a static not declared `mut`: an assignment is checked against it
     pub any_immutable_static: bool,
     /// An alias of the program's names a lifetime that is not its own (`type S = &'static u8;`): see
@@ -1842,6 +1845,7 @@ impl Program {
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
+            trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
             static_copy: FxSet::default(),
             static_self_consts: FxMap::default(),
@@ -2995,6 +2999,14 @@ impl Program {
                 }
                 if let Some((_, so)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::SELF_OUTLIVES) {
                     p.trait_self_outlives.insert(tr.clone(), so.clone());
+                }
+                if let Some(header) = sm.hdr_regions.as_deref().filter(|h| !h.ty_outlives.is_empty()) {
+                    let defaults: Vec<_> = sm.trait_generics.iter().filter(|g| !g.0.starts_with('#')).enumerate().filter_map(|(i, (n, _))| {
+                        let mut bounds = header.ty_outlives.iter().filter(|(name, _)| name == n).map(|(_, l)| *l);
+                        let first = bounds.next()?;
+                        bounds.all(|l| l == first).then_some((i, first))
+                    }).collect();
+                    if !defaults.is_empty() { p.trait_object_defaults.insert(tr.clone(), defaults); }
                 }
                 p.trait_ngen.insert(tr.clone(), 1 + sm.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count());
             }

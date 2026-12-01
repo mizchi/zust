@@ -1152,6 +1152,12 @@ impl Cx<'_> {
             };
             self.at(err_pos(e), m)
         })?;
+        if let Some(want @ (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))) = expected
+            && t != want && matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
+            && self.elided_dyn_instance(t, want) && self.fresh_dyn_lifetimes(e, t)
+        {
+            return Ok((v, want));
+        }
         // `&Box<T>` → `&T` (deref coercion: `e = x;` with x: &Box<Expr>)
         if let (Some(want @ Ty::Ref(m2, we)), Some(val), Ty::Ref(m1, Ty::Box(bi))) = (expected, v, t) {
             if *we == **bi && !bi.is_unsized() && (m1 || !m2) {

@@ -8489,10 +8489,16 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a, ()> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar<()>> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetimes for the callee's");
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m5(b: &dyn Bar<'_, u8>) -> u8 { g(b) }\nfn main() {}\n", &[(3, "mismatched types")], "elided dyn lifetimes, other type argument");
     errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
+    let shared = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{shared}pub fn f(a: &dyn T, b: &dyn T) {{ take(a, b) }}\nfn main() {{}}\n"), &[(3, "mismatched types")], "distinct unnamed input lifetimes");
+    errors_at(&format!("{shared}pub fn f(a: &dyn T) {{ take(a, a) }}\nfn main() {{}}\n"), &[], "repeated use of one unnamed input");
+    errors_at("trait T<'a, 'b> {}\nfn take<'a, 'b>(_: &dyn T<'a, 'b>, _: &dyn T<'b, 'a>) {}\npub fn f(x: &dyn T<'_, '_>) { take(x, x) }\nfn main() {}\n", &[(3, "mismatched types")], "reusing an input does not swap its lifetimes");
+    errors_at("trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'a, 'static>) {}\npub fn f(x: &dyn T<'_, 'static>) { take(x) }\nfn main() {}\n", &[], "matching a fixed slot beside an elided slot");
     // (a default object lifetime of the callee's, from its trait's `T: 'a` (`Box<dyn Outer<'r, dyn Inner>>`), given a
     // `dyn Inner + 'r` (object-lifetime/object-lifetime-default-trait-ref, a check-pass test of the suite's rustc;
     // rustc 1.97 reports E0228 there, the off-by-one the test is about))
     errors_at("trait Outer<'a, T: 'a + ?Sized> { fn o(&self) {} }\ntrait Inner {}\nfn dyn_trait<'r>(_: Box<dyn Outer<'r, dyn Inner>>) {}\npub fn check_dyn_trait<'r>(x: Box<dyn Outer<'r, dyn Inner + 'r>>) { dyn_trait(x) }\nfn main() {}\n", &[], "default object lifetime of the callee's");
+    errors_at("trait Outer<'a, T: 'a + ?Sized> {}\ntrait Inner {}\nfn take<'a>(_: Box<dyn Outer<'a, dyn Inner>>) {}\npub fn f<'x, 'y>(x: Box<dyn Outer<'x, dyn Inner + 'y>>) { take(x) }\nfn main() {}\n", &[(4, "may not live long enough")], "a distinct nested object lifetime");
     // (one that names no lifetime of the callee's is still apart: `Box<dyn Tr>` is `+ 'static`)
     errors_at("trait Tr {}\nfn take(_: Box<dyn Tr>) {}\npub fn give<'a>(x: Box<dyn Tr + 'a>) { take(x) }\nfn main() {}\n", &[(3, "")], "default 'static object lifetime");
 }
@@ -8515,6 +8521,12 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     // `&'a dyn Trait<'a>`, and a `Box<dyn Fn(&u8, &u8)>` returned for a `Box<dyn for<'b> Fn(&'b u8, &'b u8)>`, more
     // general than it: each accepted, as by rustc 1.97; the other way is still E0308)
     errors_at("pub trait Trait<'a> { fn short(&self) -> isize; }\nimpl<'s> Trait<'s> for (isize, isize) { fn short(&self) -> isize { self.1 } }\npub trait MakerTrait { fn mk() -> Self; }\nimpl<'t> MakerTrait for Box<dyn Trait<'t> + 'static> {\n    fn mk() -> Box<dyn Trait<'t> + 'static> {\n        let tup: Box<(isize, isize)> = Box::new((4, 5));\n        tup as Box<dyn Trait>\n    }\n}\npub fn f<'a>(t: &'a (isize, isize)) -> &'a dyn Trait<'a> { let o: &dyn Trait = t; o }\npub fn g() -> Box<dyn for<'b> Fn(&'b u8, &'b u8)> { let b: Box<dyn Fn(&u8, &u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[], "elided dyn lifetimes of the fn's");
+    errors_at("trait T<'a> {}\npub fn f(v: Box<dyn T<'_>>) -> Box<dyn T<'static>> { v }\nfn main() {}\n", &[(2, "mismatched types")], "an unnamed input lifetime is fixed");
+    errors_at("trait T<'a> {}\npub fn f<'a>(v: &'a dyn T) -> &'a dyn T<'static> { let local = v; local }\nfn main() {}\n", &[(2, "mismatched types")], "a local copied from an elided input");
+    let obj = "trait T<'a,'b> {}\nstruct S;\n";
+    let body = "pub fn f<'a,'b>(s: &'a S) -> &'a dyn T<'a,'b> { let x: &dyn T = s; x }\nfn main() {}\n";
+    errors_at(&format!("{obj}impl<'a,'b> T<'a,'b> for S {{}}\n{body}"), &[], "each trait lifetime is independently selectable");
+    errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\n{body}"), &[(4, "mismatched types")], "the selected impl equates the trait lifetimes");
     errors_at("pub fn h() -> Box<dyn Fn(&u8, &u8)> { let b: Box<dyn for<'b> Fn(&'b u8, &'b u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[(1, "mismatched types")], "dyn binder less general");
 }
 
