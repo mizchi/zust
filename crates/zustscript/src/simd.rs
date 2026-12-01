@@ -1168,18 +1168,21 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
     let wasm = module(&ks);
     let mut g = String::from("// ---- @simd kernels: a v128 module written by zsc (no allocator: the glue lays out each call's arrays)\n");
     let _ = writeln!(g, "const $simdBytes = Uint8Array.from(atob({:?}), (c) => c.charCodeAt(0));", base64(&wasm));
-    g.push_str("const $simd = (await WebAssembly.instantiate($simdBytes)).instance.exports;\n");
+    g.push_str("const $simdModule = await WebAssembly.compile($simdBytes);\nlet $simdIdle = new WebAssembly.Instance($simdModule).exports;\n");
     g.push_str("function $simdArray(v) {\n  const r = new Array(v.length);\n  for (let i = 0; i < v.length; i++) r[i] = v[i];\n  return r;\n}\n");
-    g.push_str("// (an arena per call: the arrays from offset 0, 16-byte aligned; the memory grows when they do not fit)\nfunction $simdLayout(bytes) {\n  let at = 0;\n  const offs = bytes.map((b) => { const o = at; at += (b + 15) & ~15; return o; });\n  const have = $simd.memory.buffer.byteLength;\n  if (at > have) $simd.memory.grow(Math.ceil((at - have) / 65536));\n  return offs;\n}\n");
+    g.push_str("// (an arena per call: the arrays from offset 0, 16-byte aligned; the memory grows when they do not fit)\nfunction $simdLayout(memory, bytes) {\n  let at = 0;\n  const offs = bytes.map((b) => { const o = at; at += (b + 15) & ~15; return o; });\n  const have = memory.buffer.byteLength;\n  if (at > have) memory.grow(Math.ceil((at - have) / 65536));\n  return offs;\n}\n");
     g.push_str("function $simdBounds(len, lo, hi) {\n  if (lo < 0 || hi > len) throw new RangeError(\"index out of bounds: the len is \" + len + \" but the index is \" + (lo < 0 ? lo : hi - 1));\n}\n\n");
     for k in &ks {
         let (arr, sz) = (k.el.js_array(), k.el.size());
         let ps: Vec<&str> = k.params.iter().map(|p| p.0.as_str()).collect();
         let narrays = k.params.iter().filter(|p| p.1 == PK::Array).count();
         let _ = writeln!(g, "{}function {}({}) {{", if k.public { "export " } else { "" }, k.name, ps.join(", "));
-        let _ = writeln!(g, "  const $n = {};", k.inner.count.js(&k.params));
+        // An input getter or scalar conversion can call another kernel. Each active call owns its
+        // instance; keep just one idle instance for sequential calls, also after an exception.
+        g.push_str("  const $simd = $simdIdle ?? new WebAssembly.Instance($simdModule).exports;\n  $simdIdle = null;\n  try {\n");
+        let _ = writeln!(g, "    const $n = {};", k.inner.count.js(&k.params));
         if let Some((m, _)) = &k.outer {
-            let _ = writeln!(g, "  const $m = {};", m.js(&k.params));
+            let _ = writeln!(g, "    const $m = {};", m.js(&k.params));
         }
         // the bounds of every read (an offset / index is affine in r: its extremes are at r = 0 and r = m - 1)
         let r_hi = if k.outer.is_some() { "($m - 1)" } else { "0" };
@@ -1194,15 +1197,15 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
             let guard = if k.outer.is_some() { "$n > 0 && $m > 0" } else { "$n > 0" };
             match (off, outer_ix) {
                 (None, None) => {
-                    let _ = writeln!(g, "  if ({guard}) $simdBounds({an}.length, 0, $n);");
+                    let _ = writeln!(g, "    if ({guard}) $simdBounds({an}.length, 0, $n);");
                 }
                 (Some(o), _) => {
                     let (lo, hi) = (o.js(&k.params, "0"), o.js(&k.params, r_hi));
-                    let _ = writeln!(g, "  if ({guard}) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + $n);");
+                    let _ = writeln!(g, "    if ({guard}) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + $n);");
                 }
                 (None, Some(ix)) => {
                     let (lo, hi) = (ix.js(&k.params, "0"), ix.js(&k.params, r_hi));
-                    let _ = writeln!(g, "  if ($m > 0) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + 1);");
+                    let _ = writeln!(g, "    if ($m > 0) $simdBounds({an}.length, Math.min({lo}, {hi}), Math.max({lo}, {hi}) + 1);");
                 }
             }
         }
@@ -1213,12 +1216,12 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
             sizes.push(format!("{out_len} * {sz}"));
         }
         let offs: Vec<String> = (0..sizes.len()).map(|j| format!("$o{j}")).collect();
-        let _ = writeln!(g, "  const [{}] = $simdLayout([{}]);", offs.join(", "), sizes.join(", "));
+        let _ = writeln!(g, "    const [{}] = $simdLayout($simd.memory, [{}]);", offs.join(", "), sizes.join(", "));
         let mut cargs = vec![];
         let mut ai = 0;
         for (p, pk) in &k.params {
             if *pk == PK::Array {
-                let _ = writeln!(g, "  new {arr}($simd.memory.buffer, $o{ai}, {p}.length).set({p});");
+                let _ = writeln!(g, "    new {arr}($simd.memory.buffer, $o{ai}, {p}.length).set({p});");
                 cargs.push(format!("$o{ai}"));
                 cargs.push(format!("{p}.length"));
                 ai += 1;
@@ -1228,17 +1231,17 @@ pub fn generate(items: &[Item], info: &Info, names: &[String]) -> Result<Option<
         }
         if has_out {
             cargs.push(format!("$o{narrays}"));
-            let _ = writeln!(g, "  $simd.{}({});", k.name, cargs.join(", "));
+            let _ = writeln!(g, "    $simd.{}({});", k.name, cargs.join(", "));
             let view = format!("new {arr}($simd.memory.buffer, $o{narrays}, {out_len})");
             if k.typed_result {
-                let _ = writeln!(g, "  return {view}.slice();");
+                let _ = writeln!(g, "    return {view}.slice();");
             } else {
-                let _ = writeln!(g, "  return $simdArray({view});");
+                let _ = writeln!(g, "    return $simdArray({view});");
             }
         } else {
-            let _ = writeln!(g, "  return $simd.{}({});", k.name, cargs.join(", "));
+            let _ = writeln!(g, "    return $simd.{}({});", k.name, cargs.join(", "));
         }
-        g.push_str("}\n\n");
+        g.push_str("  } finally {\n    $simdIdle = $simd;\n  }\n}\n\n");
     }
     Ok(Some(Simd { glue: g, wasm }))
 }
