@@ -1909,6 +1909,12 @@ impl Cx<'_> {
     fn callee_dyn_instance(&mut self, id: u32, t: Ty, want: Ty, bindings: &mut Vec<(&'static str, &'static str)>, sp: Sp) -> bool {
         let Some((pattern, actual)) = dyn_lifetime_texts(want, t) else { return false };
         let Some(regions) = self.prog.sigs[id as usize].regions.as_deref() else { return false };
+        // (one that elides them, or the callee's that elides an object lifetime its trait's `T: 'a` makes one of the
+        // callee's (`&dyn Bar` for `&dyn Bar<'a>`, `dyn Bar<()>` for `dyn Bar<'a, ()>`, `dyn Outer<'r, dyn Inner + 'r>`
+        // for `dyn Outer<'r, dyn Inner>`): the same type but in lifetimes inference picks, which bind nothing)
+        if t != want && !self.apart_in_lifetimes(t, want) && lifetimes_erased(actual) == lifetimes_erased(pattern) && named_lifetimes(pattern).all(|(_, l)| regions.lts.iter().any(|s| s == l)) {
+            return true;
+        }
         if t != want && !self.apart_in_lifetimes(t, want) { return false; }
         self.bind_dyn_lifetimes(pattern, actual, bindings, |l| regions.lts.iter().any(|s| s == l), sp)
     }
@@ -4621,4 +4627,27 @@ fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
         }
         None
     })
+}
+
+/// A type's text without its lifetimes, their commas and the angle brackets left empty, and without spaces: `dyn
+/// Bar<'a, ()>` and `dyn Bar<()>` are one, and so are `dyn Bar<'a>` and `dyn Bar`
+fn lifetimes_erased(x: &str) -> String {
+    let mut out = String::with_capacity(x.len());
+    let mut it = x.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\'' {
+            while it.peek().is_some_and(|d| d.is_alphanumeric() || *d == '_') {
+                it.next();
+            }
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    loop {
+        let n = out.replace("<,", "<").replace(",,", ",").replace(",>", ">").replace("<>", "");
+        if n == out {
+            return out;
+        }
+        out = n;
+    }
 }
