@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796160960487,
+  "lastUpdate": 1796160965361,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -133768,6 +133768,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 179.812,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b054b7916b4f706105470ba0100f569d995efe82",
+          "message": "Merge pull request #589 from mizchi/fix/inherent-implicit-sized\n\nHonor implicit Sized when resolving disjoint inherent impls",
+          "timestamp": "2026-12-02T06:18:09+09:00",
+          "tree_id": "8f56c1ded127f778a72c67b5ba8b4cb618c8ac35",
+          "url": "https://github.com/mizchi/zust/commit/b054b7916b4f706105470ba0100f569d995efe82"
+        },
+        "date": 1796160964581,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.348,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.208,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.325,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 17.12,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.615,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.485,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.621,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 260.694,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 180.668,
             "unit": "MiB"
           }
         ]
