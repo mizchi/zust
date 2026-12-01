@@ -12041,13 +12041,14 @@ impl<T> RangeBounds<T> for RangeFull {
     }
 }
 
-// `std::time::SystemTime`: the time since UNIX_EPOCH (arithmetic and comparison; no clock is read here, so no `now`)
+// Unix seconds range from i64::MIN to i64::MAX. Storing the elapsed duration from the minimum
+// gives Duration arithmetic and ordering over the full range on either side of UNIX_EPOCH.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SystemTime {
-    __st_d: Duration,
+    __since_min: Duration,
 }
 
-pub const UNIX_EPOCH: SystemTime = SystemTime { __st_d: Duration { secs: 0, nanos: 0 } };
+pub const UNIX_EPOCH: SystemTime = SystemTime { __since_min: Duration { secs: 1u64 << 63, nanos: 0 } };
 
 /// `duration_since` of an earlier time: how much later it is
 #[derive(Clone, Debug)]
@@ -12066,22 +12067,22 @@ impl Display for SystemTimeError {
 }
 
 impl SystemTime {
-    pub const UNIX_EPOCH: SystemTime = SystemTime { __st_d: Duration { secs: 0, nanos: 0 } };
+    pub const UNIX_EPOCH: SystemTime = SystemTime { __since_min: Duration { secs: 1u64 << 63, nanos: 0 } };
     pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
-        match self.__st_d.checked_sub(earlier.__st_d) {
+        match self.__since_min.checked_sub(earlier.__since_min) {
             Some(d) => Ok(d),
-            None => Err(SystemTimeError(earlier.__st_d.checked_sub(self.__st_d).unwrap_or(Duration::ZERO))),
+            None => Err(SystemTimeError(earlier.__since_min.checked_sub(self.__since_min).unwrap_or(Duration::ZERO))),
         }
     }
     pub fn checked_add(&self, d: Duration) -> Option<SystemTime> {
-        match self.__st_d.checked_add(d) {
-            Some(t) => Some(SystemTime { __st_d: t }),
+        match self.__since_min.checked_add(d) {
+            Some(t) => Some(SystemTime { __since_min: t }),
             None => None,
         }
     }
     pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> {
-        match self.__st_d.checked_sub(d) {
-            Some(t) => Some(SystemTime { __st_d: t }),
+        match self.__since_min.checked_sub(d) {
+            Some(t) => Some(SystemTime { __since_min: t }),
             None => None,
         }
     }
@@ -12089,7 +12090,8 @@ impl SystemTime {
 
 impl Debug for SystemTime {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        let s = format!("SystemTime {{ tv_sec: {}, tv_nsec: {} }}", self.__st_d.as_secs(), self.__st_d.subsec_nanos());
+        let secs = (self.__since_min.as_secs() ^ (1u64 << 63)) as i64;
+        let s = format!("SystemTime {{ tv_sec: {}, tv_nsec: {} }}", secs, self.__since_min.subsec_nanos());
         f.pad(&s)
     }
 }
