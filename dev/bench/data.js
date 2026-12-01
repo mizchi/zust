@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796149326163,
+  "lastUpdate": 1796149330353,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -131488,6 +131488,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 112.52,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b3efef948ceeec861018f5e4cbabb6cb917e33e4",
+          "message": "Merge pull request #566 from mizchi/fix/selfhost-nested-str-slice\n\nCoerce nested str references before range slicing",
+          "timestamp": "2026-12-02T03:05:18+09:00",
+          "tree_id": "11de233f292d37b6c9ddcc819f3ff888334bd0fb",
+          "url": "https://github.com/mizchi/zust/commit/b3efef948ceeec861018f5e4cbabb6cb917e33e4"
+        },
+        "date": 1796149329705,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.249,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.93,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.756,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 15.632,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 12.15,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.05,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.788,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 225.991,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 117.957,
             "unit": "MiB"
           }
         ]
