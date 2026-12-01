@@ -230,6 +230,12 @@ fn num_suffix(t: &str) -> (bool, String) {
     (float, suf.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExpectedSite {
+    Expr(*const Expr),
+    MethodReceiver(*const Expr),
+}
+
 struct Inf<'p> {
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
@@ -278,6 +284,11 @@ struct Inf<'p> {
     named_trait: Option<(String, String)>,
     /// the body is the program's own code, not the prelude's (the code generator's user_code)
     user: bool,
+    /// Earliest numeric method call that requires a concrete receiver during method lookup.
+    ambiguous_numeric: Option<(crate::parse::Pos, String)>,
+    /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
+    ordered_arguments: bool,
+    aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -335,15 +346,18 @@ pub fn infer_ctx_margs(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
-) -> (Full, MacroArgs, TextTypes) {
+) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
 
-    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params)
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params, ordered);
+    let mut result = run(false);
+    if result.3.is_some() { result.3 = run(true).3; }
+    result
 }
 
 /// The concrete type before a static's pointee is coerced to a trait object.
 pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
     let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
-    let ((_, ty, _), _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
+    let ((_, ty, _), _, _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[], false);
     ty
 }
 
@@ -359,7 +373,8 @@ fn infer_block(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
-) -> (Full, MacroArgs, TextTypes) {
+    ordered_arguments: bool,
+) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -411,6 +426,9 @@ fn infer_block(
         pre_recv: None,
         prim_own: false,
         named_trait: None,
+        ambiguous_numeric: None,
+        ordered_arguments,
+        aggregate_expected: None,
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -474,7 +492,8 @@ fn infer_block(
             s.into_of.push((v, *t));
         }
     }
-    let tail = s.block(body);
+    let expected = ret.filter(|_| ordered_arguments).map(|_| s.ret);
+    let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
     s.finish_box_try_into();
@@ -545,7 +564,7 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
-    ((out, r, ps), margs, texts)
+    ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
 impl Inf<'_> {
@@ -724,15 +743,10 @@ impl Inf<'_> {
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
-        let (params, ret, self_ty, is_trait) =
-            (sig.params[1.min(sig.params.len())..].to_vec(), sig.ret, sig.self_ty, sig.trait_of.is_some());
+        let params = sig.params.get(1..).unwrap_or_default().to_vec();
+        let ret = sig.ret;
         let mut pv: Vec<Option<u32>> = vec![None; sig.generics.len()];
-        if is_trait {
-            pv[0] = Some(recv);
-        } else if let Some(st) = self_ty {
-            let k = self.known_g(st, &mut pv);
-            self.unify(k, recv);
-        }
+        self.receiver_args(id, recv, &mut pv);
         for (a, p) in args.into_iter().zip(params) {
             let k = self.known_g(p, &mut pv);
             self.unify(a, k);
@@ -973,7 +987,8 @@ impl Inf<'_> {
         let saved = self.ret;
         self.ret = rv;
         self.clo_depth += 1;
-        let b = self.expr(body);
+        let expected = if self.ordered_arguments { self.resolve(rv) } else { None };
+        let b = self.expr_expected(body, expected);
         self.clo_depth -= 1;
         self.unify(b, rv);
         self.ret = saved;
@@ -1258,6 +1273,10 @@ impl Inf<'_> {
     }
 
     fn block(&mut self, b: &Block) -> u32 {
+        self.block_expected(b, None)
+    }
+
+    fn block_expected(&mut self, b: &Block, expected: Option<u32>) -> u32 {
         self.scopes.push(vec![]);
         let mut res = None;
         let n = b.stmts.len();
@@ -1268,7 +1287,7 @@ impl Inf<'_> {
                     // (`let _: Rc<dyn Send> = Rc::new(x);`: the unsizing zustc does not do, set aside as typeck does)
                     let ann = ann.filter(|&t| !(matches!(pat, Pat::Wild) && self.prog.std_rc_of_dyn(t)));
                     let v = match init {
-                        Some(init) => self.expr(init),
+                        Some(init) => self.expr_expected(init, ann),
                         None => self.var(),
                     };
                     // (a fn pointer type with holes, `let x: fn(u32) -> _ = make();`: its parameters and result
@@ -1348,7 +1367,7 @@ impl Inf<'_> {
                             continue;
                         }
                     }
-                    let v = self.expr(e);
+                    let v = if i + 1 == n && !*semi && self.ordered_arguments { self.expr_for_param(e, expected) } else { self.expr(e) };
                     if i + 1 == n && !*semi {
                         res = Some(v);
                     }
@@ -1361,6 +1380,139 @@ impl Inf<'_> {
         }
         self.scopes.pop();
         res.unwrap_or_else(|| self.known(Ty::Unit))
+    }
+
+    fn receiver_args(&mut self, id: u32, recv: u32, vars: &mut Vec<Option<u32>>) {
+        let sig = &self.prog.sigs[id as usize];
+        if sig.trait_of.is_some() {
+            vars[0] = Some(recv);
+        } else if let Some(st) = sig.self_ty {
+            let k = self.known_g(st, vars);
+            self.unify(k, recv);
+        }
+    }
+
+    /// A trait impl on an integer or its autoref can resolve the call before integer fallback.
+    fn integer_trait_method(&self, method: &str) -> bool {
+        self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
+            // Generic declarations without a fixed receiver are left to ordinary method lookup.
+            tr.is_empty() || [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize]
+                .into_iter().any(|t| self.prog.implements(t, tr) || [false, true].into_iter().any(|m| self.prog.implements(Ty::Ref(m, intern(t)), tr)))
+        })
+    }
+
+    fn expr_expected(&mut self, e: &Expr, expected: Option<Ty>) -> u32 {
+        if !self.ordered_arguments { return self.expr(e); }
+        let expected = expected.map(|t| self.known(t));
+        self.expr_expected_var(e, expected)
+    }
+
+    fn expr_expected_var(&mut self, e: &Expr, mut expected: Option<u32>) -> u32 {
+        let mut x = e;
+        loop {
+            match x {
+                Expr::Paren(a) => x = a,
+                Expr::Ref(_, a) => {
+                    let Some(v) = expected else { break };
+                    let root = self.find(v);
+                    let Some(Shape::Ref(_, inner)) = self.shape[root as usize] else { break };
+                    x = a;
+                    expected = Some(inner);
+                }
+                _ => break,
+            }
+        }
+        let previous = self.aggregate_expected;
+        let site = match x {
+            Expr::MethodCall(recv, ..) => Some(ExpectedSite::MethodReceiver(recv.as_ref())),
+            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::Loop(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::Closure(..) => Some(ExpectedSite::Expr(x)),
+            _ => None,
+        };
+        self.aggregate_expected = site.zip(expected).map(|(site, v)| (site, v, self.resolve(v)));
+        let v = self.expr(e);
+        self.aggregate_expected = previous;
+        v
+    }
+
+    fn aggregate_type(&self, e: &Expr) -> Option<Ty> {
+        self.aggregate_expected.filter(|(p, _, _)| *p == ExpectedSite::Expr(e)).and_then(|(_, _, t)| t)
+    }
+
+    fn aggregate_var(&self, e: &Expr) -> Option<u32> {
+        self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::Expr(e)).map(|(_, v, _)| v)
+    }
+
+    /// The written type arguments occupy the callee's named slots. Const arguments
+    /// also occupy a slot, while lifetimes and hidden impl Trait parameters do not.
+    fn written_call_args(&mut self, id: u32, args: &[GArg]) -> Option<Vec<(usize, u32)>> {
+        if !args.iter().any(|a| matches!(a, GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none())) { return None; }
+        let sig = &self.prog.sigs[id as usize];
+        let named = sig.generics.iter().enumerate().filter(|(_, (n, _))| {
+            !(n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(u8::is_ascii_digit))
+        }).map(|(i, _)| i);
+        let args = args.iter().filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)));
+        let skip = if sig.self_ty.is_some() || sig.impl_of.is_some() {
+            named.clone().count().saturating_sub(args.clone().count())
+        } else { usize::from(sig.trait_of.is_some()) };
+        Some(named.skip(skip).zip(args).filter_map(|(i, a)| match a {
+            GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none() => Some((i, self.ty_var(t))),
+            _ => None,
+        }).collect())
+    }
+
+    /// Apply each known parameter before looking at the next argument. The normal inference
+    /// path can unify them together; this ordering matters for the point of numeric lookup.
+    fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>, expected: Option<Ty>) -> Vec<u32> {
+        if !self.ordered_arguments || args.is_empty() {
+            return args.iter().map(|a| self.expr(a)).collect();
+        }
+        let prog = self.prog;
+        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].as_str())) {
+            let sig = &prog.sigs[f as usize];
+            let mut vars = vec![None; sig.generics.len()];
+            if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
+            if let Some(written) = self.written_call_args(f, generics) {
+                for (i, v) in written {
+                    if let Some(old) = vars[i] { self.unify(old, v); } else { vars[i] = Some(v); }
+                }
+            }
+            if let Some(t) = expected {
+                let ret = self.known_g(sig.ret, &mut vars);
+                self.unify_written(ret, t);
+            }
+            sig.params.iter().skip(usize::from(recv.is_some())).map(|&t| self.known_g(t, &mut vars)).collect()
+        } else if let Some((ps, ret)) = callable.and_then(|v| self.callable(v, args.len())) {
+            if let Some(t) = expected { self.unify_written(ret, t); }
+            ps
+        } else { Vec::new() };
+        args.iter().enumerate().map(|(i, a)| {
+            let param = params.get(i).copied();
+            self.expr_for_param(a, param)
+        }).collect()
+    }
+
+    /// Constructor fields share the same generic variables. A field can fix a type
+    /// parameter for a later field, including when the constructor names a variant.
+    fn constructor_fields(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<Ty>) -> Vec<(String, u32)> {
+        if !self.ordered_arguments { return Vec::new(); }
+        let v = self.var();
+        if let Some(t) = expected { self.unify_written(v, t); }
+        if let Some(t) = self.variant_turbofish(p, sid) { self.unify_written(v, t); }
+        self.pat_fields(v, sid, vi)
+    }
+
+    fn expr_for_param(&mut self, e: &Expr, param: Option<u32>) -> u32 {
+        let v = if self.ordered_arguments { self.expr_expected_var(e, param) } else { self.expr(e) };
+        if let Some(k) = param { self.unify(v, k); }
+        v
+    }
+
+    fn tuple_ctor_args(&mut self, p: &crate::parse::Path, sid: u32, vi: Option<usize>, expected: Option<Ty>, args: &[Expr]) -> Vec<(String, u32)> {
+        let fields = self.constructor_fields(p, sid, vi, expected);
+        args.iter().enumerate().map(|(i, e)| {
+            let param = fields.get(i).map(|f| f.1);
+            (i.to_string(), self.expr_for_param(e, param))
+        }).collect()
     }
 
     /// 式の型変数。値を作る式 (リテラル・構築・呼び出し) は結果の型も記録する
@@ -1386,7 +1538,7 @@ impl Inf<'_> {
         let v = match frame {
             None => self.expr_inner(e),
             Some((label, is_block)) => {
-                let rv = self.var();
+                let rv = self.aggregate_var(e).unwrap_or_else(|| self.var());
                 self.brk.push((label, rv, is_block, false));
                 let v = self.expr_inner(e);
                 let (_, rv, _, broke) = self.brk.pop().unwrap();
@@ -1794,22 +1946,28 @@ impl Inf<'_> {
             Expr::Tuple(xs) => {
                 let base = self.prog.tuple_base(xs.len());
                 let mut args = vec![];
+                let fields = self.aggregate_var(e).map(|v| self.adt_view(v, base)).unwrap_or_default();
                 for (i, x) in xs.iter().enumerate() {
-                    let v = self.expr(x);
+                    let v = self.expr_for_param(x, fields.get(i).copied());
                     args.push((i.to_string(), v));
                 }
                 self.adt_ctor(base, None, args)
             }
             Expr::Array(xs) => {
-                let el = self.var();
+                let expected = self.aggregate_var(e).and_then(|v| self.elem_of(v));
+                let el = expected.unwrap_or_else(|| self.var());
                 for x in xs {
-                    let v = self.expr(x);
+                    let v = if self.ordered_arguments { self.expr_expected_var(x, Some(el)) } else { self.expr(x) };
                     self.unify(el, v);
                 }
                 self.with(Shape::Arr(el, xs.len() as u32))
             }
             Expr::Repeat(x, n) => {
-                let el = self.expr(x);
+                let element = self.aggregate_var(e).and_then(|v| {
+                    let root = self.find(v);
+                    match self.shape[root as usize] { Some(Shape::Arr(el, _)) => Some(el), _ => None }
+                });
+                let el = self.expr_for_param(x, element);
                 let n = match &**n {
                     Expr::Lit(t, _) if num_suffix(t).1.is_empty() && !num_suffix(t).0 => t.replace('_', "").parse::<u32>().ok(),
                     Expr::Lit(t, _) => {
@@ -1827,7 +1985,7 @@ impl Inf<'_> {
             }
             Expr::Index(base, ix, _) => self.index(base, ix),
             Expr::For(_, p, it, body) => self.for_loop(p, it, body),
-            Expr::Block(_, _, b) => self.block(b),
+            Expr::Block(_, _, b) => self.block_expected(b, self.aggregate_var(e)),
             // (`T::BYTES` with T a type parameter: the type the impls' `BYTES` all have, `cur.add(2 * V::BYTES)`)
             Expr::Path(None, p)
                 if p.segs.len() == 2 && (self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) || p.segs[0].name == "Self") && self.prog.const_by_last.contains_key(&p.segs[1].name)
@@ -1918,6 +2076,7 @@ impl Inf<'_> {
                 }
             }
             Expr::Match(x, arms) => {
+                let expected = self.aggregate_var(e);
                 let sv = self.expr(x);
                 let r = self.var();
                 for arm in arms {
@@ -1926,7 +2085,7 @@ impl Inf<'_> {
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }
-                    let t = self.expr(&arm.body);
+                    let t = self.expr_expected_var(&arm.body, expected);
                     self.unify(r, t);
                     self.scopes.pop();
                 }
@@ -1986,9 +2145,14 @@ impl Inf<'_> {
             }
             Expr::Struct(p, fs, base) => {
                 let mut args = vec![];
+                let fields = if self.ordered_arguments {
+                    self.variant_by(p).map(|(s, v)| (s, Some(v)))
+                        .or_else(|| self.struct_by_turbofish(p).or_else(|| self.struct_by(p)).map(|s| (s, None)))
+                        .map(|(s, v)| self.constructor_fields(p, s, v, self.aggregate_type(e))).unwrap_or_default()
+                } else { Vec::new() };
                 for (n, x) in fs {
-                    let v = self.expr(x);
-                    args.push((n.clone(), v));
+                    let param = fields.iter().find(|(name, _)| name == n).map(|f| f.1);
+                    args.push((n.clone(), self.expr_for_param(x, param)));
                 }
                 // (a struct through an alias that passes its parameters on: `Bar { .. }` of `type Bar<'a> = Foo<'a>`)
                 let aliased = || match p.segs.as_slice() {
@@ -2022,18 +2186,20 @@ impl Inf<'_> {
             Expr::AssignOp(op, l, r, _) => self.binary(&format!("{op}="), l, r),
             Expr::Assign(l, r) => {
                 let l = self.expr(l);
-                let r = self.expr(r);
+                let expected = if self.ordered_arguments { self.resolve(l) } else { None };
+                let r = self.expr_expected(r, expected);
                 self.unify(l, r);
                 self.known(Ty::Unit)
             }
             Expr::If(c, t, els) => {
+                let expected = self.aggregate_var(e);
                 self.scopes.push(vec![]);
                 self.expr(c);
-                let t = self.block(t);
+                let t = self.block_expected(t, expected);
                 self.scopes.pop();
                 match els {
                     Some(x) => {
-                        let x = self.expr(x);
+                        let x = self.expr_expected_var(x, expected);
                         self.unify(t, x);
                         t
                     }
@@ -2053,7 +2219,8 @@ impl Inf<'_> {
             }
             Expr::Return(x, _) => {
                 if let Some(x) = x {
-                    let v = self.expr(x);
+                    let expected = if self.ordered_arguments { let ret = self.ret; self.resolve(ret) } else { None };
+                    let v = self.expr_expected(x, expected);
                     let ret = self.ret;
                     self.unify(v, ret);
                 }
@@ -2064,10 +2231,8 @@ impl Inf<'_> {
                     Some(n) => f.0.as_deref() == Some(n.as_str()),
                     None => !f.2,
                 });
-                let v = match x {
-                    Some(x) => Some(self.expr(x)),
-                    None => None,
-                };
+                let hint = fi.filter(|_| self.ordered_arguments).map(|i| self.brk[i].1);
+                let v = x.as_ref().map(|x| self.expr_expected_var(x, hint));
                 if let Some(fi) = fi {
                     self.brk[fi].3 = true;
                     let rv = self.brk[fi].1;
@@ -2077,9 +2242,24 @@ impl Inf<'_> {
                 self.known(Ty::Never)
             }
             Expr::Continue(..) => self.known(Ty::Never),
-            Expr::Call(f, args) => self.call(f, args),
+            Expr::Call(f, args) => self.call(f, args, self.aggregate_type(e)),
             Expr::Closure(..) => self.closure(e),
-            Expr::MethodCall(recv, name, tf, args, _) => self.method_call(recv, name, tf, args),
+            Expr::MethodCall(recv, name, tf, args, sp) => {
+                // These integer inherent methods need the receiver's type before their arguments
+                // or result can be used. A trait method may instead select a concrete integer impl.
+                if self.user && sp.at.line != 0 && self.ambiguous_numeric.is_none() && self.named_trait.is_none()
+                    && matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg")
+                {
+                    let r = self.expr(recv);
+                    let rv = self.deref_expr(r);
+                    let v = self.find(rv) as usize;
+                    if self.shape[v].is_none() && self.int_lit[v] && !self.integer_trait_method(name) {
+                        self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{integer}}` (E0689)")));
+                    }
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
+                }
+                self.method_call(recv, name, tf, args)
+            }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
                 match self.parse_ty(t) {
@@ -2424,7 +2604,7 @@ impl Inf<'_> {
         !self.prog.index.contains_key(n) || p.segs.len() >= 2
     }
 
-    fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+    fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<Ty>) -> u32 {
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if matches!(&**q, PTy::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
@@ -2488,7 +2668,7 @@ impl Inf<'_> {
                 inner = x;
             }
             if matches!(inner, Expr::Path(..)) {
-                return self.call(inner, args);
+                return self.call(inner, args, expected);
             }
         }
         // (`u32::max_value()`: the integer type's `MAX`, #265)
@@ -2505,7 +2685,7 @@ impl Inf<'_> {
                 self.keep.push(vec![tail]);
                 let f: *const Expr = &self.keep[ki][0];
                 // SAFETY: keep の要素は推論の終わりまで動かさない (外側の Vec が伸びても内側の要素は動かない)
-                return self.call(unsafe { &*f }, args);
+                return self.call(unsafe { &*f }, args, expected);
             }
         }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, #265)
@@ -2515,7 +2695,7 @@ impl Inf<'_> {
                 self.keep.push(vec![Expr::Path(None, np)]);
                 let f: *const Expr = &self.keep[ki][0];
                 // SAFETY: as above
-                return self.call(unsafe { &*f }, args);
+                return self.call(unsafe { &*f }, args, expected);
             }
         }
         // `HashMap::from([(1, 2), ..])`: 配列を Vec<要素> として `from(Vec)` を呼ぶ (syn 版は `vec![..]` に書き換える)
@@ -2718,11 +2898,7 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
-                    let mut xs = vec![];
-                    for (i, a) in args.iter().enumerate() {
-                        let v = self.expr(a);
-                        xs.push((i.to_string(), v));
-                    }
+                    let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
                     // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
                     // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
                     if let (Some(&cow), Some(&cs), Some(&(_, x))) = (self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr"), xs.first()) {
@@ -2746,11 +2922,7 @@ impl Inf<'_> {
                 if !local && self.fn_by(p).is_none() {
                     let plain = self.struct_by(p);
                     if let Some(sid) = plain.or_else(|| self.struct_by_turbofish(p)) {
-                        let mut xs = vec![];
-                        for (i, a) in args.iter().enumerate() {
-                            let v = self.expr(a);
-                            xs.push((i.to_string(), v));
-                        }
+                        let xs = self.tuple_ctor_args(p, sid, None, expected, args);
                         let v = self.adt_ctor(sid, None, xs);
                         // (`SomeStruct::<&u32>(&c)`: the instance the turbofish writes)
                         if plain.is_none() {
@@ -2805,10 +2977,17 @@ impl Inf<'_> {
             Expr::Path(None, p) => self.fn_by(p),
             _ => None,
         };
-        let mut avs = vec![];
-        for a in args {
-            avs.push(self.expr(a));
-        }
+        let generics = match f {
+            Expr::Path(None, p) => p.segs.last().map_or(&[][..], |s| s.args.as_slice()),
+            _ => &[],
+        };
+        let callable = if self.ordered_arguments && callee.is_none() {
+            match f {
+                Expr::Path(None, p) => ident(p).and_then(|n| self.lookup(n)),
+                _ => Some(self.expr(f)),
+            }
+        } else { None };
+        let avs = self.argument_vars(args, callee, None, generics, callable, expected);
         // (`Name::try_from(bytes)` with `impl TryFrom<&str> for Name` beside `impl TryFrom<&[u8]> for Name`: the impl of
         // the argument's type)
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
@@ -2818,42 +2997,8 @@ impl Inf<'_> {
                 return self.with(Shape::Bx(avs[0]));
             }
         }
-        // (`tr::<u16>()`: the turbofish gives the callee's own type parameters, as the code generator reads them: a free
-        // fn's in order, a member's the last ones; an `impl Trait` argument's hidden parameter is not named)
-        if let (Some(id), Expr::Path(None, p)) = (callee, f) {
-            // (every argument but a lifetime has its slot: a const one (`f::<3, u8>`) is skipped but counted, also a
-            // `true` / `false` written as a type)
-            let tys: Vec<Option<&PTy>> = p.segs.last().map_or(vec![], |s| {
-                s.args
-                    .iter()
-                    .filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)))
-                    .map(|a| match a {
-                        GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none() => Some(t),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            if tys.iter().any(|t| t.is_some()) {
-                let sig = &self.prog.sigs[id as usize];
-                // (the hidden `impl Trait` parameters are `__impl` and digits, as the lowering's hidden_param has it)
-                let named: Vec<usize> = (0..sig.generics.len())
-                    .filter(|&k| {
-                        let n: &str = &sig.generics[k].0;
-                        !(n.starts_with("__impl") && n.len() > 6 && n.as_bytes()[6..].iter().all(|c| c.is_ascii_digit()))
-                    })
-                    .collect();
-                let member = sig.self_ty.is_some() || sig.impl_of.is_some();
-                let start = if member { named.len().saturating_sub(tys.len()) } else { sig.trait_of.is_some() as usize };
-                let mut pre = vec![];
-                for (i, t) in tys.into_iter().enumerate() {
-                    let Some(t) = t else { continue };
-                    if let Some(&k) = named.get(start + i) {
-                        let v = self.ty_var(t);
-                        pre.push((k, v));
-                    }
-                }
-                self.pre_pv = pre;
-            }
+        if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
+            self.pre_pv = pre;
         }
         // (a parameter that is a fn pointer over the callee's type parameters, `f: fn(T) -> T`, and an argument that
         // is a fn item that is not generic: its signature gives them, `spawn(1 + 40, double)` with `fn double(isize)`)
@@ -2888,7 +3033,7 @@ impl Inf<'_> {
             }
         }
         if callee.is_none() {
-            let fv = self.expr(f);
+            let fv = callable.unwrap_or_else(|| self.expr(f));
             return match self.callable(fv, avs.len()) {
                 Some((ps, r)) => {
                     for (a, p) in avs.into_iter().zip(ps) {
@@ -2926,14 +3071,18 @@ impl Inf<'_> {
         let Expr::Closure(_, ps, ret, _, _) = c else { return self.var() };
         let st = self.adt_args.len() as u32;
         let n = ps.len() as u32;
+        let expected = match self.aggregate_type(c) {
+            Some(Ty::Fn(ft)) if ft.params.len() == ps.len() => Some(ft),
+            _ => None,
+        };
         let mut vs = vec![];
-        for (_, t) in ps {
+        for (i, (_, t)) in ps.iter().enumerate() {
             let v = match t {
                 Some(t) => match self.parse_ty(t) {
                     Some(t) => self.known(t),
                     None => self.var(),
                 },
-                None => self.var(),
+                None => match expected { Some(ft) => self.known(ft.params[i]), None => self.var() },
             };
             vs.push(v);
         }
@@ -2942,7 +3091,7 @@ impl Inf<'_> {
                 Some(t) => self.known(t),
                 None => self.var(),
             },
-            None => self.var(),
+            None => match expected { Some(ft) => self.known(ft.ret), None => self.var() },
         };
         let all: Vec<u32> = vs.iter().copied().chain([rv]).collect();
         self.adt_args.extend(all);
@@ -3193,6 +3342,7 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).and_then(|(_, _, t)| t);
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
@@ -3228,13 +3378,13 @@ impl Inf<'_> {
             if let Some(t) = if prim_like(&mut self.s) { self.resolve(r) } else { None }.filter(|t| !self.prog.has_param(*t)) {
                 match self.prog.prim_probe(t, n, named.as_deref()) {
                     Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => {
-                        if let Some(v) = self.apply_pick(t, f, derefs, autoref, tf, args) {
+                        if let Some(v) = self.apply_pick(t, f, derefs, autoref, tf, args, expected) {
                             return v;
                         }
                     }
                     Some(crate::program::PrimPick::Own) => {
                         self.prim_own = true;
-                        let v = self.method_call_rest(recv, n, tf, args);
+                        let v = self.method_call_rest(recv, n, tf, args, expected);
                         self.pre_recv = None;
                         return v;
                     }
@@ -3245,14 +3395,14 @@ impl Inf<'_> {
         // (a method of an impl for references to a type parameter that rustc's probe takes: that impl's fn, or the
         // trait's default with Self the reference, as the code generator's ref_impl_pick (#144))
         if !self.prog.ref_dispatch.is_empty() && self.prog.ref_dispatch.contains_key(n) {
-            if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref()) {
+            if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref(), expected) {
                 return r;
             }
-            let r = self.method_call_rest(recv, n, tf, args);
+            let r = self.method_call_rest(recv, n, tf, args, expected);
             self.pre_recv = None;
             return r;
         }
-        self.method_call_rest(recv, n, tf, args)
+        self.method_call_rest(recv, n, tf, args, expected)
     }
 
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's
@@ -3260,7 +3410,7 @@ impl Inf<'_> {
     /// another method, method_call_rest's (the receiver inferred is kept for it, pre_recv)
     #[cold]
     #[inline(never)]
-    fn ref_impl_method(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], named: Option<&str>) -> Option<u32> {
+    fn ref_impl_method(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], named: Option<&str>, expected: Option<Ty>) -> Option<u32> {
         let prog = self.prog;
         let all = prog.ref_dispatch.get(n)?;
         let r = self.expr(recv);
@@ -3284,12 +3434,12 @@ impl Inf<'_> {
         }
         let gens = self.gen_root.and_then(|r| prog.sigs.get(r as usize)).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let (f, derefs, autoref) = prog.ref_impl_walk(all, t, n, param, k, gens, named, &|x| prog.ref_own_method(x, n))?;
-        self.apply_pick(t, f, derefs, autoref, tf, args)
+        self.apply_pick(t, f, derefs, autoref, tf, args, expected)
     }
 
     /// The call of fn f the probe took for a receiver of type t (inferred, in pre_recv), through its derefs and the
     /// autoref: its arguments inferred against f's signature, with Self what the adjusted receiver makes it
-    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr]) -> Option<u32> {
+    fn apply_pick(&mut self, t: Ty, f: u32, derefs: usize, autoref: Option<bool>, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> Option<u32> {
         let prog = self.prog;
         // (Self: the receiver through its derefs and the autoref, or what that points to for a `&self` / `&mut self`)
         let mut st = t;
@@ -3309,8 +3459,8 @@ impl Inf<'_> {
             };
         }
         self.pre_recv = None;
-        let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
         let sv = self.known(st);
+        let avs = self.argument_vars(args, Some(f), Some(sv), tf, None, expected);
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(Some(f), avs, sv);
         self.turbofish = None;
@@ -3384,7 +3534,7 @@ impl Inf<'_> {
         }
     }
 
-    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+    fn method_call_rest(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<Ty>) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
         // (`it.flatten()` of the program's IntoIterator values: through their into_iter)
@@ -3745,10 +3895,7 @@ impl Inf<'_> {
             }
             return rv;
         }
-        let mut avs = vec![];
-        for a in args {
-            avs.push(self.expr(a));
-        }
+        let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型
         if matches!(n, "zip" | "chain") && avs.len() == 1 {
             let mut base = self.resolve(avs[0]);
