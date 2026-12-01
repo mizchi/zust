@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796169092783,
+  "lastUpdate": 1796169096973,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -183455,6 +183455,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/622014792e9a716f6b58fa8c171379b7303c5617"
         },
         "date": 1796168648998,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.103,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.751,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "82b9754a5470ffc14e7c3b95832b00f63b7659e6",
+          "message": "Merge pull request #619 from mizchi/fix/remaining-unused-parens-246\n\nFinish unused_parens diagnostics for grouped syntax and nested functions",
+          "timestamp": "2026-12-02T08:39:52+09:00",
+          "tree_id": "a1c95ad978896c1d3982dfe62a2b0d3d6ff8bd39",
+          "url": "https://github.com/mizchi/zust/commit/82b9754a5470ffc14e7c3b95832b00f63b7659e6"
+        },
+        "date": 1796169096087,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
