@@ -1753,7 +1753,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         h.extend(helper_suffixes().keys().copied());
         h.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
             "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
             "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
@@ -2123,6 +2123,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (a `&CString` coerced to a `&CStr`: CString's Deref, its `as_c_str`)
     if need.contains("CString") && need.contains("CStr") {
         need.insert("as_c_str");
+    }
+    // A type-only projection such as `<str as ToOwned>::Owned` also needs String.
+    if need.contains("Owned") && need.contains("ToOwned") {
+        need.insert("String");
     }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
