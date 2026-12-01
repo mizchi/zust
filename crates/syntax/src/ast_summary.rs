@@ -5,7 +5,7 @@
 use crate::ast_closure;
 use crate::ast_types::tysyn;
 use crate::lexer::{ItemKind as LexKind, SrcItem};
-use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, parse_file};
+use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, derive_names, parse_file};
 use crate::types::{
     AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
 };
@@ -27,29 +27,6 @@ fn has_attr(attrs: &[String], name: &str) -> bool {
         let c = compact(a);
         c == format!("#[{name}]") || c.starts_with(&format!("#[{name}(")) || c.starts_with(&format!("#[{name}=")) || c == format!("#[unsafe({name})]")
     })
-}
-
-/// The names in `#[derive(A, B)]` (only single-identifier ones)
-/// (also as std's prelude writes it, `#[::core::prelude::v1::derive(::core::clone::Clone, ::core::marker::Copy)]`, as
-/// libc 0.2's `s!` does: a std trait by its path is its name)
-fn derive_names(attrs: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for a in attrs {
-        let c = compact(a);
-        let Some(rest) = c.strip_prefix("#[") else { continue };
-        let rest = rest.strip_prefix("::").unwrap_or(rest);
-        let rest = ["core::prelude::v1::", "std::prelude::v1::"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
-        let Some(inner) = rest.strip_prefix("derive(").and_then(|x| x.strip_suffix(")]")) else { continue };
-        for part in inner.split(',') {
-            let p = part.strip_prefix("::").unwrap_or(part);
-            let std_path = ["core::", "std::", "alloc::"].iter().any(|r| p.starts_with(r));
-            let name = if std_path { p.rsplit("::").next().unwrap_or(p) } else { p };
-            if !name.is_empty() && name.chars().all(|ch| ch == '_' || ch.is_alphanumeric()) {
-                out.push(name.to_string());
-            }
-        }
-    }
-    out
 }
 
 /// The std crate a derive's path names `name` right under, `#[derive(core::name)]` / `#[derive(::std::name)]`
@@ -4465,7 +4442,8 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 }
             },
         };
-        vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src });
+        let is_default = item.enum_default == Some(vs.len());
+        vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
     let d = derive_names(&item.attrs);
     if !d.is_empty() {

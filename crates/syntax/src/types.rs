@@ -456,6 +456,7 @@ pub struct VariantSyn {
     pub discr: Option<i64>,
     /// A discriminant that names constants (`Bar = QUUX`): the text of the expression, for Program to evaluate
     pub discr_src: String,
+    pub is_default: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
