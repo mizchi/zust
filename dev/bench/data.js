@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796144482729,
+  "lastUpdate": 1796144486786,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -175473,6 +175473,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/758ab9b114f98dd518130d75f133499d8285fe35"
         },
         "date": 1796144111094,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 72.727,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.628,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a17352e212d28a30a7bca88806b4b2f5e646d39e",
+          "message": "Merge pull request #549 from mizchi/test/defining-crate-renamed-dep\n\nTest exported macro crate paths through renamed dependencies",
+          "timestamp": "2026-12-02T01:48:37+09:00",
+          "tree_id": "17d1a73bec0375819752fe85c49247cacfa5b080",
+          "url": "https://github.com/mizchi/zust/commit/a17352e212d28a30a7bca88806b4b2f5e646d39e"
+        },
+        "date": 1796144486197,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
