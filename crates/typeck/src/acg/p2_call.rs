@@ -1076,9 +1076,13 @@ impl Cx<'_> {
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
             if std_into && matches!((target, rt), (Ty::Box(Ty::Str), Some(Ty::Ref(_, Ty::Str)))) {
-                let owned = mcall((**recv).clone(), "to_string", vec![]);
-                let e = self.keep_expr(mcall(owned, "into_boxed_str", vec![]));
-                return self.expr(e, Some(target));
+                // A borrowed str and a boxed str have the same data/length pair. Clone
+                // the bytes with the existing Box<str> glue before the borrow ends.
+                let (src, _) = self.expr(recv, rt)?;
+                let Some(src) = src else { return Ok((None, Ty::Never)); };
+                let dst = self.temp_fresh(target);
+                self.clone_into(src, dst, target)?;
+                return Ok((Some(dst), target));
             }
             let boxed = match (Some(target), rt) {
                 _ if !std_into => None,
@@ -5108,7 +5112,9 @@ impl Cx<'_> {
         // the traits in scope, needs the same check)
         // (also when the group mixes safe and unsafe methods (a vector's `m` of two traits): the check before the choice
         // is left to here, on the one chosen, even when it is the first)
-        if self.prog.sigs[id as usize].is_unsafe && ((id != id0 && !self.prog.sigs[id0 as usize].is_unsafe) || self.mixed_safety(id0)) && self.unsafe_ok == 0 && self.user_code {
+        if self.unsafe_ok == 0 && self.user_code && self.prog.sigs[id as usize].is_unsafe
+            && ((id != id0 && !self.prog.sigs[id0 as usize].is_unsafe) || self.mixed_safety(id0))
+        {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             return err(span, format!("call to unsafe function `{n}` is unsafe and requires unsafe block (E0133)"));
         }
