@@ -4093,7 +4093,10 @@ impl Cx<'_> {
                 };
                 let targs = self.dyn_decl_targs(d, tr, tr0, &targs);
                 let ds = &self.prog.sigs[d as usize];
-                if ds.generics.len() > 1 + targs.len() {
+                // (generics of its own past those of its trait's: a supertrait's `position<P>` of Iterator through a
+                // `dyn IterTrait<'a, T>` has none, whatever the object's arguments are)
+                let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();
+                if ds.generics.len() > 1 + targs.len() || own_from.is_some_and(|n| ds.generics.len() > n) {
                     fns.push(u32::MAX);
                     continue;
                 }
@@ -4488,7 +4491,9 @@ impl Cx<'_> {
                     // (the object's type arguments, its lifetimes left out: the trait's type parameters' order)
                     let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
                     let named = |s: &&String| s.split('<').next().map(|h| h.trim().rsplit("::").next().unwrap_or("")) == Some(dn.as_str());
-                    if let Some(s) = sups.iter().find(named) {
+                    // (the method's own trait's first, then the others': `next_back` of DoubleEndedIterator reads the
+                    // `Item` that `Iterator<Item = &'a T>` binds, its own supertrait's)
+                    for s in sups.iter().filter(named).chain(sups.iter().filter(|s| !named(s))) {
                         let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
                             Some(i) => oargs.get(i).copied(),
                             None => Some(tok),
@@ -4523,6 +4528,12 @@ impl Cx<'_> {
             }
         }
         let ds = &self.prog.sigs[decls[idx] as usize];
+        // (generics of its own past those of its trait's (`Iterator::any` through a `dyn IterTrait<'a, T>`): no entry
+        // in the vtable (to_dyn), so no call)
+        let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();
+        if own_from.is_some_and(|n| ds.generics.len() > n) {
+            return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
+        }
         // (the trait's parameters are the arguments of `dyn Tr<A>`; Self appears in no argument or return (object safe))
         let mut sol: Vec<Option<Ty>> = vec![None; ds.generics.len()];
         for (k, a) in targs.iter().enumerate() {
@@ -6030,9 +6041,14 @@ impl Cx<'_> {
         // by the argument, `W::<u32>::from(1u16)`)
         let mut kept = false;
         let group = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or(""));
+        // (of its kind, inherent or a trait impl's: an inherent fn beside one trait impl's of the name for that type, or
+        // that impl's, which callee took through T's bound (`T::parse(self)` with T = syn's ReturnType beside its own
+        // `parse(input, allow_plus)`). Two traits' impls for the type (`It::iter` / `Both::iter` of `[u8]`) and one
+        // trait's with other arguments are still told apart after)
+        let inherent = |c: u32| self.prog.sigs[c as usize].impl_trait.is_none();
         let one_for = |st: Ty| {
             let exact = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty_exact(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
-            exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c)).count() == 1)
+            exact(id) && group.is_some_and(|g| g.iter().filter(|&&c| exact(c) && inherent(c) == inherent(id)).count() == 1)
         };
         // (else the one of the impls for that self type whose parameters' bounds hold of it: `<Option<Label> as
         //  Parse>::parse` (or `T::parse` with T that type) beside `impl<T: Parse + Token> Parse for Option<T>` (syn))
@@ -6046,7 +6062,15 @@ impl Cx<'_> {
             }
         };
         let mut chosen = id;
-        if let (Some(st), Expr::Path(None, _)) = (self.seg_self, &**func) {
+        // (or the instance's type of a type parameter the path starts with, `T::parse(self)`: what callee took through
+        // T's bounds)
+        let seg_self = self.seg_self.or_else(|| match &**func {
+            Expr::Path(None, fp) if fp.segs.len() == 2 && fp.segs[0].args.is_empty() && self.env.params.iter().any(|(n, _)| *n == fp.segs[0].name) => {
+                self.parse_ty(&crate::parse::Ty::Path(None, path_of(&fp.segs[0].name))).ok().filter(|&t| !self.prog.has_param(t))
+            }
+            _ => None,
+        });
+        if let (Some(st), Expr::Path(None, _)) = (seg_self, &**func) {
             if one_for(st) {
                 self.keep_overload.set(Some(id));
                 kept = true;

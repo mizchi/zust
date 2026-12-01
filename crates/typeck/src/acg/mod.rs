@@ -4082,7 +4082,16 @@ impl Cx<'_> {
                     // (a fn of the name in two traits: the one of T's bounds, `T::none()` with `T: MaybeIntoWasmAbi` beside
                     // OptionIntoWasmAbi's `none`)
                     let m = &p.segs[1].name;
-                    if !self.prog.has_param(t) && self.prog.multi_trait_methods.contains(m.as_str()) {
+                    // (or beside an inherent fn of the type of the name, `T::parse(self)` with T = syn's ReturnType and its
+                    // own `parse(input, allow_plus)`: T's bound's, Parse's)
+                    let inherent = match t {
+                        Ty::Struct(sid) => self.prog.index.get(&format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name)).is_some_and(|&i| {
+                            let s = &self.prog.sigs[i as usize];
+                            s.impl_trait.is_none() && s.trait_of.is_none()
+                        }),
+                        _ => false,
+                    };
+                    if !self.prog.has_param(t) && (inherent || self.prog.multi_trait_methods.contains(m.as_str())) {
                         // (the fn's own bounds: `root`, also for a body inlined into another)
                         let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|x| x.0 == *g)).map(|x| x.1.clone()).unwrap_or_default();
                         for b in &bounds {
@@ -4090,9 +4099,16 @@ impl Cx<'_> {
                             if !self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m.as_str()))) {
                                 continue;
                             }
-                            if let Ok(Expr::Path(q2, p2)) = crate::parse::parse_expr(&format!("<{} as {tr}>::{m}", self.prog.tn(t))) {
-                                if let Some(r) = self.callee(&Expr::Path(q2, p2)) {
-                                    return Some(r);
+                            // (the bound as written, with its trait's arguments (`T: Pick<u16>` of `impl Pick<u8> for S` and
+                            // `impl Pick<u16> for S`): its impl; then by the trait's name alone, as before, where that is
+                            // a trait of two traits' fn and the arguments name the fn's own parameters)
+                            let full = b.trim();
+                            let tries: &[&str] = if full != tr && self.prog.multi_trait_methods.contains(m.as_str()) { &[full, tr] } else { &[full] };
+                            for trp in tries {
+                                if let Ok(Expr::Path(q2, p2)) = crate::parse::parse_expr(&format!("<{} as {trp}>::{m}", self.prog.tn(t))) {
+                                    if let Some(r) = self.callee(&Expr::Path(q2, p2)) {
+                                        return Some(r);
+                                    }
                                 }
                             }
                         }

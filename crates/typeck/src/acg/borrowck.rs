@@ -4356,12 +4356,20 @@ impl Cx<'_> {
         }
         match e {
             Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) | Expr::Ref(true, l) => {
-                // (`v[1] = 4`: v itself, as the capture stops at an index)
+                // (`v[1] = 4`: v itself, as the capture stops at an index; through a `&mut` v, what it points to,
+                // `spans[i] = x` with `spans: &mut [Span]` (syn's token.rs), a unique borrow of `*spans`)
                 let mut l = &**l;
+                let mut indexed = false;
                 while let Expr::Index(b, _, _) = strip_paren(l) {
                     l = b;
+                    indexed = true;
                 }
-                if let Some((p, _)) = self.bk_rooted_at(l, n) {
+                if let Some((mut p, t)) = self.bk_rooted_at(l, n) {
+                    // (not where the place is through a reference already: a variable an outer closure holds by
+                    // reference is `*spans`, whose unique borrow that is)
+                    if indexed && matches!(t, Some(Ty::Ref(true, _))) && p.owned_len() == p.proj.len() {
+                        p.proj.push(Proj::Deref(false));
+                    }
                     out.push(p);
                 }
             }

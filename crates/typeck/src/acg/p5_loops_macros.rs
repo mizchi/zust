@@ -2490,6 +2490,23 @@ impl Cx<'_> {
 
     /// Non-variable, non-variant paths: an associated const like `u32::MAX`, a path other than `core::ptr::null()`
     /// If it is the path of a function used as a value (`double` of `apply(double, 3)`, `S::f`), that function
+    /// The trait of a placeholder's bound that has the fn `T::m` names, when the fn found (id) is another trait's: the
+    /// trait the path is to be read through, `<T as Parse>::parse` (a trait with no arguments of its own)
+    fn bound_fn_path(&self, p: &crate::parse::Path, id: u32) -> Option<String> {
+        let [ts, ms] = p.segs.as_slice() else { return None };
+        if !ts.args.is_empty() || !ms.args.is_empty() {
+            return None;
+        }
+        let Some(Ty::Struct(ph)) = self.path_self_ty(p) else { return None };
+        if !self.prog.is_placeholder(ph) {
+            return None;
+        }
+        let d = self.placeholder_method(ph, &ms.name)?;
+        // (not a trait with arguments of its own (`T: Build<u16>`): the rewrite would lose them, and pick any impl)
+        let dt = self.prog.sigs[d as usize].trait_of.clone().filter(|dt| !dt.contains('<') && self.prog.trait_ngen.get(dt).is_none_or(|&n| n <= 1))?;
+        (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
+    }
+
     pub(crate) fn fn_item(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         if qself.is_some() {
@@ -2500,7 +2517,7 @@ impl Cx<'_> {
                 return None;
             }
         }
-        let id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
+        let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
             Some(id) => self.prog.fn_of_path_self(id, p, &self.env),
             // (`S::f` where f is a default fn of a trait S implements)
             None => match self.path_self_ty(p)? {
@@ -2508,6 +2525,23 @@ impl Cx<'_> {
                 t => self.prog.prim_method(t, &p.segs[1].name)?,
             },
         };
+        // (`T::parse` of a placeholder T whose bound's trait has the fn, beside another trait's (a blanket impl's): none
+        // here, path_value takes it as `<T as Parse>::parse`)
+        if self.bound_fn_path(p, id).is_some() {
+            return None;
+        }
+        // (`T::parse` with T = Num: not the default of a trait Num has no impl of, a blanket impl's trait for
+        // something else (syn's `impl<F: FnOnce(ParseStream) -> Result<T>> Parser for F` and its `parse`), but Num's
+        // own, of the impl of T's bound's trait (Parse))
+        if let (Some(tr), [_, m]) = (self.prog.sigs[id as usize].trait_of.clone(), p.segs.as_slice()) {
+            if let Some(Ty::Struct(sid)) = self.path_self_ty(p).filter(|&t| !self.prog.has_param(t)) {
+                if self.prog.tdb.user.contains(&tr) && self.prog.tdb.holds(self.prog, Ty::Struct(sid), &tr) == crate::traits::Ans::No {
+                    if let Some(own) = self.prog.method(sid, &m.name).filter(|&o| o != id) {
+                        id = own;
+                    }
+                }
+            }
+        }
         let s = &self.prog.sigs[id as usize];
         (s.has_body || s.is_extern).then_some(id)
     }
@@ -2792,6 +2826,18 @@ impl Cx<'_> {
         if let Some(ci) = self.const_of(e) {
             let ci = self.pick_const_expr(e, ci, _expected);
             return self.const_value(e, ci);
+        }
+        // (`T::parse` of a type parameter `T: Parse` as a value: its bound's trait's fn, `<T as Parse>::parse`, not
+        // another trait's of the name (syn's blanket `impl<F: FnOnce(ParseStream) -> Result<T>> Parser for F` with its
+        // `parse(self, tokens)`))
+        if q.is_none() {
+            let found = self.prog.fn_by_p(&PPath::of(p), self.self_sid).map(|id| self.prog.fn_of_path_self(id, p, &self.env));
+            if let Some(dt) = found.and_then(|id| self.bound_fn_path(p, id)) {
+                if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {dt}>::{}", p.segs[0].name, p.segs[1].name)) {
+                    let ne: &Expr = self.keep_expr(ne);
+                    return self.expr(ne, _expected);
+                }
+            }
         }
         if let Some(id) = self.fn_item(e) {
             return self.fn_value(e, id, _expected);

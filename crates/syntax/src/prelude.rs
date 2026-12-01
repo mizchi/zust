@@ -314,6 +314,9 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
                     // (`{:?}` of a range: only for a program that formats with Debug)
                     ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
+                    // (option::IntoIter / Iter's double-ended, exact-size and Clone methods: only for a program that wants
+                    // them (`__optiter_ext`), not for every one that iterates)
+                    ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
                     _ if ws.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
                     _ => None,
@@ -1974,7 +1977,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`option::IntoIter<T>` / `option::Iter<'a, T>` as types: the prelude's OptIter, what Option's iterators are)
     if sc.has("option::") && (sc.has("IntoIter") || sc.has("Iter<")) {
-        need.extend(["OptIter", "Option", "Iterator", "next"]);
+        need.extend(["OptIter", "Option", "Iterator", "next", "__optiter_ext"]);
     }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && box_fn_value(sc.src) {
@@ -2804,6 +2807,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // `write_str`. Every impl has it and the trait's defaults call it, so it comes with the trait (#148). In the
         // loop, as the trait can come in through another prelude item too)
         // (`dyn Any` (a panic's payload): the trait, whose one member is type_id, which the name alone would not bring)
+        // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
+        if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
+            changed = true;
+            need.insert("__optiter_ext");
+        }
         if !any_trait && need.contains("Any") {
             any_trait = true;
             changed = true;

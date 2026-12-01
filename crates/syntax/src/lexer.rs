@@ -4417,20 +4417,32 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let mut seconds = vec![];
         {
             let names = names_with!(&final_globs, &map);
+            let mut hits = vec![];
             for p in std::mem::take(&mut pending) {
                 // (as module p.2 sees it: what its globs bring is what it imports)
                 match names.item_at(p.2, p.2, &p.3, p.5) {
                     GlobHit::Item(nn, ns) => {
                         // (not for a `self` entry, which is the module (the type namespace) only)
-                        if p.5 == NS_ANY && p.4.is_none() {
-                            if let Some((n2, other)) = other_ns_item(&names, p.2, &p.3, ns, &nn) {
-                                seconds.push((p.0, ns_key(&p.1, other), n2, other));
-                            }
-                        }
-                        found_any.push((p, nn, ns))
+                        let second = if p.5 == NS_ANY && p.4.is_none() { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
+                        hits.push((p, nn, ns, second));
                     }
                     _ => rest.push(p),
                 }
+            }
+            // (one namespace's item of a module whose import of the other namespace's is found in this round too: the
+            //  name taken again in the next, with both. syn's `use crate::{Ident}` of the root's `pub use
+            //  crate::ident::Ident;`, a fn there and proc_macro2's struct, whose struct the root's `Ident#t` names)
+            let found_now: Vec<(usize, Vec<u8>)> = hits.iter().map(|h| (h.0 .0, h.0 .1.clone())).collect();
+            for (p, nn, ns, second) in hits {
+                let defer = second.is_none() && p.5 == NS_ANY && p.4.is_none() && (ns == NS_TYPE || ns == NS_VALUE) && found_now.contains(&(p.2, ns_key(&p.3, NS_ANY ^ ns)));
+                if defer {
+                    rest.push(p);
+                    continue;
+                }
+                if let Some((n2, other)) = second {
+                    seconds.push((p.0, ns_key(&p.1, other), n2, other));
+                }
+                found_any.push((p, nn, ns))
             }
         }
         pending = rest;
