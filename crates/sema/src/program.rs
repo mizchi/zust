@@ -11616,6 +11616,12 @@ pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u32> {
 }
 
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one
+/// Whether a pattern's one-name path names the variant v: as written, or as module flattening wrote a type of
+/// that name (`regex_automata__util__primitives__PatternID` for the variant `PatternID`)
+pub fn names_variant(name: &str, v: &str) -> bool {
+    name == v || name.strip_suffix(v).is_some_and(|pre| pre.ends_with("__"))
+}
+
 pub(crate) fn is_bool_expr(e: &crate::parse::Expr) -> bool {
     use crate::parse::Expr;
     match strip_parens(e) {

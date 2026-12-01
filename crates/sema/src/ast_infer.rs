@@ -585,6 +585,15 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A variant of the value's enum that a fn's `use E::*` brings in over a type of that name the module imports
+    /// (regex-automata's `PatternID { ref err, what }` of DeserializeErrorKind, `Look(ref look)` of HirKind): the
+    /// path, one name, is the variant's or the type's whose flattened name ends with it
+    fn variant_of_value(&mut self, p: &Path, v: u32) -> Option<(u32, usize)> {
+        let [seg] = &p.segs[..] else { return None };
+        let Some(Ty::Struct(x)) = self.resolve(v) else { return None };
+        self.prog.structs[x as usize].variants.iter().position(|vd| !vd.fields.is_empty() && crate::program::names_variant(&seg.name, &vd.name)).map(|vi| (x, vi))
+    }
+
     fn struct_by(&self, p: &Path) -> Option<u32> {
         self.prog.struct_by_p(&PPath::of(p), self.self_sid)
     }
@@ -1208,7 +1217,7 @@ impl Inf<'_> {
             }
             Pat::TupleStruct(p, elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
-                let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p) {
+                let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi)).into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -1235,6 +1244,7 @@ impl Inf<'_> {
                 let (v, mode) = self.auto_deref(v, mode);
                 // (a unit variant has no fields: `Skip { iter, .. }` is the struct, even with `use E::*`'s variant `Skip`)
                 let variant = self.variant_by(p).filter(|&(sid, vi)| fps.is_empty() || !self.prog.structs[sid as usize].variants[vi].fields.is_empty() || self.struct_by(p).is_none());
+                let variant = variant.or_else(|| self.variant_of_value(p, v));
                 let fields = if let Some((sid, vi)) = variant {
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi))

@@ -2482,7 +2482,13 @@ impl Cx<'_> {
 
     /// Looks up the variant of a pattern's path, matched to the scrutinee's type t (an instance)
     pub(crate) fn variant_on(&self, p: &Path, t: Ty) -> Option<(u32, usize)> {
-        let (sid, vi) = self.prog.variant_by_p(&PPath::of(p), self.self_sid)?;
+        // (a variant a fn's `use E::*` brings in over a type of that name the module imports, `PatternID { .. }` of
+        // regex-automata's DeserializeErrorKind beside its PatternID type: the scrutinee's enum's, where it has one)
+        let Some((sid, vi)) = self.prog.variant_by_p(&PPath::of(p), self.self_sid) else {
+            let Ty::Struct(x) = t else { return None };
+            let [seg] = &p.segs[..] else { return None };
+            return self.prog.structs[x as usize].variants.iter().position(|v| crate::program::names_variant(&seg.name, &v.name)).map(|vi| (x, vi));
+        };
         // (`A::V(_)` with `type A = E<u8>;`: a variant of that instance only, not of an `E<u16>`)
         let other_alias = || {
             if p.segs.len() == 2 && !self.prog.struct_index.contains_key(&p.segs[0].name) && self.prog.aliases.contains_key(&p.segs[0].name) {
