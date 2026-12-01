@@ -2038,6 +2038,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("to_string") || need.contains("to_owned") {
         need.extend(["String", "from"]);
     }
+    // A raw pointer's as_ref/as_mut returns Option even if the caller never names it.
+    if need.contains("as_ref") || need.contains("as_mut") {
+        need.insert("Option");
+    }
     // Add the iterator parts only when Iterator (an adapter or a consuming method) is used.
     // A bare `for x in v.iter()` needs none: codegen loops over it directly
     // (iterator chains always start with a producer (iter / into_iter / chars / a range / a user impl Iterator).

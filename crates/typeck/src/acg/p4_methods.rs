@@ -982,9 +982,38 @@ impl Cx<'_> {
 
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
-        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
+        let mutable = mc_name == "as_mut";
+        if mc_name == "as_ref" || mutable && matches!(pt, Ty::Ptr(true, _)) {
+            let lifetimes = mc_tf.iter().filter(|arg| matches!(arg, GArg::Lifetime(_))).count();
+            let extra = mc_tf.len() - lifetimes;
+            if extra > 0 {
+                let args = if extra == 1 { "argument was" } else { "arguments were" };
+                return err(span.at, format!("method takes 0 generic arguments but {extra} generic {args} supplied (E0107)"));
+            }
+            if lifetimes > 1 {
+                return err(span.at, format!("method takes 1 lifetime argument but {lifetimes} lifetime arguments were supplied (E0107)"));
+            }
+            if !mc_args.is_empty() {
+                return err(SP, format!("`{mc_name}` takes no arguments"));
+            }
+            self.check_unsafe_op(mc_name, span.at)?;
+            let (value, mut ty) = self.expr(mc_recv, Some(pt))?;
+            let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
+            while let Ty::Ref(_, inner) = ty {
+                ty = *inner;
+                if !ty.is_fat() {
+                    value = self.b.ins().load(PTR, mf(), value, 0);
+                }
+            }
+            // Only the data pointer determines nullness of a pointer to a DST.
+            let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
+            let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
+            let referent = Ty::Ref(mutable, intern(elem));
+            return self.option_if(value, referent, null).map(Some);
+        }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
         if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
