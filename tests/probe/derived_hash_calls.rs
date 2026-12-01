@@ -34,6 +34,9 @@ impl Hash for Field {
 #[derive(Hash)]
 struct Key { first: Field, last: u8 }
 
+#[derive(Hash)]
+struct Node<'a> { value: u8, next: Option<&'a Node<'a>> }
+
 struct Trace(u64);
 
 impl Hasher for Trace {
@@ -68,6 +71,15 @@ fn main() {
     println!("{} {} {}", h(&empty) == h(&0isize),
              h(&pair) == h(&(1isize, 4u8, 9u8)), h(&named) == h(&(2isize, 4u8)));
     println!("{} {}", h(&Code::First) == h(&-3i16), h(&Code::Second) == h(&12i16));
+
+    let leaf = Node { value: 2, next: None };
+    let head = Node { value: 3, next: Some(&leaf) };
+    let mut expected = DefaultHasher::new();
+    3u8.hash(&mut expected);
+    1isize.hash(&mut expected);
+    2u8.hash(&mut expected);
+    0isize.hash(&mut expected);
+    println!("{}", h(&head) == expected.finish());
 
     let mut __hv = Trace(0);
     Key::hash(&key(), state(&mut __hv));

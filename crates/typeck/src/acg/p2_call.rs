@@ -1324,8 +1324,15 @@ impl Cx<'_> {
                         || self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(|b| b.rsplit("::").next() == Some("Hash"))),
                 };
                 if derived && use_derive {
-                    let body = self.derived_hash(sid, rv, st.clone())?;
-                    return self.expr(&body, expected);
+                    let mut value = recv.clone();
+                    let mut ty = self.peek(recv);
+                    while let Some(Ty::Ref(_, inner)) = ty {
+                        value = Expr::Unary("*".into(), Box::new(paren(value)), Default::default());
+                        ty = Some(*inner);
+                    }
+                    let value = Expr::Ref(false, Box::new(paren(value)));
+                    let call = Expr::Call(Box::new(path_expr("__exr_derived_hash")), vec![value, st.clone()]);
+                    return self.expr(&call, expected);
                 }
                 if self.prog.method(sid, "hash").is_none() {
                     if self.prog.is_tuple(sid) {
@@ -3316,16 +3323,15 @@ impl Cx<'_> {
         Some((target, is_string, seq))
     }
 
-    /// The body of a derived Hash call. A shared borrow of each field goes to that field's Hash impl.
-    fn derived_hash(&self, sid: u32, receiver: Expr, state: Expr) -> R<Expr> {
+    /// A separate generic function lets recursive fields call the same monomorphized Hash impl.
+    pub(crate) fn derived_hash_body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
         use crate::parse::{Arm, Span};
         use crate::types::VariantKind;
-        let sd = &self.prog.structs[sid as usize];
-        let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        let Some(Ty::Ref(false, Ty::Struct(sid))) = sig.params.first() else { return err(SP, "internal: derived Hash receiver") };
+        let sd = &self.prog.structs[*sid as usize];
+        let base = &self.prog.structs[self.prog.base_of(*sid) as usize].name;
         let bind = |s: &str| Pat::Ident(false, false, s.to_string(), None);
-        // Evaluate both user expressions before introducing the generated bindings, in method-call order.
-        let values = Expr::Tuple(vec![receiver, state]);
-        let mut stmts = vec![Stmt::Let(Pat::Tuple(vec![bind("__hv"), bind("__hs")]), None, Some(values), None, Default::default())];
+        let mut stmts = Vec::new();
         let hash = crate::parse::parse_expr("Hash::hash")?;
         let field_hash = |value: Expr| {
             let state = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), Span::default())));
@@ -3358,7 +3364,9 @@ impl Cx<'_> {
                 stmts.push(field_hash(Expr::Ref(false, Box::new(f))));
             }
         }
-        Ok(Expr::Block(None, false, PBlock { stmts, spos: Default::default() }))
+        let mut body = f.clone();
+        body.block = PBlock { stmts, spos: Default::default() };
+        self.body(&body, sig)
     }
 
     /// `a.eq(&b)` (and ne / lt / le / gt / ge) with a's type a struct or enum whose PartialEq (PartialOrd for the
