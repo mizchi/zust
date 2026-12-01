@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796139599427,
+  "lastUpdate": 1796139604891,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -128524,6 +128524,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 179.273,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9df1bff94e9a12482b1cd45ae1ebd13f7fe1453f",
+          "message": "Merge pull request #524 from mizchi/docs/wasm-float-imports\n\nDocument the wasm host ABI for float parsing",
+          "timestamp": "2026-12-02T00:29:15+09:00",
+          "tree_id": "1ea78c80b0ffa00437a0788e6870abc60d985e52",
+          "url": "https://github.com/mizchi/zust/commit/9df1bff94e9a12482b1cd45ae1ebd13f7fe1453f"
+        },
+        "date": 1796139604193,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.264,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.02,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.956,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 6.683,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.394,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.1,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.609,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 227.953,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 112.164,
             "unit": "MiB"
           }
         ]
