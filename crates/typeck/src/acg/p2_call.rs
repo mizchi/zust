@@ -935,6 +935,35 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`b.m()` with b: `&Box<[T]>` (a `ref` binding of a boxed slice, regex-syntax's `Literal(ref bytes)`): the
+        // slice's method through `&**b`, a deref per reference and the Box's)
+        if let Some(t0 @ Ty::Ref(..)) = local_ty.or_else(|| self.peek(recv)) {
+            let (mut t, mut n, mut all_mut) = (t0, 0, true);
+            while let Ty::Ref(m, i) = t {
+                all_mut &= m;
+                t = *i;
+                n += 1;
+            }
+            if let Ty::Box(Ty::Slice(el)) = t {
+                if !matches!(method.as_str(), "clone" | "to_owned" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp" | "borrow" | "as_ref") {
+                    let mutating = all_mut && crate::program::Program::slice_mut_self(method);
+                    let mut d = (**recv).clone();
+                    for _ in 0..=n {
+                        d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
+                    }
+                    let r = Expr::Ref(mutating, Box::new(d));
+                    let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(r)), method.to_string(), gargs.clone(), margs.clone(), msp));
+                    if let Expr::MethodCall(r, ..) = ne {
+                        let rt = Ty::Ref(mutating, intern(Ty::Slice(el)));
+                        self.lets.insert(&**r as *const Expr as usize, rt);
+                        if let Expr::Paren(i) = &**r {
+                            self.lets.insert(&**i as *const Expr as usize, rt);
+                        }
+                    }
+                    return self.expr(ne, expected);
+                }
+            }
+        }
         if let Some(Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
             // (into a `Box<[T; N]>`: the box itself)
             if method == "try_into" && margs.is_empty() {
@@ -2995,6 +3024,30 @@ impl Cx<'_> {
             (Some(dn), Some(bq)) => wanted.filter(|&w| w == bq || Some(w) == inst(dn)),
             _ => wanted,
         };
+        // (a receiver not declared with the parameter, `for p in it { p.borrow() }` of `I: IntoIterator<Item = P>,
+        // P: Borrow<Properties>` (regex-syntax's `Properties::union`): the Borrow bound of the fn's parameter whose
+        // instance its type is)
+        let bound = bound.or_else(|| {
+            if declared.is_some() {
+                return None;
+            }
+            let gens = &self.prog.sigs.get(self.root as usize)?.generics;
+            gens.iter().find_map(|(pn, bs)| {
+                let it = inst(pn)?;
+                if it != t && self.strip_refs(it) != base {
+                    return None;
+                }
+                bs.iter().find_map(|b| {
+                    let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                    let (tr, rest) = b.split_once('<')?;
+                    if tr.rsplit("::").next() != Some("Borrow") {
+                        return None;
+                    }
+                    let x = rest.strip_suffix('>')?;
+                    inst(x).or_else(|| self.prog.resolve_g(&crate::ast_summary::ty_of_text(x, None)?, &[]).ok())
+                })
+            })
+        });
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
     }
 

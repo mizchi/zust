@@ -1,0 +1,2 @@
+Properties { len: Some(3), n: 3 }
+Properties { len: None, n: 3 }
