@@ -18525,6 +18525,7 @@ fn __exr_char_to_lowercase<G>(c: char) -> ToCase {
 }
 
 // `c.escape_unicode()` / `c.escape_default()`: the escape's characters (`.next()` / `collect` / `{}`)
+#[derive(Clone)]
 pub struct CharEscape {
     buf: [char; 10],
     n: usize,
@@ -18649,42 +18650,72 @@ pub fn escape_default(c: u8) -> AsciiEscape {
     e
 }
 
-// `c.escape_debug()`: std's escapes of `{:?}` (`\0`, `\t`, `\r`, `\n`, `\\`, `\'`, `\"`), `\u{..}` for what std
-// does not print as itself, approximated by the runs of its tables in the common ranges (controls, the non-ASCII
-// spaces, the soft hyphen, the combining marks U+0300..U+036F, the zero-width and bidi marks and separators, the
-// variation selectors, the BOM, the specials): the character itself otherwise
+// Match the Rust build toolchain's debug escapes, including nonprintable
+// Unicode scalars and grapheme extenders.
 fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
-    let mut s = String::new();
-    let v = c as u32;
-    if c == '\0' {
-        s.push_str("\\0");
-    } else if c == '\t' {
-        s.push_str("\\t");
-    } else if c == '\r' {
-        s.push_str("\\r");
-    } else if c == '\n' {
-        s.push_str("\\n");
-    } else if c == '\'' || c == '"' || c == '\\' {
-        s.push('\\');
-        s.push(c);
-    } else if v < 0x20
-        || (v >= 0x7f && v <= 0xa0)
-        || v == 0xad
-        || (v >= 0x300 && v <= 0x36f)
-        || (v >= 0x2000 && v <= 0x200f)
-        || (v >= 0x2028 && v <= 0x202f)
-        || (v >= 0x205f && v <= 0x206f)
-        || v == 0x3000
-        || (v >= 0xfe00 && v <= 0xfe0f)
-        || v == 0xfeff
-        || (v >= 0xfff9 && v <= 0xfffb)
-        || (v >= 0xfffe && v <= 0xffff)
-    {
-        __exr_push_unicode_escape::<()>(&mut s, v);
-    } else {
-        s.push(c);
+    let escaped = match c {
+        '\0' => '0',
+        '\t' => 't',
+        '\r' => 'r',
+        '\n' => 'n',
+        '\'' | '"' | '\\' => c,
+        _ => {
+            let v = c as u32;
+            if v < 0x20 || v == 0x7f
+                || (v >= 0x80 && __exr_char_properties(v, __EXR_DEBUG_ESCAPE_INDEX, __EXR_DEBUG_ESCAPE_PROPERTIES) != 0)
+            {
+                return __exr_char_escape_unicode::<()>(c);
+            }
+            let mut escape = CharEscape { buf: ['\0'; 10], n: 1, i: 0 };
+            escape.buf[0] = c;
+            return escape;
+        }
+    };
+    let mut escape = CharEscape { buf: ['\0'; 10], n: 2, i: 0 };
+    escape.buf[0] = '\\';
+    escape.buf[1] = escaped;
+    escape
+}
+
+#[derive(Clone)]
+pub struct EscapeDebug<'a> {
+    rest: &'a str,
+    escaped: CharEscape,
+}
+
+impl<'a> Iterator for EscapeDebug<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.escaped.next() {
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        self.escaped = __exr_char_escape_debug::<()>(c);
+        self.escaped.next()
     }
-    __exr_char_esc_of::<()>(s.as_str())
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.escaped.n - self.escaped.i;
+        (pending, if self.rest.is_empty() { Some(pending) } else { None })
+    }
+}
+
+impl<'a> FusedIterator for EscapeDebug<'a> {}
+
+impl<'a> Display for EscapeDebug<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut pending = self.clone();
+        while let Some(c) = pending.next() {
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
+fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
+    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`
