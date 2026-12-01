@@ -1897,6 +1897,38 @@ impl Cx<'_> {
         })
     }
 
+    /// Whether t is a trait object type under a binder of its own (its text names lifetimes none of which is the
+    /// fn's, `'static` or `'_`: the binder's, which the text keeps) and want the same with lifetimes written: one of
+    /// its instances, as `dyn for<'a> Tr<&'a ()>` is a `dyn Tr<&'static ()>`
+    pub fn hr_dyn_instance(&self, t: Ty, want: Ty) -> bool {
+        let x = self.prog.tn(t);
+        if !x.contains("dyn ") || !self.apart_in_lifetimes(t, want) {
+            return false;
+        }
+        let mut named = vec![];
+        let mut it = x.char_indices().peekable();
+        while let Some((i, c)) = it.next() {
+            if c == '\'' {
+                let mut j = i + 1;
+                while let Some(&(k, d)) = it.peek() {
+                    if d.is_alphanumeric() || d == '_' {
+                        j = k + d.len_utf8();
+                        it.next();
+                    } else {
+                        break;
+                    }
+                }
+                named.push(x[i..j].to_string());
+            }
+        }
+        // (and want writes a lifetime where t names one: an elided one there is the object's own binder's
+        // (`dyn Fn(&u8, &u8)` is no instance of `dyn for<'b> Fn(&'b u8, &'b u8)`))
+        let wanted = self.prog.tn(want).matches('\'').count();
+        !named.is_empty() && named.iter().all(|l| l == "'static" || l != "'_" && !self.rg.lt_names.iter().any(|n| n == l))
+            && named.iter().any(|l| l != "'static")
+            && wanted >= named.len()
+    }
+
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
     pub fn apart_in_lifetimes(&self, a: Ty, b: Ty) -> bool {
         let (x, y) = (self.prog.tn(a), self.prog.tn(b));
@@ -3432,7 +3464,7 @@ impl Cx<'_> {
                     }
                     // (a higher-ranked closure trait object where one of its instances is written: `&dyn Fn(&i32) ->
                     // &i32` as a `&dyn Fn(&'static i32) -> &'static i32`, a subtype (codegen/sub-principals-in-codegen))
-                    if t != ty && self.hr_dyn_subtype(t, ty) {
+                    if t != ty && (self.hr_dyn_subtype(t, ty) || self.hr_dyn_instance(t, ty)) {
                         t = ty;
                     }
                     // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)

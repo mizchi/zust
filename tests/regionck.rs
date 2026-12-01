@@ -8332,3 +8332,12 @@ fn part104_projections_of_bounds_under_binders_as_type_arguments() {
     errors_at("trait MyTrait<'a> { type Output; }\nfn bar<'a, T>() -> &'a () where T: 'a { &() }\npub fn none<'a, T>() -> &'a () where for<'x> T: MyTrait<'x> { bar::<<T as MyTrait<'a>>::Output>() }\npub fn wrong<'a, 'b, T>() -> &'a () where for<'x> T: MyTrait<'x>, <T as MyTrait<'b>>::Output: 'a { bar::<<T as MyTrait<'a>>::Output>() }\npub fn stat<'a, T: 'a>() -> &'static () where for<'x> T: MyTrait<'x> { bar::<'static, <T as MyTrait<'a>>::Output>() }\nfn main() {}\n", &[(3, "may not live long enough"), (4, "may not live long enough"), (5, "lifetime may not live long enough")], "hr projection targs");
     errors_at("trait MyTrait<'a> { type Output; }\nfn bar<'a, T>() -> &'a () where T: 'a { &() }\npub fn right<'a, 'b, T>() -> &'a () where for<'x> T: MyTrait<'x>, <T as MyTrait<'a>>::Output: 'a { bar::<<T as MyTrait<'a>>::Output>() }\npub fn tstat<'a, T: 'static>() -> &'a () where for<'x> T: MyTrait<'x> { bar::<<T as MyTrait<'a>>::Output>() }\npub fn ta<'a, T: 'a>() -> &'a () where for<'x> T: MyTrait<'x> { bar::<<T as MyTrait<'a>>::Output>() }\nfn main() {}\n", &[], "hr projection targs given");
 }
+
+#[test]
+fn part104_trait_objects_under_binders_as_their_instances() {
+    // (`&dyn for<'a> Tr<&'a ()>` as `&dyn Tr<&'static ()>`, by a cast or a `let`: one of its instances
+    // (traits/trait-upcasting/multiple-supertraits-modulo-binder); the other way is E0308; each checked against rustc
+    // 1.97)
+    errors_at("pub trait Tr<T> { fn hi(&self) -> u8 { 1 } }\nimpl<T> Tr<T> for () {}\npub fn a() -> u8 {\n    let a = &() as &'static dyn for<'a> Tr<&'a ()>;\n    let b = a as &'static dyn Tr<&'static ()>;\n    let c: &dyn Tr<&'static ()> = a;\n    b.hi() + c.hi()\n}\nfn main() {}\n", &[], "dyn binder instances");
+    errors_at("pub trait Tr<T> { fn hi(&self) -> u8 { 1 } }\nimpl<T> Tr<T> for () {}\npub fn h(a: &'static dyn Tr<&'static ()>) -> u8 { let c: &dyn for<'x> Tr<&'x ()> = a; c.hi() }\nfn main() {}\n", &[(3, "mismatched types")], "dyn binder instances apart");
+}
