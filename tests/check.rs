@@ -3564,6 +3564,18 @@ fn std_function_and_macro_reexports_in_check_and_build() {
 }
 
 #[test]
+fn macro_wrapper_reexport_collision() {
+    let mut session = Session::new(Options::default());
+    let wrap = "macro_rules! wrap { ($item:item) => { $item }; }";
+    let src = format!("pub use std::panic;\n{wrap}\nwrap![ #[macro_export] macro_rules! panic {{ () => {{}} }} ];\nfn main() {{}}");
+    let d = session.check(&src);
+    assert!(d.iter().any(|d| d.line == 3 && d.col == 24 && d.msg.contains("E0255")), "{d:?}");
+
+    let discard = src.replace("=> { $item }", "=> {}");
+    assert!(session.check(&discard).is_empty());
+}
+
+#[test]
 fn use_paths_with_a_lone_colon_or_a_bad_token_in_a_list() {
     // (rustc 1.100, at its line and column: `use std:fs::File;` is "expected `::`, found `:`" at the `:`, and
     // `use x::{A. B};` "expected one of `,`, `::`, `as`, or `}`, found `.`" at the `.`)

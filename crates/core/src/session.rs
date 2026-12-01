@@ -13286,9 +13286,9 @@ fn export_beside_std_reexport(src: &str) -> Option<String> {
             b"use" if depth == 0 => {
                 let mut leaves = vec![];
                 k = use_tree_names(b, &toks, &close, k + 1, &mut vec![], &mut leaves);
-                for (name, path, _, module_only) in leaves {
+                for (name, path, at, module_only) in leaves {
                     if !module_only && std_macro_reexport(&path) {
-                        imports.push(name);
+                        imports.push((name, toks[at].1));
                     }
                 }
                 export_attr = false;
@@ -13306,7 +13306,12 @@ fn export_beside_std_reexport(src: &str) -> Option<String> {
         export_attr = false;
         k += 1;
     }
-    let (name, at) = definitions.into_iter().find(|(n, _)| imports.contains(n))?;
+    // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
+    // including a definition passed through an item macro. A synthesized name can point at its import.
+    let (name, import_at) = imports.into_iter().find(|(name, _)| exported.iter().any(|n| n.as_bytes() == *name))?;
+    let at = definitions.into_iter().find(|(n, _)| *n == name).map(|(_, at)| at).or_else(|| {
+        (0..toks.len()).find(|&i| t(i) == b"macro_rules" && t(i + 1) == b"!" && t(i + 2) == name).map(|i| toks[i].1)
+    }).unwrap_or(import_at);
     let line = src[..at].bytes().filter(|&c| c == b'\n').count() + 1;
     let col = src[..at].rsplit('\n').next()?.chars().count() + 1;
     Some(format!("{line}:{col}: the name `{}` is defined multiple times (E0255)", std::str::from_utf8(name).ok()?))
