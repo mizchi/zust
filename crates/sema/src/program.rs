@@ -1062,6 +1062,7 @@ fn gat_split(gn: &[&str]) -> (usize, usize) {
 pub const HOLE: u8 = 250;
 /// the key mark of a closure's fn-pointer instance in the instance table (not a type parameter)
 pub const FNPTR_MARK: u8 = 251;
+const FNONCE_MARK: u8 = 252;
 
 /// A lifted closure ([`crate::closure`])
 #[derive(Clone)]
@@ -1097,6 +1098,8 @@ pub struct Inst {
     pub sig: FnSig,
     /// a closure with no captures called through a fn pointer: no environment parameter (`let f: fn(i32) -> i32 = |x| x;`)
     pub fnptr: bool,
+    /// The by-value call entry takes ownership of the closure environment.
+    pub once: bool,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -1474,10 +1477,26 @@ impl Insts {
             args: args.clone(),
             sig,
             fnptr: false,
+            once: false,
         });
         self.map.insert((base, args), id);
         self.pending.push(id);
         Ok(id)
+    }
+
+    pub fn request_once(&mut self, prog: &Program, target: u32) -> u32 {
+        let base = self.body_of(target);
+        let args = self.get(target).map_or_else(Vec::new, |i| i.args.clone());
+        let mut key = args.clone();
+        key.push(Ty::Param(FNONCE_MARK));
+        if let Some(&id) = self.map.get(&(base, key.clone())) { return id; }
+        let mut sig = self.sig(prog, target).clone();
+        sig.symbol.push_str("#once");
+        let id = self.n_fns + self.list.len() as u32;
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true });
+        self.map.insert((base, key), id);
+        self.pending.push(id);
+        id
     }
 
     /// The fn-pointer instance of a closure with no captures: its signature without the environment parameter
@@ -1495,7 +1514,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)

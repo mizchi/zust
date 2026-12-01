@@ -2489,12 +2489,15 @@ impl Cx<'_> {
                 None => None,
             };
             let env = env.ok_or("closure without environment")?;
+            let first_capture = self.owned.len();
+            let owns_env = sig.symbol.ends_with("#once");
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
                 let a = if by_ref { self.b.ins().load(PTR, mf(), env, off as i32) } else { self.addr_plus(env, off as i32) };
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
                 if !by_ref {
+                    if owns_env { self.own_local(loc, t); }
                     let id = self.bk.locals.len() as u32;
                     self.bk_local(loc, &n, t);
                     if self.bk.locals.len() as u32 > id {
@@ -2513,6 +2516,10 @@ impl Cx<'_> {
                 self.rg_capture(ci, loc, t);
                 self.scopes.last_mut().unwrap().push((n, loc, t));
             }
+            // Locals unwind in reverse order. Environment fields drop in declaration order.
+            self.owned[first_capture..].reverse();
+            // Drop explicit arguments before the captures owned by the implicit self parameter.
+            self.owned.rotate_left(first_capture);
         }
         if self.is_main && self.prog.panic_handler.is_none() && self.prog.index.contains_key("__exr_rt_init") {
             let _ = self.call_named("__exr_rt_init", vec![Ty::Unit], &[], SP);
@@ -3168,7 +3175,7 @@ impl Cx<'_> {
                         }
                     }
                     // (#144: the binding's type as the generic body has it, for gen_ty)
-                    if self.prog.gen_tracked() {
+                    if self.prog.gen_tracked() || !self.gen_params.is_empty() {
                         let g = match ann_ty {
                             Some(t) => self.gen_ann(t),
                             None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
@@ -3413,7 +3420,11 @@ impl Cx<'_> {
                     self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
+                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
                     self.bind(name.clone(), ty, v);
+                    if opaque_once {
+                        if let Some((loc, _)) = self.lookup(&name) { self.bk.opaque_once.push(loc); }
+                    }
                     self.bk_def_named(&name, &srcs, init);
                     self.rg_let(&name, ann_ty.as_ref(), init, rg_init);
                     self.rg.let_sp = let_sp0;
@@ -4392,10 +4403,10 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// Param, for the method lookup of #144 (Cx::gen_params): only when the program has such impls, and not of a closure's
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
-    if !prog.gen_tracked() {
+    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
+    if !prog.gen_tracked() && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) {
         return vec![];
     }
-    let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let mut out = vec![];
     // (a closure's body: its captures that are root's parameters (ClosureDef::param_caps), and its own parameters whose
     // types the closure's signature writes with root's type parameters alone (`|x: &T|`; one inferred, `|t|`, is its own

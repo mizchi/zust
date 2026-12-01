@@ -373,6 +373,8 @@ pub struct Bk {
     pub fnonce_sure: Vec<usize>,
     /// The types of such closures
     pub fnonce: Vec<Ty>,
+    /// Bindings whose opaque return type exposes only FnOnce, even when the hidden closure implements Fn.
+    pub opaque_once: Vec<Loc>,
     /// Where the closures of fnmut / fnonce are written
     pub clo_at: Vec<(Ty, Sp)>,
     /// Loans the region check found must outlive a region of locals' types (sorted by loan): those locals hold them
@@ -4063,6 +4065,11 @@ impl Cx<'_> {
         }
     }
 
+    pub(crate) fn call_moves_capture(&self, e: &Expr, name: &str) -> bool {
+        let Expr::Call(func, _) = e else { return false };
+        self.bk_rooted_at(func, name).is_some_and(|(_, t)| t.is_some_and(|t| self.consumes_closure(func, t)))
+    }
+
     /// A closure captures the local n: by value it is moved (or copied), by reference it is borrowed (mutably if the
     /// closure assigns it) and the closure holds the loan
     ///
@@ -4108,11 +4115,29 @@ impl Cx<'_> {
         // (a `let` that destructures the capture moves only the parts that are not Copy, both for the closure that
         // may be `FnOnce` and for the one that surely is)
         let prog = self.prog;
-        if (by_move || move_kw) && !self.bk_ty(t).0 && !self.bk.fnonce_exprs.contains(&ca) && (crate::ast_closure::moves_capture_by(c, &[n.to_string()], &|p, _| pat_moves(prog, p, t, 0)) || self.bk_may_consume(body, n)) {
-            self.bk.fnonce_exprs.push(ca);
-        }
-        if (by_move || move_kw) && !self.bk_ty(t).0 && !self.bk.fnonce_sure.contains(&ca) && crate::ast_closure::moves_capture_by(c, &[n.to_string()], &|p, _| pat_moves(prog, p, t, 0)) {
-            self.bk.fnonce_sure.push(ca);
+        if (by_move || move_kw) && !self.bk_ty(t).0 {
+            let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &|e, names, pat| {
+                if names.is_empty() { return false; }
+                let (place, method) = match strip_paren(e) {
+                    Expr::Call(..) => return self.call_moves_capture(e, n),
+                    Expr::MethodCall(recv, m, ..) => (&**recv, Some(m)),
+                    place @ (Expr::Path(..) | Expr::Field(..)) => (place, None),
+                    _ => return false,
+                };
+                let Some((p, Some(pt))) = self.bk_rooted_at(place, n) else { return false };
+                if p.proj.iter().any(|p| !matches!(p, Proj::Field(_))) { return false; }
+                if let Some(m) = method {
+                    let Ty::Struct(sid) = pt else { return false };
+                    let id = prog.self_method_of(sid, m).or_else(|| prog.self_default_method(sid, m));
+                    if !id.is_some_and(|id| {
+                        let sig = &prog.sigs[id as usize];
+                        sig.has_self && matches!(sig.params.first(), Some(Ty::Struct(_)))
+                    }) { return false; }
+                }
+                pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0))
+            });
+            if !self.bk.fnonce_exprs.contains(&ca) && (moves || self.bk_may_consume(body, n)) { self.bk.fnonce_exprs.push(ca); }
+            if moves && !self.bk.fnonce_sure.contains(&ca) { self.bk.fnonce_sure.push(ca); }
         }
         for (p, pt, mode, _) in &mut paths {
             // (stop at an index, and a move closure at a deref: it captures the reference. So does a shared reference held by

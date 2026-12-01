@@ -2510,8 +2510,10 @@ impl Cx<'_> {
         }
         // (`self` by value out of a capture held by value (`move || foo.unwrap()`): the value moves to a temporary
         // and the capture's slot becomes empty)
-        if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && self.needs_drop(st) && self.zeroable(st) {
-            if let Expr::Path(_, p) = strip_paren(recv) {
+        if !matches!(recv_ty, Ty::Ref(..)) && recv_temp.is_none() && !through_ref && !via_deref && self.needs_drop(st) && self.zeroable(st) {
+            let mut root = strip_paren(recv);
+            while let Expr::Field(base, ..) = root { root = strip_paren(base); }
+            if let Expr::Path(_, p) = root {
                 if ident_of(p).and_then(|id| self.lookup(id).map(|(l, _)| (id, l))).is_some_and(|(id, l)| self.is_value_cap(id, l)) {
                     let tmp = self.temp(st);
                     self.copy(tmp, recv_v, st);
@@ -5074,13 +5076,17 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call_fn(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
+        self.call_fn_mode(id, recv, args, turbofish, expected, span, false)
+    }
+
+    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool) -> R<V> {
         // (a compound assignment's: taken here, so that a call among its arguments does not)
         let act = self.bk.activate.take();
         let t0 = self.bk.call_temps.len();
         self.rg.depth += 1;
         let ha = std::mem::replace(&mut self.bk.hold_args, act.is_some());
         let aa0 = std::mem::take(&mut self.bk.arg_acts);
-        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span);
+        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);
         let arg_acts = std::mem::replace(&mut self.bk.arg_acts, aa0);
         self.bk.hold_args = ha;
         // (the arguments are evaluated and their loans still live: the reservation ends, the `&mut` loan is taken)
@@ -5139,7 +5145,7 @@ impl Cx<'_> {
         Some((Some(v), t))
     }
 
-    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
+    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
         // (the receiver's region tree is this call's: the calls in the arguments must not take it)
@@ -6106,7 +6112,11 @@ impl Cx<'_> {
         let prev = crate::traits::EXPLICIT_ARGS.with(|e| e.replace(explicit));
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
-        let (target, sig) = r?;
+        let (mut target, sig) = r?;
+        if once {
+            target = self.insts.lock().unwrap().request_once(self.prog, target);
+            self.requested.push(target);
+        }
         // (a closure given as a value: by its type, now evaluated (vals holds the receiver or the builder first))
         if self.spawns(id) && self.user_code {
             let (ai, vi) = match (self.prog.names[id as usize] == "__core_spawn", recv.is_some()) {
@@ -6611,7 +6621,7 @@ impl Cx<'_> {
     /// probe's steps are the same either way (ref_impl_walk). None for any other expression, or where the program has
     /// no impls for references to dispatch to
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
-        if !self.prog.gen_tracked() || depth > 8 {
+        if depth > 8 || (self.gen_params.is_empty() && !self.prog.gen_tracked()) {
             return None;
         }
         match e {
