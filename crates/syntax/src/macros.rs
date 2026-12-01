@@ -702,9 +702,12 @@ fn bound_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
         return angle_end(t, j + 1);
     }
     if word_at(t, j, "for") {
+        if j != i { return None; }
         j = angle_end(t, j + 1)?;
     }
-    if word_at(t, j, "dyn") { return None; }
+    // In 2015 a modifier or a binder has already selected a trait path, where
+    // `dyn` can be an identifier. At the start of a bound it has special syntax.
+    if word_at(t, j, "dyn") && !(punct_at(t, i, '?') || word_at(t, i, "for")) { return None; }
     path_end(t, j, edition)
 }
 
@@ -3897,6 +3900,12 @@ mod env_tests {
             assert_eq!(expand(2021, "ty", input), Ok(false), "{input}");
             assert!(expand(2015, "ty", input).is_err(), "{input}");
         }
+        for input in ["impl ?dyn", "impl ?dyn::Trait", "impl ?dyn<u8>", "Send + for<'a> dyn"] {
+            assert_eq!(expand(2015, "ty", input), Ok(true), "{input}");
+            assert!(expand(2021, "ty", input).is_err(), "{input}");
+        }
+        assert_eq!(expand(2015, "ty", "impl ?dyn Trait"), Ok(false));
+        assert!(expand(2015, "ty", "impl ?for<'a> dyn").is_err());
         for input in ["A::*", "A::{B}", "Send + A::<B>::{}"] {
             assert_eq!(expand(2021, "ty", input), Ok(false), "{input}");
         }
