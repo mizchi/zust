@@ -1715,13 +1715,15 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     // (a generic item's own parameters, `fn f<X>(x: X) -> X { .. }`: from its name to the end of its body; and the
     // input of `stringify!` / `concat!`, which is text: (first token, last token, the name or None for any))
     let mut kept: Vec<(usize, usize, Option<&[u8]>)> = vec![];
+    // (a module's body: only one inside the glob's block, not the module the glob itself is in)
+    let mut inner_mods: Vec<(usize, usize)> = vec![];
     for k in 0..toks.len().saturating_sub(2) {
         if (is_id(k, b"stringify") || is_id(k, b"concat")) && is_sym(k + 1, b'!') && matches!(s[toks[k + 2].1], b'(' | b'[' | b'{') && close[k + 2] != usize::MAX {
             kept.push((k + 2, close[k + 2], None));
         }
         // (a module's body inside the block, `mod inner { .. }`: it sees none of the block's imports)
         if is_id(k, b"mod") && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') && close[k + 2] != usize::MAX {
-            kept.push((k + 2, close[k + 2], None));
+            inner_mods.push((k + 2, close[k + 2]));
         }
         if [&b"fn"[..], b"struct", b"enum", b"impl", b"trait", b"type"].iter().any(|w| is_id(k, w)) {
             let lt = if is_sym(k + 1, b'<') { k + 1 } else if toks[k + 1].0 == 0 && k + 2 < toks.len() && is_sym(k + 2, b'<') { k + 2 } else { continue };
@@ -1762,7 +1764,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             if after_path || def || next_colon || (k >= 1 && is_sym(k - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
                 continue;
             }
-            if kept.iter().any(|&(a, b, n)| a < k && k <= b && n.is_none_or(|n| n == tok(k))) {
+            if kept.iter().any(|&(a, b, n)| a < k && k <= b && n.is_none_or(|n| n == tok(k))) || inner_mods.iter().any(|&(a, b)| o < a && a < k && k <= b) {
                 path_of.remove(&k);
                 continue;
             }
