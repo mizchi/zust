@@ -242,6 +242,22 @@ impl<T: ?Sized> Option<Box<T>> {
     }
 }
 
+// (an `Option<Vec<T>>`'s: its slice (regex-syntax's `self.literals.as_deref()`))
+impl<T> Option<Vec<T>> {
+    pub fn as_deref<G>(&self) -> Option<&[T]> {
+        match self {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Option<&mut [T]> {
+        match self {
+            Some(v) => Some(v.as_mut_slice()),
+            None => None,
+        }
+    }
+}
+
 // (an `Option<String>`'s: its `&str`)
 impl Option<String> {
     pub fn as_deref<G>(&self) -> Option<&str> {

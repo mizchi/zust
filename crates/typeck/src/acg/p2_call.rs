@@ -4508,6 +4508,27 @@ impl Cx<'_> {
             };
             same_self = cands.iter().copied().filter(|&c| self.prog.sigs[c as usize].self_ty == own.self_ty || unify(c)).collect();
             if same_self.len() <= 1 {
+                // (an instance the argument picks, where the path names the type without arguments: `Formatter::from(self)`
+                // with `From<&ast::Error> for Formatter<ast::ErrorKind>` beside `From<&hir::Error> for
+                // Formatter<hir::ErrorKind>` (regex-syntax's error.rs), the one whose parameter the argument fits)
+                if let (None, false, [a]) = (recv, own.has_self, args) {
+                    if let Some(at) = self.peek(a).filter(|&t| !self.prog.has_param(t)) {
+                        let fits = |c: u32| {
+                            let cs = &self.prog.sigs[c as usize];
+                            cs.params.len() == 1 && self.prog.match_ty(cs.params[0], at, &mut vec![None; cs.generics.len()])
+                        };
+                        let base = |t: Option<Ty>| match t {
+                            Some(Ty::Struct(s)) => Some(self.prog.base_of(s)),
+                            _ => None,
+                        };
+                        if base(own.self_ty).is_some() && !fits(id) {
+                            let alt: Vec<u32> = cands.iter().copied().filter(|&c| c != id && base(self.prog.sigs[c as usize].self_ty) == base(own.self_ty) && fits(c)).collect();
+                            if let [c] = alt[..] {
+                                return c;
+                            }
+                        }
+                    }
+                }
                 return id;
             }
             &same_self

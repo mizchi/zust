@@ -2963,9 +2963,16 @@ impl Inf<'_> {
         let prog = self.prog;
         let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
         let s0 = &prog.sigs[id as usize];
+        // (also, for a path call (no receiver), impls for other instances of the type: `Formatter::from(self)` with
+        // `From<&ast::Error> for Formatter<ast::ErrorKind>` beside `From<&hir::Error> for Formatter<hir::ErrorKind>`
+        // (regex-syntax's error.rs), the instance the argument picks)
+        let same_ty = |t: Option<Ty>| {
+            t == s0.self_ty
+                || skip == 0 && matches!((t, s0.self_ty), (Some(Ty::Struct(a)), Some(Ty::Struct(b))) if prog.base_of(a) == prog.base_of(b))
+        };
         let same = |c: &u32| {
             let s = &prog.sigs[*c as usize];
-            s.has_self == s0.has_self && s.self_ty == s0.self_ty && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
+            s.has_self == s0.has_self && same_ty(s.self_ty) && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
         };
         let Some(cands) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1 && c.iter().all(same)) else {
             return id;
