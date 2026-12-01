@@ -7784,3 +7784,13 @@ fn part91_gat_bounds_under_binders_of_their_own() {
     errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\n\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\n\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\n\nimpl Gat for () {\n    type Gat<'a> = &'a str;\n}\n\nfn main() {}\n", &[(14, "implementation of `Lengthen` is not general enough")], "an impl for one lifetime");
     errors_at("trait Lengthen<T> {\n    fn lengthen(self) -> T;\n}\nimpl<'a, 'b> Lengthen<&'b u8> for &'a u8 {\n    fn lengthen(self) -> &'b u8 { &0 }\n}\nimpl<'a> Lengthen<&'a str> for &'a str {\n    fn lengthen(self) -> &'a str { self }\n}\ntrait Gat {\n    type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;\n}\nimpl Gat for () {\n    type Gat<'a> = &'a u8;\n}\ntrait Plain {\n    type Gat<'a>: Lengthen<Self::Gat<'a>>;\n}\nimpl Plain for () {\n    type Gat<'a> = &'a str;\n}\nfn main() {}\n", &[], "an impl for two lifetimes, and a bound under no binder");
 }
+
+#[test]
+fn part93_gat_lifetimes_bounded_by_static() {
+    // (`type Y<'a: 'static>;` projected with a lifetime the struct or the fn does not bound by 'static: E0478 at the
+    // projection (generic-associated-types/unsatisfied-item-lifetime-bound.rs, rustc 1.97); the impl's `where 'a:
+    // 'static` is what the declaration's generic list asks, no stricter requirement (E0276))
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nstruct D<'a> { f: <() as X>::Y<'a> }\nfn main() {}\n", &[(7, "lifetime bound not satisfied")], "a struct's field");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nfn g<'a>(_x: <() as X>::Y<'a>) {}\nfn main() {}\n", &[(7, "lifetime bound not satisfied")], "a fn's parameter");
+    errors_at("pub trait X {\n    type Y<'a: 'static>;\n}\nimpl X for () {\n    type Y<'a> = &'a () where 'a: 'static;\n}\nstruct D<'a: 'static> { f: <() as X>::Y<'a> }\nstruct E { f: <() as X>::Y<'static> }\nfn g<'a>(_x: <() as X>::Y<'a>) where 'a: 'static {}\nfn main() {}\n", &[], "lifetimes bounded by 'static, and 'static itself");
+}

@@ -1989,7 +1989,13 @@ impl Session {
                 });
                 if let Some(d) = decl {
                     let dt = src.get(d.start..d.end).unwrap_or("");
-                    if !word(dt, "where") {
+                    // (a declaration whose generic list bounds its parameters, `type Y<'a: 'static>;`, may give what the
+                    // impl's `where 'a: 'static` asks: not compared)
+                    let inline = dt.trim_start().strip_prefix("type ").and_then(|r| {
+                        let r = r.trim_start()[name.len()..].trim_start();
+                        r.strip_prefix('<').map(|g| g.split('>').next().unwrap_or("").contains(':'))
+                    });
+                    if !word(dt, "where") && inline != Some(true) {
                         return Err(format!("{}:1: impl has stricter requirements than trait (E0276)", it.line));
                     }
                     // (both with a `where`: an outlives between the GAT's own lifetimes that the declaration's do not
@@ -3072,6 +3078,9 @@ impl Session {
         // (a GAT bound under a binder in a where clause, `for<'a> T: Get<Value<'a> = ()>` with `type Value<'a> where Self:
         // 'a`: a closure in the fn's body asks it of T for every 'a (generic-associated-types/collectivity-regression.rs))
         if let Some(e) = gat_hr_bound_value_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if let Some(e) = gat_static_lifetime_error(&sums, &src, &items, user) {
             return Err(e);
         }
         if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
@@ -14980,6 +14989,103 @@ fn gat_binder_outlives_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     Ok(None)
+}
+
+/// E0478: a GAT whose lifetime must outlive 'static (`type Y<'a: 'static>;`), projected in a struct's field or a free
+/// fn's signature with a lifetime of the item's that is not known to (`f: <() as X>::Y<'a>` of `struct D<'a>`,
+/// generic-associated-types/unsatisfied-item-lifetime-bound.rs), at the projection. Read from the texts: GATs with one
+/// generic parameter, a lifetime bounded by 'static, of the program's traits; a lifetime the item bounds by 'static
+/// (`struct D<'a: 'static>`, `where 'a: 'static`) is fine
+fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut gats: Vec<String> = vec![];
+    for ii in 0..user.min(items.len()) {
+        let ItemKind::TraitMember(_) = items[ii].kind else { continue };
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        if !raw.contains("'static") {
+            continue;
+        }
+        let t = blank_comments(raw);
+        let Some(r) = t.trim_start().strip_prefix("type ") else { continue };
+        let r = r.trim_start();
+        let name: String = r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let Some(g) = r[name.len()..].trim_start().strip_prefix('<') else { continue };
+        let Some(g) = g.split('>').next() else { continue };
+        let g: String = g.chars().filter(|c| !c.is_whitespace()).collect();
+        // (`'a:'static`, alone)
+        if g.starts_with('\'') && !g.contains(',') && g.split_once(':').is_some_and(|(_, b)| b.split('+').any(|x| x == "'static")) {
+            gats.push(name);
+        }
+    }
+    if gats.is_empty() {
+        return None;
+    }
+    for ii in 0..user.min(items.len()) {
+        if items[ii].kind != ItemKind::Normal {
+            continue;
+        }
+        let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+        let t = blank_comments(raw);
+        let body = t.trim_start();
+        let body = body.strip_prefix("pub ").unwrap_or(body).trim_start();
+        // (a struct's whole text; a fn's header)
+        let scope = if body.starts_with("struct ") || body.starts_with("enum ") {
+            t.as_str()
+        } else if body.starts_with("fn ") {
+            &t[..t.find('{').unwrap_or(t.len())]
+        } else {
+            continue;
+        };
+        let b = scope.as_bytes();
+        for g in &gats {
+            for (i, _) in scope.match_indices(&format!("::{g}")) {
+                let after = i + 2 + g.len();
+                if b.get(after).is_some_and(|&c| id(c)) {
+                    continue;
+                }
+                let rest = scope[after..].trim_start();
+                let Some(r) = rest.strip_prefix('<') else { continue };
+                let arg = r.split(['>', ',']).next().unwrap_or("").trim();
+                if !arg.starts_with('\'') || arg == "'static" || arg == "'_" {
+                    continue;
+                }
+                // (a lifetime the item bounds by 'static)
+                let tight: String = scope.chars().filter(|c| !c.is_whitespace()).collect();
+                if tight.contains(&format!("{arg}:'static")) {
+                    continue;
+                }
+                // (the projection's start: `<T as X>` back to its `<`, or the path's first segment)
+                let mut s0 = i;
+                if i > 0 && b[i - 1] == b'>' {
+                    let mut d = 0i32;
+                    let mut j = i;
+                    while j > 0 {
+                        j -= 1;
+                        match b[j] {
+                            b'>' => d += 1,
+                            b'<' => {
+                                d -= 1;
+                                if d == 0 {
+                                    s0 = j;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    while s0 > 0 && id(b[s0 - 1]) {
+                        s0 -= 1;
+                    }
+                }
+                let abs = items[ii].start + s0;
+                let line = src[..abs].matches('\n').count() + 1;
+                let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
+                return Some(format!("{line}:{col}: lifetime bound not satisfied: `{g}` asks `{arg}: 'static` (E0478)"));
+            }
+        }
+    }
+    None
 }
 
 /// A GAT whose bound is under a binder of its own and names the GAT again (`type Gat<'a>: for<'b> Lengthen<Self::Gat<'b>>;`),
