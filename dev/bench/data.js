@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796129476446,
+  "lastUpdate": 1796129481535,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -126928,6 +126928,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 178.961,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ff887c4af218730503a6a6ebf61c0d23310d27b2",
+          "message": "Region check part 96: false lifetime errors of real crates (implied bounds of Self, Self::X of trait impls, captures of closures) (higher-ranked bounds, 54) (#513)\n\nRegion check part 96: false lifetime errors of real crates (implied bounds of Self, Self::X of trait impls, captures of closures) (higher-ranked bounds, 54)",
+          "timestamp": "2026-12-01T21:40:44+09:00",
+          "tree_id": "08fa63dbfb5d7844f6473632463b61dab3acc1da",
+          "url": "https://github.com/mizchi/zust/commit/ff887c4af218730503a6a6ebf61c0d23310d27b2"
+        },
+        "date": 1796129480697,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.712,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.344,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.753,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 32.434,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.765,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.565,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 18.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 312.88,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 180.918,
             "unit": "MiB"
           }
         ]
