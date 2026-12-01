@@ -2,6 +2,25 @@
 use zustc::{Options, Session};
 
 #[test]
+fn body_error_column_on_an_items_first_line() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    for (prefix, body, expected) in [
+        ("fn f(x: u8) -> u8 { x } ", "fn g(y: u16) -> u16 { let q: u8 = y; 0 }", (1, 59)),
+        ("/* あ */  ", "fn g(y: u16) -> u16 { let q: u8 = y; 0 }", (1, 44)),
+        ("fn f() {} ", "fn g(y: u16) -> u16 {\n    let q: u8 = y; 0 }", (2, 17)),
+    ] {
+        let diagnostics = s.check(&format!("{prefix}{body}\nfn main() {{}}"));
+        let d = diagnostics.iter().find(|d| d.msg.contains("mismatched types")).unwrap();
+        assert_eq!((d.line, d.col), expected, "{prefix}{body}");
+    }
+    let src = "fn main() { fn inner() { let x = String::new(); drop(x); drop(x); } inner(); }";
+    let diagnostics = s.check(src);
+    let d = diagnostics.iter().find(|d| d.msg.contains("use of moved value")).unwrap();
+    assert_eq!((d.line, d.col), (1, 63));
+    assert!(d.msg.contains("(moved at 1:54)"), "{d:?}");
+}
+
+#[test]
 fn reports_all_errors_and_recovers() {
     let src = "enum E { A(i64), B }\nfn f(e: E) -> i64 {\n    match e {\n        E::A(x, y) => x,\n        E::B => 0,\n    }\n}\nfn g() -> bool { 1 }\nfn h() -> u8 { 2 }\nfn main() {}\n";
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
@@ -642,6 +661,33 @@ fn feature_gated_attributes_and_abis() {
     }
     // (a stable `doc` / `repr`: no gate)
     assert_eq!(first("#[doc = \"x\"]\n#[repr(C)]\nstruct S;\nfn main() {}\n"), None);
+}
+
+#[test]
+fn linkage_attribute_argument_feature_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    for (attr, item, feat, line, col, message) in [
+        ("#[link(name = \"m\", /*注*/ cfg(false))]", "extern \"C\" {}", "link_cfg", 1, 26, "link cfg is unstable"),
+        ("#[used(linker)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(linker)]` is currently unstable"),
+        ("#[used(r#compiler,)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(compiler)]` is currently unstable"),
+        ("#[link(name = \"cfg(foo)\",\n  /* note */ cfg(any(unix, windows)))]", "extern \"C\" {}", "link_cfg", 2, 14, "link cfg is unstable"),
+    ] {
+        let src = format!("{attr}\n{item}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((line, col, format!("{message} (E0658)"))));
+        assert_eq!(first(&format!("#![feature({feat})]\n{src}")), None);
+    }
+    assert_eq!(first("#[used]\nstatic X: u8 = 0;\n#[link(name = \"cfg(foo)\")]\nextern \"C\" {}\nfn main() {}"), None);
+}
+
+#[test]
+fn gated_attr_stops_before_macro_input_in_a_function_body() {
+    let src = r##"#[doc = r#"]"#]
+#[doc = stringify!(#[used(linker)])]
+fn main() { let _ = stringify!(#[used(linker)]); }"##;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 /// unused_imports reads a `use` past its outer attributes: `#[deprecated] #[cfg(not(FALSE))] use std::fs;` is unused;
@@ -2543,6 +2589,30 @@ fn link_names_and_members_rustc_rejects() {
 }
 
 #[test]
+fn documented_associated_type_in_macro_expansion() {
+    let src = r#"
+macro_rules! members {
+    () => {
+        /// Error type.
+        #[doc = "May contain a closing ] in its documentation."]
+        type Error;
+        fn make() -> Result<Self, Self::Error>;
+    };
+}
+trait Fallible: Sized { members!(); }
+struct W;
+impl Fallible for W {
+    type Error = u8;
+    fn make() -> Result<Self, Self::Error> { Err(42) }
+}
+fn main() { assert_eq!(W::make().err(), Some(42)); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn elided_lifetimes_and_foreign_bodies() {
     // (E0726, and a fn with a body in an extern block, at the lines rustc 1.100 reports them)
     let first = |src: &str| {
@@ -3306,24 +3376,28 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let div = |l: usize, c: usize| e(l, c, "attempt to divide `1_u8` by zero");
     let max1 = |l: usize, c: usize| over(l, c, "u8::MAX + 1_u8");
     assert_eq!(all(src), vec![div(1, 18), max1(2, 24), div(3, 17), max1(4, 26), max1(5, 16), max1(6, 16), max1(8, 22)]);
-    // (one zustc cannot place is still an error, at its constant's line: through an associated constant (rustc's is
-    // at that constant), from a macro (rustc's is in its body))
+    // Referenced associated constants and macro-generated declarations point to the failing operator.
     let src = "struct T;\nimpl T {\n    const W: u8 = 0 - 1;\n}\nconst X: u8 = T::W + 0;\nmacro_rules! k {\n    ($n:ident) => {\n        const $n: u8 = 255 + 1;\n    };\n}\nk!(M);\nfn main() {}\n";
-    let d = all(src);
-    assert_eq!(d.iter().map(|d| d.0).collect::<Vec<_>>(), vec![5, 11], "{d:?}");
-    assert!(d[0].2.ends_with("attempt to compute `0_u8 - 1_u8`, which would overflow (E0080)") && d[1].2.ends_with("attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)"), "{d:?}");
-    // (not when another constant has the same error placed and this one does not read it: A's and T::W's (at X's
-    // line, zustc's place; rustc's is at W, 4:19))
+    assert_eq!(all(src), vec![over(3, 19, "0_u8 - 1_u8"), max1(8, 24)]);
+    // Independent constants with identical messages both have a primary diagnostic.
     let src = "const A: u8 = 200 + 100;\nstruct T;\nimpl T {\n    const W: u8 = 200 + 100;\n}\nconst X: u8 = T::W + 0;\nfn main() {}\n";
-    assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8"), (6, 1, "in constant `X`: attempt to compute `200_u8 + 100_u8`, which would overflow (E0080)".to_string())]);
+    assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8"), over(4, 19, "200_u8 + 100_u8")]);
     // (one a macro writes that reads a constant whose error is placed: that one's only)
     let src = "const Y: u8 = 200 + 100;\nmacro_rules! k {\n    ($n:ident) => {\n        const $n: u8 = Y + 0;\n    };\n}\nk!(X);\nfn main() {}\n";
     assert_eq!(all(src), vec![over(1, 15, "200_u8 + 100_u8")]);
-    // (through `&`, `==`, `^` / `|` and `!` of an associated constant that fails: at each one's line (zustc's place;
-    // rustc's is at W, 3:19, with a note at each))
+    // These uses all report the operation in the same associated constant.
     let src = "struct T;\nimpl T {\n    const W: u8 = 255 + 1;\n}\nconst X: u8 = T::W & 1;\nconst B: bool = T::W == 0;\nconst C: u8 = T::W ^ 1 | 0;\nconst D: u8 = !T::W;\nfn main() {}\n";
-    let at = |l: usize, n: &str| (l, 1, format!("in constant `{n}`: attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)"));
-    assert_eq!(all(src), vec![at(5, "X"), at(6, "B"), at(7, "C"), at(8, "D")]);
+    assert_eq!(all(src), vec![max1(3, 19)]);
+    let src = "macro_rules! unused { () => { const A: u8 = 1 / 0; }; }\nconst A: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15)]);
+    let src = "static mut A: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(1, 20)]);
+    let src = "const B: u8 = 255+1;\nconst A: u8 = if false { B } else { 255+1 };\nfn main() { let _ = A; }";
+    assert_eq!(all(src), vec![max1(1, 15), max1(2, 37)]);
+    let src = "struct S { bytes: [u8; 2] }\nconst _: u8 = 255+1;\nconst _: (u8, u8) = (1, 255+1);\nconst X: S = S { bytes: [0, 255+1] };\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15), max1(3, 25), max1(4, 29)]);
+    let src = "#![allow(arithmetic_overflow)]\nstruct T<X>(X);\nimpl<X> T<X> { const BAD: u8 = 255+1; }\nfn main() {}";
+    assert!(all(src).is_empty());
     // (the declaration, not one in a comment or a string)
     let src = "// const A: u8 = 1 / 0;\n/* const A: u8 = 1 / 0; */\nconst S: &str = \"const A: u8 = 1 / 0;\";\nconst A: u8 = 255 + 1;\nfn main() {}\n";
     assert_eq!(all(src), vec![max1(4, 15)]);
@@ -3808,9 +3882,15 @@ fn a_parse_error_in_a_macro_expansion_is_at_the_token_of_the_rule() {
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let x = 5 \"\";\n    }}\n}\nfn main() {\n    m!();\n}\n"), Some((3, 19)));
     assert_eq!(at("macro_rules! t {\n    () => ( String ; );\n}\nfn main() {\n    let _i: Vec<t!()>;\n}\n").map(|p| p.0), Some(2));
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let xs = 1;\n        let y = 5 x;\n    }}\n}\nfn main() {\n    m!();\n}\n"), Some((4, 19)));
-    // (a token the arguments could have brought, or one the rules have twice: at the call)
+    // (a token the arguments could have brought stays at the call)
     assert_eq!(at("macro_rules! m {\n    ($e:tt) => {{\n        let x = 5 $e;\n    }}\n}\nfn main() {\n    m!(x);\n}\n").map(|p| p.0), Some(7));
-    assert_eq!(at("macro_rules! m {\n    () => {{ let y = 5 x; }};\n    (a) => {{ let x = 1; }};\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(6));
+    assert_eq!(at("macro_rules! m {\n    () => {{ let y = 5 x; }};\n    (a) => {{ let x = 1; }};\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(2));
+    assert_eq!(at(r#"macro_rules! bad { () => { let _ = ";"; let x = ; } }
+fn main() { bad!{} }"#), Some((1, 49)));
+    assert_eq!(at("macro_rules! bad { (ok) => { let other = 1; }; () => { let y = 1;\n    let x = ; } }\nfn main() { bad!{} }"), Some((2, 13)));
+    let src = "macro_rules! bad { () => { let _ = \"éé\"; let x = ; } }\nfn main() { bad!{} }";
+    let col = src[..src.find("= ;").unwrap() + 2].chars().count() + 1;
+    assert_eq!(at(src), Some((1, col)));
     // (other characters than ASCII in the rules)
     assert_eq!(at("macro_rules! m {\n    () => {{\n        let \u{e9} = 5 \"\";\n    }}\n}\nfn main() {\n    m!();\n}\n").map(|p| p.0), Some(3));
 }
@@ -4420,7 +4500,7 @@ fn unused_parens_levels() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let e = |line: usize, col: usize, what: &str| Some((line, col, format!("unnecessary parentheses around {what}")));
     // (the review's finding each is for: 1 the crate's `warnings`, 2 an item's deny under the crate's allow, 4 strings
-    // and comments, 5 the lint and `warnings` apart, 6 modules, impls and traits)
+    // and comments, 5 the lint and `warnings` apart, 6 modules, impls and traits, 7 source scopes and activation)
     for (finding, src, want) in [
         (1, "#![deny(warnings)]\n#![allow(warnings)]\nfn main() { let _ = (1); }\n", None),
         (1, "#![deny(warnings)]\n#![warn(warnings)]\nfn main() { let _ = (1); }\n", None),
@@ -4447,6 +4527,16 @@ fn unused_parens_levels() {
         (6, "#![deny(warnings)]\n#[allow(warnings)]\nmod m {\n    pub fn f() { let _ = (1); }\n}\nfn main() { m::f(); }\n", None),
         (6, "#![deny(warnings)]\nstruct S;\n#[allow(warnings)]\nimpl S {\n    fn f() { let _ = (1); }\n}\nfn main() { S::f(); }\n", None),
         (6, "#![deny(warnings)]\nmod m {\n    #![allow(warnings)]\n    pub fn f() { let _ = (1); }\n}\nfn main() { m::f(); let _ = (2); }\n", e(6, 29, "assigned value")),
+        (7, "#![deny(unused_parens)]\n#[allow(unused_parens)]\nmod allowed {\n    fn f() { let _ = (1); }\n} fn main() { let _ = (2); }\n", e(5, 23, "assigned value")),
+        (7, "#![deny(unused_parens)]\n#[allow(unused_parens)] mod a { pub fn ok() { let _ = (1); } } mod b { pub fn bad() { let _ = (2); } }\nfn main() {}\n", e(2, 95, "assigned value")),
+        (7, "#[allow(unused_parens)] mod outer { #[deny(unused_parens)] mod inner { pub fn bad() { let _ = (1); } } }\nfn main() {}\n", e(1, 95, "assigned value")),
+        (7, "#[deny(unused_parens)] mod outer { #[allow(unused_parens)] mod inner { pub fn ok() { let _ = (1); } } pub fn bad() { let _ = (2); } }\nfn main() {}\n", e(1, 126, "assigned value")),
+        (7, "struct S;\n#[deny(unused_parens)] impl S { fn f() { let _ = (3); } }\nfn main() {}\n", e(2, 50, "assigned value")),
+        (7, "fn main() {\n    #[deny(unused_parens)]\n    let _ = (17);\n}\n", e(3, 13, "assigned value")),
+        (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    #[allow(unused_parens)] let _ = (1);\n    let _ = (2);\n}\n", e(5, 13, "assigned value")),
+        (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    let _ = (1);\n}\n", e(4, 13, "assigned value")),
+        (7, "#![deny(unused_parens)]\nfn f(_: (u8)) { #![allow(unused_parens)] }\nfn main() {}\n", None),
+        (7, "struct S;\nimpl S {\n    fn f(_: (u8)) { #![deny(unused_parens)] }\n}\nfn main() {}\n", e(3, 13, "type")),
     ] {
         let d = s.check(src);
         match want {
@@ -4454,6 +4544,9 @@ fn unused_parens_levels() {
             Some(w) => assert_eq!(d.first().map(|d| (d.line, d.col, d.msg.clone())), Some(w), "finding {finding}: {src:?}"),
         }
     }
+    let padded = format!("// {}\n#![deny(unused_parens)]\nfn main() {{ let _ = (1); }}", "x".repeat(4500));
+    let ds = s.check(&padded);
+    assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.clone())), e(3, 21, "assigned value"));
 }
 
 #[test]

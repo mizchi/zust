@@ -102,14 +102,14 @@ impl Cx<'_> {
         let Some(fp) = self.prog.field_priv.as_deref() else { return Ok(()) };
         // (the root crate's own code: line_base is the item's line before its first, a dependency's is tagged above
         // 1 << 20)
-        if !self.user_code || at.line == 0 || self.line_base >= 1 << 20 {
+        if !self.user_code || at.line == 0 || self.origin.line_base >= 1 << 20 {
             return Ok(());
         }
         let base = self.prog.structs[sid as usize].base.unwrap_or(sid);
         let name = &self.prog.structs[base as usize].name;
         let Some((what, fs)) = fp.fields.get(name.as_str()) else { return Ok(()) };
         let Some(&(_, scope)) = fs.iter().find(|f| f.0 == fname) else { return Ok(()) };
-        match fp.module_of(self.line_base + at.line) {
+        match fp.module_of(self.origin.line_base + at.line) {
             Some(site) if !fp.within(site, scope) => Err(self.at(at, format!("field `{fname}` of {what} `{name}` is private (E0616)"))),
             _ => Ok(()),
         }
@@ -119,13 +119,13 @@ impl Cx<'_> {
     /// module it is visible within (Program::field_priv)
     pub(crate) fn method_privacy(&self, sid: u32, mname: &str, at: Sp) -> R<()> {
         let Some(fp) = self.prog.field_priv.as_deref() else { return Ok(()) };
-        if !self.user_code || at.line == 0 || self.line_base >= 1 << 20 {
+        if !self.user_code || at.line == 0 || self.origin.line_base >= 1 << 20 {
             return Ok(());
         }
         let base = self.prog.structs[sid as usize].base.unwrap_or(sid);
         let Some(ms) = fp.methods.get(self.prog.structs[base as usize].name.as_str()) else { return Ok(()) };
         let Some(&(_, scope)) = ms.iter().find(|f| f.0 == mname) else { return Ok(()) };
-        match fp.module_of(self.line_base + at.line) {
+        match fp.module_of(self.origin.line_base + at.line) {
             Some(site) if !fp.within(site, scope) => Err(self.at(at, format!("method `{mname}` is private (E0624)"))),
             _ => Ok(()),
         }
@@ -443,7 +443,7 @@ impl Cx<'_> {
             Expr::Path(_, p) if self.const_of(e).is_some() && ident_of(p).is_none_or(|id| self.lookup(id).is_none()) => {
                 let ci = self.const_of(e).unwrap();
                 let ci = self.pick_const_expr(e, ci, None);
-                let (v, t) = self.const_value(e, ci)?;
+                let (v, t) = self.const_value(e, ci, None)?;
                 match v {
                     Some(a) if t.is_agg() => Ok(Place::Mem(a, 0, t)),
                     Some(v) => {
@@ -959,6 +959,33 @@ impl Cx<'_> {
         }
     }
 
+    /// e is `recv.clone()` of a derived `Clone` (its result t a struct whose type derives it), recv a place reached
+    /// from a local through derefs, references taken and fields (`(**(&lock)).clone()`, `(*self.x).clone()`): that
+    /// local
+    pub(crate) fn derived_clone_of_place(&self, e: &Expr, t: Ty) -> Option<u32> {
+        // (`S::clone(&lock)` as written, which derived_ufcs makes a block of: its argument)
+        let recv: &Expr = match strip_paren(e) {
+            Expr::MethodCall(recv, m, _, args, _) if m == "clone" && args.is_empty() => recv,
+            Expr::Call(f, args) if args.len() == 1 && matches!(strip_paren(f), Expr::Path(None, p) if p.segs.len() == 2 && p.segs[1].name == "clone") => &args[0],
+            _ => return None,
+        };
+        let Ty::Struct(sid) = t else { return None };
+        let base = self.prog.base_of(sid);
+        if !self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Clone")) {
+            return None;
+        }
+        let mut x: &Expr = recv;
+        for _ in 0..16 {
+            match x {
+                Expr::Paren(i) | Expr::Ref(_, i) | Expr::Field(i, _, _) => x = i,
+                Expr::Unary(op, i, _) if op == "*" => x = i,
+                Expr::Path(None, p) => return ident_of(p).and_then(|n| self.bk_local_of(n)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn expr(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (no value has an unsized type: `&S { .. }` where `&S<[T]>` is expected makes an `S<[T; N]>`, then coerced)
         let expected = expected.filter(|t| !t.is_dst_struct());
@@ -1064,6 +1091,23 @@ impl Cx<'_> {
             if self.bk.frames.len() == n && *t != Ty::Never && self.bk_on() && !self.bk_ty(*t).1 && !self.bk_opaque_call(e) {
                 if let Some(f) = self.bk.frames.last_mut() {
                     f.truncate(k);
+                }
+            } else if self.bk.frames.len() == n && self.bk_on() && self.derived_clone_of_place(e, *t).is_some() {
+                // (a derived `Clone`'s `clone()` of a place (`SignalData::clone(&lock)` of a guard, as `(**(&lock)).clone()`
+                // (derived_ufcs), signal-hook-registry): a copy of what the place holds, not its borrow. What the
+                // place's local holds stands for it)
+                let mut l = self.derived_clone_of_place(e, *t).unwrap();
+                // (through a reference local (derived_ufcs' `let __q: &S = &lock;`): what it points to holds, not its
+                // loan (bk_copy_out_of))
+                if matches!(self.bk.locals[l as usize].ty, Ty::Ref(..)) && !self.bk.locals[l as usize].via_ref {
+                    l = self.bk_copy_out_of(l, *t);
+                }
+                let refs = self.bk.locals[l as usize].refs;
+                if let Some(f) = self.bk.frames.last_mut() {
+                    f.truncate(k);
+                    if refs {
+                        f.push(borrowck::Src::Local(l));
+                    }
                 }
             } else if self.bk.frames.len() == n && self.bk_on() {
                 // (a copy out of an overloaded deref of a local (`let c = *sc;` with `sc: StepCursor<'c>`, `Target =
@@ -1453,8 +1497,7 @@ impl Cx<'_> {
                 let ci = self.const_of(e).unwrap();
                 // (`<&S>::C`: of consts of one name in more impls, the one of the impl it names)
                 let ci = self.pick_const_expr(e, ci, expected);
-                self.const_hint = expected;
-                self.const_value(e, ci)
+                self.const_value(e, ci, expected)
             }
             Expr::Path(..) if self.fn_item(e).is_some() => {
                 let id = self.fn_item(e).unwrap();
@@ -3523,17 +3566,22 @@ impl Cx<'_> {
         }
         let mut caps = vec![];
         let mut copy_caps = vec![];
+        let mut capture_modes = Vec::with_capacity(cd.captures.len());
         for (i, n) in cd.captures.iter().enumerate() {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
-            let by_move = cd.moved.get(i).copied().unwrap_or(false);
+            let by_move = cd.moved.get(i).copied().unwrap_or(false) || matches!(t, Ty::Struct(_)) && crate::ast_closure::moves_capture_places(c, std::slice::from_ref(n), &|e, names, _| {
+                !names.is_empty() && self.call_moves_capture(e, n)
+            });
+            capture_modes.push(by_move);
             let ct = if by_move { t } else { Ty::Ptr(true, intern(t)) };
             sol[cd.n_parent + i] = Some(ct);
             caps.push((loc, t));
             // (a guard's checks of the arm's bindings (bk_ev) of a closure's captures: only a mutable borrow)
             let gc = std::mem::replace(&mut self.bk.guard_cap, true);
-            copy_caps.push(self.bk_capture(c, n, loc, t, by_move));
+            let consumes_param = cd.consumed_params.contains(&(i as u64));
+            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param));
             self.bk.guard_cap = gc;
         }
         // (a capture held by value (a `move` closure's) of a local not declared `mut`, which the body assigns or borrows
@@ -3541,7 +3589,7 @@ impl Cx<'_> {
         if self.bk_on() && self.bk.fnmut_exprs.contains(&(c as *const Expr as usize)) {
             let Expr::Closure(_, _, _, body, _) = c else { unreachable!() };
             for (i, n) in cd.captures.iter().enumerate() {
-                if !cd.moved.get(i).copied().unwrap_or(false) {
+                if !capture_modes[i] {
                     continue;
                 }
                 let immutable = self.lookup(n).and_then(|(loc, _)| self.bk.by_loc.get(&loc).copied()).is_some_and(|l| self.bk.locals[l as usize].mutable == Some(false));
@@ -3770,7 +3818,12 @@ impl Cx<'_> {
                         let (copy, refs) = self.bk_ty(lt);
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
-                        if (!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs) {
+                        // (or a local that is a shared reference, used through derefs of it only (`|&(a, b)|
+                        // &source.as_ref()[a..b]` with `source: &'a Source` bound by a match): edition 2021 captures
+                        // `*source` by reference, a reborrow of what it points to, which is what the local holds (the
+                        // summary takes a parameter so, Closure::deref))
+                        let deref_only = fs.is_empty() && matches!(lt, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, &name);
+                        if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {
                             self.bk.confined.insert(ln, sid);
                             if refs {
                                 self.bk.confined_as.insert(ln, local);
@@ -3888,7 +3941,7 @@ impl Cx<'_> {
         let a = self.temp(st);
         let fields = prog.structs[sid as usize].fields.clone();
         for (i, ((loc, t), (_, ft, off))) in caps.into_iter().zip(fields).enumerate() {
-            if cd.moved.get(i).copied().unwrap_or(false) {
+            if capture_modes[i] {
                 let p = match loc {
                     Loc::Var(v) => Place::Var(v, t),
                     Loc::Zst(_) => Place::Zst(t),
@@ -4078,6 +4131,22 @@ impl Cx<'_> {
     }
 
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
+        let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
+        let k = match self.vtables.iter().position(|x| *x == fns) {
+            Some(k) => k,
+            None => {
+                self.vtables.push(fns);
+                self.vtables.len() - 1
+            }
+        };
+        let vt = self.vtable_sym(k as u32);
+        let fat = self.temp(Ty::Ref(false, intern(Ty::Dyn(crate::types::intern_str(crate::types::dyn_autos(tr).0)))));
+        self.b.ins().store(mf(), v, fat, 0);
+        self.b.ins().store(mf(), vt, fat, 8);
+        Ok(fat)
+    }
+
+    pub(super) fn vtable_entries(&mut self, t: Ty, tr: &str, (size, align): (u32, u32), span: Sp) -> R<Vec<u32>> {
         // (a `str` / `[T]` has no size for a vtable to give: `"test" as &dyn Any`, a `&[u8]` as a `&dyn Debug` (E0277,
         // cast/trait-object-size-error-14366.rs); a `dyn` itself is an upcast)
         if matches!(t, Ty::Str | Ty::Slice(_)) {
@@ -4216,8 +4285,8 @@ impl Cx<'_> {
                 }
                 // (`&0 as &dyn Display`: a type formatted by the compiler itself goes through a prelude shim that
                 // formats it with `{}` / `{:?}`)
-                if matches!(tr, "Display" | "Debug") {
-                    let shim = if tr == "Display" { "__exr_dyn_display" } else { "__exr_dyn_debug" };
+                if let Some(owner @ ("Display" | "Debug")) = ds.trait_of.as_deref() {
+                    let shim = if owner == "Display" { "__exr_dyn_display" } else { "__exr_dyn_debug" };
                     if let Some(&sid) = self.prog.index.get(shim) {
                         let (fid, _) = self.resolve_call(sid, &recv, vec![Some(t)], None, span)?;
                         fns.push(fid);
@@ -4257,24 +4326,12 @@ impl Cx<'_> {
         fns.push(de);
         // (then the size and the alignment: a struct with this type as its unsized tail places the tail by them,
         // size_of_val reads them)
-        let (size, align) = self.prog.size_align(t);
         if size > VT_LIT_MAX {
             return err(span, format!("`{}` is too large for a trait object ({size} bytes)", self.prog.tn(t)));
         }
         fns.push(VT_LIT | size);
         fns.push(VT_LIT | align);
-        let k = match self.vtables.iter().position(|x| *x == fns) {
-            Some(k) => k,
-            None => {
-                self.vtables.push(fns);
-                self.vtables.len() - 1
-            }
-        };
-        let vt = self.vtable_sym(k as u32);
-        let fat = self.temp(Ty::Ref(false, intern(Ty::Dyn(crate::types::intern_str(tr)))));
-        self.b.ins().store(mf(), v, fat, 0);
-        self.b.ins().store(mf(), vt, fat, 8);
-        Ok(fat)
+        Ok(fns)
     }
 
     /// Calls the vtable's idx-th entry. fat is the address of the `&dyn`'s (data, vtable)
@@ -5170,17 +5227,60 @@ impl Cx<'_> {
         r
     }
 
+    pub(crate) fn opaque_once_expr(&self, expr: &Expr) -> bool {
+        if self.prog.opaque_binds.is_empty() { return false; }
+        let id = match strip_paren(expr) {
+            Expr::Path(None, p) => return !self.bk.opaque_once.is_empty() && ident_of(p).and_then(|n| self.lookup(n)).is_some_and(|(loc, _)| self.bk.opaque_once.contains(&loc)),
+            Expr::Call(f, _) => self.callee(f).map(|p| p.0),
+            Expr::MethodCall(r, m, ..) => self.peek(r).and_then(|t| match self.strip_refs(t) {
+                Ty::Struct(s) => self.prog.self_method_of(s, m),
+                _ => None,
+            }),
+            Expr::Block(_, _, b) => return matches!(b.stmts.last(), Some(Stmt::Expr(v, false)) if self.opaque_once_expr(v)),
+            Expr::If(_, b, els) => return matches!(b.stmts.last(), Some(Stmt::Expr(v, false)) if self.opaque_once_expr(v)) || els.as_deref().is_some_and(|e| self.opaque_once_expr(e)),
+            _ => None,
+        };
+        id.is_some_and(|id| self.returns_fn_once(id))
+    }
+
+    fn returns_fn_once(&self, id: u32) -> bool {
+        self.prog.opaque_binds.get(&id).is_some_and(|bs|
+            bs.iter().any(|(t, _)| t == "FnOnce") && !bs.iter().any(|(t, _)| t == "Fn" || t == "FnMut"))
+    }
+
+    pub(crate) fn consumes_closure(&self, func: &Expr, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        let base = self.prog.base_of(sid);
+        let Some(cid) = self.prog.closure_of_struct.get(&base) else { return false };
+        if self.bk.fnonce.contains(&ty) { return true; }
+        // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
+        if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
+            if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
+                let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(kind, _, _)| kind));
+                if let Some(first) = kinds.next() {
+                    return first == "FnOnce" && kinds.all(|k| k == "FnOnce");
+                }
+            }
+        }
+        // A factory's trailing closure retains its exposed trait through a struct field.
+        let parent = self.prog.closures[cid].parent;
+        let exposed_once = self.root != parent && self.returns_fn_once(parent)
+            && matches!(self.prog.sigs[parent as usize].ret, Ty::Struct(s) if self.prog.base_of(s) == base);
+        exposed_once || self.opaque_once_expr(func)
+    }
+
     fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
-        // A call does not move (Fn / FnMut are called by reference). A temporary is owned until the end of the statement
+        // Hold a temporary callee while its arguments are evaluated.
         self.bk_frame();
+        let mut temporary = None;
         let (v, mut t) = if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
             let p = self.place(func)?;
             self.read(p)
         } else {
             let r = self.expr(func, None)?;
             if let (Some(v), t) = r {
-                self.own_temp(v, t);
+                temporary = self.own_temp(v, t).and_then(|_| self.temps.last().copied());
             }
             r
         };
@@ -5188,6 +5288,7 @@ impl Cx<'_> {
         let Some(mut v) = v else {
             return err(SP, "expected a function");
         };
+        let raw_callee = (v, t);
         loop {
             match t {
                 Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => break,
@@ -5201,12 +5302,13 @@ impl Cx<'_> {
         }
         let args: Vec<&Expr> = cargs.iter().collect();
         // (an `FnOnce` closure called by name: the call takes it (E0382 when it is called again))
-        if matches!(t, Ty::Struct(_)) && self.bk.fnonce.contains(&t) && is_place_expr(func) && self.peek(func) == Some(t) {
+        let consume = !matches!(raw_callee.1, Ty::Ref(..)) && self.consumes_closure(func, t);
+        if consume && is_place_expr(func) && self.peek(func) == Some(raw_callee.1) {
             self.bk_acc(func, borrowck::Acc::Move);
         }
         // (an `FnMut` closure called by name: a `&mut` of it (E0596 when it is not `mut`); through a reference, a `&mut`
         // of what it points to (E0596 behind a `&`))
-        if matches!(t, Ty::Struct(_)) && self.bk.fnmut.contains(&t) && !self.bk.fnonce.contains(&t) && is_place_expr(func) {
+        if matches!(t, Ty::Struct(_)) && self.bk.fnmut.contains(&t) && !consume && is_place_expr(func) {
             // (through every reference to it: `&&mut c` is behind a `&`, `&mut &mut c` is not)
             let mut ft = self.peek(func);
             let mut x: &Expr = func;
@@ -5304,7 +5406,6 @@ impl Cx<'_> {
                     }
                     return err(SP, format!("expected a function, found `{}`", self.prog.tn(t)));
                 };
-                let recv = (v, Ty::Ptr(true, intern(t)));
                 // (a closure made where nothing was expected, a parameter of it a reference: its signature's regions
                 // are one for all its calls (rustc's inference variables), not each call's own)
                 let base = self.prog.base_of(sid);
@@ -5314,7 +5415,28 @@ impl Cx<'_> {
                     }
                     self.rg.shared_clo = Some((base, self.clo_ret_param.iter().find(|x| x.0 == base).map(|x| x.1)));
                 }
-                let r = self.call_fn(cid, Some(recv), &args, None, expected, SP);
+                // Move a place into a temporary before evaluating the arguments. An argument can return
+                // from the enclosing function or assign the original place a new closure.
+                let owner = if !consume || !self.needs_drop(raw_callee.1) {
+                    None
+                } else if temporary.is_some() {
+                    temporary
+                } else {
+                    if raw_callee.1.is_agg() {
+                        let tmp = self.temp(raw_callee.1);
+                        self.copy(tmp, raw_callee.0, raw_callee.1);
+                        v = tmp;
+                    }
+                    self.mark_moved(func);
+                    self.own_temp(if raw_callee.1.is_agg() { v } else { raw_callee.0 }, raw_callee.1);
+                    self.temps.last().copied()
+                };
+                let recv = (v, Ty::Ptr(true, intern(t)));
+                let owns_env = owner.is_some() && matches!(raw_callee.1, Ty::Struct(_));
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env);
+                if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
+                    if owns_env { self.clear_flag(o.flag); } else { self.emit_owned_drop(o); }
+                }
                 self.rg.shared_clo = None;
                 self.rg_took_call(c);
                 // (those regions are in the closure's type, so they last while it is used: the closure holds what the
@@ -5963,7 +6085,7 @@ impl Cx<'_> {
                     }
                 }
                 // (`Foo::tag(&s)`: the trait's method, not an inherent `tag` of the receiver's type)
-                if user {
+                if user || p.segs[0].name == "Hash" && p.segs[1].name == "hash" {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
                 let r = self.expr(m, expected);
@@ -6098,6 +6220,16 @@ impl Cx<'_> {
                 // from a struct's defaults: `W::new(5u64)` of `struct W<T = u8>` infers them)
                 let seg = p.segs[0].clone();
                 let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
+                self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
+            } else if n >= 3
+                && qs.is_none()
+                && self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
+                && !(p.segs[n - 2].args.is_empty() && self.prog.bare_by_defaults(&p.segs[n - 2].name))
+            {
+                // `P::E::inject(&())` (P::E an associated type of a type parameter, a concrete type in the instance,
+                // `Fam<usize>`): the generic impl's type arguments from that type, as of `T::dec(r)`
+                // (normalize-under-binder/issue-62529-1)
+                let ty = crate::parse::Ty::Path(None, Path { global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             }
         }

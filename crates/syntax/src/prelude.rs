@@ -161,6 +161,31 @@ fn method_call_at(src: &[u8], a: usize, b: usize) -> bool {
     (i < a || j > b) && i > 0 && src[i - 1] == b'.' && (i < 2 || src[i - 2] != b'.') && j < src.len() && (src[j] == b'(' || src[j] == b':')
 }
 
+/// Keep the character-set iterator when a `split` argument might be a collection of chars.
+fn split_may_use_char_set(src: &str) -> bool {
+    src.match_indices("split").any(|(i, name)| {
+        if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
+            return false;
+        }
+        let after = src[i + name.len()..].trim_start();
+        let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
+            return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
+        };
+        if arg.starts_with('|') {
+            return false;
+        }
+        for quote in ['\'', '"'] {
+            if let Some((lit, after)) = arg.strip_prefix(quote).and_then(|s| s.split_once(quote)) {
+                let after = after.trim_start();
+                if !lit.contains('\\') && after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')') {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
 fn is_iterator_trait(h: usize) -> bool {
     // (computed once per item: the selection asks for each impl member on every build)
@@ -175,6 +200,17 @@ fn is_iterator_trait(h: usize) -> bool {
             })
             .collect()
     })[h]
+}
+
+/// Deprecated str trims are aliases of the directional string methods.
+pub fn str_method_name(name: &str) -> &str {
+    match name {
+        "trim_left" => "trim_start",
+        "trim_right" => "trim_end",
+        "trim_left_matches" => "trim_start_matches",
+        "trim_right_matches" => "trim_end_matches",
+        _ => name,
+    }
 }
 
 /// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
@@ -298,15 +334,19 @@ fn gated_impl(h: usize) -> Option<&'static str> {
     // (computed once per item, as is_iterator_trait)
     static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
     T.get_or_init(|| {
+        let mut ws = Vec::new();
         items()
             .iter()
             .map(|(it, _, _)| {
                 if !matches!(it.kind, ItemKind::ImplHeader) {
                     return None;
                 }
-                let ws: Vec<&'static str> = it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).collect();
+                ws.clear();
+                ws.extend(it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]));
                 match ws.as_slice() {
                     ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
+                    ["impl", param, bound, "Sized", tr, "for", "mut", target]
+                        if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
@@ -616,7 +656,7 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(before.iter().map(word))
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
-                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
+                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
@@ -1751,17 +1791,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         let mut h: Vec<&'static str> = all.iter().filter_map(|x| x.1.as_deref()).collect();
         // `s.to_uppercase()` / `c.is_alphabetic()` are looked up by the `__exr_str_*` / `__exr_char_*` helper names
         h.extend(helper_suffixes().keys().copied());
+        h.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
         h.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
             "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
             "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn",
+            "split_first", "split_last", "splitn", "split_at_checked",
             "cast_mut", "cast_const",
+            "abort",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2097,6 +2139,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    if sc.has("Hash") {
+        need.insert("__exr_derived_hash");
+    }
     if need.contains("HashSet") {
         need.extend(["HashMap", "keys", "into_iter", "contains_key", "next"]);
     }
@@ -2123,6 +2168,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (a `&CString` coerced to a `&CStr`: CString's Deref, its `as_c_str`)
     if need.contains("CString") && need.contains("CStr") {
         need.insert("as_c_str");
+    }
+    // A type-only projection such as `<str as ToOwned>::Owned` also needs String.
+    if need.contains("Owned") && need.contains("ToOwned") {
+        need.insert("String");
     }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
@@ -2154,7 +2203,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
         })
-        .filter_map(|n| hs.get(n))
+        .filter_map(|n| hs.get(str_method_name(n)))
         .flatten()
         .copied()
         .collect();
@@ -2244,6 +2293,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         && sc.any_pre("split_str", &[".split("], &|user_src: &str| user_src.match_indices(".split(").any(|(i, m)| user_src.as_bytes().get(i + m.len()) != Some(&b'\'')))
     {
         need.extend(["__exr_str_split_str", "Iterator"]);
+    }
+    if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &split_may_use_char_set) {
+        need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
     // (`s.split_ascii_whitespace().collect()`: Split's next)
     if need.contains("split_ascii_whitespace") {
@@ -2354,7 +2406,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`s.split_first()` / `s.split_last()`, and a slice's `to_owned()`, its to_vec: no iterator (#256))
-    for (m, f) in [("split_first", "__exr_slice_split_first"), ("split_last", "__exr_slice_split_last"), ("to_owned", "__exr_slice_to_vec")] {
+    for (m, f) in [
+        ("split_first", "__exr_slice_split_first"),
+        ("split_last", "__exr_slice_split_last"),
+        ("split_at_checked", "__exr_slice_split_at_checked"),
+        ("to_owned", "__exr_slice_to_vec"),
+    ] {
         if need.contains(m) {
             need.insert(f);
         }
@@ -2370,6 +2427,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`&*s` / `&**s` / `&s[..]` with s a String / &String: acg rewrites it to `s.as_str()`)
     if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
+        need.insert("as_str");
+    }
+    if need.contains("String") && need.iter().any(|name| str_method_name(name) != *name) {
         need.insert("as_str");
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
@@ -2463,6 +2523,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("process::exit") {
         need.insert("process_exit");
     }
+    if need.contains("abort") && sc.has("process") {
+        need.insert("process_abort");
+    }
     if sc.has("dbg!") {
         need.extend(FMT_NAMES.iter().copied());
         need.extend(["eprintln", "Debug", "__exr_eprint"]);
@@ -2488,7 +2551,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Range<") && sc.has(".len()") {
         need.insert("ExactSizeIterator");
     }
-    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug")) {
+    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
     }
     // (`x.fmt(f)` / `fmt::Debug::fmt(s, f)` of a value with no fmt of its own (a number, a str, a derive): `{}` / `{:?}`
@@ -2652,6 +2715,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
+        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque"].iter().any(|n| need.contains(n)) {
+            need.insert("copied");
+        }
+        if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
     }
     // (with an adapter chain, the next of its source (Range and so on) is needed too)
     if chain {
@@ -2965,8 +3032,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if !iter_lib && is_iterator_trait(h as usize) {
                     continue;
                 }
-                // Comparison trait declarations only when the user impls one by hand (derives and bounds need no declaration)
-                if !cmp_impl && is_cmp_trait(h as usize) {
+                // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
+                if !cmp_impl && is_cmp_trait(h as usize) && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop")) {
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
@@ -3256,4 +3323,18 @@ fn try_lock_selects_from_with_an_inferred_error_type() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(selected.contains("impl<T> From<PoisonError<T>> for TryLockError<T>"));
     assert!(selected.contains("pub trait From {"));
+}
+
+#[cfg(test)]
+#[test]
+fn manually_drop_clone_selects_its_trait() {
+    let src = "use std::mem::ManuallyDrop; fn main() { let value = ManuallyDrop::new(1u8); let _ = value.clone(); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
+    assert!(selected.contains("pub trait Clone {"));
+
+    let src = "use std::mem::ManuallyDrop; fn main() { let _ = ManuallyDrop::new(1u8); }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
+    assert!(!selected.contains("pub trait Clone {"));
 }

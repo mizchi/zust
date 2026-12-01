@@ -25,16 +25,17 @@ use std::collections::{HashMap, HashSet};
 
 /// Is a value of type `t` Copy in the lowered Rust (scalars, and records / enums / tuples of them)
 pub fn is_copy(t: &Ty, info: &Info) -> bool {
-    copy_rec(t, info, &mut vec![])
+    copy_rec(t, info, &HashMap::new(), &mut vec![])
 }
 
-fn copy_rec(t: &Ty, info: &Info, seen: &mut Vec<String>) -> bool {
+fn copy_rec(t: &Ty, info: &Info, bindings: &HashMap<&str, bool>, seen: &mut Vec<String>) -> bool {
     match t {
         Ty::Array(_) | Ty::Typed(_) | Ty::Str | Ty::Jsx | Ty::Fn(..) => false,
-        Ty::Tuple(ts) => ts.iter().all(|t| copy_rec(t, info, seen)),
+        Ty::Param(p) => bindings.get(p.as_str()).copied().unwrap_or(true),
+        Ty::Tuple(ts) => ts.iter().all(|t| copy_rec(t, info, bindings, seen)),
         Ty::Named(n, targs) => {
             if seen.contains(n) {
-                return true;
+                return false;
             }
             let (params, fields): (&[String], Vec<&Ty>) = if let Some(r) = info.records.get(n) {
                 (&r.params, r.fields.iter().map(|f| &f.1).collect())
@@ -46,28 +47,16 @@ fn copy_rec(t: &Ty, info: &Info, seen: &mut Vec<String>) -> bool {
             } else {
                 return true;
             };
-            let m: HashMap<&str, &Ty> = params.iter().map(|p| p.as_str()).zip(targs.iter()).collect();
+            // Resolve arguments in the caller before entering this declaration. Wrap<Wrap<T>>
+            // is finite; reaching the same declaration through its fields is a layout cycle.
+            let field_bindings = params.iter().map(String::as_str)
+                .zip(targs.iter().map(|t| copy_rec(t, info, bindings, seen))).collect();
             seen.push(n.clone());
-            let ok = fields.iter().all(|f| match f {
-                Ty::Param(p) => m.get(p.as_str()).is_none_or(|t| copy_rec(t, info, seen)),
-                f => copy_rec(&subst(f, &m), info, seen),
-            });
+            let ok = fields.iter().all(|f| copy_rec(f, info, &field_bindings, seen));
             seen.pop();
             ok
         }
         _ => true,
-    }
-}
-
-fn subst(t: &Ty, m: &HashMap<&str, &Ty>) -> Ty {
-    match t {
-        Ty::Param(p) => m.get(p.as_str()).map_or(t.clone(), |t| (*t).clone()),
-        Ty::Array(a) => Ty::Array(Box::new(subst(a, m))),
-        Ty::Typed(a) => Ty::Typed(Box::new(subst(a, m))),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst(t, m)).collect()),
-        Ty::Named(n, a) => Ty::Named(n.clone(), a.iter().map(|t| subst(t, m)).collect()),
-        Ty::Fn(a, r) => Ty::Fn(a.iter().map(|t| subst(t, m)).collect(), Box::new(subst(r, m))),
-        t => t.clone(),
     }
 }
 
@@ -876,6 +865,17 @@ pub fn inplace_pushes(params: &[String], body: &Expr, info: &Info) -> HashSet<Id
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_uses_concrete_arguments_of_nested_records() {
+        let items = crate::parse::Parser::new("type Wrap<T> = { value: T }").file().unwrap();
+        let mut checker = crate::check::Checker::new();
+        checker.check_file(&items, false);
+        assert!(checker.errors.is_empty());
+        let wrap = |t| Ty::Named("Wrap".into(), vec![t]);
+        assert!(is_copy(&wrap(wrap(Ty::I32)), &checker.info));
+        assert!(!is_copy(&wrap(wrap(Ty::Str)), &checker.info));
+    }
 
     fn live_of(src: &str) -> (Live, Vec<Item>) {
         let items = crate::parse::Parser::new(src).file().unwrap();

@@ -1,0 +1,27 @@
+in call
+drop guard
+after call
+3
+drop partial
+partial after
+generic
+drop generic
+generic after
+factory
+drop opaque
+factory after
+factory
+drop opaque
+outer after inner
+outer after call
+factory
+drop opaque
+implicit after inner
+1
+2
+drop argument
+argument
+drop argument
+argument after
+end
+drop repeat

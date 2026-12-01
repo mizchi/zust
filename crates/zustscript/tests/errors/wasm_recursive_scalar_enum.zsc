@@ -1,0 +1,3 @@
+// expect: Chain holds itself: a recursive record or enum cannot cross
+enum Chain { End, Link(Chain) }
+@wasm export fn depth(c: Chain) -> i32 { match c { End => 0, Link(_) => 1 } }

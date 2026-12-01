@@ -355,3 +355,19 @@ fn main() { let _ = a() + b(); }
     assert_eq!(through_memo(&[spaced(base), spaced(&edited), spaced(&again)]), vec![false, true]);
     assert_eq!(through_memo(&[base.to_string(), edited, again]), vec![false, true]);
 }
+
+#[test]
+fn nested_items_keep_their_lines_across_edits() {
+    let src = include_str!("probe/nested_function_items.rs");
+    let mut memo = PrepMemo::default();
+    for input in [src.to_string(), src.replace("y + 2", "y + 3"), src.replace("S(4)", "S(9)")] {
+        let mut fix = vec![];
+        let full = marked(prep_full(&input, &[], &mut fix, None).unwrap());
+        let mut inc_fix = vec![];
+        let inc = prep(&input, &[], &mut inc_fix, None, &mut memo).unwrap();
+        assert_eq!(inc, full);
+        assert_eq!(inc_fix, fix);
+        let add_line = input.lines().position(|s| s.trim_start().starts_with("fn add")).unwrap() + 1;
+        assert!(full.contains(&format!("/*zust:line={add_line}*/fn add")));
+    }
+}

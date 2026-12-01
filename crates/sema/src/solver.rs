@@ -980,26 +980,7 @@ impl Solver<'_> {
             if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false) {
                 continue;
             }
-            let user = |tr: &str| prog.traits.get(tr).is_some_and(|ds| ds.iter().all(|&d| prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < prog.prelude_from)));
-            let trs: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).collect();
-            if !trs.iter().all(|tr| user(tr)) {
-                continue;
-            }
-            let mut hit = None;
-            for it in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
-                let rt = Ty::Ref(*m, crate::types::intern(it));
-                if trs.iter().all(|tr| prog.implements(rt, tr)) {
-                    if hit.is_some() {
-                        hit = None;
-                        break;
-                    }
-                    hit = Some(it);
-                }
-            }
-            if let Some(it) = hit {
-                let k = self.known(it);
-                self.unify(v, k);
-            }
+            self.int_by_traits(v, bounds, Some(*m));
         }
     }
 
@@ -1016,25 +997,41 @@ impl Solver<'_> {
             if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false) {
                 continue;
             }
-            self.int_by_traits(v, bounds);
+            self.int_by_traits(v, bounds, None);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn int_by_traits(&mut self, v: u32, bounds: &[String]) {
-        let user = |tr: &str| self.prog.traits.get(tr).is_some_and(|ds| ds.iter().all(|&d| self.prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from)));
-        let trs: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).filter(|b| user(b)).collect();
-        if trs.is_empty() {
+    fn int_by_traits(&mut self, v: u32, bounds: &[String], by_ref: Option<bool>) {
+        use crate::traits::Ans;
+        let prog = self.prog;
+        let mut own = vec![];
+        for b in bounds {
+            let head = b.split('<').next().unwrap_or(b).trim();
+            if prog.tdb.user.contains(head.rsplit("::").next().unwrap_or(head)) {
+                own.push(b);
+            } else if by_ref.is_some() {
+                return;
+            }
+        }
+        if own.is_empty() {
             return;
         }
         let mut hit = None;
         for t in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
-            if trs.iter().all(|tr| self.prog.implements(t, tr)) {
-                if hit.is_some() {
-                    return;
+            let ty = by_ref.map_or(t, |m| Ty::Ref(m, intern(t)));
+            let mut answer = Ans::Yes;
+            for b in &own {
+                answer = answer.and(prog.tdb.holds_exact(prog, ty, b));
+                if answer == Ans::No {
+                    break;
                 }
-                hit = Some(t);
+            }
+            match answer {
+                Ans::No => {}
+                Ans::Yes if hit.is_none() => hit = Some(t),
+                _ => return,
             }
         }
         if let Some(t) = hit {
@@ -1363,6 +1360,17 @@ impl Solver<'_> {
                 let (base, args) = (sd.base.unwrap(), sd.args.clone());
                 let vars: Vec<u32> = args.into_iter().map(|a| self.known_g(a, pv)).collect();
                 self.adt(base, vars)
+            }
+            // (a fn pointer type that names the parameters, a constructor's field `fn(u8) -> O` or a callee's parameter:
+            // its parameters and result as variables, so a closure coerced to it decides them, `D(|_| 3)`, as a
+            // written `fn(u8) -> _` does)
+            Ty::Fn(f) if self.prog.has_param(t) => {
+                let (ps, r) = (f.params.clone(), f.ret);
+                let n = ps.len() as u32;
+                let vs: Vec<u32> = ps.into_iter().chain([r]).map(|x| self.known_g(x, pv)).collect();
+                let st = self.adt_args.len() as u32;
+                self.adt_args.extend(vs);
+                self.with(Shape::Fnp(st, n))
             }
             Ty::Assoc(a) => {
                 let b = self.known_g(a.base, pv);

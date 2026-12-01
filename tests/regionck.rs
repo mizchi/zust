@@ -65,6 +65,50 @@ fn check(src: &str) -> Vec<(usize, String)> {
     s.check(src).into_iter().map(|d| (d.line, d.msg)).collect()
 }
 
+#[test]
+fn captured_callable_accepts_borrows_local_to_the_closure() {
+    let source = r#"
+struct Counter(u64);
+impl Counter {
+    fn advance(&mut self) -> u64 { self.0 += 1; self.0 }
+}
+std::thread_local! { static SLOT: std::cell::Cell<u64> = std::cell::Cell::new(5); }
+fn with_counter<R>(f: impl FnOnce(&mut Counter) -> R) -> Result<R, std::thread::AccessError> {
+    SLOT.try_with(|slot| {
+        let mut counter = Counter(slot.get());
+        f(&mut counter)
+    })
+}
+fn main() { assert_eq!(with_counter(Counter::advance).unwrap(), 6); }
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let too_specific = source.replace("fn advance(&mut self)", "fn advance(self: &'static mut Self)");
+    let errors = check(&too_specific);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("not general enough"), "{errors:?}");
+}
+
+#[test]
+fn elided_callable_inputs_are_independent() {
+    let source = r#"
+fn same<'a>(_: &'a mut u32, _: &'a mut u32) {}
+fn independent(_: &mut u32, _: &mut u32) {}
+fn call(f: impl FnOnce(&mut u32, &mut u32)) {
+    let mut first = 0;
+    let mut second = 1;
+    f(&mut first, &mut second);
+}
+fn main() { call(independent); }
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("call(independent)", "call(same)"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("not general enough"), "{errors:?}");
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });
@@ -7961,6 +8005,29 @@ fn part96_fn_once_parameters_called_in_a_closure_are_held_by_value() {
     // the fn's (once_cell's get_or_init, rustc 1.97 accepts it); of `F: Fn() -> T` the closure borrows f, which a
     // returned closure may not)
     errors_at("pub struct C<T> {\n    v: Option<T>,\n}\nimpl<T> C<T> {\n    pub fn a<F: FnOnce() -> T>(&self, f: F) -> &T {\n        match self.b(|| Ok::<T, u8>(f())) {\n            Ok(v) => v,\n            Err(_) => loop {},\n        }\n    }\n    pub fn b<F: FnOnce() -> Result<T, E>, E>(&self, f: F) -> Result<&T, E> {\n        let _ = f;\n        Ok(self.v.as_ref().unwrap())\n    }\n}\npub fn make<T, F: FnOnce() -> T>(f: F) -> impl FnOnce() -> T {\n    || f()\n}\npub fn boxed<T: 'static, F: 'static>(f: F) -> Box<dyn FnOnce() -> T> where F: FnOnce() -> T {\n    Box::new(|| f())\n}\nfn main() {}\n", &[], "FnOnce");
+    errors_at(r#"struct Cell<T> { value: T }
+impl<T> Cell<T> {
+    fn get_or_init<F>(&self, f: F) -> &T
+    where F: FnOnce() -> T,
+    {
+        match self.try_init(|| Ok::<T, u8>(f())) {
+            Ok(value) => value,
+            Err(_) => unreachable!(),
+        }
+    }
+    fn try_init<F, E>(&self, f: F) -> Result<&T, E>
+    where F: FnOnce() -> Result<T, E>,
+    {
+        let _ = f()?;
+        Ok(&self.value)
+    }
+}
+fn wrap<F: FnOnce() -> u8>(f: F) -> impl FnOnce() -> u8 { || f() }
+fn main() {
+    let cell = Cell { value: 42u8 };
+    assert_eq!(*cell.get_or_init(|| 1), wrap(|| 42)());
+}
+"#, &[], "FnOnce instantiated with a Copy closure");
 }
 
 #[test]
@@ -7979,6 +8046,18 @@ fn part96_review_captures_and_self_assoc_in_other_shapes() {
     // them apart, `Self::Out<'a>` is no `Self::Out<'b>`)
     errors_at("pub fn f() {\n    let mut n = 1u8;\n    let r = Some(()).map(|_| {\n        let ref x = n;\n        x\n    }).unwrap();\n    n = 2;\n    println!(\"{} {}\", r, n);\n}\nfn main() {}\n", &[(7, "cannot assign to `n` because it is borrowed")], "let ref");
     errors_at("pub fn make<F: FnOnce() + Copy>(f: F) -> impl FnOnce() { || f() }\nfn main() {}\n", &[(1, "")], "FnOnce + Copy");
+    errors_at(r#"trait IndirectCopy: Copy {}
+impl<T: Copy> IndirectCopy for T {}
+fn make<F: FnOnce() -> u8 + IndirectCopy>(f: F) -> impl FnOnce() -> u8 { || f() }
+fn main() { let _ = make(|| 42)(); }
+"#, &[(3, "E0373")], "FnOnce with Copy inherited from a supertrait");
+    errors_at(r#"fn wrap<F: FnOnce() -> u8>(f: F) -> impl FnOnce() -> u8 { || f() }
+fn escapes() -> impl FnOnce() -> u8 {
+    let local = 42u8;
+    wrap(|| local)
+}
+fn main() { let _ = escapes()(); }
+"#, &[(1, "E0373")], "FnOnce wrapper holds a callback borrowing a local");
     errors_at("pub trait T {\n    type Out<'a>;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b>;\n}\nimpl T for () {\n    type Out<'a> = &'a u8;\n    fn cast<'a, 'b>(x: Self::Out<'a>) -> Self::Out<'b> {\n        x\n    }\n}\nfn main() {}\n", &[(8, "lifetime may not live long enough")], "a GAT's lifetimes");
 }
 
@@ -8135,4 +8214,155 @@ fn part99_returned_borrows_through_overloaded_derefs() {
     // (a temporary Box's content reached through its `as_ref`, and a local Vec's element through `first`, are still
     // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
     errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
+}
+
+#[test]
+fn part100_builtin_methods_through_mut_references_to_shared_references() {
+    // (a slice's or a str's method through `&mut &'a [u8]` (`s.split_at(i)`, `&**s`): the reborrow lives as long as the
+    // shared reference it is through, not the `&mut` (quick-xml's `self.split_at(i)` in `impl XmlSource<'a> for &'a
+    // [u8]`, rustc 1.97 accepts each))
+    errors_at("pub trait Src<'a> {\n    fn read(&mut self, i: usize) -> &'a [u8];\n}\nimpl<'a> Src<'a> for &'a [u8] {\n    fn read(&mut self, i: usize) -> &'a [u8] {\n        let (bytes, rest) = self.split_at(i);\n        *self = rest;\n        bytes\n    }\n}\npub fn f<'a>(s: &mut &'a [u8]) -> &'a [u8] {\n    let (b, r) = s.split_at(1);\n    *s = r;\n    b\n}\npub fn g<'a>(s: &mut &'a [u8]) -> &'a [u8] {\n    let b = &s[..1];\n    b\n}\npub fn h<'a>(s: &mut &'a [u8]) -> &'a u8 {\n    s.first().unwrap()\n}\npub fn k<'a>(s: &mut &'a str) -> &'a str {\n    let r = s.trim();\n    r\n}\nfn main() {}\n", &[], "shared");
+    // (through a `&mut` the reborrow lives no longer than the reference it is behind, and a shared one's region is
+    // still its own (rustc 1.97 at lines 2, 5 and 8))
+    errors_at("pub fn a<'a, 'm>(s: &'m &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn b<'a, 'm>(s: &'m mut &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn c<'a>(v: &'a [u8]) -> &'static [u8] {\n    v.split_at(1).0\n}\npub fn d<'a, 'm>(s: &'m mut &'a str) -> &'m str {\n    s.trim()\n}\nfn main() {}\n", &[(2, "`'m` must outlive `'a`"), (5, "`'m` must outlive `'a`"), (8, "`'a` must outlive `'static`")], "mut");
+}
+
+#[test]
+fn part100_deref_only_captures_of_shared_reference_locals() {
+    // (a closure's capture of a local that is a shared reference, used through derefs only (`|&(a, b)| Name { source:
+    // &source.as_ref()[a..b] }` with `source: &'a Source` bound by a match): edition 2021 captures `*source` by
+    // reference, a reborrow of what it points to (mime's `Params::next`, rustc 1.97 accepts it))
+    errors_at("pub enum Source {\n    Atom(u8, &'static str),\n    Dynamic(String),\n}\nimpl Source {\n    fn as_ref(&self) -> &str {\n        match *self {\n            Source::Atom(_, s) => s,\n            Source::Dynamic(ref s) => s,\n        }\n    }\n}\npub struct Name<'a> {\n    source: &'a str,\n}\npub enum Inner<'a> {\n    Custom { source: &'a Source, params: std::slice::Iter<'a, (usize, usize)> },\n    None,\n}\npub struct Params<'a>(Inner<'a>);\nimpl<'a> Iterator for Params<'a> {\n    type Item = Name<'a>;\n    fn next(&mut self) -> Option<Name<'a>> {\n        match self.0 {\n            Inner::Custom { source, ref mut params } => params.next().map(|&(a, b)| Name { source: &source.as_ref()[a..b] }),\n            Inner::None => None,\n        }\n    }\n}\npub fn f<'a>(source: &'a Source, it: &mut std::slice::Iter<'a, (usize, usize)>) -> Option<&'a str> {\n    it.next().map(|&(a, b)| &source.as_ref()[a..b])\n}\nfn main() {}\n", &[], "deref");
+    // (a closure that uses the reference itself still borrows it (E0373), and what it points to is still checked
+    // (E0515, rustc 1.97 at lines 9 and 16))
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn a<'a>(o: Option<&'a S>, it: Option<u8>) -> Option<&'a &'a S> {\n    match o {\n        Some(source) => it.map(|_| &source),\n        None => None,\n    }\n}\npub fn b<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => it.map(|_| source.get()),\n        None => None,\n    }\n}\nfn main() {}\n", &[(9, "closure may outlive the current function, but it borrows `source`"), (16, "`st` is dropped")], "borrows");
+}
+
+#[test]
+fn part100_by_value_captures_of_adapter_closures() {
+    // (an adapter's closure that holds a capture by value (`it.map(|_| r)` with `r = st.as_str()`): its result holds
+    // what the capture holds (E0515, rustc 1.97 at lines 4, 9 and 14; the first was missed))
+    errors_at("pub fn e1<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = String::from(\"x\");\n    let r = st.as_str();\n    it.map(|_| r)\n}\npub fn e2<'a>(_x: &'a u8, it: Option<u8>) -> Option<(&'a str, u8)> {\n    let st = String::from(\"x\");\n    let r = st.as_str();\n    it.map(|x| (r, x))\n}\npub fn e3<'a>(_x: &'a u8) -> Option<(&'a str, u8)> {\n    let st = String::from(\"x\");\n    let r = st.as_str();\n    Some(1u8).map(|x| (r, x))\n}\nfn main() {}\n", &[(4, "`st` is dropped"), (9, "`st` is dropped"), (14, "`st` is dropped")], "held");
+}
+
+#[test]
+fn part100_returns_of_match_arms_at_their_values() {
+    // (a fn's tail `match` whose arm returns a borrow of a local: at the arm's value, as rustc 1.97 reports it, not
+    // at the match's scrutinee or the fn; the arm's closure holding the reference by value was missed)
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn b<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => {\n            let r = source;\n            it.map(|_| r.get())\n        }\n        None => None,\n    }\n}\npub fn c<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => {\n            let r = source.get();\n            it.map(|_| r)\n        }\n        None => None,\n    }\n}\nfn main() {}\n", &[(12, "`st` is dropped"), (22, "`st` is dropped")], "closures");
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn d<'a>(_x: &'a u8) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => {\n            let r = source.get();\n            Some(r)\n        }\n        None => None,\n    }\n}\npub fn e<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    let r = st.get();\n    it.map(|_| r)\n}\nfn main() {}\n", &[(12, "`st` is dropped"), (20, "`st` is dropped")], "blocks");
+    errors_at("pub struct S(String);\nimpl S {\n    fn get(&self) -> &str {\n        &self.0\n    }\n}\npub fn b<'a>(_x: &'a u8, it: Option<u8>) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    let source = &st;\n    it.map(|_| source.get())\n}\npub fn c<'a>(_x: &'a u8) -> Option<&'a str> {\n    let st = S(String::from(\"x\"));\n    match Some(&st) {\n        Some(source) => Some(source.get()),\n        None => None,\n    }\n}\nfn main() {}\n", &[(10, "`st` is dropped"), (15, "`st`")], "lets");
+}
+
+#[test]
+fn part100_derived_clones_of_places() {
+    // (a derived `Clone`'s `clone()` of a place, through a guard's `Deref` (`Data::clone(&lock)`, `(*lock).clone()`):
+    // a copy of what the place holds, not a borrow of it, which may be stored back into the guard
+    // (signal-hook-registry's `SignalData::clone(&lock)` then `lock.store(sigdata)`, rustc 1.97 accepts each))
+    errors_at("use std::ops::Deref;\nuse std::sync::Arc;\n#[derive(Clone)]\npub struct Data {\n    v: Vec<Arc<dyn Fn() + Send + Sync>>,\n    n: u32,\n}\npub struct Guard<'a, T> {\n    data: &'a T,\n    slot: Option<Box<T>>,\n}\nimpl<'a, T> Deref for Guard<'a, T> {\n    type Target = T;\n    fn deref(&self) -> &T {\n        self.data\n    }\n}\nimpl<'a, T> Guard<'a, T> {\n    pub fn store(&mut self, val: T) {\n        self.slot = Some(Box::new(val));\n    }\n}\npub fn f(d: &Data) {\n    let mut lock = Guard { data: d, slot: None };\n    let mut sd = Data::clone(&lock);\n    sd.n += 1;\n    lock.store(sd);\n}\npub fn g(d: &Data) {\n    let mut lock = Guard { data: d, slot: None };\n    let mut sd = (*lock).clone();\n    sd.n += 1;\n    lock.store(sd);\n}\nfn main() {}\n", &[], "guard");
+    // (the copy holds what the original does: a clone of a struct that borrows a local, returned, is E0515 (rustc 1.97
+    // at lines 8 and 13; both were missed); of a 'static one, or through a reference parameter, it is not)
+    errors_at("#[derive(Clone)]\npub struct H<'a> {\n    r: &'a str,\n}\npub fn f<'a>(_x: &'a u8) -> H<'a> {\n    let s = String::new();\n    let h = H { r: &s };\n    h.clone()\n}\npub fn g<'a>(_x: &'a u8) -> H<'a> {\n    let s = String::new();\n    let h = H { r: &s };\n    H::clone(&h)\n}\npub fn k() -> H<'static> {\n    let h = H { r: \"x\" };\n    H::clone(&h)\n}\npub fn m<'a>(h: &H<'a>) -> H<'a> {\n    let r = &h;\n    H::clone(r)\n}\nfn main() {}\n", &[(8, "`s` is dropped"), (13, "`s` is dropped")], "copies");
+}
+
+#[test]
+fn part101_type_parameters_of_fn_pointers_solved_by_closures() {
+    // (a closure for a constructor's field or a callee's parameter of a fn pointer type over a type parameter (`D(|_|
+    // 3)` with `struct D<O>(fn(u8) -> O)`, `g(|x| x as i64)` with `fn g<O>(f: fn(u8) -> O)`, through a projection under
+    // a binder, `for<'a> fn(<I as Lt<'a>>::T) -> O` of normalize-under-binder/issue-62529-2): its parameters and result
+    // decide them, as a written `fn(u8) -> _` does (rustc 1.97 accepts each))
+    errors_at("use std::marker::PhantomData;\npub struct D<O>(fn(u8) -> O);\npub struct E<I>(fn(I) -> u8);\npub fn a() -> i32 {\n    let c = D(|_| 3);\n    c.0(1)\n}\npub fn b() -> i32 {\n    let c = D::<_>(|x| x as i32);\n    c.0(1)\n}\npub fn d() -> u8 {\n    let c = E(|x: u16| x as u8);\n    c.0(1)\n}\npub fn g<O>(f: fn(u8) -> O) -> O {\n    f(1)\n}\npub fn h() -> i64 {\n    g(|x| x as i64)\n}\ntrait Lt<'a> {\n    type T;\n}\npub struct Id<T>(PhantomData<T>);\nimpl<'a, T> Lt<'a> for Id<T> {\n    type T = T;\n}\npub struct C<I, O>(for<'a> fn(<I as Lt<'a>>::T) -> O)\nwhere\n    I: for<'a> Lt<'a>;\npub fn k() -> i32 {\n    let c = C::<Id<u8>, _>(|x| x as i32);\n    c.0(1)\n}\nfn main() {}\n", &[], "solved");
+    // (a closure whose types do not fit what is given, or that captures (no fn pointer), is still E0308 (rustc 1.97 at
+    // lines 3, 10 and 14))
+    errors_at("pub struct D<O>(fn(u8) -> O);\npub fn a() -> String {\n    let c = D::<String>(|_| 3);\n    c.0(1)\n}\npub fn g<O>(f: fn(u8) -> O) -> O {\n    f(1)\n}\npub fn h() -> u8 {\n    g::<u8>(|_| \"x\")\n}\npub fn k() -> i32 {\n    let y = 2;\n    let c = D(|_| y);\n    c.0(1)\n}\nfn main() {}\n", &[(3, "mismatched types"), (10, "mismatched types"), (14, "mismatched types")], "mismatched");
+}
+
+#[test]
+fn part102_paths_through_associated_types_of_type_parameters() {
+    // (`P::E::inject(&())` in an instance where P::E is `Fam<usize>`, of `impl<T: 'static> Inject for Fam<T>`: the impl's
+    // type arguments come from that type, as `T::dec(r)`'s do (normalize-under-binder/issue-62529-1, rustc 1.97 accepts
+    // it))
+    errors_at("use std::marker::PhantomData;\npub trait Inject {\n    fn inject(_: &()) -> u8;\n}\npub struct Fam<T>(PhantomData<T>);\nimpl<T: 'static> Inject for Fam<T> {\n    fn inject(_: &()) -> u8 {\n        1\n    }\n}\npub trait Execute {\n    type E: Inject;\n    fn execute(self, v: u8);\n}\npub struct W<Q>(PhantomData<Q>);\nimpl<Q: Inject> Execute for W<Q> {\n    type E = Q;\n    fn execute(self, _v: u8) {}\n}\npub fn task<P: Execute>(p: P) {\n    let q = P::E::inject(&());\n    p.execute(q);\n}\npub fn main2() {\n    task(W::<Fam<usize>>(PhantomData));\n}\nfn main() {}\n", &[], "assoc path");
+}
+
+#[test]
+fn part102_type_parameters_from_where_clauses_only_candidate() {
+    // (a type parameter that only a where clause on another type names: the one impl of the trait for that type
+    // decides it, under a binder too, and in a generic body the caller's where clause does
+    // (normalize-under-binder/issue-80706); each checked against rustc 1.97)
+    errors_at("trait Tr<S> {}\nstruct A;\nstruct M;\nimpl Tr<M> for A {}\nfn run<S>() where A: Tr<S> {}\ntrait Hr<S> { fn get(&self) -> S; }\nstruct B<'a>(&'a u8);\nimpl<'a> Hr<u32> for B<'a> { fn get(&self) -> u32 { *self.0 as u32 } }\nfn make<S: Default>() -> S where for<'a> B<'a>: Hr<S> { S::default() }\nfn inner<S>() -> usize where for<'a> B<'a>: Hr<S> { std::mem::size_of::<S>() }\nfn outer<S>() -> usize where for<'a> B<'a>: Hr<S> { inner() }\npub fn f() -> u32 {\n    run();\n    let x = make();\n    x + outer::<u32>() as u32\n}\nfn main() {}\n", &[], "only candidate");
+    // (two impls (rustc's E0283), or none for the type (E0277): still not inferred)
+    errors_at("trait Tr<S> {}\nstruct A;\nstruct C;\nstruct M;\nstruct N;\nimpl Tr<M> for A {}\nimpl Tr<N> for A {}\nimpl Tr<M> for C {}\nfn run<S>() where A: Tr<S> {}\nfn other<S>() where M: Tr<S> {}\npub fn f() {\n    run();\n}\npub fn g() {\n    other();\n}\nfn main() {}\n", &[(12, "cannot infer type parameter `S`"), (15, "cannot infer type parameter `S`")], "no single candidate");
+}
+
+#[test]
+fn part102_default_methods_of_impls_for_raw_and_fn_pointers() {
+    // (`p.get()` with `impl Tr for *mut String {}` and Tr's default `get(&self)`, in a generic body too, and of an impl
+    // for a fn pointer type (normalize-under-binder/issue-62529-6's `self.1.unpack()`); each checked against rustc 1.97)
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for *mut String { fn own(&self) -> u8 { 3 } }\ntrait Fp { fn twice(&self) -> u8 { 2 } }\nimpl Fp for fn() -> u8 {}\nfn g<U: Tr>(u: U) -> u8 { u.get() + u.own() }\nfn h() -> u8 { 1 }\npub fn f() -> u8 {\n    let mut s = String::new();\n    let p: *mut String = &mut s;\n    let k: fn() -> u8 = h;\n    p.own() + p.get() + g(p) + k.twice()\n}\nfn main() {}\n", &[], "pointer defaults");
+    // (a pointer type the impl is not for: rustc's E0599)
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } }\nimpl Tr for *mut String {}\npub fn f() -> u8 {\n    let s = String::new();\n    let q: *const String = &s;\n    q.get()\n}\nfn main() {}\n", &[(6, "raw pointer method `get`")], "other pointer type");
+    // (a fn item is not a fn pointer: an impl's method for a fn pointer type, its trait's default, or a where clause on
+    // Self that only such an impl gives (`main.do_stuff()`, traits/fn-pointer/suggest-wrap-parens-method.rs) is an error
+    // on it (rustc's E0599, E0277))
+    errors_at("trait Tr { fn get(&self) -> u8 { 7 } fn own(&self) -> u8; }\nimpl Tr for fn() -> u8 { fn own(&self) -> u8 { 3 } }\ntrait Foo {}\nimpl Foo for fn() {}\ntrait Bar { fn do_stuff(&self) where Self: Foo {} }\nimpl<T> Bar for T {}\nfn h() -> u8 { 1 }\nfn k() {}\npub fn a() -> u8 { h.own() }\npub fn b() -> u8 { h.get() }\npub fn c() { k.do_stuff() }\npub fn d() -> u8 { let p: fn() -> u8 = h; p.own() + p.get() }\nfn main() {}\n", &[(9, "no method named `own` found for fn item"), (10, "no method named `get` found for fn item"), (11, "`fn(): Foo` is not satisfied")], "fn items");
+}
+
+#[test]
+fn part102_unit_patterns_of_closure_parameters() {
+    // (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`: the `()` pattern makes the parameter the unit type, not the
+    // struct of an empty tuple (normalize-under-binder/issue-62529-2's `C::<Id<_>, _>(|()| 3)`, checked against rustc 1.97))
+    errors_at("struct E<I>(fn(I) -> u8);\nstruct C<I, O>(fn(I) -> O);\nfn g<I>(f: fn(I) -> u8, i: I) -> u8 { f(i) }\npub fn f() -> String {\n    let e = E::<_>(|()| 3);\n    let e2: E<()> = E(|()| 4);\n    let r = g(|()| 5, ());\n    let c = |()| 6u8;\n    let d = C(|()| 7u8);\n    let h = C::<(), _>(|()| 8u16);\n    let k = |((), x): ((), u8)| x;\n    format!(\"{} {} {} {} {} {} {}\", (e.0)(()), (e2.0)(()), r, c(()), (d.0)(()), (h.0)(()), k(((), 9)))\n}\nfn main() {}\n", &[], "unit patterns");
+}
+
+#[test]
+fn part103_impl_where_clauses_on_rigid_projections_of_placeholders() {
+    // (a coercion to a trait object whose impl asks a trait of a projection of its parameter (`<P as ProcA>::Item:
+    // Clone`), in a generic body whose parameter's bounds are all it has: the projection is rigid, and only the
+    // bounds the trait puts on the associated type give it a trait (rustc's E0277,
+    // leak-check/trait-object-assoc-type-bound-unsatisfied.rs); each checked against rustc 1.97)
+    errors_at("trait Wrap { fn foo(&mut self); }\npub trait ProcA { type Item; }\npub trait MyT {}\nimpl MyT for u8 {}\nstruct WA<P>(P); struct WB<P>(P); struct WC<P>(P);\nimpl<P> Wrap for WA<P> where P: ProcA, <P as ProcA>::Item: Clone { fn foo(&mut self) {} }\nimpl<P> Wrap for WB<P> where P: ProcA, <P as ProcA>::Item: MyT { fn foo(&mut self) {} }\nimpl<P> Wrap for WC<P> where P: ProcA, P::Item: Iterator { fn foo(&mut self) {} }\npub fn a<P: ProcA + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WA(p)) }\npub fn b<P: ProcA + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WB(p)) }\npub fn c<P: ProcA + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WC(p)) }\nfn main() {}\n", &[(9, "`WA<P>: Wrap` is not satisfied"), (10, "`WB<P>: Wrap` is not satisfied"), (11, "`WC<P>: Wrap` is not satisfied")], "rigid projections");
+    // (the declaration's bounds, the trait's where clauses on it, a blanket impl, Sized, and the fn's own where clause
+    // on the projection give it)
+    errors_at("trait Wrap { fn foo(&mut self); }\nstruct Wrapper<P>(P);\npub trait Process<'a> { type Item; fn bar(&'a self); }\npub trait ProcB { type Item: Iterator<Item = u8>; }\npub trait ProcC where Self::Item: Clone { type Item; }\npub trait ProcD { type Item: DoubleEndedIterator; }\npub trait Mine {}\nimpl<T> Mine for T {}\nstruct WB<P>(P); struct WC<P>(P); struct WD<P>(P); struct WE<P>(P); struct WF<P>(P);\nimpl<P> Wrap for WB<P> where P: ProcB, <P as ProcB>::Item: Iterator { fn foo(&mut self) {} }\nimpl<P> Wrap for WC<P> where P: ProcC, <P as ProcC>::Item: Clone { fn foo(&mut self) {} }\nimpl<P> Wrap for WD<P> where P: ProcD, <P as ProcD>::Item: Iterator { fn foo(&mut self) {} }\nimpl<P> Wrap for WE<P> where P: ProcB, <P as ProcB>::Item: Mine { fn foo(&mut self) {} }\nimpl<P> Wrap for WF<P> where P: ProcB, <P as ProcB>::Item: Sized { fn foo(&mut self) {} }\npub fn b<P: ProcB + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WB(p)) }\npub fn c<P: ProcC + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WC(p)) }\npub fn d<P: ProcD + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WD(p)) }\npub fn e<P: ProcB + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WE(p)) }\npub fn f<P: ProcB + 'static>(p: P) -> Box<dyn Wrap> { Box::new(WF(p)) }\npub fn g<P>(p: P) -> Box<dyn Wrap> where P: ProcB + 'static, <P as ProcB>::Item: Clone { Box::new(WB(p)) }\nfn main() {}\n", &[], "projections given");
+}
+
+#[test]
+fn part103_where_clauses_that_a_shared_reference_is_an_iterator() {
+    // (`need(c)` with `fn need<I>(_: I) where for<'b> &'b I: Iterator<Item = &'b ()>` and c a Map: no impl makes a
+    // shared reference an iterator, in a generic body too (rustc's E0277, relate-bound-region-ice-144033); each checked
+    // against rustc 1.97)
+    errors_at("fn need<I>(_: I) where for<'b> &'b I: Iterator<Item = &'b ()> {}\nfn need2<I>(_: I) where for<'b> &'b I: Iterator {}\npub fn a() { let c = std::iter::empty::<()>().map(|_| &()); need(c); }\npub fn b() { need2(vec![1u8]); }\npub fn g<T>(_: T) { let c = std::iter::empty::<()>().map(|_| &()); need(c); }\nfn main() {}\n", &[(3, "is not an iterator"), (4, "`&Vec<u8>` is not an iterator"), (5, "is not an iterator")], "shared reference iterators");
+    // (an impl of the program's for a reference, `&mut I`, the fn's own clause, and a caller's clause on its parameter)
+    errors_at("pub struct MyIter(u8);\nimpl<'a> Iterator for &'a MyIter { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\nfn need<I>(_: I) where for<'b> &'b I: Iterator {}\nfn needm<I>(_: I) where for<'b> &'b mut I: Iterator {}\npub fn own<I>(_: I) where for<'b> &'b I: Iterator {}\npub fn fwd<T>(t: T) where for<'b> &'b T: Iterator { need(t) }\npub fn a() { need(MyIter(1)); needm(std::iter::empty::<u8>()); needm(vec![1u8].into_iter()); }\nfn main() {}\n", &[], "reference iterators given");
+}
+
+#[test]
+fn part103_closure_trait_objects_under_binders() {
+    // (`dyn for<'b> Fn(&'b u8) -> u8` is `dyn Fn(&u8) -> u8`, and a higher-ranked one is a subtype of its instances
+    // (`&dyn Fn(&'static i32) -> &'static i32`): codegen/issue-55976, codegen/sub-principals-in-codegen; each checked
+    // against rustc 1.97)
+    errors_at("pub fn a() -> u8 {\n    let f: Box<dyn for<'b> Fn(&'b u8) -> u8> = Box::new(|x| *x);\n    let g: Box<dyn Fn(&u8) -> u8> = f;\n    g(&1)\n}\npub fn b() -> i32 {\n    let subtype: &(dyn for<'a> Fn(&'a i32) -> &'a i32) = &|x| x;\n    let supertype: &(dyn Fn(&'static i32) -> &'static i32) = subtype;\n    *supertype(&3)\n}\nfn type_error<T>(_selector: for<'a> fn(&'a Vec<Box<dyn for<'b> Fn(&'b u8)>>) -> &'a Vec<Box<dyn Fn(T)>>) {}\npub fn c() { type_error(|x| &x); }\nfn main() {}\n", &[], "dyn binders");
+    // (an instance is no higher-ranked one, and `for<'b> Fn(&'b u8, &'b u8)` is not `Fn(&u8, &u8)`: rustc's E0308)
+    errors_at("pub fn a(supertype: &(dyn Fn(&'static i32) -> &'static i32)) -> i32 {\n    let back: &(dyn Fn(&i32) -> &i32) = supertype;\n    *back(&1)\n}\npub fn b(f: Box<dyn for<'b> Fn(&'b u8, &'b u8) -> u8>) -> u8 {\n    let g: Box<dyn Fn(&u8, &u8) -> u8> = f;\n    g(&1, &2)\n}\nfn main() {}\n", &[(2, "mismatched types"), (6, "mismatched types")], "dyn binders apart");
+}
+
+#[test]
+fn part103_moves_of_placeholders_associated_types() {
+    // (a value of a placeholder's associated type that nothing bounds by Copy is moved: `a(g1) + a(g1)` with `g1:
+    // B::Gamma` (rustc's E0382, moves/region-var-in-moved-ty-issue-133118's shape); each checked against rustc 1.97)
+    errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn r<B: Beta>(g1: B::Gamma) -> usize where B::Gamma: Alpha { a(g1) + a(g1) }\npub fn s<B: Beta>(g1: B::Gamma) -> (B::Gamma, B::Gamma) { (g1, g1) }\nfn main() {}\n", &[(4, "use of moved value: `g1`"), (5, "use of moved value: `g1`")], "projection moves");
+    // (Copy from the declaration, the trait's where clause, the fn's where clause, qualified or not; a reference)
+    errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub trait Cpy { type Out: Copy; }\npub trait Wc where Self::Out: Copy { type Out; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn c1<B: Cpy>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c2<B: Wc>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c3<B: Beta>(g: B::Gamma) -> usize where B::Gamma: Copy { a(g) + a(g) }\npub fn c4<B: Beta>(g: <B as Beta>::Gamma) -> usize where <B as Beta>::Gamma: Copy { a(g) + a(g) }\npub fn c5<B: Beta>(g: &B::Gamma) -> usize { a(g) + a(g) }\nfn main() {}\n", &[], "projection copies");
+}
+
+#[test]
+fn part103_struct_where_clauses_on_themselves_with_no_bounds() {
+    // (`struct Bar where for<'a> &'a mut Self:;`: a predicate with no bounds asks its type to be well formed, which asks
+    // the struct's where clauses again: rustc's E0275 (higher-ranked/trait-bounds/issue-95230.rs); each checked against
+    // rustc 1.97)
+    errors_at("pub struct Bar\nwhere\n    for<'a> &'a mut Self:;\nfn main() {}\n", &[(3, "overflow evaluating whether")], "self wf");
+    errors_at("pub struct Bar(u8) where Vec<Bar>:;\nfn main() {}\n", &[(1, "overflow evaluating whether `Vec")], "self wf vec");
+    // (with bounds, or of another type: no overflow)
+    errors_at("pub struct Bar where for<'a> &'a Self: Sized;\npub struct Baz<T>(T) where Vec<T>:, for<'a> &'a mut T:;\nfn main() {}\n", &[], "no overflow");
 }

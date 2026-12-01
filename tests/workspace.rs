@@ -480,6 +480,23 @@ fn dependency_macro_crate_paths_and_foreign_trait_impls() {
     assert_eq!(got, want);
 }
 
+/// An exported macro can be invoked through either spelling of a dependency. Its
+/// `$crate` must reach the defining module even when both callers define their own `m`.
+#[test]
+fn exported_macro_uses_defining_crate_with_a_renamed_dependency() {
+    let (got, want) = zustc_and_rustc(
+        "renamed_macro_defining_crate",
+        &[
+            ("lib1.rs", "pub mod m { pub fn f() -> u8 { 7 } }\n#[macro_export] macro_rules! call { () => { $crate::m::f() } }"),
+            ("direct.rs", "mod m { pub fn f() -> u8 { 11 } }\npub fn result() -> (u8, u8) { (lib1::call!(), m::f()) }"),
+            ("app.rs", "mod m { pub fn f() -> u8 { 19 } }\nfn main() { println!(\"{:?} {} {}\", direct::result(), aliased::call!(), m::f()); }"),
+            ("ws.txt", "lib lib1 lib1.rs\nlib direct direct.rs lib1\nbin app app.rs direct extern=aliased=lib1\n"),
+        ],
+    );
+    assert_eq!(want, "(7, 11) 7 19\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {

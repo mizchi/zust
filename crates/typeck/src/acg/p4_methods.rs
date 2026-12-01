@@ -132,6 +132,7 @@ impl Cx<'_> {
             "clone_from_slice" => Some(("__exr_slice_clone_from", true)),
             "split_at" => Some(("__exr_slice_split_at", false)),
             "split_at_mut" => Some(("__exr_slice_split_at_mut", true)),
+            "split_at_checked" => Some(("__exr_slice_split_at_checked", false)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
@@ -268,6 +269,7 @@ impl Cx<'_> {
         // Methods of String that String itself does not have (split etc.) are &str's methods
         if let Ty::Struct(sid) = rt {
             let sd = &self.prog.structs[sid as usize];
+            let str_method = crate::prelude::str_method_name(&name);
             if sd.base.is_none()
                 && sd.name == "String"
                 && self.prog.self_method(sid, &name).is_none()
@@ -275,12 +277,15 @@ impl Cx<'_> {
                     name.as_str(),
                     "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains"
                         | "find" | "chars"
-                ) || self.prog.index.contains_key(&format!("__exr_str_{name}"))
+                ) || self.prog.index.contains_key(&format!("__exr_str_{str_method}"))
                     // (a trait's method for str, the program's or the prelude's (`__PathExt`'s `to_string_lossy` of an
                     // OsString, which is a String here): through the deref, as rustc's probe reaches it (#256))
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
+                if str_method != name {
+                    self.bk_builtin_recv(mc, r, false, true);
+                }
                 let e: Expr = Expr::MethodCall(
                     Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
                     mc_name.clone(),
@@ -311,6 +316,12 @@ impl Cx<'_> {
                     }
                 }
                 let r = self.expr(&e, None).map(Some);
+                if let Ok(Some((_, Ty::Struct(sid)))) = &r
+                    && name == "split"
+                    && self.prog.structs[self.prog.base_of(*sid) as usize].name == "SplitChars"
+                {
+                    self.rg_alias_call(&e, mc);
+                }
                 // (e is thrown away here, so also remove the records for its address)
                 for k in keys {
                     self.lets.remove(&k);
@@ -331,7 +342,7 @@ impl Cx<'_> {
                 // `let it = a.first(); a[0] = 5;` is E0506, as for any `&self` method)
                 if matches!(rt, Ty::Array(..)) {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
-                    self.bk_array_recv(mc, mc_recv, m, flows);
+                    self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
@@ -381,7 +392,7 @@ impl Cx<'_> {
                 // (an array's receiver is borrowed, and the iterator holds the loan: `let it = a.iter(); a[0] = 5;` is
                 // E0506, an iterator of a parameter's array returned as `impl Iterator` before 2024 E0700)
                 if matches!(rt, Ty::Array(..)) {
-                    self.bk_array_recv(mc, mc_recv, m, true);
+                    self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let fat = self.make_fat_v(base, len);
@@ -464,7 +475,7 @@ impl Cx<'_> {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
                 if matches!(rt, Ty::Array(..)) {
-                    self.bk_array_recv(mc, mc_recv, name == "get_mut", true);
+                    self.bk_builtin_recv(mc, mc_recv, name == "get_mut", true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
@@ -517,7 +528,7 @@ impl Cx<'_> {
                 }
                 // (an array's element borrowed through it: `let r = a.first(); a[0] = 5;` is E0506)
                 if matches!(rt, Ty::Array(..)) {
-                    self.bk_array_recv(mc, mc_recv, name.ends_with("_mut"), true);
+                    self.bk_builtin_recv(mc, mc_recv, name.ends_with("_mut"), true);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let i = match name.as_str() {
@@ -727,7 +738,7 @@ impl Cx<'_> {
                 return self.call_named("__exr_str_get", vec![Ty::Unit], &[(fat, sr), (lo, Ty::Usize), (hi, Ty::Usize)], SP).map(Some);
             }
         }
-        Ok(Some(match mc_name.to_string().as_str() {
+        Ok(Some(match crate::prelude::str_method_name(mc_name) {
             "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
             "is_empty" => {
                 let l = self.b.ins().load(types::I64, mf(), fat, 8);
@@ -846,8 +857,28 @@ impl Cx<'_> {
                 let fname = format!("{m}_fn");
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
+                let mut empty_pattern_types = None;
                 let h = if m == "split" && !fn_pat {
-                    "split_str"
+                    if let Some(p) = mc_args.first() {
+                        let array = match strip_paren(p) {
+                            Expr::Ref(false, inner) => strip_paren(inner),
+                            e => e,
+                        };
+                        if matches!(array, Expr::Array(xs) if xs.is_empty()) {
+                            let ty = Ty::Array(intern(Ty::Char), 0);
+                            let array_key = array as *const Expr as usize;
+                            let pattern_key = p as *const Expr as usize;
+                            let array_type = self.lets.insert(array_key, ty);
+                            let pat = if matches!(strip_paren(p), Expr::Ref(false, _)) { Ty::Ref(false, intern(ty)) } else { ty };
+                            let pattern_type = self.lets.insert(pattern_key, pat);
+                            empty_pattern_types = Some([(pattern_key, pattern_type), (array_key, array_type)]);
+                        }
+                    }
+                    if mc_args.first().and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern) {
+                        "split_chars"
+                    } else {
+                        "split_str"
+                    }
                 } else if fn_pat
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
@@ -855,10 +886,18 @@ impl Cx<'_> {
                 } else {
                     m
                 };
-                if let Some(r) = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))))? {
+                let result = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))));
+                for (key, previous) in empty_pattern_types.into_iter().flatten() {
+                    if let Some(ty) = previous {
+                        self.lets.insert(key, ty);
+                    } else {
+                        self.lets.remove(&key);
+                    }
+                }
+                if let Some(r) = result? {
                     return Ok(Some(r));
                 }
-                return err(SP, format!("no method `{m}` on `&str`"));
+                return err(SP, format!("no method `{mc_name}` on `&str`"));
             }
         }))
     }
@@ -1670,6 +1709,22 @@ impl Cx<'_> {
                 let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(w, Ty::U128)], SP)?;
                 (v, Ty::U32)
             }
+            "checked_ilog10" => {
+                if !args.is_empty() {
+                    return err(SP, "`checked_ilog10` takes no arguments");
+                }
+                let invalid = if s {
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, a, 0)
+                } else {
+                    self.b.ins().icmp_imm_u(IntCC::Equal, a, 0)
+                };
+                // Only the Option tag is used for an invalid input. Pass 1 to the logarithm so it cannot panic.
+                let one = self.int_const(t, 1);
+                let safe = self.b.ins().select(invalid, one, a);
+                let wide = self.convert(safe, t, Ty::U128);
+                let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(wide, Ty::U128)], SP)?;
+                self.option_if(v.unwrap(), Ty::U32, invalid)?
+            }
             // (a negative value panics, as std's does; 128 bits go through the prelude's u128 version)
             "isqrt" => {
                 if s {
@@ -1879,7 +1934,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
-    "next_power_of_two", "isqrt", "ilog2", "ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
+    "next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",
     "leading_zeros", "trailing_zeros", "is_power_of_two", "rotate_left", "rotate_right", "swap_bytes", "to_be",
@@ -1893,11 +1948,8 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
-    /// An array's receiver of a method of slices (`a.iter()`, `a.first()`, `a.sort()`): borrowed by the autoref, as
-    /// a `&self` / `&mut self` method's receiver is, and the call's value holds the loan when `flows` (it borrows from
-    /// self: `let it = a.iter(); a[0] = 5;` is E0506, an iterator of a parameter's array returned as `impl Iterator`
-    /// before 2024 E0700). The lowering takes the array's address itself, with no borrow of its own
-    fn bk_array_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+    /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
+    fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
         if !self.bk_on() {
             return;
         }
