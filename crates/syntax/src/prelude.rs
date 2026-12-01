@@ -1911,6 +1911,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // An iterator chain appears only inside an item
         let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
+        // A bare range needs its unit struct even if no identifier spells its name.
+        if full_range(&user_src[it.start..it.end]) {
+            names.push("RangeFull");
+        }
         need.extend(names.iter().copied());
         chain |= c;
         cache.map.insert(it.hash, (names, c));
@@ -1933,10 +1937,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if has_cstr_literal(user_src) {
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
-    }
-    // The expression `..` can be passed or bound without spelling its unit struct's name.
-    if !need.contains("RangeFull") && sc.any_pre("range_full", &[".."], &full_range) {
-        need.insert("RangeFull");
     }
     // (a std program always uses the panic handler, so it gets the prelude even when it uses nothing)
     if need.is_empty() && sc.has("no_std") {
