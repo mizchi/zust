@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796162953210,
+  "lastUpdate": 1796162957530,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -181306,6 +181306,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3f30741c5961400805d260ac107f4655dc644591"
         },
         "date": 1796162462742,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 92.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 81.081,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 88.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 92.308,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.52,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "930c07d88a8a4a0b2b396c3a9236606b16dc5b86",
+          "message": "Preserve impls that depend on anonymous const items (#538)\n\n* Preserve impls that depend on anonymous const items\n\n* Keep field labels and imported names scoped when lifting const items\n\n* Leave unrelated qualified paths intact in lifted const blocks\n\n* Resolve scoped glob imports before lifting anonymous const items\n\n* Protect enum variant declarations when hoisting scoped items\n\n* Recognize constructors in destructuring let patterns during hoisting\n\n* Share namespace-aware local binding resolution with the module renamer\n\n* Preserve namespace pairs and foreign static symbols when lifting items\n\n* Keep anonymous const blocks with imports in their lexical scopes\n\n* Retain the lexical scope of traits declared in anonymous constants\n\n* Keep format captures and exported symbols in their anonymous const scope\n\n* Exclude labels and lifetimes from scoped item renaming\n\n* Release transient import names before scanning module bodies\n\n* Preserve associated binding keys when lifting local items\n\n* Keep scoped extern crates with dependent impls\n\n* Distinguish field labels from bindings in hoisted item parameters\n\n* Reserve existing identifiers before choosing hoisted names\n\n* Rename hoisted types in subsequent where predicates",
+          "timestamp": "2026-12-01T22:00:30Z",
+          "tree_id": "d27eba8f1202e9dfe8f27f1442315c3ace606679",
+          "url": "https://github.com/mizchi/zust/commit/930c07d88a8a4a0b2b396c3a9236606b16dc5b86"
+        },
+        "date": 1796162956870,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
