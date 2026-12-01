@@ -224,12 +224,27 @@ impl Cx<'_> {
                         (Some(e), _) => ("__drain", (**e).clone()),
                         (None, _) => ("__drain", mcall(recv.clone(), "len", vec![])),
                     };
+                    // (a place's bounds are evaluated before it is borrowed, as rustc's two-phase borrow of the
+                    // receiver: `self.bytes.drain(..self.len() - len)` (regex-syntax's literal.rs))
+                    let mut stmts = vec![];
+                    let (lo, hi) = if !local && place {
+                        let mut bind = |n: &str, e: Expr| {
+                            if matches!(e, Expr::Lit(..)) || rg_end.is_none() && n == "__exr_drain_hi" {
+                                return e;
+                            }
+                            stmts.push(Stmt::Let(Pat::Ident(false, false, n.to_string(), None), None, Some(e), None, Default::default()));
+                            path_expr(n)
+                        };
+                        (bind("__exr_drain_lo", lo), bind("__exr_drain_hi", hi))
+                    } else {
+                        (lo, hi)
+                    };
                     let call: Expr = mcall(recv, m, vec![lo, hi]);
                     let e: Expr = if local {
                         call
                     } else {
                         let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
-                        let mut stmts = vec![Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default())];
+                        stmts.push(Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default()));
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };
