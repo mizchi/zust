@@ -615,7 +615,7 @@ pub(super) fn type_parens(text: &str) -> Vec<(usize, &'static str)> {
     // (type spans: (from, to, a where clause's subject in a predicate with no binder of its own))
     let mut spans: Vec<(usize, usize, bool)> = vec![];
     // (a where clause from i (its `where`) to end)
-    let mut where_clause = |i: usize, end: usize, spans: &mut Vec<(usize, usize, bool)>| {
+    let where_clause = |i: usize, end: usize, spans: &mut Vec<(usize, usize, bool)>| {
         let mut p = i + 1;
         while p < end {
             let mut s = p;
