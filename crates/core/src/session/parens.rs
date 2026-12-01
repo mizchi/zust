@@ -338,24 +338,30 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         };
         // (a const's or a static's value is looked at at the top level, not in an impl or a trait)
         let value = it.kind == ItemKind::Normal && (body.starts_with("const ") || body.starts_with("static "));
-        if !(value || text.contains("fn ")) || text.contains("#[cfg") {
+        let exprs = value || text.contains("fn ");
+        if text.contains("#[cfg") {
             continue;
         }
         let attrs = if text.contains("unused") || text.contains("warnings") { super::lint_attrs(text, "unused_parens") } else { vec![] };
         if !denied(base) && !attrs.iter().any(|a| a.2 > 0) {
             continue;
         }
-        let Ok(f) = crate::parse::parse_file(text) else { continue };
+        // (parentheses around types, of any item)
+        let types = if text.contains('(') { type_parens(text) } else { vec![] };
         let mut found = vec![];
-        match f.items.first().map(|i| &i.kind) {
-            Some(crate::parse::ItemKind::Fn(_, Some(b))) => block(b, &mut found),
-            Some(crate::parse::ItemKind::Const(_, _, Some(e)) | crate::parse::ItemKind::Static(_, _, _, e)) if value => {
-                check(e, At::Assigned, &mut found);
-                expr(e, &mut found);
+        if exprs {
+            if let Ok(f) = crate::parse::parse_file(text) {
+                match f.items.first().map(|i| &i.kind) {
+                    Some(crate::parse::ItemKind::Fn(_, Some(b))) => block(b, &mut found),
+                    Some(crate::parse::ItemKind::Const(_, _, Some(e)) | crate::parse::ItemKind::Static(_, _, _, e)) if value => {
+                        check(e, At::Assigned, &mut found);
+                        expr(e, &mut found);
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
         }
-        if found.is_empty() {
+        if found.is_empty() && types.is_empty() {
             continue;
         }
         // (at a place of the item's text: the levels around it, then each attribute that covers it, in order)
@@ -369,6 +375,24 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
         let tb = text.as_bytes();
         let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+        // (the first of the item's: an expression's or a type's, whichever comes first in its text)
+        let mut first: Option<(usize, &'static str)> = None;
+        let mut placed = |o: usize, what: &'static str, first: &mut Option<(usize, &'static str)>| {
+            if first.is_some_and(|f| f.0 <= o) || !denied_at(o) {
+                return;
+            }
+            let abs = it.start + o;
+            let ls = src[..abs].rfind('\n').map_or(0, |k| k + 1);
+            let le = src[abs..].find('\n').map_or(src.len(), |k| abs + k);
+            let line = it.line + text[..o].matches('\n').count();
+            let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+            if l0.get(line - 1).is_some_and(|&s| src0[s..].split('\n').next() == Some(&src[ls..le])) {
+                *first = Some((o, what));
+            }
+        };
+        for &(o, what) in &types {
+            placed(o, what, &mut first);
+        }
         for (p, before, at) in found {
             let Some(&ls) = starts.get(p.line as usize - 1) else { continue };
             let Some(mut o) = text[ls..].char_indices().nth(p.col as usize).map(|(i, _)| ls + i) else { continue };
@@ -390,20 +414,21 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
                 o -= t.len();
                 true
             });
-            if !ok || !denied_at(o) {
+            if !ok {
                 continue;
             }
+            // (on a line as written: not one an expansion, the moving of a nested item or a rewriting changed)
+            placed(o, at.what(), &mut first);
+            if first.is_some_and(|f| f.0 == o) {
+                break;
+            }
+        }
+        if let Some((o, what)) = first {
             let abs = it.start + o;
             let ls = src[..abs].rfind('\n').map_or(0, |k| k + 1);
-            let le = src[abs..].find('\n').map_or(src.len(), |k| abs + k);
             let line = it.line + text[..o].matches('\n').count();
-            // (on a line as written: not one an expansion, the moving of a nested item or a rewriting changed)
-            let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
-            if !l0.get(line - 1).is_some_and(|&s| src0[s..].split('\n').next() == Some(&src[ls..le])) {
-                continue;
-            }
             let col = src[ls..abs].chars().count() + 1;
-            return Some(format!("{line}:{col}: unnecessary parentheses around {}", at.what()));
+            return Some(format!("{line}:{col}: unnecessary parentheses around {what}"));
         }
     }
     None
@@ -531,4 +556,265 @@ pub(super) fn levels_around(src0: &str) -> Option<Vec<(usize, usize, u8, u8)>> {
     }
     out.sort_by_key(|r| r.0);
     Some(out.into_iter().map(|(_, a, z, level, names)| (a, z, level, names)).collect())
+}
+
+/// The `(`s of parenthesized types rustc finds unnecessary in an item's text (its offsets, in order): around a type in a
+/// type's place, a parameter's, a result's, a field's, a `let`'s, an alias's, a constant's, an impl's, a where clause's
+/// subject, and inside them a generic argument, a reference's or a pointer's pointee, an array's element or a tuple's
+/// (`(u8)`, `Vec<(u8)>`, `((u8),)`). Not a tuple or `()`, nor a fn's or a closure trait's parameter list; not `dyn` or
+/// `impl` with bounds behind a reference or a pointer, or followed by `+` (the parentheses group them); not a fn pointer
+/// type with a binder that is a where clause's whole subject, in a predicate without a binder of its own (`(for<'a>
+/// fn(Inv<'a>)): Trait`: without them the binder would be the predicate's, rust-lang/rust#105061). An array type's length
+/// in parentheses (`[u8; (3)]`) is a const expression's
+pub(super) fn type_parens(text: &str) -> Vec<(usize, &'static str)> {
+    let b = text.as_bytes();
+    let t = crate::lexer::tokenize(b);
+    let n = t.len();
+    let tk = |i: usize| &text[t[i].1..t[i].2];
+    let sym = |i: usize, c: u8| i < n && t[i].0 == 1 && b[t[i].1] == c;
+    let word = |i: usize, w: &str| i < n && t[i].0 == 0 && tk(i) == w;
+    let lifetime = |i: usize| t[i].0 == 0 && t[i].1 > 0 && b[t[i].1 - 1] == b'\'';
+    let open = |i: usize| sym(i, b'(') || sym(i, b'[') || sym(i, b'{') || (sym(i, b'<') && !(i > 0 && sym(i - 1, b'<')));
+    let close = |i: usize| sym(i, b')') || sym(i, b']') || sym(i, b'}') || (sym(i, b'>') && !(i > 0 && (sym(i - 1, b'-') || sym(i - 1, b'='))));
+    // (the token that closes the one at i)
+    let matching = |i: usize| -> usize {
+        let mut d = 0i32;
+        for j in i..n {
+            if open(j) {
+                d += 1;
+            } else if close(j) {
+                d -= 1;
+                if d == 0 {
+                    return j;
+                }
+            }
+        }
+        n
+    };
+    // (the first token from i on, at the depth i is at, that is one of the stops, or end)
+    let until = |i: usize, end: usize, stop: &dyn Fn(usize) -> bool| -> usize {
+        let mut d = 0i32;
+        let mut j = i;
+        while j < end {
+            if d == 0 && stop(j) {
+                return j;
+            }
+            if open(j) {
+                d += 1;
+            } else if close(j) {
+                if d == 0 {
+                    return j;
+                }
+                d -= 1;
+            }
+            j += 1;
+        }
+        end
+    };
+    let colon = |j: usize| sym(j, b':') && !sym(j + 1, b':') && !(j > 0 && sym(j - 1, b':'));
+    // (type spans: (from, to, a where clause's subject in a predicate with no binder of its own))
+    let mut spans: Vec<(usize, usize, bool)> = vec![];
+    // (a where clause from i (its `where`) to end)
+    let mut where_clause = |i: usize, end: usize, spans: &mut Vec<(usize, usize, bool)>| {
+        let mut p = i + 1;
+        while p < end {
+            let mut s = p;
+            let mut own = false;
+            if word(s, "for") && sym(s + 1, b'<') {
+                s = matching(s + 1) + 1;
+                own = true;
+            }
+            let c = until(s, end, &|j| colon(j) || sym(j, b','));
+            if c > s && colon(c) {
+                spans.push((s, c, !own));
+            }
+            let nx = until(c, end, &|j| sym(j, b','));
+            p = nx + 1;
+        }
+    };
+    let mut i = 0;
+    while i < n {
+        if word(i, "fn") && i + 1 < n && t[i + 1].0 == 0 {
+            // (a fn's header: its parameters' types, its result, its where clause)
+            let mut j = i + 2;
+            if sym(j, b'<') {
+                j = matching(j) + 1;
+            }
+            if !sym(j, b'(') {
+                i += 1;
+                continue;
+            }
+            let pe = matching(j);
+            let mut p = j + 1;
+            while p < pe {
+                let c = until(p, pe, &|k| colon(k) || sym(k, b','));
+                let e = until(c, pe, &|k| sym(k, b','));
+                if colon(c) {
+                    spans.push((c + 1, e, false));
+                }
+                p = e + 1;
+            }
+            let mut k = pe + 1;
+            let body = until(k, n, &|x| sym(x, b'{') || sym(x, b';') || word(x, "where"));
+            if sym(k, b'-') && sym(k + 1, b'>') {
+                k += 2;
+                spans.push((k, body, false));
+            }
+            if word(body, "where") {
+                let wend = until(body, n, &|x| sym(x, b'{') || sym(x, b';'));
+                where_clause(body, wend, &mut spans);
+            }
+            i = pe + 1;
+            continue;
+        }
+        if word(i, "as") && sym(i + 1, b'(') {
+            // (a cast's type: `x as (u16)`)
+            spans.push((i + 1, matching(i + 1) + 1, false));
+            i += 1;
+            continue;
+        }
+        if word(i, "let") {
+            let e = until(i + 1, n, &|k| sym(k, b'=') || sym(k, b';') || colon(k));
+            if colon(e) {
+                let te = until(e + 1, n, &|k| (sym(k, b'=') && !sym(k + 1, b'=') && !sym(k + 1, b'>')) || sym(k, b';'));
+                spans.push((e + 1, te, false));
+            }
+            i += 1;
+            continue;
+        }
+        if (word(i, "const") || word(i, "static")) && i + 1 < n && t[i + 1].0 == 0 && !word(i + 1, "fn") {
+            let nm = if word(i + 1, "mut") { i + 2 } else { i + 1 };
+            if colon(nm + 1) {
+                let te = until(nm + 2, n, &|k| (sym(k, b'=') && !sym(k + 1, b'=')) || sym(k, b';'));
+                spans.push((nm + 2, te, false));
+            }
+            i += 1;
+            continue;
+        }
+        if word(i, "type") && i + 1 < n && t[i + 1].0 == 0 {
+            let eq = until(i + 2, n, &|k| (sym(k, b'=') && !sym(k + 1, b'=')) || sym(k, b';') || word(k, "where"));
+            if sym(eq, b'=') {
+                let te = until(eq + 1, n, &|k| sym(k, b';') || word(k, "where"));
+                spans.push((eq + 1, te, false));
+            }
+            i += 1;
+            continue;
+        }
+        if word(i, "impl") && !(i > 0 && (sym(i - 1, b'(') || sym(i - 1, b'<') || sym(i - 1, b',') || sym(i - 1, b'>') || sym(i - 1, b'&') || sym(i - 1, b':'))) {
+            // (an impl's header: its trait path, its self type, its where clause)
+            let mut j = i + 1;
+            if sym(j, b'<') {
+                j = matching(j) + 1;
+            }
+            let body = until(j, n, &|k| sym(k, b'{') || sym(k, b';') || word(k, "where"));
+            spans.push((j, body, false));
+            if word(body, "where") {
+                let wend = until(body, n, &|x| sym(x, b'{') || sym(x, b';'));
+                where_clause(body, wend, &mut spans);
+            }
+            i = body;
+            continue;
+        }
+        if (word(i, "struct") || word(i, "union")) && i + 1 < n && t[i + 1].0 == 0 {
+            let mut j = i + 2;
+            if sym(j, b'<') {
+                j = matching(j) + 1;
+            }
+            let wh = |k: usize| word(k, "where");
+            if wh(j) {
+                let wend = until(j, n, &|x| sym(x, b'{') || sym(x, b';') || sym(x, b'('));
+                where_clause(j, wend, &mut spans);
+                j = wend;
+            }
+            if sym(j, b'{') || sym(j, b'(') {
+                let fe = matching(j);
+                let named = sym(j, b'{');
+                let mut p = j + 1;
+                while p < fe {
+                    let e = until(p, fe, &|k| sym(k, b','));
+                    // (past the field's attributes and visibility)
+                    let mut s = p;
+                    while sym(s, b'#') && sym(s + 1, b'[') {
+                        s = matching(s + 1) + 1;
+                    }
+                    if word(s, "pub") {
+                        s += 1;
+                        if sym(s, b'(') {
+                            s = matching(s) + 1;
+                        }
+                    }
+                    if named {
+                        let c = until(s, e, &|k| colon(k));
+                        if colon(c) {
+                            spans.push((c + 1, e, false));
+                        }
+                    } else if s < e {
+                        spans.push((s, e, false));
+                    }
+                    p = e + 1;
+                }
+                if !named {
+                    let after = fe + 1;
+                    if word(after, "where") {
+                        let wend = until(after, n, &|x| sym(x, b';'));
+                        where_clause(after, wend, &mut spans);
+                    }
+                }
+                i = fe + 1;
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    let mut out = vec![];
+    for (s, e, subject) in spans {
+        let e = e.min(n);
+        for k in s..e {
+            if !sym(k, b'(') {
+                continue;
+            }
+            // (a parameter list: of `fn`, of a closure trait or a path's (`Fn(u8)`), of a tuple struct pattern)
+            let mut what = "type";
+            if k > s {
+                let p = k - 1;
+                let args = t[p].0 == 0 && !lifetime(p) && !matches!(tk(p), "mut" | "const" | "dyn" | "impl" | "for" | "as");
+                if args || sym(p, b'!') {
+                    continue;
+                }
+                // (an array type's length: a const expression, `[u8; (3)]`)
+                if sym(p, b';') {
+                    what = "const expression";
+                }
+            }
+            let j = matching(k);
+            if j >= e || j == k + 1 {
+                continue;
+            }
+            // (a tuple: a comma at its own depth)
+            if until(k + 1, j, &|x| sym(x, b',')) < j {
+                continue;
+            }
+            let first = k + 1;
+            let dynlike = word(first, "dyn") || word(first, "impl");
+            let behind = k > s && (sym(k - 1, b'&') || lifetime(k - 1) || word(k - 1, "mut") || word(k - 1, "const"));
+            let plus_in = until(k + 1, j, &|x| sym(x, b'+')) < j;
+            if dynlike && ((behind && plus_in) || sym(j + 1, b'+')) {
+                continue;
+            }
+            // (the whole subject of a where clause's predicate without a binder: a fn pointer type with one keeps it)
+            if subject && k == s && j + 1 == e && word(first, "for") {
+                continue;
+            }
+            // (a const expression's parentheses around a block or a literal's sign are another lint's)
+            if what != "type" && (sym(first, b'{') || sym(first, b'-')) {
+                continue;
+            }
+            out.push((t[k].1, what));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
