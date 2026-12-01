@@ -1608,6 +1608,47 @@ fn box_of_slice_or_str(src: &str) -> bool {
     })
 }
 
+/// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
+fn grouped_io_type_import(src: &str) -> bool {
+    if !src.match_indices("io").any(|(at, _)| {
+        if at != 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
+            return false;
+        }
+        let rest = src[at + 2..].trim_start();
+        rest.starts_with('/') || rest.strip_prefix("::").is_some_and(|r| r.trim_start().starts_with(['{', '/']))
+    }) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let toks = crate::lexer::tokenize(bytes);
+    let is = |i: usize, kind, text: &[u8]| toks.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
+    let (mut std_io, mut from_io) = (false, false);
+    let mut i = 0;
+    while i < toks.len() {
+        if !is(i, 0, b"use") {
+            i += 1;
+            continue;
+        }
+        let end = (i + 1..toks.len()).find(|&k| is(k, 1, b";")).unwrap_or(toks.len());
+        let mut imports = vec![];
+        crate::lexer::use_walk(&toks, bytes, i + 1, end, vec![], &mut imports);
+        for (path, alias) in imports {
+            let mut p = path.iter().map(Vec::as_slice);
+            match (p.next(), p.next(), p.next(), p.next()) {
+                (Some(b"std"), Some(b"io"), Some(b"Error" | b"Result"), None) => return true,
+                (Some(b"std"), Some(b"io"), None, None) if alias == b"io" => std_io = true,
+                (Some(b"io"), Some(b"Error" | b"Result"), None, None) => from_io = true,
+                _ => {}
+            }
+        }
+        if std_io && from_io {
+            return true;
+        }
+        i = end + 1;
+    }
+    false
+}
+
 /// Whether src writes a C string literal, `c"..."` / `cr"..."`: a `c` that starts a token (not the end of `"abc"` or of a
 /// name)
 /// Whether the source has a format spec ending in `p`: `:` with fill / flags / width (`#`, `018`, `*>20`, `>w$`) between
@@ -2449,9 +2490,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_display_fmt", "__exr_debug_fmt"]);
     }
     // (ManuallyDrop is used through Deref: `m.0`, `*m`)
-    // (`io::Error` / `io::Result<T>` are the prelude's IoError, whose name does not appear)
-    // (one scan of the source when `io::` is not written; the two below only after it)
-    if sc.has("io::") && (sc.has("io::Error") || sc.has("io::Result")) {
+    // (`io::Error` / `io::Result<T>` and grouped imports of those names need the prelude's IoError)
+    if (sc.has("io::") && (sc.has("io::Error") || sc.has("io::Result")))
+        || ((need.contains("Result") || sc.has("Error")) && grouped_io_type_import(sc.src))
+    {
         need.extend(["IoError", "Result"]);
     }
     // (`io::Bytes<R>` is the prelude's IoBytes (its `Bytes` is str's; std_adapter_args), whose name does not appear: a
@@ -3163,6 +3205,21 @@ mod cstr_literal_tests {
         assert!(!super::has_cstr_literal("Node::new(\"c\", 4)"));
         assert!(!super::has_cstr_literal("let abc\" = 1;"));
         assert!(!super::has_cstr_literal("let spec\"x\" = 1;"));
+    }
+}
+
+#[cfg(test)]
+mod io_import_tests {
+    #[test]
+    fn grouped_io_types_select_io_error() {
+        for src in [
+            "use std::io; pub use io::{Error, Result}; fn f() -> Result<usize> { Ok(1) }",
+            "use std::{io ::\n{Result}}; fn f() -> Result<usize> { Ok(1) }",
+            "use std::io::{Error}; fn f(e: Error) { drop(e); }",
+        ] {
+            let items = crate::lexer::split(src).unwrap();
+            assert!(super::select(src, &items).contains("pub struct IoError"), "{src}");
+        }
     }
 }
 
