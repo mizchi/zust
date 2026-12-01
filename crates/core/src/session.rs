@@ -2732,9 +2732,28 @@ impl Session {
         // where the GAT asks `Self: 'a` of that lifetime: it must hold for every 'a, so the parameter outlives 'static,
         // as rustc takes it ("due to a current limitation of the type system", generic-associated-types/bugs/
         // hrtb-implied-3.rs): its signature gets `I: 'static`)
+        // (the fns first: a generic free fn whose header writes such a clause; the traits' members are read only then)
+        let mut cands: Vec<(usize, usize, Vec<(String, Vec<String>)>)> = vec![];
+        for id in 0..prog.sigs.len() {
+            let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
+            let sig = &prog.sigs[id];
+            if sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() {
+                continue;
+            }
+            let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+            let rh = raw.split('{').next().unwrap_or("");
+            if !rh.contains("for<") || !rh.contains("where") || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
+                continue;
+            }
+            let text = blank_comments(raw);
+            let Some(preds) = where_preds(text.split('{').next().unwrap_or("")) else { continue };
+            if preds.iter().any(|(subj, _)| gat_projection_under_binder(subj).is_some()) {
+                cands.push((id, ii, preds));
+            }
+        }
         let mut gat_self: Vec<(String, String, usize)> = vec![];
         // (a trait's members are items of their own, `TraitMember(header)`)
-        for ii in 0..user.min(items.len()) {
+        for ii in 0..if cands.is_empty() { 0 } else { user.min(items.len()) } {
             let ItemKind::TraitMember(h) = items[ii].kind else { continue };
             let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
             let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
@@ -2745,20 +2764,8 @@ impl Session {
             }
         }
         if !gat_self.is_empty() {
-            for id in 0..prog.sigs.len() {
-                let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
+            for (id, ii, preds) in cands {
                 let sig = &prog.sigs[id];
-                if sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() || sums.get(ii).is_some_and(|sm| sm.impl_self_ty.is_some() || sm.trait_decl.is_some()) {
-                    continue;
-                }
-                let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
-                let rh = raw.split('{').next().unwrap_or("");
-                if !rh.contains("for<") || !rh.contains("where") {
-                    continue;
-                }
-                let text = blank_comments(raw);
-                let head = text.split('{').next().unwrap_or("");
-                let Some(preds) = where_preds(head) else { continue };
                 let bounded = |p: &str, tr: &str| sig.generics.iter().any(|(g, bs)| g == p && bs.iter().any(|b| bound_text_trait(b) == tr)) || preds.iter().any(|(s, bs)| s.trim() == p && bs.iter().any(|b| bound_text_trait(b) == tr));
                 let mut statics: Vec<String> = vec![];
                 for (subj, _) in &preds {
