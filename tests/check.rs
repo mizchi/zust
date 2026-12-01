@@ -2,6 +2,25 @@
 use zustc::{Options, Session};
 
 #[test]
+fn body_error_column_on_an_items_first_line() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    for (prefix, body, expected) in [
+        ("fn f(x: u8) -> u8 { x } ", "fn g(y: u16) -> u16 { let q: u8 = y; 0 }", (1, 59)),
+        ("/* あ */  ", "fn g(y: u16) -> u16 { let q: u8 = y; 0 }", (1, 44)),
+        ("fn f() {} ", "fn g(y: u16) -> u16 {\n    let q: u8 = y; 0 }", (2, 17)),
+    ] {
+        let diagnostics = s.check(&format!("{prefix}{body}\nfn main() {{}}"));
+        let d = diagnostics.iter().find(|d| d.msg.contains("mismatched types")).unwrap();
+        assert_eq!((d.line, d.col), expected, "{prefix}{body}");
+    }
+    let src = "fn main() { fn inner() { let x = String::new(); drop(x); drop(x); } inner(); }";
+    let diagnostics = s.check(src);
+    let d = diagnostics.iter().find(|d| d.msg.contains("use of moved value")).unwrap();
+    assert_eq!((d.line, d.col), (1, 63));
+    assert!(d.msg.contains("(moved at 1:54)"), "{d:?}");
+}
+
+#[test]
 fn reports_all_errors_and_recovers() {
     let src = "enum E { A(i64), B }\nfn f(e: E) -> i64 {\n    match e {\n        E::A(x, y) => x,\n        E::B => 0,\n    }\n}\nfn g() -> bool { 1 }\nfn h() -> u8 { 2 }\nfn main() {}\n";
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
@@ -642,6 +661,33 @@ fn feature_gated_attributes_and_abis() {
     }
     // (a stable `doc` / `repr`: no gate)
     assert_eq!(first("#[doc = \"x\"]\n#[repr(C)]\nstruct S;\nfn main() {}\n"), None);
+}
+
+#[test]
+fn linkage_attribute_argument_feature_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    for (attr, item, feat, line, col, message) in [
+        ("#[link(name = \"m\", /*注*/ cfg(false))]", "extern \"C\" {}", "link_cfg", 1, 26, "link cfg is unstable"),
+        ("#[used(linker)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(linker)]` is currently unstable"),
+        ("#[used(r#compiler,)]", "static X: u8 = 0;", "used_with_arg", 1, 1, "`#[used(compiler)]` is currently unstable"),
+        ("#[link(name = \"cfg(foo)\",\n  /* note */ cfg(any(unix, windows)))]", "extern \"C\" {}", "link_cfg", 2, 14, "link cfg is unstable"),
+    ] {
+        let src = format!("{attr}\n{item}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((line, col, format!("{message} (E0658)"))));
+        assert_eq!(first(&format!("#![feature({feat})]\n{src}")), None);
+    }
+    assert_eq!(first("#[used]\nstatic X: u8 = 0;\n#[link(name = \"cfg(foo)\")]\nextern \"C\" {}\nfn main() {}"), None);
+}
+
+#[test]
+fn gated_attr_stops_before_macro_input_in_a_function_body() {
+    let src = r##"#[doc = r#"]"#]
+#[doc = stringify!(#[used(linker)])]
+fn main() { let _ = stringify!(#[used(linker)]); }"##;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 /// unused_imports reads a `use` past its outer attributes: `#[deprecated] #[cfg(not(FALSE))] use std::fs;` is unused;
@@ -2543,6 +2589,30 @@ fn link_names_and_members_rustc_rejects() {
 }
 
 #[test]
+fn documented_associated_type_in_macro_expansion() {
+    let src = r#"
+macro_rules! members {
+    () => {
+        /// Error type.
+        #[doc = "May contain a closing ] in its documentation."]
+        type Error;
+        fn make() -> Result<Self, Self::Error>;
+    };
+}
+trait Fallible: Sized { members!(); }
+struct W;
+impl Fallible for W {
+    type Error = u8;
+    fn make() -> Result<Self, Self::Error> { Err(42) }
+}
+fn main() { assert_eq!(W::make().err(), Some(42)); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn elided_lifetimes_and_foreign_bodies() {
     // (E0726, and a fn with a body in an extern block, at the lines rustc 1.100 reports them)
     let first = |src: &str| {
@@ -4420,7 +4490,7 @@ fn unused_parens_levels() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let e = |line: usize, col: usize, what: &str| Some((line, col, format!("unnecessary parentheses around {what}")));
     // (the review's finding each is for: 1 the crate's `warnings`, 2 an item's deny under the crate's allow, 4 strings
-    // and comments, 5 the lint and `warnings` apart, 6 modules, impls and traits)
+    // and comments, 5 the lint and `warnings` apart, 6 modules, impls and traits, 7 source scopes and activation)
     for (finding, src, want) in [
         (1, "#![deny(warnings)]\n#![allow(warnings)]\nfn main() { let _ = (1); }\n", None),
         (1, "#![deny(warnings)]\n#![warn(warnings)]\nfn main() { let _ = (1); }\n", None),
@@ -4447,6 +4517,16 @@ fn unused_parens_levels() {
         (6, "#![deny(warnings)]\n#[allow(warnings)]\nmod m {\n    pub fn f() { let _ = (1); }\n}\nfn main() { m::f(); }\n", None),
         (6, "#![deny(warnings)]\nstruct S;\n#[allow(warnings)]\nimpl S {\n    fn f() { let _ = (1); }\n}\nfn main() { S::f(); }\n", None),
         (6, "#![deny(warnings)]\nmod m {\n    #![allow(warnings)]\n    pub fn f() { let _ = (1); }\n}\nfn main() { m::f(); let _ = (2); }\n", e(6, 29, "assigned value")),
+        (7, "#![deny(unused_parens)]\n#[allow(unused_parens)]\nmod allowed {\n    fn f() { let _ = (1); }\n} fn main() { let _ = (2); }\n", e(5, 23, "assigned value")),
+        (7, "#![deny(unused_parens)]\n#[allow(unused_parens)] mod a { pub fn ok() { let _ = (1); } } mod b { pub fn bad() { let _ = (2); } }\nfn main() {}\n", e(2, 95, "assigned value")),
+        (7, "#[allow(unused_parens)] mod outer { #[deny(unused_parens)] mod inner { pub fn bad() { let _ = (1); } } }\nfn main() {}\n", e(1, 95, "assigned value")),
+        (7, "#[deny(unused_parens)] mod outer { #[allow(unused_parens)] mod inner { pub fn ok() { let _ = (1); } } pub fn bad() { let _ = (2); } }\nfn main() {}\n", e(1, 126, "assigned value")),
+        (7, "struct S;\n#[deny(unused_parens)] impl S { fn f() { let _ = (3); } }\nfn main() {}\n", e(2, 50, "assigned value")),
+        (7, "fn main() {\n    #[deny(unused_parens)]\n    let _ = (17);\n}\n", e(3, 13, "assigned value")),
+        (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    #[allow(unused_parens)] let _ = (1);\n    let _ = (2);\n}\n", e(5, 13, "assigned value")),
+        (7, "#[allow(unused_parens)]\nfn main() {\n    #![deny(unused_parens)]\n    let _ = (1);\n}\n", e(4, 13, "assigned value")),
+        (7, "#![deny(unused_parens)]\nfn f(_: (u8)) { #![allow(unused_parens)] }\nfn main() {}\n", None),
+        (7, "struct S;\nimpl S {\n    fn f(_: (u8)) { #![deny(unused_parens)] }\n}\nfn main() {}\n", e(3, 13, "type")),
     ] {
         let d = s.check(src);
         match want {
@@ -4454,6 +4534,9 @@ fn unused_parens_levels() {
             Some(w) => assert_eq!(d.first().map(|d| (d.line, d.col, d.msg.clone())), Some(w), "finding {finding}: {src:?}"),
         }
     }
+    let padded = format!("// {}\n#![deny(unused_parens)]\nfn main() {{ let _ = (1); }}", "x".repeat(4500));
+    let ds = s.check(&padded);
+    assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.clone())), e(3, 21, "assigned value"));
 }
 
 #[test]

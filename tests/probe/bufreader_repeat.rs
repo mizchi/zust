@@ -54,7 +54,7 @@ fn main() {
     println!("{}", len_first(&[255; 1024 * 1024]));
     println!("{}", len_first(&[7; N]));
     println!("{}", set(&mut [0; N * 2]));
-    let k = 9u8;
+    let k = 9;
     println!("{}", len_first(&[k; 2 + 2]));
 
     {

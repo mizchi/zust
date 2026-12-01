@@ -76,7 +76,7 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
     }
 }
 
-/// Text of an integer const expression (literal, path, binary op, unary `-`, parens, no-argument method) or None
+/// Text of an integer const expression or None when the expression cannot be serialized here.
 pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Lit(t, _) => t.clone(),
@@ -125,7 +125,10 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             //  is core's even beside `fn size_of`)
             if p.segs.len() > 1 { format!("core::mem::{}::<{ty}>()", last.name) } else { format!("{}::<{ty}>()", last.name) }
         }
-        Expr::MethodCall(r, m, g, a, _) if g.is_empty() && a.is_empty() => format!("{}.{m}()", const_expr_text(r)?),
+        Expr::MethodCall(r, m, g, a, _) if g.is_empty() => {
+            let args = a.iter().map(const_expr_text).collect::<Option<Vec<_>>>()?;
+            format!("{}.{m}({})", const_expr_text(r)?, args.join(", "))
+        }
         Expr::Unary(op, x, _) if op == "!" => format!("(!{})", const_expr_text(x)?),
         // (a cast keeps its type's name, which Program::eval_const wraps to when it is an integer type or an alias
         // of one: `-1i8 as i32` is -1, `4294967298u64 as i32` is 2; another type does not change the value)
@@ -139,7 +142,10 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
                 {
                     format!("({inner} as {})", p.segs[2].name)
                 }
-                _ => inner,
+                _ => match const_ty_text(t, 0) {
+                    Some(target) => format!("({inner} as {target})"),
+                    None => inner,
+                },
             }
         }
         // (`unsafe { 1 + 2 }` inside another expression keeps its `unsafe`: `1 + (unsafe { 1 + 2 })`)

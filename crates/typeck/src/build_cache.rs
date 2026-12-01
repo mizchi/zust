@@ -177,7 +177,7 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
             put_bytes(out, prog.names[id as usize].as_bytes());
         }
         Some(inst) => {
-            out.push(2);
+            out.push(if inst.once { 8 } else { 2 });
             put_bytes(out, prog.names[inst.base as usize].as_bytes());
             out.push(inst.args.len() as u8);
             for &t in &inst.args {
@@ -215,7 +215,9 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
         r.pos = pos;
         args.push(prog.resolve(&ts).ok()?);
     }
-    insts.lock().unwrap().request(prog, id, args).ok()
+    let mut insts = insts.lock().unwrap();
+    let target = insts.request(prog, id, args).ok()?;
+    Some(if tag == 8 { insts.request_once(prog, target) } else { target })
 }
 
 /// Writes the machine code + relocations + anonymous data + vtables + panic locations (integers as varints, offsets and lines as deltas from the previous one)
@@ -372,7 +374,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let addend = r.sv()?;
         let tag = r.u8()?;
         let target = match tag {
-            0 | 2 | 6 => Target::Func(get_func(&mut r, tag, prog, insts)?),
+            0 | 2 | 6 | 8 => Target::Func(get_func(&mut r, tag, prog, insts)?),
             1 => Target::SelfOffset(r.uv()? as u32),
             3 => Target::Data(r.uv()? as u32),
             4 => Target::Static(*prog.const_index.get(get_name(&mut r)?)?),

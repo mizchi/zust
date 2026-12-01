@@ -22,6 +22,7 @@ export wasm fn mean(xs: &[f64]) -> f64 {
 }
 
 export wasm fn stddev(xs: &[f64]) -> f64 {
+    if xs.is_empty() { return 0.0; }
     let m = mean(xs);
     let mut s = 0.0;
     for x in xs { s += sq(*x - m); }
@@ -42,6 +43,7 @@ export wasm fn call_twice(f: Box<dyn Fn(i32) -> i32>, x: i32) -> i32 {
 }
 
 export wasm fn histogram(xs: &[f64], buckets: i32) -> Vec<i32> {
+    assert!(buckets > 0, "histogram requires a positive bucket count");
     let mut h = vec![0i32; buckets as usize];
     let mut lo = f64::MAX;
     let mut hi = f64::MIN;
@@ -65,7 +67,8 @@ export wasm fn shout(s: &str) -> String {
 
 export fn stats(s: Sample) -> Stats {
   let m = mean(s.values);
-  Stats { mean: m, stddev: stddev(s.values), max: s.values.fold(0.0, (a, x) => if x > a { x } else { a }) }
+  let max = if s.values.len() == 0 { 0.0 } else { s.values.fold(s.values[0], (a, x) => if x > a { x } else { a }) };
+  Stats { mean: m, stddev: stddev(s.values), max }
 }
 
 // React's `style` takes an object (a record here)
@@ -77,9 +80,11 @@ fn bar(n: i32) -> Jsx {
 
 export fn Row(props: RowProps) -> Jsx {
   let st = stats(props.sample);
-  <li onClick={() => props.onPick(props.sample.label)}>
-    <b>{props.sample.label}</b> mean {st.mean.to_string()}, stddev {st.stddev.to_string()}
-    <div>{histogram(props.sample.values, 4) |> .map(bar)}</div>
+  <li>
+    <button type="button" onClick={() => props.onPick(props.sample.label)}>
+      <b>{props.sample.label}</b> mean {st.mean.to_string()}, stddev {st.stddev.to_string()}
+      <span>{histogram(props.sample.values, 4) |> .map(bar)}</span>
+    </button>
   </li>
 }
 

@@ -136,24 +136,15 @@ impl Session {
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
     fn compile_object(&mut self, a: &Analysis, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
         let mut live = a.prog.reachable(&a.refs);
-        // (a function only a static points to (`static F: fn() = f;`) is compiled too)
-        for c in &a.prog.consts {
-            if c.stat.is_some() && c.may_hold_fn_address() {
-                if let Ok(e) = crate::parse::parse_expr(&c.expr) {
-                    let mut ids = vec![];
-                    static_fns(&a.prog, &e, &mut ids, 0);
-                    for f in ids {
-                        if let Some(l) = live.get_mut(f as usize) {
-                            *l = true;
-                        }
-                    }
-                }
-            }
-        }
         let mut user_live: Vec<u32> = (0..a.prog.names.len()).filter(|&i| live[i] && concrete(&a.prog, i) && !a.is_ext(i as u32)).map(|i| i as u32).collect();
         let insts = Mutex::new(Insts::new(&a.prog));
         let mut blobs: FxMap<u32, Blob> = FxMap::default();
         let log_compiled = std::env::var_os("ZUSTC_LOG_COMPILED").is_some();
+        let mut graph = ObjectGraph::default();
+        let mut roots: Vec<u32> = user_live.iter().copied().filter(|&id| {
+            let s = &a.prog.sigs[id as usize];
+            s.is_main || s.export
+        }).collect();
         let mut wave = user_live.clone();
         // (the groups of fns referred to whose fns are all live: a body that refers to one again adds none of them. The
         // traits bench's waves of instances of a few generic bodies collected each group's fns once per instance, and
@@ -289,12 +280,22 @@ impl Session {
             for g in gpushed.drain(..) {
                 gdone[g as usize] = true;
             }
+            if wave.is_empty() {
+                roots = graph.follow(a, &self.ctx, &insts, &blobs, roots)?;
+                for &f in &roots {
+                    if (f as usize) < live.len() && !live[f as usize] {
+                        live[f as usize] = true;
+                        user_live.push(f);
+                    }
+                }
+                wave.extend_from_slice(&roots);
+            }
         }
         let insts = insts.into_inner().unwrap();
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
-        emit_object(a, &self.ctx, &insts, &user_live, &blobs, self.opts.module_writer)
+        emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, self.opts.module_writer)
     }
 
     /// Makes an executable from source. Does not link if the .o is the same as last time
@@ -364,7 +365,82 @@ fn compile_id(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<Blob> {
 }
 
 
-fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &FxMap<u32, Blob>, writer: Option<ModuleWriter>) -> R<Vec<u8>> {
+/// References from live code and static initializers can alternate: a static's vtable method
+/// may use another static. Keep following them when a newly discovered function has been compiled.
+#[derive(Default)]
+struct ObjectGraph {
+    functions: FxSet<u32>,
+    statics: FxMap<u32, crate::ast_consteval::DataVal>,
+    vtables: FxMap<crate::ast_consteval::StaticVtable, Vec<u32>>,
+}
+
+impl ObjectGraph {
+    fn follow(&mut self, a: &Analysis, ctx: &CrateCtx, insts: &Mutex<Insts>, blobs: &FxMap<u32, Blob>, mut functions: Vec<u32>) -> R<Vec<u32>> {
+        let mut missing = vec![];
+        let mut statics = vec![];
+        while let Some(f) = functions.pop() {
+            if !self.functions.insert(f) {
+                continue;
+            }
+            let Some(b) = blobs.get(&f) else {
+                if f as usize >= a.prog.names.len() || (concrete(&a.prog, f as usize) && !a.is_ext(f)) {
+                    missing.push(f);
+                }
+                continue;
+            };
+            for r in &b.relocs {
+                match r.target {
+                    Target::Func(f) if f != u32::MAX && acg::vt_lit(f).is_none() => functions.push(f),
+                    Target::Static(ci) => statics.push(ci),
+                    _ => {}
+                }
+            }
+            functions.extend(b.vtables.iter().flatten().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
+            while let Some(ci) = statics.pop() {
+                if self.statics.contains_key(&ci) || a.is_ext_static(ci) {
+                    continue;
+                }
+                let c = &a.prog.consts[ci as usize];
+                if c.expr.starts_with(crate::parse::EXTERN_STATIC_SYM) || matches!(c.name.as_str(), "__EXR_TRAP_TABLE" | "__EXR_EXE_TABLE")
+                    || (ctx.lib.is_some() && matches!(c.name.as_str(), "__EXR_CALLER" | "__EXR_CALLER_TAB")) {
+                    continue;
+                }
+                self.read_static(a, insts, ci, &mut statics, &mut functions)
+                    .map_err(|e| format!("in static `{}`: {e}", c.name))?;
+            }
+        }
+        for f in &missing {
+            self.functions.remove(f);
+        }
+        Ok(missing)
+    }
+
+    fn read_static(&mut self, a: &Analysis, insts: &Mutex<Insts>, ci: u32, statics: &mut Vec<u32>, functions: &mut Vec<u32>) -> R<()> {
+        use crate::ast_consteval::DRef;
+        let c = &a.prog.consts[ci as usize];
+        let value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
+        let mut data = vec![&value];
+        while let Some(d) = data.pop() {
+            for (_, r) in &d.relocs {
+                match r {
+                    DRef::Anon(inner) => data.push(inner),
+                    DRef::Static(c) => statics.push(*c),
+                    DRef::Func(f) => functions.push(*f),
+                    DRef::Vtable(vt) if !self.vtables.contains_key(vt) => {
+                        let entries = acg::static_vtable(&a.prog, insts, &a.inl, *vt)?;
+                        functions.extend(entries.iter().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
+                        self.vtables.insert(*vt, entries);
+                    }
+                    DRef::Vtable(..) => {}
+                }
+            }
+        }
+        self.statics.insert(ci, value);
+        Ok(())
+    }
+}
+
+fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &FxMap<u32, Blob>, mut graph: ObjectGraph, writer: Option<ModuleWriter>) -> R<Vec<u8>> {
     let prog = &a.prog;
     let sym_of = |id: u32| -> &str {
         match insts.get(id) {
@@ -372,40 +448,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             None => &prog.sigs[id as usize].symbol,
         }
     };
-    // The fns to emit: only those reachable from main / exports by following relocations and vtables
-    let mut reach: FxSet<u32> = FxSet::default();
-    let mut stack: Vec<u32> = user_live
-        .iter()
-        .copied()
-        .filter(|&u| {
-            let s = &prog.sigs[u as usize];
-            s.is_main || s.export
-        })
-        .collect();
-    // (a function a static points to: `static F: fn() = f;`)
-    for c in &prog.consts {
-        if c.stat.is_some() && c.may_hold_fn_address() {
-            if let Ok(e) = crate::parse::parse_expr(&c.expr) {
-                let mut ids = vec![];
-                static_fns(prog, &e, &mut ids, 0);
-                stack.extend(ids.into_iter().filter(|f| blobs.contains_key(f)));
-            }
-        }
-    }
-    while let Some(u) = stack.pop() {
-        if !reach.insert(u) {
-            continue;
-        }
-        let Some(b) = blobs.get(&u) else { continue };
-        for r in &b.relocs {
-            if let Target::Func(f) = r.target {
-                stack.push(f);
-            }
-        }
-        for vt in &b.vtables {
-            stack.extend(vt.iter().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
-        }
-    }
+    let reach = &graph.functions;
     let mut placed: Vec<u32> = user_live.iter().copied().filter(|u| reach.contains(u) && blobs.contains_key(u)).collect();
     let mut order: Vec<u32> = (0..insts.list.len() as u32).map(|i| insts.n_fns + i).filter(|i| reach.contains(i) && blobs.contains_key(i)).collect();
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
@@ -515,6 +558,27 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         (None, "__EXR_TRAP_TABLE") | (_, "__EXR_EXE_TABLE") => "_xT__exe".to_string(),
         _ => format!("_xS{}", prog.consts[ci as usize].name),
     };
+    let mut vts: HashMap<Vec<u32>, String> = HashMap::default();
+    let mut vtable_name = |vt: &[u32], datas: &mut Vec<DataDef>| -> String {
+        if let Some(n) = vts.get(vt) {
+            return n.clone();
+        }
+        let n = format!(".Lxv{}", vts.len());
+        let mut rs = vec![];
+        let mut bytes = vec![0u8; 8 * vt.len().max(1)];
+        for (i, &f) in vt.iter().enumerate() {
+            if let Some(n) = acg::vt_lit(f) {
+                bytes[8 * i..8 * i + 8].copy_from_slice(&n.to_le_bytes());
+                continue;
+            }
+            if f != u32::MAX && (reach.contains(&resolve(f)) || prog.sigs.get(f as usize).is_some_and(|s| s.is_extern) || a.is_ext(f)) {
+                rs.push((8 * i as u32, fname(f), 0));
+            }
+        }
+        datas.push((n.clone(), bytes, rs, false));
+        vts.insert(vt.to_vec(), n.clone());
+        n
+    };
     // (anonymous data that points to more of it, by its bytes and the names of what it points to)
     let mut anon_ptr: HashMap<(Vec<u8>, Vec<(u32, String)>), String> = HashMap::default();
     let mut todo: Vec<u32> = vec![];
@@ -561,7 +625,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         if a.is_ext_static(ci) || (ctx.lib.is_some() && caller) {
             continue;
         }
-        let dv = crate::ast_consteval::eval_src(prog, &c.expr, c.ty).map_err(|e| format!("in static `{}`: {e}", c.name))?;
+        let dv = match graph.statics.remove(&ci) {
+            Some(v) => v,
+            None => crate::ast_consteval::eval_src(prog, &c.expr, c.ty).map_err(|e| format!("in static `{}`: {e}", c.name))?,
+        };
         // (nested anonymous data (the contents of `&[..]`) is emitted under a name)
         fn place(
             dv: crate::ast_consteval::DataVal,
@@ -571,6 +638,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             nested: &mut usize,
             static_name: &dyn Fn(u32) -> String,
             fname: &dyn Fn(u32) -> String,
+            vtable: &mut dyn FnMut(crate::ast_consteval::StaticVtable, &mut Vec<DataDef>) -> String,
         ) {
             let mut rs = vec![];
             for (off, r) in dv.relocs {
@@ -582,16 +650,17 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     crate::ast_consteval::DRef::Anon(inner) => {
                         *nested += 1;
                         let n = format!(".Lxn{}", *nested);
-                        place(inner, n.clone(), datas, todo, nested, static_name, fname);
+                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable);
                         rs.push((off, n, 0));
                     }
+                    crate::ast_consteval::DRef::Vtable(vt) => rs.push((off, vtable(vt, datas), 0)),
                     crate::ast_consteval::DRef::Func(f) => rs.push((off, fname(f), 0)),
                 }
             }
             datas.push((name, dv.bytes, rs, false));
         }
         let n0 = datas.len();
-        place(dv, static_name(ci), &mut datas, &mut todo, &mut nested, &static_name, &fname);
+        place(dv, static_name(ci), &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
         // (a library's statics are exported)
         if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
@@ -601,7 +670,6 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     }
     // Fns and their relocations
     let mut funcs: Vec<(String, Vec<u8>, Vec<Reloc>, bool)> = vec![];
-    let mut vts: HashMap<Vec<u32>, String> = HashMap::default();
     let mut fn_off: Vec<(u32, u64)> = vec![];
     let mut text_end = 0u64;
     for &uid in &placed {
@@ -621,28 +689,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             });
             data_names.push(n.clone());
         }
-        let mut vt_names = vec![];
-        for vt in &blob.vtables {
-            if let Some(n) = vts.get(vt) {
-                vt_names.push(n.clone());
-                continue;
-            }
-            let n = format!(".Lxv{}", vts.len());
-            let mut rs = vec![];
-            let mut bytes = vec![0u8; 8 * vt.len().max(1)];
-            for (i, &f) in vt.iter().enumerate() {
-                if let Some(n) = acg::vt_lit(f) {
-                    bytes[8 * i..8 * i + 8].copy_from_slice(&n.to_le_bytes());
-                    continue;
-                }
-                if f != u32::MAX && (reach.contains(&resolve(f)) || prog.sigs.get(f as usize).is_some_and(|s| s.is_extern) || a.is_ext(f)) {
-                    rs.push((8 * i as u32, fname(f), 0));
-                }
-            }
-            datas.push((n.clone(), bytes, rs, false));
-            vts.insert(vt.clone(), n.clone());
-            vt_names.push(n);
-        }
+        let vt_names: Vec<String> = blob.vtables.iter().map(|vt| vtable_name(vt, &mut datas)).collect();
         let relocs: Vec<Reloc> = blob
             .relocs
             .iter()
@@ -2267,41 +2314,6 @@ impl Session {
     }
 }
 
-
-/// The functions a static's initializer names as values (fn pointers, also inside arrays, tuples and structs)
-fn static_fns(prog: &crate::program::Program, e: &crate::parse::Expr, out: &mut Vec<u32>, depth: u32) {
-    use crate::parse::Expr;
-    if depth > 32 {
-        return;
-    }
-    if let Some(f) = crate::ast_consteval::fn_of(prog, e) {
-        out.push(f);
-        return;
-    }
-    match e {
-        Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() => {
-            if let Some(&i) = prog.const_index.get(&p.segs[0].name) {
-                let c = &prog.consts[i as usize];
-                if c.stat.is_none() && c.may_hold_fn_address() {
-                    if let Ok(init) = crate::parse::parse_expr(&c.expr) {
-                        static_fns(prog, &init, out, depth + 1);
-                    }
-                }
-            }
-        }
-        Expr::Paren(x) | Expr::Ref(_, x) | Expr::Cast(x, _) => static_fns(prog, x, out, depth + 1),
-        // (a block of only its tail (`{ f }`), as the constant evaluation reads it)
-        Expr::Block(None, _, b) if b.stmts.len() == 1 => {
-            if let crate::parse::Stmt::Expr(x, false) = &b.stmts[0] {
-                static_fns(prog, x, out, depth + 1);
-            }
-        }
-        Expr::Repeat(x, _) => static_fns(prog, x, out, depth + 1),
-        Expr::Array(xs) | Expr::Tuple(xs) | Expr::Call(_, xs) => xs.iter().for_each(|x| static_fns(prog, x, out, depth + 1)),
-        Expr::Struct(_, fs, _) => fs.iter().for_each(|f| static_fns(prog, &f.1, out, depth + 1)),
-        _ => {}
-    }
-}
 
 /// The native libraries of the program's `#[link(name = "x")]` extern blocks: `lib<x>.a` in a `-L` directory, else
 /// `-lx` (passed to the linker as is). Only items that start with the attribute are read
