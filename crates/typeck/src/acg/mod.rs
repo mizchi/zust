@@ -2308,6 +2308,21 @@ impl Cx<'_> {
                 if other_self {
                     self.rg.ret = None;
                 }
+                // (a parameter whose type is a projection of a placeholder's bound that binds the trait's lifetime
+                // (`x: <I as Foo<&'a isize>>::A` with `I: for<'x> Foo<&'x isize>`): its tree as written, which the
+                // signature's codes do not follow)
+                if self.rg.on && !self.rg.inst_args.is_empty() {
+                    let off = ps.len() - f.sig.params.len().min(ps.len());
+                    for (k, (_, pty)) in f.sig.params.iter().enumerate() {
+                        let Some(&(loc, t)) = ps.get(off + k) else { continue };
+                        if !matches!(pty, crate::parse::Ty::Path(Some(_), _)) || self.rg.locals.contains_key(&loc) {
+                            continue;
+                        }
+                        if let Some(tr) = self.rg_hr_proj_ann(pty, t) {
+                            self.rg.locals.insert(loc, tr);
+                        }
+                    }
+                }
                 // (a parameter whose type is a projection the summary does not follow (`_wf: <&'a u8 as Tr>::Ty`): its
                 // impl's associated type's value, with the regions its self type writes; what it implies is known
                 // (implied-bounds/assoc-ty-wf-used-to-get-assoc-ty.rs))
