@@ -299,6 +299,8 @@ pub struct ConstImpl {
     pub trait_args: Option<Vec<Ty>>,
     /// The impl's parameters
     pub ngen: usize,
+    /// Impl parameters explicitly declared `?Sized`, for choosing a constant on a DST instance.
+    maybe_unsized: Vec<usize>,
 }
 
 /// Associated consts such as `u32::MAX`
@@ -2625,9 +2627,8 @@ impl Program {
                                 if cs.impl_trait.is_some() {
                                     return false;
                                 }
-                                let apart = block_of(c).is_some()
-                                    && block_of(c) != own_block
-                                    && matches!((mine, cs.self_ty), (Some(a), Some(b)) if !p.self_tys_overlap(a, b));
+                                let apart = matches!((own_block, block_of(c), mine, cs.self_ty),
+                                    (Some(i), Some(j), Some(a), Some(b)) if i != j && !p.self_tys_overlap(a, b, [&sums[i as usize], &sums[j as usize]]));
                                 !apart
                             })
                         });
@@ -9539,7 +9540,7 @@ impl Program {
     /// Whether two impls' self types could be one type: they unify, each impl's type and const parameters its own
     /// (`Cake<T>` and `Cake<Box<U>>` could, `[u8; N]` and `[u8; 1]` at N = 1, `fn(T)` and `fn(i32)`; `W<i32>` and
     /// `W<u8>` could not, nor `Either<&L, &R>` and `Either<&mut L, &mut R>`, nor `W<T, T>` and `W<u8, u16>`)
-    pub fn self_tys_overlap(&self, a: Ty, b: Ty) -> bool {
+    fn self_tys_overlap(&self, a: Ty, b: Ty, headers: [&Summary; 2]) -> bool {
         use crate::types::CONST_LEN_BASE;
         // (a binding: of impl s's parameter (a type parameter, or a const one), to a type of impl s2's. A const value is
         // `Array(Unit, n)`, as match_ty has it, and an array length `CONST_LEN_BASE + i` is const parameter i: one
@@ -9618,7 +9619,26 @@ impl Program {
                 }
             }
         }
-        U { p: self, tys: FxMap::default() }.ty(0, a, 1, b, 0)
+        let mut u = U { p: self, tys: FxMap::default() };
+        if !u.ty(0, a, 1, b, 0) { return false; }
+        // Unification can link parameters from both headers before one is fixed to a DST.
+        // Check the implicit Sized obligation against the final bindings on both sides.
+        fn unsized_binding(u: &U<'_>, side: u8, t: Ty, depth: u32) -> bool {
+            if t.is_unsized() { return true; }
+            if depth >= 32 { return false; }
+            match t {
+                Ty::Param(i) => u.tys.get(&(side, i)).is_some_and(|&(s, t)| unsized_binding(u, s, t, depth + 1)),
+                Ty::Struct(sid) => {
+                    let def = &u.p.structs[sid as usize];
+                    def.base.is_some_and(|base| u.p.instance_unsized_with(base, &def.args, &|arg| unsized_binding(u, side, arg, depth + 1)))
+                }
+                _ => false,
+            }
+        }
+        u.tys.iter().all(|(&(side, i), &(other, ty))| {
+            let header = headers[side as usize];
+            !unsized_binding(&u, other, ty, 0) || header.impl_generics.get(i as usize).is_some_and(|g| header.adt_unsized.contains(&g.0))
+        })
     }
 
     /// The impls of the consts of const_groups, once types resolve: their self types and trait arguments. Two inherent
@@ -9641,7 +9661,8 @@ impl Program {
                     None => (None, None),
                 };
                 let ngen = gn.len();
-                self.const_impls.insert(ci, ConstImpl { self_ty, trait_name, trait_args, ngen });
+                let maybe_unsized = gn.iter().enumerate().filter_map(|(i, n)| sm.adt_unsized.iter().any(|name| name == n).then_some(i)).collect();
+                self.const_impls.insert(ci, ConstImpl { self_ty, trait_name, trait_args, ngen, maybe_unsized });
             }
             let cs = &self.const_groups[g];
             for (k, &b) in cs.iter().enumerate() {
@@ -9650,7 +9671,12 @@ impl Program {
                     if ia.trait_name.is_some() || ib.trait_name.is_some() {
                         continue;
                     }
-                    let apart = matches!((ia.self_ty, ib.self_ty), (Some(x), Some(y)) if !self.self_tys_overlap(x, y));
+                    let header = |ci: u32| match items[self.consts[ci as usize].item as usize].kind {
+                        crate::lexer::ItemKind::ImplMember(h) => Some(&sums[h as usize]),
+                        _ => None,
+                    };
+                    let apart = matches!((ia.self_ty, ib.self_ty, header(a), header(b)),
+                        (Some(x), Some(y), Some(ha), Some(hb)) if !self.self_tys_overlap(x, y, [ha, hb]));
                     if !apart {
                         let c = &self.consts[a as usize];
                         return Err(format!("{}:1: duplicate definition of `{}`", items[c.item as usize].line, c.name));
@@ -9672,7 +9698,9 @@ impl Program {
             let Some(im) = self.const_impls.get(&c) else { return false };
             let mut sol = vec![None; im.ngen];
             if let Some(t) = t {
-                if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0)) {
+                if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0))
+                    || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
+                {
                     return false;
                 }
             }
@@ -9721,7 +9749,8 @@ impl Program {
         let Some(group) = self.overloads.get(name.split('#').next().unwrap_or(name)) else { return id };
         let fits = |c: u32| {
             let sig = &self.sigs[c as usize];
-            sig.self_ty.is_some_and(|st| self.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
+            let mut sol = vec![None; sig.generics.len()];
+            sig.self_ty.is_some_and(|st| self.match_ty_exact(st, t, &mut sol) && self.impl_sized_args_fit(c, &sol))
         };
         if fits(id) {
             return id;
@@ -9745,6 +9774,11 @@ impl Program {
         }
     }
 
+    /// Whether each impl parameter bound to a DST was declared `?Sized`.
+    pub fn impl_sized_args_fit(&self, id: u32, args: &[Option<Ty>]) -> bool {
+        args.iter().enumerate().all(|(i, t)| !t.is_some_and(Ty::is_unsized) || self.fn_maybe_unsized.get(&id).is_some_and(|gens| gens.contains(&i)))
+    }
+
     /// Of the inherent methods with `self` overloading `id` (in impls for other instances of the type), the one whose
     /// self type `t` is (match_ty and arg_refs_agree); `id` when there is not exactly one, or when `id` is not inherent
     pub fn inherent_overload_for(&self, id: u32, t: Ty) -> u32 {
@@ -9762,7 +9796,7 @@ impl Program {
             .filter(|&c| {
                 let sig = &self.sigs[c as usize];
                 let mut sol = vec![None; sig.generics.len()];
-                sig.has_self && sig.impl_trait.is_none() && sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut sol) && self.arg_refs_agree(st, t))
+                sig.has_self && sig.impl_trait.is_none() && sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut sol) && self.impl_sized_args_fit(c, &sol) && self.arg_refs_agree(st, t))
             })
             .collect();
         match fit.as_slice() {

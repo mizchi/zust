@@ -1075,6 +1075,11 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
+            if std_into && matches!((target, rt), (Ty::Box(Ty::Str), Some(Ty::Ref(_, Ty::Str)))) {
+                let owned = mcall((**recv).clone(), "to_string", vec![]);
+                let e = self.keep_expr(mcall(owned, "into_boxed_str", vec![]));
+                return self.expr(e, Some(target));
+            }
             let boxed = match (Some(target), rt) {
                 _ if !std_into => None,
                 (Some(Ty::Box(Ty::Slice(_))), Some(Ty::Struct(sid))) if own(sid) => None,
@@ -2690,7 +2695,10 @@ impl Cx<'_> {
         if into_recv {
             self.bk_frame();
         }
-        self.check_unsafe_call(id, msp.start)?;
+        // A safe inherent method may win over an unsafe trait method indexed first.
+        // In a mixed group, check the selected overload in call_fn_inner.
+        let defer_unsafe = self.unsafe_ok == 0 && self.prog.sigs[id as usize].is_unsafe && self.mixed_safety(id);
+        if !defer_unsafe { self.check_unsafe_call(id, msp.start)?; }
         if self.prog.tdb.hr_where {
             self.method_hr_where(id, recv, borrowck::pos(e));
         }
@@ -2726,7 +2734,8 @@ impl Cx<'_> {
         if expected.is_none() && self.prog.sigs[id as usize].is_generic() {
             self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
         }
-        let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP);
+        let call_pos = if defer_unsafe { msp.start } else { SP };
+        let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
         self.peek_ret = peek0;
         // (used there, by the callee's drop of it, so its loans are live while the arguments are made)
         if let Some(h) = consumed_holder {
@@ -4666,7 +4675,8 @@ impl Cx<'_> {
         let fits = |c: u32, at: Ty| {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
-            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol) && (sig.impl_trait.is_some() || self.prog.arg_refs_agree(pt, at)))
+            sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)
+                && (sig.impl_trait.is_some() || self.prog.arg_refs_agree(pt, at) && self.prog.impl_sized_args_fit(c, &sol)))
         };
         // (impls of two traits of one name, `a::M` and `b::M` for u32: the one whose trait is in scope here)
         let base = |c: u32| self.prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
@@ -4797,7 +4807,7 @@ impl Cx<'_> {
             let exact = |c: u32, at: Ty| {
                 let sig = &self.prog.sigs[c as usize];
                 let mut sol = vec![None; sig.generics.len()];
-                sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol))
+                sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol) && self.prog.impl_sized_args_fit(c, &sol))
             };
             if let Some(&c) = cands.iter().find(|&&c| exact(c, at)) {
                 return c;
@@ -4964,6 +4974,13 @@ impl Cx<'_> {
         self.prog.traits_at_item(ii)
     }
 
+    fn mixed_safety(&self, id: u32) -> bool {
+        let name = &self.prog.names[id as usize];
+        self.prog.overloads.get(name.split('#').next().unwrap_or(name)).is_some_and(|group| {
+            group.iter().any(|&i| self.prog.sigs[i as usize].is_unsafe != self.prog.sigs[id as usize].is_unsafe)
+        })
+    }
+
     /// E0133: a call written in the source (pos.line != 0) to an `unsafe fn` outside `unsafe`
     pub(crate) fn check_unsafe_call(&self, id: u32, pos: Sp) -> R<()> {
         if self.unsafe_ok == 0 && pos.line != 0 && self.prog.sigs[id as usize].is_unsafe {
@@ -5091,11 +5108,7 @@ impl Cx<'_> {
         // the traits in scope, needs the same check)
         // (also when the group mixes safe and unsafe methods (a vector's `m` of two traits): the check before the choice
         // is left to here, on the one chosen, even when it is the first)
-        let mixed = || {
-            let g = self.prog.overloads.get(&self.prog.names[id0 as usize]);
-            g.is_some_and(|g| g.iter().any(|&i| self.prog.sigs[i as usize].is_unsafe) && g.iter().any(|&i| !self.prog.sigs[i as usize].is_unsafe))
-        };
-        if self.prog.sigs[id as usize].is_unsafe && ((id != id0 && !self.prog.sigs[id0 as usize].is_unsafe) || mixed()) && self.unsafe_ok == 0 && self.user_code {
+        if self.prog.sigs[id as usize].is_unsafe && ((id != id0 && !self.prog.sigs[id0 as usize].is_unsafe) || self.mixed_safety(id0)) && self.unsafe_ok == 0 && self.user_code {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             return err(span, format!("call to unsafe function `{n}` is unsafe and requires unsafe block (E0133)"));
         }
