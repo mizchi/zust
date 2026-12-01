@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796153863118,
+  "lastUpdate": 1796153867325,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -177984,6 +177984,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.349,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "mizchi",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "miz404@gmail.com",
+            "name": "mizchi",
+            "username": "mizchi"
+          },
+          "distinct": true,
+          "id": "ac20dfc7a6e2e3106f4083f66022082e3801e2d1",
+          "message": "Merge pull request #536 from mizchi/compat/rust-issues-276-76",
+          "timestamp": "2026-12-02T03:54:03+09:00",
+          "tree_id": "0aa93a54399467375cb450bf3095355e0e0377a5",
+          "url": "https://github.com/mizchi/zust/commit/ac20dfc7a6e2e3106f4083f66022082e3801e2d1"
+        },
+        "date": 1796153866739,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 95.148,
             "unit": "%"
           }
         ]
