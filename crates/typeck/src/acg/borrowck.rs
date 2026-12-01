@@ -2893,7 +2893,34 @@ impl Cx<'_> {
         // (what the scrutinee holds reaches the match's value through the bindings, which hold it (bk.scrut): not
         // passed on to the enclosing frame, so that a value copied out through a binding (`next => *next` of
         // `match &mut self.state`) holds what the copy holds, not the scrutinee's loan (anyhow's Chain::next_back))
-        let srcs = self.bk_frame_end_quiet();
+        let mut srcs = self.bk_frame_end_quiet();
+        // (`match &s { B::Owned(v) => v, .. }` with `s: &B`: a pattern that does not bind the whole goes through both
+        // references, so its bindings reborrow `*s` as when `s` is matched (rustc's `&**tmp`), not the loan of s, which
+        // is gone when the fn returns (rustls-pki-types' BytesInner::as_ref))
+        if let Expr::Ref(false, inner) = strip_paren(e) {
+            if let Some((p, Some(Ty::Ref(false, _)))) = self.bk_place(inner).filter(|_| super::is_place_expr(inner)) {
+                fn outer(q: &Pat) -> bool {
+                    match q {
+                        Pat::Or(v, _) => v.iter().any(outer),
+                        Pat::Ident(..) => true,
+                        Pat::Ref(_, x) => matches!(&**x, Pat::Ident(true, ..) | Pat::Ident(_, _, _, Some(_))) || matches!(&**x, Pat::Or(..) if outer(x)),
+                        _ => false,
+                    }
+                }
+                if !pats.iter().any(|q| outer(q)) {
+                    let at = srcs.iter().position(|s| matches!(s, Src::Loan(l) if self.bk.loans[*l as usize].place == p && !self.bk.loans[*l as usize].mutable));
+                    if let Some(i) = at {
+                        let mut q = p.clone();
+                        q.proj.push(Proj::Shr);
+                        let sp = err_pos(e);
+                        let ln = self.bk.loans.len() as u32;
+                        self.bk.loans.push(Loan { place: q.clone(), mutable: false, sp, at: sp, quiet: true, capture: false });
+                        self.bk_ev(Ev::Acc(q, Acc::Borrow(ln), sp));
+                        srcs[i] = Src::Loan(ln);
+                    }
+                }
+            }
+        }
         // (the temporary its `ref` bindings borrow holds what the value holds, but its own loan)
         if let Some(id) = temp_holds {
             let held: Vec<Src> = srcs.iter().copied().filter(|s| !matches!((s, own_loan), (Src::Loan(l), Some(o)) if *l == o)).collect();
