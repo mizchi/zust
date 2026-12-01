@@ -5297,6 +5297,14 @@ impl Cx<'_> {
     }
 
     fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
+        // (a derived `Clone`'s `clone()` of a place (`h.clone()`, `H::clone(&h)`): what the place's local holds, the
+        // copy's (as Cx::expr's frames have it); not through a reference local, whose loan the copy does not hold)
+        if let Some(l) = self.peek(e).and_then(|t| self.derived_clone_of_place(e, t)) {
+            if !matches!(self.bk.locals[l as usize].ty, Ty::Ref(..)) && self.bk.locals[l as usize].refs {
+                out.push(Src::Local(l));
+            }
+            return;
+        }
         match e {
             // (a cast keeps what the value borrows: `Box::new(B(&*v)) as Box<dyn X>`)
             Expr::Paren(x) | Expr::Cast(x, _) => self.bk_direct(x, out),

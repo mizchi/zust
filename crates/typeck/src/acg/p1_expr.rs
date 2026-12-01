@@ -959,6 +959,33 @@ impl Cx<'_> {
         }
     }
 
+    /// e is `recv.clone()` of a derived `Clone` (its result t a struct whose type derives it), recv a place reached
+    /// from a local through derefs, references taken and fields (`(**(&lock)).clone()`, `(*self.x).clone()`): that
+    /// local
+    pub(crate) fn derived_clone_of_place(&self, e: &Expr, t: Ty) -> Option<u32> {
+        // (`S::clone(&lock)` as written, which derived_ufcs makes a block of: its argument)
+        let recv: &Expr = match strip_paren(e) {
+            Expr::MethodCall(recv, m, _, args, _) if m == "clone" && args.is_empty() => recv,
+            Expr::Call(f, args) if args.len() == 1 && matches!(strip_paren(f), Expr::Path(None, p) if p.segs.len() == 2 && p.segs[1].name == "clone") => &args[0],
+            _ => return None,
+        };
+        let Ty::Struct(sid) = t else { return None };
+        let base = self.prog.base_of(sid);
+        if !self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Clone")) {
+            return None;
+        }
+        let mut x: &Expr = recv;
+        for _ in 0..16 {
+            match x {
+                Expr::Paren(i) | Expr::Ref(_, i) | Expr::Field(i, _, _) => x = i,
+                Expr::Unary(op, i, _) if op == "*" => x = i,
+                Expr::Path(None, p) => return ident_of(p).and_then(|n| self.bk_local_of(n)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn expr(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (no value has an unsized type: `&S { .. }` where `&S<[T]>` is expected makes an `S<[T; N]>`, then coerced)
         let expected = expected.filter(|t| !t.is_dst_struct());
@@ -1064,6 +1091,23 @@ impl Cx<'_> {
             if self.bk.frames.len() == n && *t != Ty::Never && self.bk_on() && !self.bk_ty(*t).1 && !self.bk_opaque_call(e) {
                 if let Some(f) = self.bk.frames.last_mut() {
                     f.truncate(k);
+                }
+            } else if self.bk.frames.len() == n && self.bk_on() && self.derived_clone_of_place(e, *t).is_some() {
+                // (a derived `Clone`'s `clone()` of a place (`SignalData::clone(&lock)` of a guard, as `(**(&lock)).clone()`
+                // (derived_ufcs), signal-hook-registry): a copy of what the place holds, not its borrow. What the
+                // place's local holds stands for it)
+                let mut l = self.derived_clone_of_place(e, *t).unwrap();
+                // (through a reference local (derived_ufcs' `let __q: &S = &lock;`): what it points to holds, not its
+                // loan (bk_copy_out_of))
+                if matches!(self.bk.locals[l as usize].ty, Ty::Ref(..)) && !self.bk.locals[l as usize].via_ref {
+                    l = self.bk_copy_out_of(l, *t);
+                }
+                let refs = self.bk.locals[l as usize].refs;
+                if let Some(f) = self.bk.frames.last_mut() {
+                    f.truncate(k);
+                    if refs {
+                        f.push(borrowck::Src::Local(l));
+                    }
                 }
             } else if self.bk.frames.len() == n && self.bk_on() {
                 // (a copy out of an overloaded deref of a local (`let c = *sc;` with `sc: StepCursor<'c>`, `Target =
