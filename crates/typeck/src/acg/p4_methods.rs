@@ -316,6 +316,12 @@ impl Cx<'_> {
                     }
                 }
                 let r = self.expr(&e, None).map(Some);
+                if let Ok(Some((_, Ty::Struct(sid)))) = &r
+                    && name == "split"
+                    && self.prog.structs[self.prog.base_of(*sid) as usize].name == "SplitChars"
+                {
+                    self.rg_alias_call(&e, mc);
+                }
                 // (e is thrown away here, so also remove the records for its address)
                 for k in keys {
                     self.lets.remove(&k);
@@ -851,8 +857,28 @@ impl Cx<'_> {
                 let fname = format!("{m}_fn");
                 // (splitn's pattern is its second argument)
                 let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
+                let mut empty_pattern_types = None;
                 let h = if m == "split" && !fn_pat {
-                    "split_str"
+                    if let Some(p) = mc_args.first() {
+                        let array = match strip_paren(p) {
+                            Expr::Ref(false, inner) => strip_paren(inner),
+                            e => e,
+                        };
+                        if matches!(array, Expr::Array(xs) if xs.is_empty()) {
+                            let ty = Ty::Array(intern(Ty::Char), 0);
+                            let array_key = array as *const Expr as usize;
+                            let pattern_key = p as *const Expr as usize;
+                            let array_type = self.lets.insert(array_key, ty);
+                            let pat = if matches!(strip_paren(p), Expr::Ref(false, _)) { Ty::Ref(false, intern(ty)) } else { ty };
+                            let pattern_type = self.lets.insert(pattern_key, pat);
+                            empty_pattern_types = Some([(pattern_key, pattern_type), (array_key, array_type)]);
+                        }
+                    }
+                    if mc_args.first().and_then(|a| self.peek(a)).is_some_and(crate::program::is_split_chars_pattern) {
+                        "split_chars"
+                    } else {
+                        "split_str"
+                    }
                 } else if fn_pat
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
@@ -860,7 +886,15 @@ impl Cx<'_> {
                 } else {
                     m
                 };
-                if let Some(r) = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))))? {
+                let result = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))));
+                for (key, previous) in empty_pattern_types.into_iter().flatten() {
+                    if let Some(ty) = previous {
+                        self.lets.insert(key, ty);
+                    } else {
+                        self.lets.remove(&key);
+                    }
+                }
+                if let Some(r) = result? {
                     return Ok(Some(r));
                 }
                 return err(SP, format!("no method `{mc_name}` on `&str`"));

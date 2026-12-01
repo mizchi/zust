@@ -161,6 +161,31 @@ fn method_call_at(src: &[u8], a: usize, b: usize) -> bool {
     (i < a || j > b) && i > 0 && src[i - 1] == b'.' && (i < 2 || src[i - 2] != b'.') && j < src.len() && (src[j] == b'(' || src[j] == b':')
 }
 
+/// Keep the character-set iterator when a `split` argument might be a collection of chars.
+fn split_may_use_char_set(src: &str) -> bool {
+    src.match_indices("split").any(|(i, name)| {
+        if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
+            return false;
+        }
+        let after = src[i + name.len()..].trim_start();
+        let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
+            return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
+        };
+        if arg.starts_with('|') {
+            return false;
+        }
+        for quote in ['\'', '"'] {
+            if let Some((lit, after)) = arg.strip_prefix(quote).and_then(|s| s.split_once(quote)) {
+                let after = after.trim_start();
+                if !lit.contains('\\') && after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')') {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
 fn is_iterator_trait(h: usize) -> bool {
     // (computed once per item: the selection asks for each impl member on every build)
@@ -631,7 +656,7 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(before.iter().map(word))
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
-                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
+                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
@@ -2267,6 +2292,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         && sc.any_pre("split_str", &[".split("], &|user_src: &str| user_src.match_indices(".split(").any(|(i, m)| user_src.as_bytes().get(i + m.len()) != Some(&b'\'')))
     {
         need.extend(["__exr_str_split_str", "Iterator"]);
+    }
+    if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &split_may_use_char_set) {
+        need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
     // (`s.split_ascii_whitespace().collect()`: Split's next)
     if need.contains("split_ascii_whitespace") {

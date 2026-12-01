@@ -18639,6 +18639,87 @@ fn __exr_str_split<G>(s: &str, c: char) -> Split {
     Split { p: s.as_ptr(), len: s.len(), i: 0, sep: c as u8, mode: 0, done: false, bk: false }
 }
 
+// `s.split(['.', '-'])`: the iterator keeps the pattern by value, including borrowed patterns.
+pub trait __SplitCharsPattern {
+    fn __split_chars(&self) -> &[char];
+}
+
+impl<const N: usize> __SplitCharsPattern for [char; N] {
+    fn __split_chars(&self) -> &[char] {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> __SplitCharsPattern for &[char; N] {
+    fn __split_chars(&self) -> &[char] {
+        (*self).as_slice()
+    }
+}
+
+impl __SplitCharsPattern for &[char] {
+    fn __split_chars(&self) -> &[char] {
+        *self
+    }
+}
+
+#[derive(Clone)]
+pub struct SplitChars<'a, P> {
+    text: &'a str,
+    pattern: P,
+    front: usize,
+    back: usize,
+    done: bool,
+}
+
+impl<'a, P: __SplitCharsPattern> Iterator for SplitChars<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let chars = self.pattern.__split_chars();
+        let ptr = self.text.as_ptr();
+        let start = self.front;
+        let mut it = CharIndices { ptr: ptr, i: start, len: self.back };
+        while let Some((i, c)) = it.next() {
+            if chars.contains(&c) {
+                self.front = it.i;
+                return Some(__exr_sub::<()>(unsafe { ptr.add(start) }, i - start));
+            }
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { ptr.add(start) }, self.back - start))
+    }
+}
+
+impl<'a, P: __SplitCharsPattern> DoubleEndedIterator for SplitChars<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let chars = self.pattern.__split_chars();
+        let ptr = self.text.as_ptr();
+        let end = self.back;
+        let mut it = CharIndices { ptr: ptr, i: self.front, len: end };
+        while let Some((i, c)) = it.next_back() {
+            if chars.contains(&c) {
+                self.back = i;
+                let after = i + __exr_char_len_utf8::<()>(c);
+                return Some(__exr_sub::<()>(unsafe { ptr.add(after) }, end - after));
+            }
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { ptr.add(self.front) }, end - self.front))
+    }
+}
+
+impl<'a, P: __SplitCharsPattern> FusedIterator for SplitChars<'a, P> {}
+
+fn __exr_str_split_chars<'a, P: __SplitCharsPattern>(s: &'a str, pattern: P) -> SplitChars<'a, P> {
+    SplitChars { text: s, pattern: pattern, front: 0, back: s.len(), done: false }
+}
+
 // `s.split(|c| ..)`: 条件に合う文字で区切る
 pub struct SplitFn<F> {
     p: *const u8,

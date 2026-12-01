@@ -19,6 +19,11 @@ pub type R<T> = Result<T, String>;
 /// `zustc --test`'s entry point (zust_syntax::test_harness): the program's `main` when it is there
 pub const TEST_ENTRY: &str = "__zust_test_entry";
 
+/// The character collections that `str::split` accepts as a pattern.
+pub fn is_split_chars_pattern(ty: Ty) -> bool {
+    matches!(ty, Ty::Array(Ty::Char, _) | Ty::Ref(false, Ty::Array(Ty::Char, _) | Ty::Slice(Ty::Char)))
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub params: Vec<Ty>,
@@ -3860,6 +3865,9 @@ impl Program {
 
     /// What core / std implement for references, smart pointers and iterables (None: not decided here)
     fn implements_std(&self, t: Ty, tr: &str) -> Option<bool> {
+        if tr == "__SplitCharsPattern" {
+            return Some(is_split_chars_pattern(t));
+        }
         let base_name = |t: Ty| match t {
             Ty::Struct(sid) => Some(self.structs[self.base_of(sid) as usize].name.as_str()),
             _ => None,
@@ -6294,6 +6302,7 @@ impl Program {
             ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, item(u)]),
             ("Split", &[Ty::Char]) => (id, vec![]),
             ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
+            ("Split", &[pat]) if is_split_chars_pattern(pat) => (named("SplitChars")?, vec![pat]),
             // (a function pattern by its type, `fn(char) -> bool` or a `P: FnMut(char) -> bool`: `split` takes the
             // `_fn` version for it)
             ("Split", &[f @ (Ty::Fn(_) | Ty::Param(_))]) => (named("SplitFn")?, vec![f]),
