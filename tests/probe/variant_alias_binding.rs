@@ -32,7 +32,22 @@ fn inherited(c: Color) -> u8 {
     fn nested(c: Color) -> u8 { match c { Green => 7, _ => 0 } }
     nested(c)
 }
+mod records {
+    enum E { A { x: u8 } }
+    use self::E::A as selected;
+    pub fn parameter(selected: u8) -> u8 {
+        let value = selected { x: selected };
+        match value { selected { x: selected } => selected }
+    }
+    pub fn local() -> u8 {
+        use self::E::A as named;
+        let named = 5u8;
+        let named { x } = named { x: named };
+        x
+    }
+}
 fn main() {
+    println!("{} {}", records::parameter(3), records::local());
     println!("{}", inherited(Color::red));
     println!("{}", generic::bound::<u8, u16>(Color::Green));
     println!("{}", generic::generated(Color::red));

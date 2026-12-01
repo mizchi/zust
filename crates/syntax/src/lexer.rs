@@ -4544,8 +4544,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
     }
     // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
-    let mut enum_variants: LSet<(usize, Vec<u8>, Vec<u8>)> = LSet::default();
+    let mut enum_variants: LMap<(usize, Vec<u8>, Vec<u8>), bool> = LMap::default();
     let mut variant_toks: Vec<usize> = vec![];
+    let mut record_variant_paths: LSet<Vec<u8>> = LSet::default();
     let mut k = 0;
     while k + 1 < toks.len() {
         if is_id(k, b"enum") && toks[k + 1].0 == 0 {
@@ -4573,7 +4574,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         } else if expect && toks[m].0 == 0 {
                             variant_toks.push(m);
                             if variant_aliases {
-                                enum_variants.insert((scope_of(k), tok(k + 1).to_vec(), tok(m).to_vec()));
+                                enum_variants.insert((scope_of(k), tok(k + 1).to_vec(), tok(m).to_vec()), is_sym(m + 1, b'{'));
                             }
                             expect = false;
                         }
@@ -4682,15 +4683,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 let (en, modules) = mpath.split_last().unwrap();
                 let root = crate_root(sc);
                 let parent = if modules.is_empty() {
-                    if enum_variants.contains(&(sc, en.clone(), name[0].clone())) { Some(sc) } else { Some(root) }
+                    if enum_variants.contains_key(&(sc, en.clone(), name[0].clone())) { Some(sc) } else { Some(root) }
                 } else {
                     resolve_path(sc, modules, k, &use_names, use_lead(k))
                 };
-                if let Some(parent) = parent.filter(|m| enum_variants.contains(&(*m, en.clone(), name[0].clone()))) {
+                if let Some((parent, &record)) = parent.and_then(|m| enum_variants.get(&(m, en.clone(), name[0].clone())).map(|record| (m, record))) {
                     let mut qualified = renamed_in(parent, en).unwrap_or_else(|| en.clone());
                     qualified.extend_from_slice(b"::");
                     qualified.extend_from_slice(&name[0]);
-                    add(local, qualified, NS_VALUE);
+                    if record { record_variant_paths.insert(qualified.clone()); }
+                    add(local, qualified, if record { NS_TYPE } else { NS_VALUE });
                     continue;
                 }
             }
@@ -5364,7 +5366,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 stack.pop();
             } else {
                 out[k] = stack.last().copied().unwrap_or(false);
-                if !out[k] && toks[k].0 == 0 && matches!(tok(k), b"enum" | b"trait" | b"type" | b"union")
+                if !out[k] && toks[k].0 == 0 && (matches!(tok(k), b"enum" | b"trait" | b"type" | b"union")
+                    || tok(k) == b"struct" && !record_variant_paths.is_empty())
                     && k + 1 < toks.len() && toks[k + 1].0 == 0 && !def_tok[k + 1]
                 {
                     let sc = scope_of(k);
@@ -5648,6 +5651,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             } else {
                 in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
             };
+            // A named-field variant supplies a record constructor or pattern. Its alias can
+            // independently name a local value, including in a field binding or condition.
+            let nn = nn.filter(|name| {
+                if record_variant_paths.is_empty() || !record_variant_paths.contains(name) { return true; }
+                if is_sym(k + 1, b':') && is_sym(k + 2, b':') && is_sym(k + 3, b'<') { return true; }
+                let Some(&end) = close_at.get(&(k + 1)) else { return false };
+                // An or-pattern in an if-let or while-let ends at the assignment.
+                !in_cond_head(&toks, s, k) || k > 0 && is_id(k - 1, b"let")
+                    || is_sym(end + 1, b'=') && !is_sym(end + 2, b'=')
+            });
             // (not a macro's name: `use core::panic as p;` then `p!()` stays as it is written)
             let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
             // (a name before a `:` only when it is no field: the walk back to a `where` is for a name that is renamed)
