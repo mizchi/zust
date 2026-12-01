@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796162459241,
+  "lastUpdate": 1796162463275,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -180999,6 +180999,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/488452288990094f75d08d89d52eb98d19f8680a"
         },
         "date": 1796161919616,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 92.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 81.081,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 88.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 92.308,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.52,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3f30741c5961400805d260ac107f4655dc644591",
+          "message": "Merge pull request #544 from mizchi/claude/focused-einstein-oeko82\n\nT0: regex-syntax to 1 error; convert_case and miniz_oxide build; flate2's own errors (#256 #265)",
+          "timestamp": "2026-12-02T06:45:14+09:00",
+          "tree_id": "e08df5b9d39cce9235aa130faf92f645fded6dff",
+          "url": "https://github.com/mizchi/zust/commit/3f30741c5961400805d260ac107f4655dc644591"
+        },
+        "date": 1796162462742,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
