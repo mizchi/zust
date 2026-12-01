@@ -176,6 +176,29 @@ impl Cx<'_> {
                         return Ok(Some((v, t)));
                     }
                 }
+                if let (Ty::Struct(es), "join", [separator]) = (elem, name.as_str(), &mc_args[..])
+                    && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es))
+                    && let Some(&inner) = self.prog.structs[es as usize].args.first()
+                {
+                    let contents = self.make_fat_v(base, len);
+                    let contents_ty = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    let one_ty = Ty::Ref(false, intern(inner));
+                    let slice_ty = Ty::Ref(false, intern(Ty::Slice(intern(inner))));
+                    let expected = match self.peek(separator) {
+                        Some(Ty::Ref(true, _)) => None,
+                        Some(Ty::Ref(false, Ty::Slice(i))) if **i == inner => Some(slice_ty),
+                        _ if matches!(strip_paren(separator), Expr::Ref(true, _)) => None,
+                        _ => Some(one_ty),
+                    };
+                    let (value, ty) = self.expr(separator, expected)?;
+                    let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
+                    let value = match ty {
+                        Ty::Ref(false, i) if *i == inner => self.make_fat(value, 1),
+                        Ty::Ref(false, Ty::Slice(i)) if **i == inner => value,
+                        _ => return err(SP, format!("invalid separator type for slice join: `{}`", self.prog.tn(ty))),
+                    };
+                    return self.call_named("__exr_join_cow", vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
+                }
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
                     Ty::Struct(es) if self.prog.structs[es as usize].name == "String" => "__exr_join_string",
