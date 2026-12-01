@@ -553,10 +553,14 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
         *env = Some(false);
         return None;
     }
+    strip_relevant(src, c, may_test, env, externs, inserted)
+}
+
+fn strip_relevant(src: &str, c: &CfgSet, may_test: bool, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_toks(src, c, may_test, &mut select, &mut seen, externs);
+    let r = strip_tokens(src, c, may_test, &mut select, &mut seen, externs);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
@@ -564,7 +568,7 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
             let mut more = vec![];
             let same = e.len() == src.len();
             let may_test = !c.test_harness && may_have_test_attr(&e);
-            let r2 = strip_toks(&e, c, may_test, &mut false, &mut false, &mut more).unwrap_or(e);
+            let r2 = strip_tokens(&e, c, may_test, &mut false, &mut false, &mut more).unwrap_or(e);
             if same {
                 externs.extend(more);
                 externs.sort_unstable();
@@ -579,30 +583,30 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
 /// may_configure says so (a program whose `cfg` is a variable's name, and the tokens of its whole text read on
 /// every edit)
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
-    if !may_configure(src) && (c.test_harness || !may_have_test_attr(src)) {
+    let may_test = !c.test_harness && may_have_test_attr(src);
+    if !may_test && ((!src.contains("cfg") && !src.contains("extern crate")) || !may_configure(src)) {
         return None;
     }
-    strip_noting(src, c, &mut None, externs)
+    strip_relevant(src, c, may_test, &mut None, externs, &mut |_, _| {})
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
-    if !src.contains("test") {
-        return false;
-    }
     let bytes = src.as_bytes();
-    let mut cfg_attr = None;
-    src.match_indices("test").any(|(at, _)| {
-        let after = skip_trivia(bytes, at + 4);
-        match bytes.get(after) {
-            // A direct `#[test]`. The token pass checks the surrounding attribute.
-            Some(b']') => true,
-            Some(b',' | b')') => {
-                // A cfg_attr entry can follow a comma or comment, whereas cfg(test) alone is not an attribute.
-                let before = src[..at].trim_end_matches([' ', '\t', '\r']);
-                !before.ends_with('(') && *cfg_attr.get_or_insert_with(|| src.contains("cfg_attr"))
-            }
-            _ => false,
+    let mut nested = None;
+    src.match_indices('#').any(|(at, _)| {
+        let bracket = skip_trivia(bytes, at + 1);
+        if bytes.get(bracket) != Some(&b'[') {
+            return false;
         }
+        let start = skip_trivia(bytes, bracket + 1);
+        if bytes[start..].starts_with(b"test") {
+            return bytes.get(skip_trivia(bytes, start + 4)) == Some(&b']');
+        }
+        bytes[start..].starts_with(b"cfg_attr")
+            && *nested.get_or_insert_with(|| src.match_indices("test").any(|(i, _)| {
+                matches!(bytes.get(skip_trivia(bytes, i + 4)), Some(b',' | b')'))
+                    && !src[..i].trim_end_matches([' ', '\t', '\r']).ends_with('(')
+            }))
     })
 }
 
@@ -712,7 +716,15 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_toks(src: &str, c: &CfgSet, track_test_items: bool, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+fn strip_tokens(src: &str, c: &CfgSet, may_test: bool, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+    if may_test {
+        strip_toks::<true>(src, c, select, env, externs)
+    } else {
+        strip_toks::<false>(src, c, select, env, externs)
+    }
+}
+
+fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let mut out = s.to_vec();
@@ -727,7 +739,7 @@ fn strip_toks(src: &str, c: &CfgSet, track_test_items: bool, select: &mut bool, 
     let mut module_scopes = Vec::new();
     let mut i = 0;
     while i < toks.len() {
-        if track_test_items && toks[i].0 == 1 {
+        if TRACK_TEST_ITEMS && toks[i].0 == 1 {
             if t(i) == b"{" {
                 let module = i >= 2 && t(i - 2) == b"mod" && toks[i - 1].0 == 0
                     || i >= 4 && t(i - 4) == b"mod" && t(i - 3) == b"r" && t(i - 2) == b"#" && toks[i - 1].0 == 0;
@@ -828,7 +840,7 @@ fn strip_toks(src: &str, c: &CfgSet, track_test_items: bool, select: &mut bool, 
         }
         let rb = matching(s, &toks, lb);
         let name = t(lb + 1);
-        let inactive_test = !inner && track_test_items && module_scopes.last().copied().unwrap_or(true)
+        let inactive_test = TRACK_TEST_ITEMS && !inner && module_scopes.last().copied().unwrap_or(true)
             && (name == b"test" && rb == lb + 2
                 || name == b"cfg_attr" && t(lb + 2) == b"(" && t(rb) == b"]"
                     && src[toks[lb + 1].1..toks[rb - 1].2].contains("test")
