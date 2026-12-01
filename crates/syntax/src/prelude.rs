@@ -1598,13 +1598,20 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
-/// Whether src has a `for` whose iterator expression has a `..` (`for c in lo..=hi {`): between a `for`'s ` in ` and
-/// the next `{`
+/// Whether src has a `for` whose iterator expression has a `..` (`for c in lo..=hi {`): between a `for` keyword's `in`
+/// and the next `{`, the keywords as words with any white space around them (`for\n c in`)
 fn for_over_range(src: &str) -> bool {
-    src.match_indices("for ").any(|(i, _)| {
-        let rest = &src[i + 4..];
-        let Some(k) = rest.find(" in ") else { return false };
-        let head = &rest[k + 4..];
+    let b = src.as_bytes();
+    let word = |i: usize, n: usize| {
+        (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + n).is_some_and(|c| c.is_ascii_whitespace())
+    };
+    src.match_indices("for").any(|(i, _)| {
+        if !word(i, 3) {
+            return false;
+        }
+        let rest = &src[i + 3..];
+        let Some(k) = rest.match_indices("in").map(|(k, _)| k).find(|&k| rest.as_bytes()[k - 1].is_ascii_whitespace() && rest.as_bytes().get(k + 2).is_some_and(|c| c.is_ascii_whitespace())) else { return false };
+        let head = &rest[k + 2..];
         head[..head.find('{').unwrap_or(head.len())].contains("..")
     })
 }
@@ -2243,7 +2250,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (and a `for` over a range of chars, which is over their code points: `char::from_u32` of each)
     // (a range whose bounds are chars: a char literal anywhere, as a bound may be a variable bound to one (`let lo =
     // 'a'; for c in lo..=hi`), or the type named)
-    if need.contains("from_u32") || (sc.has("for ") && sc.has("..") && for_over_range(sc.src) && (need.contains("char") || has_char_lit(sc.src))) {
+    if need.contains("from_u32") || (sc.has("for") && sc.has("..") && for_over_range(sc.src) && (need.contains("char") || has_char_lit(sc.src))) {
         need.insert("__exr_char_from_u32_checked");
     }
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
