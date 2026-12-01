@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796119022201,
+  "lastUpdate": 1796119027081,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -203479,6 +203479,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5661,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9f6fa5f847bd6ab696c89fac8fdbe7c860c596dc",
+          "message": "Region check part 93: errors of constants' and statics' values at their place, GAT lifetimes bounded by 'static (higher-ranked bounds, 51) (#507)\n\nRegion check part 93: errors of constants' and statics' values at their place, GAT lifetimes bounded by 'static (higher-ranked bounds, 51)",
+          "timestamp": "2026-12-01T18:48:26+09:00",
+          "tree_id": "616794e20312b70f6e2fca8ab56e707aefe7d2f6",
+          "url": "https://github.com/mizchi/zust/commit/9f6fa5f847bd6ab696c89fac8fdbe7c860c596dc"
+        },
+        "date": 1796119026335,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2012,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.91,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1612,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 78.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 106,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5663,
             "unit": "tests"
           }
         ]
