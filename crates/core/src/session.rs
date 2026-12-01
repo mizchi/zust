@@ -10500,6 +10500,17 @@ fn elidable_use(t: &crate::parse::Ty, l: &str) -> bool {
     }
 }
 
+/// Whether p binds a part of the place it matches by `ref mut` (not one behind a reference it derefs, `&mut (ref mut
+/// v, _)`, whose referent is borrowed)
+fn binds_ref_mut_of_place(p: &Pat) -> bool {
+    match p {
+        Pat::Ident(by_ref, m, _, sub) => (*by_ref && *m) || sub.as_deref().is_some_and(binds_ref_mut_of_place),
+        Pat::Or(v, _) | Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) => v.iter().any(binds_ref_mut_of_place),
+        Pat::Struct(_, fs, _) => fs.iter().any(|f| binds_ref_mut_of_place(&f.1)),
+        _ => false,
+    }
+}
+
 pub fn parse_fn(src: &str, it: &SrcItem) -> R<Option<ItemFn>> {
     let text = &src[it.start..it.end];
     let f = crate::parse::parse_file(text).map_err(|e| relocate(e, it, src))?;
@@ -10512,7 +10523,10 @@ pub fn parse_fn(src: &str, it: &SrcItem) -> R<Option<ItemFn>> {
             continue;
         }
         let name = format!("__exr_arg{k}");
-        let pat = std::mem::replace(p, Pat::Ident(false, false, name.clone(), None));
+        // (a `ref mut` binding of the argument's own place (`(ref mut v, _): (u8, u8)`, `ref mut x: u8`) borrows the
+        // parameter mutably, which rustc allows: the parameter the lowering makes is `mut` then)
+        let m = binds_ref_mut_of_place(p);
+        let pat = std::mem::replace(p, Pat::Ident(false, m, name.clone(), None));
         let at = crate::parse::pat_pos(&pat);
         lets.push(Stmt::Let(pat, None, Some(acg::path_expr(&name)), None, at));
     }
@@ -10540,7 +10554,7 @@ pub fn synth_closure(c: &Expr, in_unsafe: bool) -> ItemFn {
         } else {
             let id = format!("__p{i}");
             stmts.push(Stmt::Let(p.clone(), None, Some(acg::path_expr(&id)), None, crate::parse::pat_pos(p)));
-            Pat::Ident(false, false, id, None)
+            Pat::Ident(false, binds_ref_mut_of_place(p), id, None)
         };
         params.push((pin, unit.clone()));
     }

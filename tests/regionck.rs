@@ -8524,3 +8524,13 @@ fn part105_casts_to_an_expected_slice_reference() {
     // as &[i32]` is (rustc 1.97 accepts each))
     errors_at("pub fn b() -> usize { let x: &[i32] = &[1] as _; x.len() }\npub fn c() -> usize { let out: &mut &'static [i32] = &mut (&[1] as _); out.len() }\nfn main() {}\n", &[], "as _ to an expected slice reference");
 }
+
+#[test]
+fn part106_ref_mut_bindings_of_parameter_patterns() {
+    // (`(ref mut v, _w): (u8, u8)`, `ref mut x: u8`, `[ref mut a, _]` and `P { ref mut a }` as parameters, and a
+    // closure's `|(ref mut a, _b): (u8, u8)|`: the argument's own place, which rustc lets them borrow mutably
+    // (async-await/argument-patterns); a `let (ref mut a, _) = t;` of a local `t` not `mut` is still E0596; each checked
+    // against rustc 1.97)
+    errors_at("pub fn f5((ref mut v, _w): (u8, u8)) -> u8 { *v = 1; *v }\npub fn f6(ref mut x: u8) -> u8 { *x += 1; *x }\npub fn f7([ref mut a, _]: [u8; 2]) -> u8 { *a = 3; *a }\npub struct P { pub a: u8 }\npub fn f8(P { ref mut a }: P) -> u8 { *a = 4; *a }\npub fn g() -> u8 { let c = |(ref mut a, _b): (u8, u8)| { *a += 1; *a }; c((1, 2)) }\nfn main() {}\n", &[], "ref mut parameter patterns");
+    errors_at("pub fn k(t: (u8, u8)) -> u8 { let (ref mut a, _) = t; *a += 1; *a }\nfn main() {}\n", &[(1, "not declared as mutable")], "ref mut of a local not mut");
+}
