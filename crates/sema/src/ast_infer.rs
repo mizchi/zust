@@ -662,6 +662,26 @@ impl Inf<'_> {
         v
     }
 
+    /// Explicit type arguments on an inherent associated call constrain its impl parameters.
+    fn constrain_written_owner(&mut self, id: u32, path: &Path) {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if !sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && let Some(pattern) = sig.self_ty
+            && let Some(written) = prog.path_self(path, self.env).filter(|&t| !prog.has_param(t))
+        {
+            let mut solved = vec![None; sig.generics.len()];
+            if prog.match_ty_exact(pattern, written, &mut solved) {
+                for (index, ty) in solved.into_iter().enumerate() {
+                    if let Some(ty) = ty {
+                        let v = self.known(ty);
+                        self.pre_pv.push((index, v));
+                    }
+                }
+            }
+        }
+    }
+
     fn fn_by(&self, p: &Path) -> Option<u32> {
         let id = self.prog.fn_by_p(&PPath::of(p), self.self_sid)?;
         // (of inherent functions in impls for disjoint instances, the one of the self type the path names)
@@ -3003,6 +3023,9 @@ impl Inf<'_> {
         // (a parameter that is a fn pointer over the callee's type parameters, `f: fn(T) -> T`, and an argument that
         // is a fn item that is not generic: its signature gives them, `spawn(1 + 40, double)` with `fn double(isize)`)
         if let Some(id) = callee {
+            if let Expr::Path(None, p) = f && let [.., owner, _] = p.segs.as_slice() && !owner.args.is_empty() {
+                self.constrain_written_owner(id, p);
+            }
             let sig = &self.prog.sigs[id as usize];
             let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
             let mut any = false;
