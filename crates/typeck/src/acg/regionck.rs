@@ -4479,9 +4479,28 @@ impl Cx<'_> {
             }
             let Some(all) = isol_all.as_ref() else { continue };
             let wt = prog.subst(w.ty, all);
-            let Some(wtree) = self.rg.instantiate(prog, w.ty, None, &[], &ptrees, &mut |me| me.var()) else { continue };
+            // (one on what is not a parameter, read from the header (Pred::hr): its subject's regions as written, of the
+            // head's lifetimes, and its own binder's a placeholder each (`where for<'a> &'a T: Foo<'static, T>`), as a
+            // bound's binder is (nll/issue-54302-cases.rs))
+            let (wtree, wscope) = match w.hr.as_deref() {
+                Some((codes, binder)) => {
+                    let v0 = self.rg.n;
+                    let mut lts = hl.clone();
+                    let mut scope = hscope.clone();
+                    for l in binder {
+                        let v = self.rg.var();
+                        self.rg.univ.push((v, format!("{l}{HR_MARK}{}", w.tr)));
+                        self.rg.hr.push((v, v0, sp, w.tr.clone()));
+                        lts.push(v);
+                        scope.push((l.clone(), v));
+                    }
+                    (self.rg.instantiate(prog, w.ty, Some(codes), &lts, &ptrees, &mut |me| me.var()), scope)
+                }
+                None => (self.rg.instantiate(prog, w.ty, None, &[], &ptrees, &mut |me| me.var()), hscope.clone()),
+            };
+            let Some(wtree) = wtree else { continue };
             let conc: Option<Vec<Ty>> = w.args.as_ref().map(|a| a.iter().map(|&x| prog.subst(x, all)).collect());
-            self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &[], &ptrees, &hscope, sp, depth + 1);
+            self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &[], &ptrees, &wscope, sp, depth + 1);
         }
     }
 
@@ -4496,8 +4515,22 @@ impl Cx<'_> {
             return;
         }
         let tseg = &p.segs[p.segs.len() - 2];
-        if !tseg.args.is_empty() || !prog.tdb.lt_traits.contains(&tseg.name) || !(crate::regions::fn_ptr_ref(q, false, 0) || crate::regions::names_lt(q)) {
+        // (or one whose impls have a where clause under a binder of its own (`impl<T> RefFoo<T> for T where for<'a> &'a
+        // T: Foo<'static, T>`): its regions are the binder's, whatever the type writes. Its type arguments then choose
+        // the impl)
+        let hr_body = || prog.tdb.clauses.get(&tseg.name).is_some_and(|cs| cs.iter().any(|c| c.body.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()))));
+        let writes = crate::regions::fn_ptr_ref(q, false, 0) || crate::regions::names_lt(q);
+        // (or trait arguments that name lifetimes (`<u8 as Tr<&'s u8>>::f()` with `impl<T> Tr<&'static T> for u8`):
+        // they are related to the head's, which may need 's to be 'static)
+        let args_write = tseg.args.iter().any(|a| matches!(a, GArg::Lifetime(l) if l != "'_") || matches!(a, GArg::Ty(t) if crate::regions::names_lt(t)));
+        if !prog.tdb.lt_traits.contains(&tseg.name) || !(tseg.args.is_empty() && writes || hr_body() || args_write) {
             return;
+        }
+        let mut targs = vec![];
+        for a in &tseg.args {
+            let GArg::Ty(x) = a else { return };
+            let Ok(x) = self.parse_ty(x) else { return };
+            targs.push(x);
         }
         let Ok(t) = self.parse_ty(q) else { return };
         if prog.has_param(t) || prog.holds_placeholder(t, 0) {
@@ -4512,7 +4545,9 @@ impl Cx<'_> {
         let Some(tree) = self.rg_ann_tree(q, t) else { return };
         let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
         let sp = super::borrowck::pos(e);
-        self.rg_obligation(t, &tree, &tseg.name, None, Some(&[]), &[], &[], &scope, sp, 0);
+        // (the trait path as written, whose arguments' regions are related to the impl head's)
+        let (b, ga): (&str, Option<&[Ty]>) = if tseg.args.is_empty() || tseg.text.is_empty() { (&tseg.name, None) } else { (&tseg.text, Some(&targs)) };
+        self.rg_obligation(t, &tree, b, ga, Some(&targs), &[], &[], &scope, sp, 0);
     }
 
     /// The region codes of a `let`'s annotation against the function's lifetimes, with those of an alias of a fn

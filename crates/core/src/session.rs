@@ -2626,14 +2626,19 @@ impl Session {
             let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
             let mut all = true;
             let mut extra = vec![];
+            // (the regions of the head, which a subject's codes are of)
+            let head_lts: Vec<String> = sm.impl_head.as_ref().map(|h| h.lts.clone()).unwrap_or_default();
+            let head_self: &[u8] = sm.impl_head.as_ref().map(|h| h.self_slots.as_slice()).unwrap_or(&[]);
             for (subj, bounds) in &preds {
                 if subj.starts_with('\'') || gn.contains(&subj.as_str()) {
                     continue;
                 }
-                let ty = if subj.starts_with("for") && subj[3..].trim_start().starts_with('<') {
-                    None
-                } else {
-                    crate::ast_summary::ty_of_text(subj, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok())
+                // (a subject under a binder of its own, `for<'a> &'a T: Foo<'static, T>`: its type, with the binder's
+                // lifetimes in its codes, which the region check makes placeholders of)
+                let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn, head_self);
+                let ty = match &hr {
+                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok()),
+                    None => None,
                 };
                 let Some(ty) = ty else {
                     all = false;
@@ -2660,9 +2665,14 @@ impl Session {
                 };
                 let owned: Vec<String> = bounds.iter().filter(|b| !b.starts_with('\'')).map(|b| unbind(b)).collect();
                 let bs: Vec<&str> = owned.iter().map(|b| b.as_str()).collect();
-                let ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
+                let mut ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
                 if ps.len() != bs.iter().filter(|b| !b.starts_with('?')).count() {
                     all = false;
+                }
+                if let Some((_, codes, binder)) = hr {
+                    for p in &mut ps {
+                        p.hr = Some(Box::new((codes.clone(), binder.clone())));
+                    }
                 }
                 extra.extend(ps);
             }
