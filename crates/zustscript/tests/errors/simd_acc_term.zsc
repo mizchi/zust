@@ -1,0 +1,4 @@
+// expect: @simd: the sum term depends on the accumulator
+@simd export fn double(xs: Array<f64>, s: f64) -> f64 {
+  xs.fold(1.0, (s, x) => s + s * x)
+}

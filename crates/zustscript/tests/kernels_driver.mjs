@@ -15,6 +15,8 @@ p("affine", m.affine([1, -2, 3.5], 0.5, 1));
 const ints = Array.from({ length: 1003 }, (_, i) => (i * 2654435761) | 0);
 p("isum", [m.isum(ints), m.isum([2147483647, 1, 2, 3, 4])]);
 p("imix", m.imix([1, 2, 3, 4, 5, 2147483647], [5, 4, 3, 2, 1, 0], 3));
+p("indices", m.indices([0, 0, 0, 0, 0], 7));
+p("rows", m.rows([1, 2, 3, 4, 5], 3));
 let err;
 try { m.dot([1, 2, 3], [1]); } catch (e) { err = e instanceof Error; }
 p("short_array_error", err);
