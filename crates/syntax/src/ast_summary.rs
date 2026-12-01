@@ -1960,7 +1960,7 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
 /// (E0478). `theader`, `decl`: the trait's header and the declaration; `iheader`, `member`: the impl's. Only a self type
 /// of paths, references and tuples with lifetimes and parameters the impl names is read, and only `Self` and lifetimes
 /// as the predicates' subjects
-pub fn gat_where_unmet(src: &str, theader: &SrcItem, decl: &SrcItem, iheader: &SrcItem, member: &SrcItem, lt_bounded: &dyn Fn(&str) -> bool) -> Option<String> {
+pub fn gat_where_unmet(src: &str, theader: &SrcItem, decl: &SrcItem, iheader: &SrcItem, member: &SrcItem, is_alias: &dyn Fn(&str) -> bool, lt_bounded: &dyn Fn(&str) -> bool) -> Option<String> {
     let df = parse_file(src.get(decl.start..decl.end)?).ok()?;
     let ItemKind::Type(_, dg, _, None) = &df.items.first()?.kind else { return None };
     if dg.preds.is_empty() {
@@ -2007,13 +2007,25 @@ pub fn gat_where_unmet(src: &str, theader: &SrcItem, decl: &SrcItem, iheader: &S
                 _ => false,
             }
     }
-    if !plain(self_ty, 0) || path_names(self_ty, 0).iter().any(|n| lt_bounded(n)) {
+    // (a type alias may drop a lifetime it names (`type Erased<'s> = ();`), and its body is not read here)
+    if !plain(self_ty, 0) || path_names(self_ty, 0).iter().any(|n| lt_bounded(n) || is_alias(n)) {
         return None;
     }
     let mut k = crate::wf::Known::default();
     k.add_generics(ig);
     k.add_generics(mg);
     k.implied(self_ty, 0);
+    // (and what the trait's type arguments imply: `A<'s, &'s &'t ()>` gives `'t: 's`)
+    for s in &tp.segs {
+        for a in &s.args {
+            if let crate::parse::GArg::Ty(t) = a {
+                if path_names(t, 0).iter().any(|n| lt_bounded(n) || is_alias(n)) {
+                    return None;
+                }
+                k.implied(t, 0);
+            }
+        }
+    }
     let mut named = vec![];
     named_lifetimes_deep(self_ty, &mut named, 0);
     let tparams: Vec<String> = path_names(self_ty, 0).into_iter().filter(|n| k.tparams.contains(n)).collect();

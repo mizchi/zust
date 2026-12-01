@@ -1759,7 +1759,8 @@ impl Session {
                     continue;
                 }
                 let Some(raw) = src.get(it.start..it.end) else { continue };
-                if !raw.contains("<'") {
+                // (a generic list with a lifetime, however it is spaced: `type X< 'a>`)
+                if !raw.contains('<') || !raw.contains('\'') {
                     continue;
                 }
                 let own = crate::ast_summary::gat_own_lifetime_bounds(raw);
@@ -1771,9 +1772,35 @@ impl Session {
                 }
             }
             // (an associated type's value, past its `=`, as rustc reports it)
+            // (the `=` after the `type` keyword, past the member's attributes and comments: `#[doc = ".."]`)
             let at_value = |it: &SrcItem| {
-                let raw = src.get(it.start..it.end).unwrap_or("");
-                match raw.find('=') {
+                let raw = blank_comments(src.get(it.start..it.end).unwrap_or(""));
+                let b = raw.as_bytes();
+                let mut i = 0;
+                loop {
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if !raw[i..].starts_with("#[") {
+                        break;
+                    }
+                    let mut d = 0i32;
+                    while i < b.len() {
+                        match b[i] {
+                            b'[' => d += 1,
+                            b']' => {
+                                d -= 1;
+                                if d == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                match raw[i..].find('=').map(|e| i + e) {
                     Some(eq) => {
                         let abs = it.start + eq + 1 + raw[eq + 1..].len() - raw[eq + 1..].trim_start().len();
                         (src[..abs].matches('\n').count() + 1, abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1)
@@ -1791,9 +1818,10 @@ impl Session {
                     .collect()
             };
             let lt_bounded = |n: &str| bounded.contains(n) || bounded.iter().any(|a| a.rsplit("::").next() == Some(n));
+            let aliases: crate::fxhash::FxSet<&str> =
+                if decl.is_empty() && gat_where.is_empty() { Default::default() } else { sums.iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.as_str())).collect() };
+            let is_alias = |n: &str| aliases.contains(n) || aliases.iter().any(|a| a.rsplit("::").next() == Some(n));
             if !decl.is_empty() {
-                let aliases: crate::fxhash::FxSet<&str> = sums.iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.as_str())).collect();
-                let is_alias = |n: &str| aliases.contains(n) || aliases.iter().any(|a| a.rsplit("::").next() == Some(n));
                 for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
                     let ItemKind::ImplMember(h) = it.kind else { continue };
                     let Some(tr) = sums.get(h as usize).and_then(|hs| hs.impl_trait.as_deref()) else { continue };
@@ -1824,7 +1852,7 @@ impl Session {
                         if sums[..user_src].iter().filter(|s| s.trait_decl.as_deref().is_some_and(|x| x.rsplit("::").next() == Some(short))).count() != 1 {
                             continue;
                         }
-                        if let Some(m) = crate::ast_summary::gat_where_unmet(&src, &items[th as usize], &items[d], &items[h as usize], it, &lt_bounded) {
+                        if let Some(m) = crate::ast_summary::gat_where_unmet(&src, &items[th as usize], &items[d], &items[h as usize], it, &is_alias, &lt_bounded) {
                             let (line, col) = at_value(it);
                             return Err(format!("{line}:{col}: {m}"));
                         }
@@ -15224,7 +15252,10 @@ fn self_outlives_trivially(member: &str, header: &str) -> bool {
         return false;
     }
     let Some((_, self_ty)) = h.rsplit_once(" for ") else { return false };
-    let self_ty = self_ty.split(['{', '\n']).next().unwrap_or("").replace("'static", "");
+    let self_ty = self_ty.split('{').next().unwrap_or("").replace("'static", "");
+    if self_ty.trim().is_empty() {
+        return false;
+    }
     !self_ty.contains('\'') && !self_ty.contains('&') && !self_ty.contains("where") && !self_ty.contains("dyn") && !self_ty.contains("impl")
 }
 

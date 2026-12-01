@@ -7867,3 +7867,14 @@ fn part95_lifetimes_only_an_impl_trait_result_names() {
     errors_at("fn new_defining_use<F: FnOnce(T) -> R, T, R>(_: F) {}\nfn rpit1<'a, 'b: 'b>(x: &'b ()) -> impl Sized + use<'a, 'b> {\n    new_defining_use(rpit1::<'a, 'b>);\n    x\n}\nfn r3<'a>(_x: ()) -> impl Sized + use<'a> {\n    let _ = r3::<'a>;\n}\nfn main() {}\n", &[], "use<..>");
     errors_at("fn unused<'a, 'b: 'b>(x: &'b ()) -> &'b () {\n    let _ = unused::<'a, 'b>;\n    x\n}\nfn main() {}\n", &[(2, "E0794")], "an unused lifetime");
 }
+
+#[test]
+fn part95_review_gat_checks_in_other_shapes() {
+    // (each checked with rustc 1.97: a generic list spaced `< 'a`; an attribute before the value, which is reported at
+    // the value's line; an impl header split over lines; a self type through an alias that drops its lifetime, and an
+    // outlives that the trait's type arguments imply, are fine)
+    errors_at("pub trait A {\n    type X< 'a>: 'a;\n}\nimpl<'s> A for &'s () {\n    type X<'a> = &'s ();\n}\nfn main() {}\n", &[(5, "does not fulfill the required lifetime")], "spaced generic list");
+    errors_at("pub trait A {\n    type X<'a>: 'a;\n}\nimpl<'s> A for &'s () {\n    #[doc = \"a value\"]\n    type X<'a> =\n        &'s ();\n}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "an attribute");
+    errors_at("pub trait A {\n    type X<'a>;\n}\nimpl A for \n    &u8 {\n    type X<'a> = () where Self: 'a;\n}\nfn main() {}\n", &[(6, "impl has stricter requirements than trait")], "a header over lines");
+    errors_at("pub type Erased<'s> = ();\npub trait A<T> {\n    type X<'a> where Self: 'a;\n}\nimpl<'s> A<&'s ()> for Erased<'s> {\n    type X<'a> = ();\n}\npub trait B<'x, T> {\n    type X<'a> where Self: 'x;\n}\nimpl<'s, 't> B<'s, &'s &'t ()> for &'t () {\n    type X<'a> = ();\n}\nfn main() {}\n", &[], "an alias, the trait's arguments");
+}
