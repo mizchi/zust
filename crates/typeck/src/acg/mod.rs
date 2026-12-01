@@ -677,7 +677,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
     let user_code = prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
     let gen_params = gen_params_of(prog, f, root, body_id);
-    let ((lets, _, _), margs, texts) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params);
+    let ((lets, _, _), margs, texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params);
+    if let Some((pos, message)) = ambiguous {
+        let (line, col) = origin.diagnostic_pos(pos);
+        return Err(format!("{line}:{col}: {message}"));
+    }
     let bk_level = if user_code { borrowck::level() } else { 0 };
     // (Inline::record: a user fn's own body, or the placeholder instance of a generic one, whose types name its
     // parameters; not a concrete instance)
