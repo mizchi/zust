@@ -2530,10 +2530,10 @@ impl RgSt {
             }
         }
         // (an `impl Trait` result's hidden type, before edition 2024: each of its regions is one of the lifetimes the
-        // bounds name, or 'static, that every universal region flowing into it outlives and that outlives every one it
-        // flows into (rustc's member constraints): with none, it captures a lifetime that does not appear in the
-        // bounds (E0700). `if c { a } else { b }` of `Ordinary<'a>` and `Ordinary<'b>` as `impl Trait<'a, 'b>`: neither
-        // 'a nor 'b is outlived by both)
+        // bounds name, or 'static, the least that every universal region flowing into it outlives and that outlives
+        // every one it flows into (rustc's member constraints): with none, it captures a lifetime that does not appear
+        // in the bounds (E0700). `if c { a } else { b }` of `Ordinary<'a>` and `Ordinary<'b>` as `impl Trait<'a,
+        // 'b>`: neither 'a nor 'b is outlived by both)
         if !self.members.is_empty() {
             let mut radj: Vec<Vec<(u32, Sp)>> = vec![vec![]; n];
             for &(a, b, sp) in &self.edges {
@@ -2565,13 +2565,18 @@ impl RgSt {
                 if (r as usize) >= n || ix(r).is_some() {
                     continue;
                 }
+                // (only 'static flowing into it, or nothing: any of them may be the one)
                 let lower = first_univ(r, &radj);
-                if lower.is_empty() {
+                if lower.iter().all(|&(l, _)| l == 0) {
                     continue;
                 }
                 let upper = first_univ(r, &adj);
                 let fits = |c: usize| lower.iter().all(|&(l, _)| k[l][c]) && upper.iter().all(|&(u, _)| k[c][u]);
-                if !choices.iter().any(|&c| fits(c)) {
+                // (the one is the least of those that fit, which all the others outlive: with two unrelated ones (`s:
+                // &'a u8` as `impl Cap<'b> + Cap<'c>` with 'a: 'b and 'a: 'c), there is none, as in rustc
+                // (impl-trait/member-constraints/min-choice-reject-ambiguous.rs))
+                let fit: Vec<usize> = choices.iter().copied().filter(|&c| fits(c)).collect();
+                if !fit.iter().any(|&c| fit.iter().all(|&o| k[o][c])) {
                     if let Some(&(_, sp)) = lower.iter().max_by_key(|x| (x.1.line, x.1.col)) {
                         errs.push((sp, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
                     }

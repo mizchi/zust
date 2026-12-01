@@ -261,8 +261,9 @@ pub fn writes_lifetime(e: &crate::parse::Expr) -> bool {
 /// reference, no `dyn`, and a `use<..>` that lists none. Conservative: a bound it cannot read says it may capture one
 /// The lifetimes an `impl Trait` result's bounds name, which its hidden type may capture before edition 2024 (`impl
 /// Trait<'y>`: 'y; `impl Iterator<Item = &'a u8> + 'b`: 'a and 'b). None where a bound elides one or may bind its own
-/// (`+ '_`, `&u8`, `impl Fn(&u8)`, a trait object or an `impl Trait` in it, a path whose type `elides` says has
-/// lifetimes not written), or writes `use<..>`: what it captures is then not all read
+/// (`+ '_`, `&u8`, `impl Fn(&u8)`, a trait object in it, a path whose type `elides` says has lifetimes not written),
+/// writes `use<..>`, or has an `impl Trait` in it, whose hidden type's regions have choices of their own
+/// (impl-trait/member-constraints/nested-impl-trait-pass.rs): what it captures is then not all read
 pub fn opaque_captures(bs: &[Bound], elides: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
     fn ty(t: &PTy, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
         if depth > 16 {
@@ -300,14 +301,20 @@ pub fn opaque_captures(bs: &[Bound], elides: &dyn Fn(&str) -> bool) -> Option<Ve
         }
         Some(())
     }
+    fn bound(b: &Bound, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        match b {
+            Bound::Lifetime(l) if l != "'_" => {
+                out.push(l.clone());
+                Some(())
+            }
+            Bound::Lifetime(_) => None,
+            Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => None,
+            Bound::Trait(_, p) => path(p, elides, out, depth),
+        }
+    }
     let mut out = vec![];
     for b in bs {
-        match b {
-            Bound::Lifetime(l) if l != "'_" => out.push(l.clone()),
-            Bound::Lifetime(_) => return None,
-            Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => return None,
-            Bound::Trait(_, p) => path(p, elides, &mut out, 0)?,
-        }
+        bound(b, elides, &mut out, 0)?;
     }
     out.sort();
     out.dedup();

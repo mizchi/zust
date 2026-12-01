@@ -7548,6 +7548,11 @@ fn part82_hidden_types_of_impl_trait_results_capture_lifetimes_of_their_bounds()
     // (before edition 2024, each region of an `impl Trait` result's hidden type is one of the lifetimes its bounds name,
     // or 'static: E0700 where none is outlived by all that flows into it and outlives all it flows into
     // (impl-trait/region-escape-via-bound.rs, impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs, -unrelated.rs).
+    // (and the least of those that fit: none of two unrelated ones (impl-trait/member-constraints/
+    // min-choice-reject-ambiguous.rs); a nested `impl Trait`, whose hidden type's regions have choices of their own, is
+    // not read (nested-impl-trait-pass.rs))
+    errors_at("trait Cap<'a> {}\nimpl<T> Cap<'_> for T {}\nfn amb<'a, 'b, 'c>(s: &'a u8) -> impl Cap<'b> + Cap<'c> where 'a: 'b, 'a: 'c {\n    s\n}\nfn one<'a, 'b, 'c>(s: &'a u8) -> impl Cap<'b> + Cap<'c> where 'a: 'b, 'b: 'c {\n    s\n}\nfn main() {}\n", &[(4, "(E0700)")], "two unrelated lifetimes that fit, one least of two");
+    errors_at("trait Cap<'a> {}\nimpl<T> Cap<'_> for T {}\nfn pass<'s, 'a, 'b>(a: &'s u8) -> impl IntoIterator<Item = impl Cap<'a>> + Cap<'b> where 's: 'a, 's: 'b, 'a: 'b {\n    [a]\n}\nfn main() {}\n", &[], "a nested impl Trait");
     // Each checked with rustc 1.97)
     errors_at("use std::cell::Cell;\ntrait Trait<'a> {}\nimpl<'a, 'b> Trait<'b> for Cell<&'a u32> {}\nfn foo<'x, 'y>(x: Cell<&'x u32>) -> impl Trait<'y> where 'x: 'y {\n    x\n}\nfn main() {}\n", &[(5, "(E0700)")], "an invariant region not among the bounds'");
     errors_at("trait Trait<'a, 'b> {}\nimpl<T> Trait<'_, '_> for T {}\nstruct Ordinary<'a>(&'a u8);\nfn upper<'a, 'b>(a: Ordinary<'a>, b: Ordinary<'b>) -> impl Trait<'a, 'b> {\n    if c() { a } else { b }\n}\nfn c() -> bool { true }\nfn main() {}\n", &[(5, "(E0700)")], "two lifetimes, neither outlived by both");
