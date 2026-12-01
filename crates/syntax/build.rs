@@ -80,41 +80,86 @@ fn append_unicode_tables(src: &mut String) {
             | (u32::from(c.is_uppercase()) << 2)
             | (u32::from(c.is_lowercase()) << 3);
         if flags != previous {
-            properties.push((codepoint << 4) | flags);
+            push_u24(&mut properties, (codepoint << 4) | flags);
             previous = flags;
         }
         if !c.is_ascii() {
-            append_case_mapping(&mut uppercase, c, c.to_uppercase());
-            append_case_mapping(&mut lowercase, c, c.to_lowercase());
+            record_case_mapping(&mut uppercase, c, c.to_uppercase());
+            record_case_mapping(&mut lowercase, c, c.to_lowercase());
         }
     }
     writeln!(src, "\n// Unicode {:?} from the Rust build toolchain.", char::UNICODE_VERSION).unwrap();
-    append_u32_table(src, "__EXR_CHAR_PROPERTIES", &properties);
-    append_u32_table(src, "__EXR_CHAR_UPPERCASE", &uppercase);
-    append_u32_table(src, "__EXR_CHAR_LOWERCASE", &lowercase);
+    append_byte_table(src, "__EXR_CHAR_PROPERTIES", &properties);
+    append_case_table(src, "__EXR_CHAR_UPPERCASE", "__EXR_CHAR_UPPERCASE_MULTI", &uppercase);
+    append_case_table(src, "__EXR_CHAR_LOWERCASE", "__EXR_CHAR_LOWERCASE_MULTI", &lowercase);
 }
 
-fn append_case_mapping(table: &mut Vec<u32>, input: char, mut mapping: impl Iterator<Item = char>) {
+struct CaseRun {
+    start: u32,
+    end: u32,
+    stride: u32,
+    mapped: [u32; 3],
+}
+
+fn record_case_mapping(table: &mut Vec<CaseRun>, input: char, mut mapping: impl Iterator<Item = char>) {
     let first = mapping.next().unwrap();
     let second = mapping.next();
-    if first != input || second.is_some() {
-        let third = mapping.next();
-        assert!(mapping.next().is_none(), "case mapping exceeds three scalars");
-        table.extend([input as u32, first as u32, second.map_or(0, |c| c as u32), third.map_or(0, |c| c as u32)]);
+    if first == input && second.is_none() {
+        return;
     }
+    let input = input as u32;
+    let first = first as u32;
+    if let Some(last) = table.last_mut().filter(|r| second.is_none() && r.mapped[1] == 0) {
+        let step = input - last.end;
+        if step <= 2 && (last.start == last.end || last.stride == step)
+            && input - last.start < 128 * step && first + last.start == last.mapped[0] + input
+        {
+            last.end = input;
+            last.stride = step;
+            return;
+        }
+    }
+    let third = mapping.next();
+    assert!(mapping.next().is_none(), "case mapping exceeds three scalars");
+    table.push(CaseRun {
+        start: input,
+        end: input,
+        stride: 1,
+        mapped: [first, second.map_or(0, |c| c as u32), third.map_or(0, |c| c as u32)],
+    });
 }
 
-fn append_u32_table(src: &mut String, name: &str, table: &[u32]) {
-    writeln!(src, "static {name}: [u32; {}] = [", table.len()).unwrap();
-    for row in table.chunks(12) {
-        src.push_str("    ");
-        for (i, value) in row.iter().enumerate() {
-            if i != 0 {
-                src.push(' ');
+fn append_case_table(src: &mut String, name: &str, multi_name: &str, runs: &[CaseRun]) {
+    let mut index = Vec::new();
+    let mut multi = Vec::new();
+    for run in runs {
+        let expanding = run.mapped[1] != 0;
+        let key = run.start | (u32::from(expanding) << 23);
+        push_u24(&mut index, key);
+        let span = ((run.end - run.start) / run.stride) as u8;
+        index.push(span | (u8::from(run.stride == 2) << 7));
+        if expanding {
+            push_u24(&mut index, multi.len() as u32);
+            for mapped in run.mapped {
+                push_u24(&mut multi, mapped);
             }
-            write!(src, "{value},").unwrap();
+        } else {
+            push_u24(&mut index, run.mapped[0]);
         }
-        src.push('\n');
     }
-    src.push_str("];\n");
+    append_byte_table(src, name, &index);
+    append_byte_table(src, multi_name, &multi);
+}
+
+fn push_u24(table: &mut Vec<u8>, value: u32) {
+    assert!(value < 1 << 24);
+    table.extend_from_slice(&value.to_le_bytes()[..3]);
+}
+
+fn append_byte_table(src: &mut String, name: &str, table: &[u8]) {
+    write!(src, "static {name}: &[u8; {}] = b\"", table.len()).unwrap();
+    for value in table {
+        write!(src, "\\x{value:02x}").unwrap();
+    }
+    src.push_str("\";\n");
 }

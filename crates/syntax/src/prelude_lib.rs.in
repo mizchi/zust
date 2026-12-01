@@ -18140,6 +18140,10 @@ fn __exr_charfn_to_ascii_lowercase<G>(c: &char) -> char {
     (*c).to_ascii_lowercase()
 }
 
+fn __exr_char_read_u24(table: &[u8], at: usize) -> u32 {
+    (table[at] as u32) | ((table[at + 1] as u32) << 8) | ((table[at + 2] as u32) << 16)
+}
+
 fn __exr_char_properties(c: char) -> u32 {
     let u = c as u32;
     if u < 0x80 {
@@ -18156,16 +18160,16 @@ fn __exr_char_properties(c: char) -> u32 {
     }
     // Each entry starts a new range. The low four bits hold its properties.
     let mut lo = 0usize;
-    let mut hi = __EXR_CHAR_PROPERTIES.len();
+    let mut hi = __EXR_CHAR_PROPERTIES.len() / 3;
     while lo + 1 < hi {
         let mid = (lo + hi) / 2;
-        if __EXR_CHAR_PROPERTIES[mid] >> 4 <= u {
+        if __exr_char_read_u24(__EXR_CHAR_PROPERTIES, mid * 3) >> 4 <= u {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    __EXR_CHAR_PROPERTIES[lo] & 15
+    __exr_char_read_u24(__EXR_CHAR_PROPERTIES, lo * 3) & 15
 }
 
 fn __exr_char_is_alphabetic<G>(c: char) -> bool {
@@ -18299,29 +18303,39 @@ impl Display for ToCase {
     }
 }
 
-fn __exr_char_case(c: char, table: &[u32]) -> ToCase {
+fn __exr_char_case(c: char, table: &[u8], multi: &[u8]) -> ToCase {
+    // Each row is a start scalar, a count and stride, and a mapped start or expansion offset.
     let mut lo = 0usize;
-    let mut hi = table.len() / 4;
+    let mut hi = table.len() / 7;
+    let c0 = c as u32;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let row = mid * 4;
-        let key = table[row];
-        if key < c as u32 {
-            lo = mid + 1;
-        } else if key > c as u32 {
+        let row = mid * 7;
+        let key = __exr_char_read_u24(table, row);
+        let start = key & 0x1FFFFF;
+        let span = table[row + 3];
+        let stride = if span & 128 != 0 { 2 } else { 1 };
+        let end = start + (span & 127) as u32 * stride;
+        if c0 < start {
             hi = mid;
+        } else if c0 > end {
+            lo = mid + 1;
         } else {
-            let second = table[row + 2];
-            let third = table[row + 3];
-            let len = if third != 0 { 3 } else if second != 0 { 2 } else { 1 };
-            let values = unsafe {
-                [
-                    __exr_char_from_u32(table[row + 1]),
-                    __exr_char_from_u32(second),
-                    __exr_char_from_u32(third),
-                ]
-            };
-            return ToCase { values, at: 0, len };
+            let mapped = __exr_char_read_u24(table, row + 4);
+            if key & 0x800000 != 0 {
+                let at = mapped as usize;
+                let first = __exr_char_read_u24(multi, at);
+                let second = __exr_char_read_u24(multi, at + 3);
+                let third = __exr_char_read_u24(multi, at + 6);
+                let values = unsafe { [__exr_char_from_u32(first), __exr_char_from_u32(second), __exr_char_from_u32(third)] };
+                return ToCase { values, at: 0, len: if third == 0 { 2 } else { 3 } };
+            }
+            let offset = c0 - start;
+            if offset % stride == 0 {
+                let scalar = unsafe { __exr_char_from_u32(mapped + offset) };
+                return ToCase { values: [scalar, '\0', '\0'], at: 0, len: 1 };
+            }
+            break;
         }
     }
     ToCase { values: [c, '\0', '\0'], at: 0, len: 1 }
@@ -18331,7 +18345,7 @@ fn __exr_char_to_uppercase<G>(c: char) -> ToCase {
     if c.is_ascii() {
         ToCase { values: [c.to_ascii_uppercase(), '\0', '\0'], at: 0, len: 1 }
     } else {
-        __exr_char_case(c, &__EXR_CHAR_UPPERCASE)
+        __exr_char_case(c, __EXR_CHAR_UPPERCASE, __EXR_CHAR_UPPERCASE_MULTI)
     }
 }
 
@@ -18339,7 +18353,7 @@ fn __exr_char_to_lowercase<G>(c: char) -> ToCase {
     if c.is_ascii() {
         ToCase { values: [c.to_ascii_lowercase(), '\0', '\0'], at: 0, len: 1 }
     } else {
-        __exr_char_case(c, &__EXR_CHAR_LOWERCASE)
+        __exr_char_case(c, __EXR_CHAR_LOWERCASE, __EXR_CHAR_LOWERCASE_MULTI)
     }
 }
 
