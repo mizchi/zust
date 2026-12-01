@@ -8302,3 +8302,12 @@ fn part103_closure_trait_objects_under_binders() {
     // (an instance is no higher-ranked one, and `for<'b> Fn(&'b u8, &'b u8)` is not `Fn(&u8, &u8)`: rustc's E0308)
     errors_at("pub fn a(supertype: &(dyn Fn(&'static i32) -> &'static i32)) -> i32 {\n    let back: &(dyn Fn(&i32) -> &i32) = supertype;\n    *back(&1)\n}\npub fn b(f: Box<dyn for<'b> Fn(&'b u8, &'b u8) -> u8>) -> u8 {\n    let g: Box<dyn Fn(&u8, &u8) -> u8> = f;\n    g(&1, &2)\n}\nfn main() {}\n", &[(2, "mismatched types"), (6, "mismatched types")], "dyn binders apart");
 }
+
+#[test]
+fn part103_moves_of_placeholders_associated_types() {
+    // (a value of a placeholder's associated type that nothing bounds by Copy is moved: `a(g1) + a(g1)` with `g1:
+    // B::Gamma` (rustc's E0382, moves/region-var-in-moved-ty-issue-133118's shape); each checked against rustc 1.97)
+    errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn r<B: Beta>(g1: B::Gamma) -> usize where B::Gamma: Alpha { a(g1) + a(g1) }\npub fn s<B: Beta>(g1: B::Gamma) -> (B::Gamma, B::Gamma) { (g1, g1) }\nfn main() {}\n", &[(4, "use of moved value: `g1`"), (5, "use of moved value: `g1`")], "projection moves");
+    // (Copy from the declaration, the trait's where clause, the fn's where clause, qualified or not; a reference)
+    errors_at("pub trait Alpha { fn y(self) -> usize; }\npub trait Beta { type Gamma; }\npub trait Cpy { type Out: Copy; }\npub trait Wc where Self::Out: Copy { type Out; }\npub fn a<T>(_x: T) -> usize { 0 }\npub fn c1<B: Cpy>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c2<B: Wc>(g: B::Out) -> usize { a(g) + a(g) }\npub fn c3<B: Beta>(g: B::Gamma) -> usize where B::Gamma: Copy { a(g) + a(g) }\npub fn c4<B: Beta>(g: <B as Beta>::Gamma) -> usize where <B as Beta>::Gamma: Copy { a(g) + a(g) }\npub fn c5<B: Beta>(g: &B::Gamma) -> usize { a(g) + a(g) }\nfn main() {}\n", &[], "projection copies");
+}
