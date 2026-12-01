@@ -1670,7 +1670,7 @@ impl Inf<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = &q.segs[0].name;
                 let ms = &q.segs[1].name;
-                if self.prog.has_user_blanket_impl(tr) {
+                if self.prog.has_user_blanket_impl(tr) || self.prog.trait_method_shares_builtin_name(tr, ms) {
                     return None;
                 }
                 if let Some(ds) = self.prog.traits.get(tr) {
