@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-01, 4561d78<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-01, 706c922<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -34,7 +34,7 @@ same run.
 | `match` | <!-- ui:match -->87.8% (36 / 41) | <!-- cf:match -->80.0% (36 / 45) | |
 | name resolution | <!-- ui:resolve -->91.4% (32 / 35) | <!-- cf:resolve -->80.9% (152 / 188) | a `::name` path in edition 2018 is a crate's even beside a module of that name (`mod std` and `use ::std::io`) ([uniform-paths/basic](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uniform-paths/basic.rs)) |
 | imports, `use` | <!-- ui:imports -->92.0% (81 / 88) | <!-- cf:imports -->67.5% (85 / 126) | |
-| statics: ints, floats, raw pointers, fn pointers, `const fn` calls | <!-- ui:statics -->95.0% (19 / 20) | <!-- cf:statics -->66.7% (12 / 18) | |
+| statics: ints, floats, raw pointers, fn pointers, `const fn` calls | <!-- ui:statics -->100.0% (20 / 20) | <!-- cf:statics -->66.7% (12 / 18) | |
 | structs, `..base` (field by field) | <!-- ui:structs,structs-enums -->91.0% (81 / 89) | <!-- cf:structs,structs-enums -->95.4% (62 / 65) | |
 | parser | <!-- ui:parser -->92.9% (92 / 99) | <!-- cf:parser -->87.4% (659 / 754) | |
 | closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->86.5% (166 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->86.4% (121 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
@@ -689,7 +689,7 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | mismatched types: expected `…`, found `…` | 2 | [type-check/point-at-inference-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type/type-check/point-at-inference-2.rs), [type-check/point-at-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type/type-check/point-at-inference.rs) |
 | fail, wrong line | expected `…` (found `…`) | 1 | [ascription/issue-34255-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type/ascription/issue-34255-1.rs) |
 | fail, wrong line | type annotations needed for `…` | 1 | [type-check/point-at-inference-4.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type/type-check/point-at-inference-4.rs) |
-| run | cannot infer the `…` return type of `…` | 1 | [type-name-basic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type/type-name-basic.rs) |
+| run | cannot find value `…` | 1 | [type-name-basic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/type/type-name-basic.rs) |
 
 </details>
 
@@ -848,20 +848,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>regions</code>: 9 failing (pass tests 91 / 97 · compile-fail 113 / 116)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail, wrong line | cannot find type `…` | 2 | [impl-trait-lifetime-conflict-hashmap-keys.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/impl-trait-lifetime-conflict-hashmap-keys.rs), [resolve-re-error-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/resolve-re-error-ice.rs) |
-| run | the trait bound `…` is not satisfied (for `…`) (E0277) | 2 | [regions-early-bound-used-in-bound.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-early-bound-used-in-bound.rs), [regions-early-bound-used-in-type-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-early-bound-used-in-type-param.rs) |
-| fail | accepted: no error reported | 1 | [transitively-redundant-lifetimes.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/transitively-redundant-lifetimes.rs) |
-| run | cannot find value `…` | 1 | [regions-mock-codegen.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-mock-codegen.rs) |
-| run | in `…`: nested items are not supported (Fn) | 1 | [regions-lifetime-nonfree-late-bound.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-lifetime-nonfree-late-bound.rs) |
-| run | mismatched types: expected `…`, found `…` | 1 | [regions-early-bound-trait-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-early-bound-trait-param.rs) |
-| | 1 other reasons | 1 | |
-
-</details>
-
 <details><summary><code>test-attrs</code>: 9 failing (pass tests 9 / 15 · compile-fail 5 / 8)</summary>
 
 | kind | reason | tests | examples |
@@ -1008,6 +994,19 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
+<details><summary><code>regions</code>: 8 failing (pass tests 92 / 97 · compile-fail 113 / 116)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail, wrong line | cannot find type `…` | 2 | [impl-trait-lifetime-conflict-hashmap-keys.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/impl-trait-lifetime-conflict-hashmap-keys.rs), [resolve-re-error-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/resolve-re-error-ice.rs) |
+| run | the trait bound `…` is not satisfied (for `…`) (E0277) | 2 | [regions-early-bound-used-in-bound.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-early-bound-used-in-bound.rs), [regions-early-bound-used-in-type-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-early-bound-used-in-type-param.rs) |
+| fail | accepted: no error reported | 1 | [transitively-redundant-lifetimes.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/transitively-redundant-lifetimes.rs) |
+| run | cannot find value `…` | 1 | [regions-mock-codegen.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-mock-codegen.rs) |
+| run | mismatched types: expected `…`, found `…` | 1 | [regions-early-bound-trait-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/regions-early-bound-trait-param.rs) |
+| run | no method `…` on type `…` | 1 | [rcvr-borrowed-to-region.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/regions/rcvr-borrowed-to-region.rs) |
+
+</details>
+
 <details><summary><code>unsafe</code>: 8 failing (pass tests 9 / 10 · compile-fail 16 / 23)</summary>
 
 | kind | reason | tests | examples |
@@ -1147,15 +1146,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>statics</code>: 7 failing (pass tests 19 / 20 · compile-fail 12 / 18)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 6 | [check-immutable-mut-slices.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/check-immutable-mut-slices.rs), [extern-static-promotion-rejected.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/extern-static-promotion-rejected.rs), [mutable_memory_validation.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/mutable_memory_validation.rs) |
-| run | in `…`: nested items are not supported (Static) | 1 | [static-lazy-init-with-arena-set.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/static-lazy-init-with-arena-set.rs) |
-
-</details>
-
 <details><summary><code>structs-enums</code>: 7 failing (pass tests 52 / 58 · compile-fail 16 / 17)</summary>
 
 | kind | reason | tests | examples |
@@ -1223,6 +1213,14 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
+<details><summary><code>statics</code>: 6 failing (pass tests 20 / 20 · compile-fail 12 / 18)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 6 | [check-immutable-mut-slices.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/check-immutable-mut-slices.rs), [extern-static-promotion-rejected.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/extern-static-promotion-rejected.rs), [mutable_memory_validation.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/statics/mutable_memory_validation.rs) |
+
+</details>
+
 <details><summary><code>threads-sendsync</code>: 6 failing (pass tests 52 / 58 · compile-fail 1 / 1)</summary>
 
 | kind | reason | tests | examples |
@@ -1284,7 +1282,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0x1f8572a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0x32ae2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
