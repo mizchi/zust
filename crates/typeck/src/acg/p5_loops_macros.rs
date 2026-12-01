@@ -2502,7 +2502,8 @@ impl Cx<'_> {
             return None;
         }
         let d = self.placeholder_method(ph, &ms.name)?;
-        let dt = self.prog.sigs[d as usize].trait_of.clone().filter(|dt| !dt.contains('<'))?;
+        // (not a trait with arguments of its own (`T: Build<u16>`): the rewrite would lose them, and pick any impl)
+        let dt = self.prog.sigs[d as usize].trait_of.clone().filter(|dt| !dt.contains('<') && self.prog.trait_ngen.get(dt).is_none_or(|&n| n <= 1))?;
         (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
     }
 

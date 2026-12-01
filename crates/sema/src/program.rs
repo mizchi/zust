@@ -4141,12 +4141,12 @@ impl Program {
         // (a trait whose blanket impls are for references only, `impl<T: ?Sized + ToTokens> ToTokens for &T` (quote):
         // none is for a type that is no reference, which its own impls decide (W<u8> is no ToTokens though it derefs
         // to one))
-        let Some(bs) = self.blanket_bounds.get(tr) else { return if matches!(t, Ty::Ref(..)) { Certainty::Yes } else { Certainty::No } };
         // (a trait object implements its trait's supertraits itself, whatever the blanket impl asks: `dyn Trait:
-        // Supertrait` with `trait Trait: Supertrait`)
+        // Supertrait` with `trait Trait: Supertrait`, also where tr's blanket impls are for references only)
         if matches!(t, Ty::Dyn(_)) {
             return Certainty::Yes;
         }
+        let Some(bs) = self.blanket_bounds.get(tr) else { return if matches!(t, Ty::Ref(..)) { Certainty::Yes } else { Certainty::No } };
         // (some one impl's bounds all hold)
         Certainty::any(bs.iter().map(|bs| {
             Certainty::all(bs.iter().map(|b| {

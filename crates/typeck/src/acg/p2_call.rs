@@ -2088,15 +2088,30 @@ impl Cx<'_> {
                             if by_ref && prim && bounds.is_none_or(|bs| blanket_impls_hold(self.prog, pt, bs, &mut vec![], &mut vec![])) {
                                 self.check_unsafe_call(bid, msp.start)?;
                                 // (the receiver's shared loan, as through any `Deref`: a result that borrows from self
-                                // borrows from it)
+                                // borrows from it, and an argument that names the receiver (`w.read({ drop(w); })`)
+                                // meets it while the arguments are evaluated)
+                                let t0 = self.bk.call_temps.len();
+                                let mut held = false;
                                 if self.bk_on() && is_place_expr(recv) {
                                     let flows = self.bk_ret_from(bid, 0);
                                     let ev = self.bk_recv_ev(recv, Ty::Ref(false, intern(p0_ty)), flows);
+                                    let hold = match (&ev, borrowck::root_local(recv)) {
+                                        (Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(ln), _)), Some(n)) if margs.iter().any(|a| borrowck::mentions(a, n)) => Some(*ln),
+                                        _ => None,
+                                    };
                                     self.bk_push(ev);
+                                    if let Some(ln) = hold {
+                                        self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
+                                        held = true;
+                                    }
                                 }
                                 let args: Vec<&Expr> = margs.iter().collect();
                                 let v = self.addr_plus(a, o);
-                                return self.call_fn(bid, Some((v, Ty::Ref(false, intern(pt)))), &args, tf, expected, SP);
+                                let r = self.call_fn(bid, Some((v, Ty::Ref(false, intern(pt)))), &args, tf, expected, SP);
+                                if held {
+                                    self.bk_call_temps_end(t0);
+                                }
+                                return r;
                             }
                         }
                         let t = self.prog.tn(p.ty());
