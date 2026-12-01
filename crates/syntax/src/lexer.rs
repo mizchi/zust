@@ -842,6 +842,100 @@ mod tests {
         split(src).unwrap().iter().map(|i| i.hash).collect()
     }
 
+    #[test]
+    fn module_enum_glob_uses_its_own_declaration_and_scope() {
+        let src = r#"
+            mod other {
+                pub enum PopResult { Empty, ForeignOnly }
+            }
+            enum Unrelated { ForeignOnly }
+            mod queue {
+                pub(super) use self::PopResult::*;
+                pub enum PopResult { Empty, Unshared }
+                fn pop() -> PopResult { Empty }
+                fn pop_spin(value: PopResult) -> bool {
+                    match value { Empty => false, Unshared => true }
+                }
+                fn with_import() -> u8 { use crate::shadow::Empty; Empty }
+                fn with_const() -> u8 { const Empty: u8 = 1; Empty }
+                fn with_generic<Empty>(value: Empty) -> Empty { value }
+                fn with_other_enum() -> crate::other::PopResult {
+                    use crate::other::PopResult::ForeignOnly;
+                    ForeignOnly
+                }
+                mod nested {
+                    use crate::other::PopResult::*;
+                    fn pop() -> crate::other::PopResult { Empty }
+                }
+            }
+            mod shadow { pub const Empty: u8 = 0; }
+        "#;
+        let out = qualify_glob_variants(src, &mut vec![]).unwrap();
+        assert!(out.contains("fn pop() -> PopResult { self::PopResult::Empty }"));
+        assert!(out.contains("match value { self::PopResult::Empty => false, self::PopResult::Unshared => true }"));
+        assert!(out.contains("fn with_import() -> u8 { use crate::shadow::Empty; Empty }"));
+        assert!(out.contains("fn with_const() -> u8 { const Empty: u8 = 1; Empty }"));
+        assert!(out.contains("fn with_generic<Empty>(value: Empty) -> Empty { value }"));
+        assert!(out.contains("fn pop() -> crate::other::PopResult { Empty }"));
+        assert!(!out.contains("self::PopResult::ForeignOnly"));
+
+        let ambiguous = "mod m { use self::A::*; use self::B::*; enum A { X } enum B { X } fn f() -> A { X } }";
+        assert!(qualify_glob_variants(ambiguous, &mut vec![]).is_none());
+    }
+
+    #[test]
+    fn module_enum_glob_preserves_labels_lifetimes_and_macro_tokens() {
+        let src = r#"
+            enum Other { X, Tuple(u8) }
+            mod m {
+                use self::E::*;
+                enum E { X, Tuple(u8) }
+                macro_rules! m { ($X:ident) => { stringify!($X) }; }
+                fn lifetime<'X>(value: &'X u8) -> &'X u8 { value }
+                fn label() -> E { 'X: loop { break 'X X; } }
+                fn text() -> &'static str { m!(X) }
+                fn tuple() -> E { Tuple(1) }
+            }
+        "#;
+        let out = qualify_glob_variants(src, &mut vec![]).unwrap();
+        assert!(out.contains("fn lifetime<'X>(value: &'X u8) -> &'X u8 { value }"));
+        assert!(out.contains("fn label() -> E { 'X: loop { break 'X self::E::X; } }"));
+        assert!(out.contains("macro_rules! m { ($X:ident) => { stringify!($X) }; }"));
+        assert!(out.contains("fn text() -> &'static str { m!(X) }"));
+        assert!(out.contains("fn tuple() -> E { Tuple(1) }"));
+    }
+
+    #[test]
+    fn module_enum_glob_preserves_other_globs_and_shorthand_bindings() {
+        for wildcard in ["use crate::other::B::*;", "use crate::other::{B::*};", "use {crate::other::B::*};"] {
+            let src = format!("mod other {{ pub enum B {{ X }} }} mod m {{ use self::E::*; {wildcard} enum E {{ X }} fn f() -> E {{ X }} }}");
+            assert!(qualify_glob_variants(&src, &mut vec![]).is_none(), "{src}");
+        }
+        let src = r#"
+            enum Other { X }
+            mod m {
+                use self::E::*;
+                enum E { X }
+                struct S { X: E }
+                fn f() -> S { S { X } }
+                fn g(S { X }: S) -> E { X }
+            }
+        "#;
+        assert!(qualify_glob_variants(src, &mut vec![]).is_none());
+
+        for declaration_and_pattern in [
+            "struct lower { X: E } fn f(value: lower) { let lower { X } = value; }",
+            "struct Holder<T> { X: T } fn f(value: Holder<E>) { let Holder::<E> { X } = value; }",
+            "enum Wrap<T> { Item { X: T } } fn f(value: Wrap<E>) { let Wrap::<E>::Item { X } = value; }",
+        ] {
+            let src = format!("enum Other {{ X }} mod m {{ use self::E::*; enum E {{ X }} {declaration_and_pattern} }}");
+            assert!(qualify_glob_variants(&src, &mut vec![]).is_none(), "{src}");
+        }
+
+        let macro_item = "enum Other { X } mod m { use self::E::*; enum E { X } macro_rules! def { () => { const X: u8 = 4; } } def!(); fn f() -> u8 { X } }";
+        assert!(qualify_glob_variants(macro_item, &mut vec![]).is_none());
+    }
+
     /// A path through glob re-exports names the item they reach: in a dependency crate, `crate::uid_t` with the
     /// root's `pub use unix::*;`, and `mylibc::passwd` from outside through two globs (`pub use self::linux::*;` in
     /// unix). libc 0.2: `crate::gid_t` in `unix/linux_like` was "cannot find type"
@@ -1605,7 +1699,8 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
 /// A block's glob of an enum, `fn len(self) { use Boundary::*; match self { Custom { len, .. } => len, .. } }`, beside
 /// another block's glob of an enum with a variant of the same name (convert_case's `Boundary::Custom` and
 /// `Pattern::Custom`): hoisting moves both `use`s to the crate's top, where the name is ambiguous. In the block, the
-/// bare name of such a variant is written as its path, `Boundary::Custom`. None if nothing changes. fix: as
+/// bare name of such a variant is written as its path, `Boundary::Custom`. The same applies to a module's
+/// `use self::E::*` of its own enum when flattening makes its variants share names with another enum. None if nothing changes. fix: as
 /// rename_module_collisions_fix's (the columns after a change, on its line)
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
     if !src.contains("::*") || src.matches("enum").nth(1).is_none() {
@@ -1637,7 +1732,8 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
         }
     }
     // (the enums' variants: a name at the body's top after `{`, `,` or an attribute's `]`)
-    let mut variants: Vec<(&[u8], &[u8])> = vec![];
+    let mut variants: Vec<(&[u8], &[u8], usize, bool)> = vec![];
+    let mut enum_decls = vec![];
     let mut enum_bodies: Vec<(usize, usize)> = vec![];
     for k in 0..toks.len().saturating_sub(2) {
         if !(is_id(k, b"enum") && toks[k + 1].0 == 0) {
@@ -1648,19 +1744,26 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
         if c == usize::MAX {
             continue;
         }
+        enum_decls.push(k);
         enum_bodies.push((o, c));
         let mut q = o + 1;
         while q < c {
             if toks[q].0 == 0 && (is_sym(q - 1, b'{') || is_sym(q - 1, b',') || is_sym(q - 1, b']')) && !is_id(q, b"pub") {
-                variants.push((tok(k + 1), tok(q)));
+                let unit = !is_sym(q + 1, b'(') && !is_sym(q + 1, b'{');
+                variants.push((tok(k + 1), tok(q), k, unit));
             }
             q = if toks[q].0 == 1 && matches!(s[toks[q].1], b'(' | b'[' | b'{') && close[q] != usize::MAX { close[q] + 1 } else { q + 1 };
         }
     }
-    let shared = |v: &[u8], e: &[u8]| variants.iter().any(|&(e2, v2)| v2 == v && e2 != e) && variants.iter().any(|&(e2, v2)| v2 == v && e2 == e);
-    // (a block's `use path::E::*;`: (its `{`, the path as written up to the `*`, E))
+    let shared = |v: &[u8], e: &[u8], decl: Option<usize>| {
+        let target = |name: &[u8], at| decl.map_or(name == e, |d| at == d);
+        variants.iter().any(|&(name, variant, at, _)| variant == v && target(name, at))
+            && variants.iter().any(|&(name, variant, at, _)| variant == v && !target(name, at))
+    };
+    // (a `use path::E::*;`: its scope's `{`, the path up to the `*`, E, and its declaration for a module's glob)
     // (an explicit import of a shared variant, `use B::X;`, is one too, of that name only: hoisting moves it as well)
-    let mut globs: Vec<(usize, &[u8], &[u8], Option<&[u8]>)> = vec![];
+    let mut globs: Vec<(usize, &[u8], &[u8], Option<usize>, Option<&[u8]>)> = vec![];
+    let mut unknown_glob_scopes = Vec::new();
     // (and a block's explicit imports, `use B::X;` / `use m::{X, Y as Z};`: (its `{`, the name), which shadow a glob's
     // name in that block and the blocks inside it)
     let mut explicit: Vec<(usize, &[u8])> = vec![];
@@ -1669,11 +1772,14 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             continue;
         }
         let o = brace_of[k];
-        if o == usize::MAX || (o >= 2 && is_id(o - 2, b"mod")) || close[o] == usize::MAX {
+        if o == usize::MAX || close[o] == usize::MAX {
             continue;
         }
+        let in_module = o >= 2 && is_id(o - 2, b"mod");
+        let mut wildcard = false;
         let mut q = k + 1;
         while q < toks.len() && !is_sym(q, b';') {
+            wildcard |= is_sym(q, b'*');
             if toks[q].0 == 0 && !is_id(q, b"self") && q + 1 < toks.len() && (is_sym(q + 1, b',') || is_sym(q + 1, b'}') || is_sym(q + 1, b';')) {
                 explicit.push((o, tok(q)));
             }
@@ -1690,24 +1796,42 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             last = Some(q);
             q += 3;
         }
-        let Some(e) = last else { continue };
-        if !(q + 1 < toks.len() && is_sym(q + 1, b';')) {
-            continue;
-        }
+        let direct = last.filter(|_| q + 1 < toks.len() && is_sym(q + 1, b';'));
+        let decl = if in_module {
+            let decl = direct.filter(|&e| start == k + 1 && is_id(start, b"self") && e == start + 3 && is_sym(q, b'*'))
+                .and_then(|e| {
+                    let mut local = enum_decls.iter().copied().filter(|&d| brace_of[d] == o && tok(d + 1) == tok(e));
+                    let decl = local.next()?;
+                    local.next().is_none().then_some(decl)
+                });
+            if decl.is_none() {
+                if wildcard {
+                    unknown_glob_scopes.push(o);
+                }
+                continue;
+            }
+            decl
+        } else {
+            if wildcard {
+                unknown_glob_scopes.push(o);
+            }
+            None
+        };
+        let Some(e) = direct else { continue };
         if is_sym(q, b'*') {
-            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), None));
-        } else if toks[q].0 == 0 && shared(tok(q), tok(e)) {
-            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), Some(tok(q))));
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None));
+        } else if toks[q].0 == 0 && shared(tok(q), tok(e), decl) {
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q))));
         }
     }
     if globs.is_empty() {
         return None;
     }
-    // (an item a block declares, `const X: u8 = 7;` / `fn X()` / `struct X`, shadows a glob's name as an import does)
+    // (an item `const X: u8 = 7;` / `fn X()` / `struct X` shadows a glob's name as an import does)
     for k in 1..toks.len() {
-        if toks[k].0 == 0 && [&b"const"[..], b"static", b"fn", b"struct", b"enum", b"union", b"type"].iter().any(|w| is_id(k - 1, w)) {
+        if toks[k].0 == 0 && [&b"const"[..], b"static", b"fn", b"struct", b"enum", b"union", b"type", b"trait"].iter().any(|w| is_id(k - 1, w)) {
             let o = brace_of[k];
-            if o != usize::MAX && !(o >= 2 && is_id(o - 2, b"mod")) && close[o] != usize::MAX {
+            if o != usize::MAX && close[o] != usize::MAX {
                 explicit.push((o, tok(k)));
             }
         }
@@ -1715,9 +1839,22 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     // (a generic item's own parameters, `fn f<X>(x: X) -> X { .. }`: from its name to the end of its body; and the
     // input of `stringify!` / `concat!`, which is text: (first token, last token, the name or None for any))
     let mut kept: Vec<(usize, usize, Option<&[u8]>)> = vec![];
+    let mut macro_tokens = Vec::new();
+    let mut item_macro_scopes = Vec::new();
     // (a module's body: only one inside the glob's block, not the module the glob itself is in)
     let mut inner_mods: Vec<(usize, usize)> = vec![];
     for k in 0..toks.len().saturating_sub(2) {
+        if toks[k].0 == 0 && is_sym(k + 1, b'!') {
+            let definition = is_id(k, b"macro_rules");
+            let open = if definition { k + 3 } else { k + 2 };
+            if open < toks.len() && matches!(s[toks[open].1], b'(' | b'[' | b'{') && close[open] != usize::MAX {
+                macro_tokens.push((open, close[open]));
+                let scope = brace_of[k];
+                if !definition && scope != usize::MAX && scope >= 2 && is_id(scope - 2, b"mod") {
+                    item_macro_scopes.push(scope);
+                }
+            }
+        }
         if (is_id(k, b"stringify") || is_id(k, b"concat")) && is_sym(k + 1, b'!') && matches!(s[toks[k + 2].1], b'(' | b'[' | b'{') && close[k + 2] != usize::MAX {
             kept.push((k + 2, close[k + 2], None));
         }
@@ -1758,9 +1895,38 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     // (outer blocks first: an inner block's glob of the name wins)
     globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
     let mut path_of: LMap<usize, &[u8]> = LMap::default();
-    for &(o, path, e, only) in &globs {
+    for &(o, path, e, decl, only) in &globs {
+        if decl.is_some() && item_macro_scopes.contains(&o) {
+            continue;
+        }
+        let mut shorthand_names = Vec::new();
+        if let Some(decl) = decl {
+            for k in o + 1..close[o] {
+                if toks[k].0 == 0 && variants.iter().any(|&(_, name, at, unit)| at == decl && name == tok(k) && unit) {
+                    let mut first = k;
+                    while first > o + 1 && (is_id(first - 1, b"ref") || is_id(first - 1, b"mut")) {
+                        first -= 1;
+                    }
+                    if is_shorthand_field(&toks, s, first, k, true) {
+                        shorthand_names.push(tok(k));
+                    }
+                }
+            }
+        }
         for k in o + 1..close[o] {
-            if toks[k].0 != 0 || !s[toks[k].1].is_ascii_uppercase() || !shared(tok(k), e) || only.is_some_and(|n| n != tok(k)) {
+            if toks[k].0 != 0 || !s[toks[k].1].is_ascii_uppercase() || only.is_some_and(|n| n != tok(k)) {
+                continue;
+            }
+            let unit_arm = if let Some(d) = decl {
+                if !variants.iter().any(|&(_, name, at, unit)| at == d && name == tok(k) && unit) {
+                    continue;
+                }
+                // A restricted module glob can also supply an unshared unit variant as a match arm.
+                k + 2 < toks.len() && is_sym(k + 1, b'=') && is_sym(k + 2, b'>') && toks[k + 1].2 == toks[k + 2].1
+            } else {
+                false
+            };
+            if !unit_arm && !shared(tok(k), e, decl) {
                 continue;
             }
             // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
@@ -1770,6 +1936,18 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             if after_path || def || next_colon || (k >= 1 && is_sym(k - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
                 continue;
             }
+            if decl.is_some() {
+                let type_position = matches!(tok(k - 1), b"dyn" | b"impl" | b"as" | b":" | b"<" | b"&" | b"+")
+                    || (k >= 2 && is_sym(k - 2, b'-') && is_sym(k - 1, b'>'))
+                    || (k + 1 < toks.len() && is_sym(k + 1, b'<'));
+                if type_position || (toks[k].1 > 0 && s[toks[k].1 - 1] == b'\'')
+                    || macro_tokens.iter().any(|&(a, b)| a < k && k < b)
+                    || unknown_glob_scopes.iter().any(|&a| o <= a && a < k && k < close[a])
+                    || shorthand_names.contains(&tok(k))
+                {
+                    continue;
+                }
+            }
             if kept.iter().any(|&(a, b, n)| a < k && k <= b && n.is_none_or(|n| n == tok(k))) || inner_mods.iter().any(|&(a, b)| o < a && a < k && k <= b) {
                 path_of.remove(&k);
                 continue;
@@ -1777,6 +1955,11 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             // (an explicit import of the name in the glob's block or one inside it around k: that one's)
             if only.is_none() && explicit.iter().any(|&(o2, n)| n == tok(k) && o <= o2 && o2 < k && k < close[o2]) {
                 path_of.remove(&k);
+                continue;
+            }
+            if decl.is_some() && globs.iter().any(|&(scope, _, _, other, _)| {
+                scope == o && other != decl && other.is_some_and(|d| variants.iter().any(|&(_, v, at, _)| v == tok(k) && at == d))
+            }) {
                 continue;
             }
             path_of.insert(k, path);
@@ -3669,6 +3852,82 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     }
 }
 
+// A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
+// `ref` / `mut`, from token f) between `{` / `,` and `,` / `}`, in braces after a capitalized path where a literal or a
+// pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`). Not a
+// block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`. Module glob qualification needs to preserve
+// even a lowercase path or a path with turbofish, whose fields are not candidates for qualification either.
+fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize, module_glob: bool) -> bool {
+    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
+    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
+    if f == 0 || k + 1 >= toks.len() || !(is_sym(f - 1, b'{') || is_sym(f - 1, b',')) || !(is_sym(k + 1, b',') || is_sym(k + 1, b'}')) {
+        return false;
+    }
+    let (mut q, mut d) = (f, 0i32);
+    let open = loop {
+        if q == 0 {
+            return false;
+        }
+        q -= 1;
+        if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
+            d += 1;
+        } else if is_sym(q, b'(') || is_sym(q, b'[') || (is_sym(q, b';') && d == 0) {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+        } else if is_sym(q, b'{') {
+            if d == 0 {
+                break q;
+            }
+            d -= 1;
+        }
+    };
+    let segment = |end: usize| -> Option<usize> {
+        if !module_glob || !is_sym(end, b'>') {
+            return (toks[end].0 == 0).then_some(end);
+        }
+        // The type's `<...>` follows `::`. Ignore the `>` of arrows inside a function type argument.
+        let mut depth = 0;
+        for i in (0..=end).rev() {
+            if is_sym(i, b'>') && !(i > 0 && is_sym(i - 1, b'-') && toks[i - 1].2 == toks[i].1) {
+                depth += 1;
+            } else if is_sym(i, b'<') {
+                depth -= 1;
+                if depth == 0 {
+                    return i.checked_sub(3).filter(|&start| {
+                        toks[start].0 == 0 && is_sym(i - 2, b':') && is_sym(i - 1, b':') && toks[i - 2].2 == toks[i - 1].1
+                    });
+                }
+            }
+        }
+        None
+    };
+    let Some(last) = open.checked_sub(1).and_then(segment) else { return false };
+    if if module_glob {
+        [b"async".as_slice(), b"const", b"else", b"loop", b"try", b"unsafe"].iter().any(|name| is_id(last, name))
+    } else {
+        !s[toks[last].1].is_ascii_uppercase()
+    } {
+        return false;
+    }
+    let mut h = last;
+    while h >= 3 && is_sym(h - 1, b':') && is_sym(h - 2, b':') && toks[h - 2].2 == toks[h - 1].1 {
+        let Some(previous) = segment(h - 3) else { break };
+        h = previous;
+    }
+    if h == 0 {
+        return false;
+    }
+    let b = h - 1;
+    let joined = |c: u8| b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && s[toks[b - 1].1] == c;
+    let op_eq = b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && b"=!<>+-*/%&|^".contains(&s[toks[b - 1].1]);
+    (is_sym(b, b'=') && !op_eq)
+        || (is_sym(b, b'>') && joined(b'='))
+        || [b'(', b'[', b',', b'{', b';', b'|', b'&'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
+        || [&b"let"[..], b"return", b"break"].iter().any(|w| is_id(b, w))
+}
+
 pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
     let has_mod = src.contains("mod");
     // (only without modules: with them the pass runs anyway)
@@ -3681,52 +3940,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
-    // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
-    // `ref` / `mut`, from token f) between `{` / `,` and `,` / `}`, in braces after a capitalized path where a literal or a
-    // pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`). Not a
-    // block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`
-    let shorthand_field = |f: usize, k: usize| -> bool {
-        if f == 0 || k + 1 >= toks.len() || !(is_sym(f - 1, b'{') || is_sym(f - 1, b',')) || !(is_sym(k + 1, b',') || is_sym(k + 1, b'}')) {
-            return false;
-        }
-        let (mut q, mut d) = (f, 0i32);
-        let open = loop {
-            if q == 0 {
-                return false;
-            }
-            q -= 1;
-            if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
-                d += 1;
-            } else if is_sym(q, b'(') || is_sym(q, b'[') || (is_sym(q, b';') && d == 0) {
-                if d == 0 {
-                    return false;
-                }
-                d -= 1;
-            } else if is_sym(q, b'{') {
-                if d == 0 {
-                    break q;
-                }
-                d -= 1;
-            }
-        };
-        if open == 0 || toks[open - 1].0 != 0 || !s[toks[open - 1].1].is_ascii_uppercase() {
-            return false;
-        }
-        let mut h = open - 1;
-        while h >= 3 && is_sym(h - 1, b':') && is_sym(h - 2, b':') && toks[h - 2].2 == toks[h - 1].1 && toks[h - 3].0 == 0 {
-            h -= 3;
-        }
-        if h == 0 {
-            return false;
-        }
-        let b = h - 1;
-        let joined = |c: u8| b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && s[toks[b - 1].1] == c;
-        let op_eq = b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && b"=!<>+-*/%&|^".contains(&s[toks[b - 1].1]);
-        (is_sym(b, b'=') && !op_eq)
-            || (is_sym(b, b'>') && joined(b'='))
-            || [b'(', b'[', b',', b'{', b';', b'|', b'&'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
-            || [&b"let"[..], b"return", b"break"].iter().any(|w| is_id(b, w))
-    };
     // モジュール: (名前の列 (パス), 開き `{`, 閉じ `}`)
     let mut mods: Vec<(Vec<Vec<u8>>, usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![]; // (mods の番号, 開いたときの深さ)
@@ -5346,7 +5559,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     while f >= 1 && (is_id(f - 1, b"mut") || is_id(f - 1, b"ref")) {
                         f -= 1;
                     }
-                    if !is_def && shorthand_field(f, k) {
+                    if !is_def && is_shorthand_field(&toks, s, f, k, false) {
                         let mut t = n.to_vec();
                         t.extend_from_slice(b": ");
                         for q in f..k {
