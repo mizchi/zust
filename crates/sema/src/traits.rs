@@ -1657,7 +1657,12 @@ impl Cx<'_> {
         for w in &c.body {
             // (the where clause under what the head bound, its associated types normalized: not ground when it names
             // a parameter the head does not bind, or a projection the solver cannot normalize)
-            let Some(wt) = self.isubst(w.ty, sol, 0) else { return Ans::Overflow };
+            let Some(wt) = self.isubst(w.ty, sol, 0) else {
+                if self.rigid_env && self.rigid_assoc_lacks(w, sol) {
+                    return Ans::No;
+                }
+                return Ans::Overflow;
+            };
             let mut wp = w.clone();
             wp.ty = wt;
             if let Some(a) = &w.args {
@@ -1684,6 +1689,70 @@ impl Cx<'_> {
             }
         }
         r
+    }
+
+    /// A where clause of an impl on a projection of one of its parameters (`<P as Process<'b>>::Item: Iterator`), the
+    /// parameter a placeholder whose bounds are its whole environment (rigid_env) and the projection one isubst cannot
+    /// normalize: rigid. Only the bounds the trait puts on the associated type (its declaration's and its where
+    /// clauses', Program::assoc_bounds) give it a trait then. Whether none gives the clause's: rustc's "`<P as
+    /// Process<'_>>::Item` is not an iterator" (E0277; leak-check/trait-object-assoc-type-bound-unsatisfied.rs). Only
+    /// for a projection that names the program's trait, of a placeholder whose bounds are traits of the program's
+    /// with no arguments but lifetimes and no bindings, when no impl of that trait may be for a type parameter
+    #[cold]
+    #[inline(never)]
+    fn rigid_assoc_lacks(&self, w: &Pred, sol: &[Option<Ty>]) -> bool {
+        let Ty::Assoc(a) = w.ty else { return false };
+        // (the goal: a trait no blanket impl may give a rigid projection. One of the program's without an impl for a
+        // type parameter, or one of std's that the solver judges exactly, or Iterator; not Sized, which every
+        // projection is, nor an auto trait)
+        let tr = w.tr.as_str();
+        let goal_ok = if self.db.user.contains(tr) {
+            !self.db.clauses.get(tr).is_some_and(|cs| cs.iter().any(|c| c.self_ty.is_none_or(|s| matches!(s, Ty::Param(_)))))
+        } else {
+            STD_EXACT.contains(&tr) || tr == "Iterator"
+        };
+        if !goal_ok || w.raw.trim() != tr && !w.raw.trim().starts_with(&format!("{tr}<")) {
+            return false;
+        }
+        let (name, mtr) = crate::ast_types::split_trait_assoc(&a.name);
+        let name = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
+        if name.starts_with(crate::ast_types::GAT_PREFIX) {
+            return false;
+        }
+        let Some(Ty::Struct(sid)) = self.isubst(a.base, sol, 0) else { return false };
+        let d = &self.p.structs[sid as usize];
+        let Some(bs) = d.placeholder.as_ref() else { return false };
+        if d.name.starts_with('<') {
+            return false;
+        }
+        // (its bounds: each a trait of the program's with lifetime arguments only; the one that declares the
+        // associated type (a declaration is in assoc_bounds, bounded or not), the trait the path names if it names one)
+        let mut atr: Option<String> = None;
+        for b in bs {
+            let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+            let (n, rest) = match b.find('<') {
+                Some(i) => (&b[..i], &b[i + 1..]),
+                None => (b.as_str(), ""),
+            };
+            if b.contains('=') || b.contains('(') || !self.db.user.contains(n) {
+                return false;
+            }
+            if !rest.is_empty() && !rest.trim_end_matches('>').split(',').all(|x| x.starts_with('\'')) {
+                return false;
+            }
+            if mtr.is_none_or(|t| t == n) && self.p.assoc_bounds.contains_key(&(n.to_string(), name.to_string())) {
+                if atr.as_deref().is_some_and(|t| t != n) {
+                    return false;
+                }
+                atr = Some(n.to_string());
+            }
+        }
+        let Some(atr) = atr else { return false };
+        if self.db.clauses.get(&atr).is_some_and(|cs| cs.iter().any(|c| c.self_ty.is_none_or(|s| matches!(s, Ty::Param(_))))) {
+            return false;
+        }
+        let declared = &self.p.assoc_bounds[&(atr, name.to_string())];
+        !declared.iter().any(|b| !b.starts_with('\'') && self.p.bound_implies(b, &[&w.tr], true, 0))
     }
 
     /// A predicate: its trait, and the associated types it binds (`T: Tr<Assoc = X>` needs `<T as Tr>::Assoc` to
