@@ -7846,3 +7846,16 @@ fn part95_gat_where_clauses_that_hold_whatever_the_lifetimes() {
     errors_at("pub trait A {\n    type Item<'a>;\n}\nimpl<'b> A for &'b u8 {\n    type Item<'a> = &'a u8 where Self: 'a;\n}\nfn main() {}\n", &[(5, "impl has stricter requirements than trait")], "a reference");
     errors_at("pub trait A {\n    type Item<'a>;\n}\nimpl<T> A for Vec<T> {\n    type Item<'a> = &'a u8 where Self: 'a;\n}\nfn main() {}\n", &[(5, "impl has stricter requirements than trait")], "a type parameter");
 }
+
+#[test]
+fn part95_gat_where_clauses_the_impl_must_repeat() {
+    // (`type I<'a> where Self: 'a;`, and an impl's `type I<'a> = ..;` with no where clause: rustc asks the impl to repeat
+    // the outlives, where it does not hold whatever the lifetimes are: E0477 of a self type with a lifetime, E0309 of
+    // one with a type parameter, E0478 of lifetimes, at the value (rustc 1.97, generic-associated-types/issue-92033.rs);
+    // one of a type with no lifetime, or with the where clause repeated, is fine)
+    errors_at("struct Texture;\ntrait Surface {\n    type TextureIter<'a>: Iterator<Item = &'a Texture>\n    where\n        Self: 'a;\n}\nimpl<'s> Surface for &'s Texture {\n    type TextureIter<'a> = std::option::IntoIter<&'a Texture>;\n}\nfn main() {}\n", &[(8, "the type `&'s Texture` does not fulfill the required lifetime")], "a lifetime of the self type");
+    errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl<'s> S for &'s u8 {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "the type `&'s u8` does not fulfill the required lifetime")], "a value naming no lifetime");
+    errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl<T> S for Vec<T> {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "the parameter type `T` may not live long enough")], "a type parameter");
+    errors_at("pub trait S<'t> {\n    type I<'a> where 't: 'a;\n}\nimpl<'s> S<'s> for u8 {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[(5, "lifetime bound not satisfied")], "the trait's lifetime");
+    errors_at("pub trait S {\n    type I<'a> where Self: 'a;\n}\nimpl S for u8 {\n    type I<'a> = &'a u8;\n}\nimpl<'s> S for &'s u16 {\n    type I<'a> = &'a u16 where Self: 'a;\n}\nimpl<T: 'static> S for Vec<T> {\n    type I<'a> = u8;\n}\nimpl S for &'static str {\n    type I<'a> = u8;\n}\nfn main() {}\n", &[], "outlives that hold");
+}

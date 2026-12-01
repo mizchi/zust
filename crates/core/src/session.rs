@@ -1740,6 +1740,8 @@ impl Session {
         // (an impl's associated type's value against the lifetime bounds its trait's declaration gives it (E0477))
         {
             let mut decl: crate::fxhash::FxMap<(&str, &str), Vec<String>> = Default::default();
+            // (the declarations of generic associated types with a where clause: the trait, the name, the item)
+            let mut gat_where: Vec<(&str, &str, usize)> = vec![];
             for (i, sm) in sums.iter().enumerate() {
                 if sm.assoc_bounds.is_empty() {
                     continue;
@@ -1764,17 +1766,34 @@ impl Session {
                 if !own.is_empty() {
                     decl.entry((tr.as_str(), n.as_str())).or_default().extend(own);
                 }
+                if raw.contains("where") {
+                    gat_where.push((tr.as_str(), n.as_str(), i));
+                }
             }
+            // (an associated type's value, past its `=`, as rustc reports it)
+            let at_value = |it: &SrcItem| {
+                let raw = src.get(it.start..it.end).unwrap_or("");
+                match raw.find('=') {
+                    Some(eq) => {
+                        let abs = it.start + eq + 1 + raw[eq + 1..].len() - raw[eq + 1..].trim_start().len();
+                        (src[..abs].matches('\n').count() + 1, abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1)
+                    }
+                    None => (it.line, 1),
+                }
+            };
+            // (the structs and enums whose declarations bound their lifetimes (`struct Static<'a: 'static>`))
+            let bounded: crate::fxhash::FxSet<&str> = if decl.is_empty() && gat_where.is_empty() {
+                Default::default()
+            } else {
+                sums.iter()
+                    .filter(|sm| sm.adt_regions.as_ref().is_some_and(|r| !r.outlives.is_empty()))
+                    .flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())))
+                    .collect()
+            };
+            let lt_bounded = |n: &str| bounded.contains(n) || bounded.iter().any(|a| a.rsplit("::").next() == Some(n));
             if !decl.is_empty() {
                 let aliases: crate::fxhash::FxSet<&str> = sums.iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.as_str())).collect();
                 let is_alias = |n: &str| aliases.contains(n) || aliases.iter().any(|a| a.rsplit("::").next() == Some(n));
-                // (the structs and enums whose declarations bound their lifetimes (`struct Static<'a: 'static>`))
-                let bounded: crate::fxhash::FxSet<&str> = sums
-                    .iter()
-                    .filter(|sm| sm.adt_regions.as_ref().is_some_and(|r| !r.outlives.is_empty()))
-                    .flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())))
-                    .collect();
-                let lt_bounded = |n: &str| bounded.contains(n) || bounded.iter().any(|a| a.rsplit("::").next() == Some(n));
                 for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
                     let ItemKind::ImplMember(h) = it.kind else { continue };
                     let Some(tr) = sums.get(h as usize).and_then(|hs| hs.impl_trait.as_deref()) else { continue };
@@ -1783,16 +1802,31 @@ impl Session {
                     for a in &sm.assocs {
                         let Some(bs) = decl.get(&(short, a.name.as_str())) else { continue };
                         if let Some((x, v)) = crate::ast_summary::assoc_value_unmet(&src, &items[h as usize], it, bs, &is_alias, &lt_bounded) {
-                            // (at the value, as rustc: past the `=`)
-                            let raw = src.get(it.start..it.end).unwrap_or("");
-                            let (line, col) = match raw.find('=') {
-                                Some(eq) => {
-                                    let abs = it.start + eq + 1 + raw[eq + 1..].len() - raw[eq + 1..].trim_start().len();
-                                    (src[..abs].matches('\n').count() + 1, abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1)
-                                }
-                                None => (it.line, 1),
-                            };
+                            let (line, col) = at_value(it);
                             return Err(format!("{line}:{col}: the type `{v}` does not fulfill the required lifetime (it must outlive `{x}`) (E0477)"));
+                        }
+                    }
+                }
+            }
+            // (an impl's generic associated type with no where clause, for a declaration whose where clause asks
+            // outlives (`type Item<'a> where Self: 'a;`): rustc asks the impl to repeat them, where they do not hold
+            // whatever the lifetimes are (E0477 / E0309 / E0478 at the value, generic-associated-types/issue-92033.rs))
+            if !gat_where.is_empty() {
+                for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                    let ItemKind::ImplMember(h) = it.kind else { continue };
+                    let Some(tr) = sums.get(h as usize).and_then(|hs| hs.impl_trait.as_deref()) else { continue };
+                    let short = tr.split('<').next().unwrap_or(tr).trim();
+                    let short = short.rsplit("::").next().unwrap_or(short);
+                    for a in &sm.assocs {
+                        let Some(&(_, _, d)) = gat_where.iter().find(|g| g.1 == a.name && g.0.rsplit("::").next() == Some(short)) else { continue };
+                        let ItemKind::TraitMember(th) = items[d].kind else { continue };
+                        // (only a trait of its name declared once)
+                        if sums[..user_src].iter().filter(|s| s.trait_decl.as_deref().is_some_and(|x| x.rsplit("::").next() == Some(short))).count() != 1 {
+                            continue;
+                        }
+                        if let Some(m) = crate::ast_summary::gat_where_unmet(&src, &items[th as usize], &items[d], &items[h as usize], it, &lt_bounded) {
+                            let (line, col) = at_value(it);
+                            return Err(format!("{line}:{col}: {m}"));
                         }
                     }
                 }
