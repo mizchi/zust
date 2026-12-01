@@ -2131,11 +2131,6 @@ impl Session {
         let mut deny_unused_alloc = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
-        // (unused_parens denied for the crate; or only by the attributes of items of the program's (marked); the
-        // crate's levels (parens::denied))
-        let mut deny_unused_parens = false;
-        let mut marked_parens = false;
-        let mut parens_levels = (1u8, false);
         let mut deny_trivial_casts = (false, false);
         let mut deny_unused_lifetimes = (false, false);
         let mut deny_mismatched_lts = false;
@@ -2277,24 +2272,6 @@ impl Session {
             deny_unused_alloc = lint("unused_allocation")
                 || (!levels.contains(&"unused_allocation") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             deny_unused_mut = lint("unused_mut") || (!levels.contains(&"unused_mut") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
-            // (unused_parens: the crate's level of it and whether `warnings` is denied, which makes it an error while it
-            // is at warn (parens::crate_levels, from the head's inner attributes in order). Read where the head denies
-            // something, or the attributes an item of the program's starts with do (`#[deny(unused_parens)] fn f`):
-            // those items are checked then, under the crate's levels)
-            let marked = || {
-                items[..user_src].iter().any(|it| {
-                    src.as_bytes().get(it.start) == Some(&b'#')
-                        && src.get(it.start..it.end).is_some_and(|t| {
-                            let head = leading_attrs(t);
-                            (head.contains("deny") || head.contains("forbid")) && (head.contains("unused") || head.contains("warnings"))
-                        })
-                })
-            };
-            if !levels.is_empty() || marked() {
-                parens_levels = parens::crate_levels(own_src0);
-                deny_unused_parens = parens::denied(parens_levels);
-                marked_parens = !deny_unused_parens && marked();
-            }
             for (k, n) in ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"].iter().enumerate() {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
             }
@@ -2304,12 +2281,15 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if deny_unused_parens || marked_parens {
+        if (own_src0.contains("unused") || own_src0.contains("warnings"))
+            && (own_src0.contains("deny") || own_src0.contains("forbid"))
+        {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(around) = parens::levels_around(own0) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens_levels, &around) {
+            let offset = src0.len() - own_src0.len();
+            if let Some(around) = parens::levels_around(own0, offset) {
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
                     return Err(e);
                 }
             }
@@ -2912,9 +2892,34 @@ impl Session {
                 cands.push((id, ii, preds));
             }
         }
+        // (and the program's impls whose header writes such a clause (`impl<T> Pmt for T where T: Project, for<'a>
+        // T::Projected<'a>: MyTrait`): the parameter outlives 'static wherever the impl is selected, the head's `T:
+        // 'static` (lifetimes/issue-105507.rs))
+        let mut impl_cands: Vec<(String, usize, Vec<(String, Vec<String>)>, Vec<(String, Vec<String>)>)> = vec![];
+        if !prog.tdb.user.is_empty() {
+            for (tr, cs) in &prog.tdb.clauses {
+                for (k, c) in cs.iter().enumerate() {
+                    let ii = c.item;
+                    let Some(sm) = sums.get(ii).filter(|_| ii < user.min(items.len())) else { continue };
+                    if sm.impl_generics.is_empty() {
+                        continue;
+                    }
+                    let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+                    let rh = raw.split('{').next().unwrap_or("");
+                    if !writes_binder(rh) || !rh.contains("where") {
+                        continue;
+                    }
+                    let text = blank_comments(raw);
+                    let Some(preds) = where_preds(text.split('{').next().unwrap_or("")) else { continue };
+                    if preds.iter().any(|(subj, _)| gat_projection_under_binder(subj).is_some()) {
+                        impl_cands.push((tr.clone(), k, sm.impl_generics.clone(), preds));
+                    }
+                }
+            }
+        }
         let mut gat_self: Vec<(String, String, usize)> = vec![];
         // (a trait's members are items of their own, `TraitMember(header)`)
-        for ii in 0..if cands.is_empty() { 0 } else { user.min(items.len()) } {
+        for ii in 0..if cands.is_empty() && impl_cands.is_empty() { 0 } else { user.min(items.len()) } {
             let ItemKind::TraitMember(h) = items[ii].kind else { continue };
             let Some(tr) = sums.get(h as usize).and_then(|sm| sm.trait_decl.as_deref()) else { continue };
             let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
@@ -2965,6 +2970,39 @@ impl Session {
                         sig.regions = crate::regions::sig_regions(&f.sig, None, &[], &[]).map(|b| std::sync::Arc::new(*b));
                     }
                 }
+            }
+        }
+        if !gat_self.is_empty() && !impl_cands.is_empty() {
+            let mut added = false;
+            for (tr, k, gens, preds) in impl_cands {
+                let bounded = |p: &str, t: &str| gens.iter().any(|(g, bs)| g == p && bs.iter().any(|b| bound_text_trait(b) == t)) || preds.iter().any(|(s, bs)| s.trim() == p && bs.iter().any(|b| bound_text_trait(b) == t));
+                let mut statics: Vec<u8> = vec![];
+                for (subj, _) in &preds {
+                    let Some((binder, p, ptr, g, lts)) = gat_projection_under_binder(subj) else { continue };
+                    let Some(gi) = gens.iter().position(|x| x.0 == p) else { continue };
+                    if statics.contains(&(gi as u8)) {
+                        continue;
+                    }
+                    let hit = gat_self.iter().any(|(t, n, kk)| *n == g && ptr.as_deref().map_or_else(|| bounded(&p, t), |q| q == t) && lts.get(*kk).is_some_and(|l| binder.contains(l)));
+                    if hit {
+                        statics.push(gi as u8);
+                    }
+                }
+                if statics.is_empty() {
+                    continue;
+                }
+                let Some(c) = prog.tdb.clauses.get_mut(&tr).and_then(|cs| cs.get_mut(k)) else { continue };
+                let h = c.head.get_or_insert_with(Default::default);
+                for gi in statics {
+                    h.ty_outlives.push((gi, crate::types::R_STATIC));
+                }
+                prog.tdb.lt_traits.insert(tr.clone());
+                prog.tdb.static_traits.insert(tr);
+                added = true;
+            }
+            if added {
+                prog.tdb.close_lt_traits();
+                prog.tdb.close_static_traits();
             }
         }
         // (the auto traits among the program's traits' supertraits, which the summaries leave out: `trait Foo: Send`,
@@ -3399,7 +3437,31 @@ fn fn_name_at(src: &str, it: &SrcItem) -> String {
     }
 }
 
+fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::Ty>) {
+    let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.opaque_binds.entry(id).or_insert_with(|| {
+        bs.iter().filter_map(|b| {
+            let crate::parse::Bound::Trait(false, path) = b else { return None };
+            let seg = path.segs.last()?;
+            let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
+            Some((seg.name.clone(), names))
+        }).collect()
+    });
+}
+
 fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
+    // A trailing closure's type is already resolved by the summary. Its caller still sees the
+    // declared call trait, even when the underlying closure could also be called by reference.
+    let parents: FxSet<_> = prog.closures.values().filter_map(|cl| {
+        let Ty::Struct(sid) = prog.sigs[cl.parent as usize].ret else { return None };
+        (prog.base_of(sid) == cl.sid).then_some(cl.parent)
+    }).collect();
+    for id in parents {
+        let Some(ii) = prog.item_of[id as usize] else { continue };
+        if let Some(f) = parse_fn(src, &items[ii as usize])? {
+            record_opaque_bounds(prog, id, &f.sig.ret);
+        }
+    }
     if prog.opaque.is_empty() {
         return Ok(());
     }
@@ -3415,19 +3477,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let Some(ii) = prog.item_of[id as usize] else { continue };
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
-            // (the traits its bounds name, with the associated types each binds (Program::opaque_binds))
-            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                if !prog.opaque_binds.contains_key(&id) {
-                    let mut v = vec![];
-                    for b in bs {
-                        let crate::parse::Bound::Trait(false, p) = b else { continue };
-                        let Some(seg) = p.segs.last() else { continue };
-                        let names = seg.args.iter().filter_map(|a| if let crate::parse::GArg::Bind(n, _) = a { Some(n.clone()) } else { None }).collect();
-                        v.push((seg.name.clone(), names));
-                    }
-                    prog.opaque_binds.insert(id, v);
-                }
-            }
+            record_opaque_bounds(prog, id, &f.sig.ret);
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
             if sig.is_generic() {
@@ -4346,6 +4396,12 @@ fn angle_parts(t: &[(u8, usize, usize)], text: &[u8], open: usize) -> Option<(Ve
     None
 }
 
+/// Tokenization omits a lifetime's apostrophe. A character literal includes its quotes
+/// and is a const argument even when it is the first token in an angle-list part.
+fn lifetime_arg(text: &[u8], token: (u8, usize, usize)) -> bool {
+    token.0 == 0 && token.1 > 0 && text[token.1 - 1] == b'\''
+}
+
 /// E0107 at an impl of one of the program's traits that gives it more generic (type / const) arguments than the
 /// trait declares, or fewer than it requires: `impl Seq<bool> for u32` with `trait Seq {}`. Read from the trait
 /// headers and the impl headers only (lifetimes and `Item = ..` bindings are not counted)
@@ -4367,7 +4423,7 @@ fn trait_arities<'a>(src: &'a str, items: &[SrcItem]) -> crate::fxhash::FxMap<&'
         let counts = if k + 2 < t.len() && t[k + 2].0 == 1 && b[t[k + 2].1] == b'<' {
             let Some((parts, _)) = angle_parts(&t, b, k + 2) else { continue };
             // (a lifetime, `'a`, whose token may start after its quote)
-            let lifetime = |q: usize| b[t[q].1] == b'\'' || (t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+            let lifetime = |q: usize| lifetime_arg(b, t[q]);
             let tys: Vec<&(usize, usize)> = parts.iter().filter(|p| !lifetime(p.0)).collect();
             // (braces, a const expression's `{ 1 > 0 }`, are skipped whole)
             let top_eq = |p: &(usize, usize)| {
@@ -4443,7 +4499,7 @@ fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
             let Some((parts, _)) = angle_parts(&t, b, nk + 1) else { continue };
             parts
                 .iter()
-                .filter(|p| !(b[t[p.0].1] == b'\'' || (t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'')) && !(t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=')))
+                .filter(|p| !(lifetime_arg(b, t[p.0])) && !(t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=')))
                 .count()
         } else {
             0
@@ -4496,7 +4552,7 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
                 .iter()
                 .filter(|p| {
                     // (a lifetime is an identifier after its `'`; a char literal, `Tag<'x'>`, is a literal token and a const argument)
-                    let lifetime = t[p.0].0 == 0 && t[p.0].1 > 0 && b[t[p.0].1 - 1] == b'\'';
+                    let lifetime = lifetime_arg(b, t[p.0]);
                     // (`Type = ..`, `Type: ..`, and a generic associated type's `Assoc<'r> = ..` past its own arguments)
                     let mut q = p.0 + 1;
                     if t[p.0].0 == 0 && sym(q, b'<') {
@@ -4573,7 +4629,7 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
         let b = text.as_bytes();
         let t = crate::lexer::tokenize(b);
         let Some((parts, _)) = angle_parts(&t, b, 0) else { continue };
-        let lifetime = |q: usize| b[t[q].1] == b'\'' || (t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+        let lifetime = |q: usize| lifetime_arg(b, t[q]);
         let lts = parts.iter().filter(|p| lifetime(p.0)).count();
         gats.insert((tr, id(&it.idents[k + 1])), (lts, parts.len() - lts));
     }
@@ -4698,7 +4754,7 @@ fn first_gat_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<Str
             }
             let (glts, gtys) = if let Some(open) = args {
                 let Some((parts, _)) = angle_parts(&t, b, open) else { continue };
-                let lifetime = |q: usize| b[t[q].1] == b'\'' || (t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+                let lifetime = |q: usize| lifetime_arg(b, t[q]);
                 let binding = |p: &(usize, usize)| t[p.0].0 == 0 && p.1 > p.0 && sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=');
                 let l = parts.iter().filter(|p| lifetime(p.0)).count();
                 (Some(l), parts.iter().filter(|p| !lifetime(p.0) && !binding(p)).count())
@@ -6352,42 +6408,71 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
     if uses.is_empty() {
         return;
     }
-    let imports = |e: &str, v: &str, std_side: Option<bool>| {
+    // A named import takes precedence over a wildcard, independent of declaration order.
+    let priority = |e: &str, v: &str, std_side: Option<bool>| {
         let word = |c: char| c.is_alphanumeric() || c == '_';
-        uses.iter().filter(|(_, s)| std_side.is_none_or(|w| w == *s)).any(|(t, _)| {
-            t.match_indices(&format!("{e}::")).any(|(i, m)| {
-                if t[..i].chars().next_back().is_some_and(word) {
-                    return false;
-                }
-                let rest = &t[i + m.len()..];
-                let leaf = |x: &str| x == "*" || x == v;
-                match rest.strip_prefix('{') {
-                    Some(r) => r.split('}').next().unwrap_or("").split(',').any(leaf),
-                    None => leaf(rest.split(|c: char| !word(c) && c != '*').next().unwrap_or("")),
-                }
-            })
-        })
+        let mut rank = 0;
+        for (text, side) in &uses {
+            if std_side.is_some_and(|w| w != *side) { continue; }
+            for (i, prefix) in text.match_indices(&format!("{e}::")) {
+                if text[..i].chars().next_back().is_some_and(word) { continue; }
+                let rest = &text[i + prefix.len()..];
+                let score = |leaf: &str| if leaf == v { 2 } else { u8::from(leaf == "*") };
+                let found = match rest.strip_prefix('{') {
+                    Some(r) => r.split('}').next().unwrap_or("").split(',').map(score).max().unwrap_or(0),
+                    None => score(rest.split(|c: char| !word(c) && c != '*').next().unwrap_or("")),
+                };
+                rank = rank.max(found);
+            }
+        }
+        rank
     };
-    let shadowed = std::mem::take(&mut prog.variant_shadowed);
-    for (v, pre) in &shadowed {
-        let Some(Some(own)) = prog.variant_names.get(v).copied() else { continue };
-        let pname = prog.structs[pre.0 as usize].name.as_str();
-        let pname = pname.strip_prefix("__p_").unwrap_or(pname);
-        let oname = prog.structs[own.0 as usize].name.as_str();
-        let same = pname == oname;
-        let pre_in = imports(pname, v, same.then_some(true));
-        let own_in = imports(oname, v, same.then_some(false));
-        match (pre_in, own_in) {
-            (true, false) => {
-                prog.variant_names.insert(v.clone(), Some(*pre));
-            }
-            (true, true) => {
-                prog.variant_names.insert(v.clone(), None);
-            }
-            _ => {}
+    let mut candidates: FxMap<&str, Vec<(u32, usize)>> = FxMap::default();
+    for (name, variant) in &prog.variant_shadowed {
+        candidates.entry(name.as_str()).or_default().push(*variant);
+    }
+    let mut ambiguous = FxSet::default();
+    for (&name, variants) in &mut candidates {
+        if let Some(Some(own)) = prog.variant_names.get(name) {
+            variants.push(*own);
+        } else {
+            ambiguous.insert(name);
         }
     }
-    prog.variant_shadowed = shadowed;
+    // The short-name table loses the candidates when two of the program's enums share
+    // a variant. Recover those user definitions only when an import can distinguish them.
+    if !ambiguous.is_empty() {
+        for (sid, &item) in prog.struct_item.iter().enumerate() {
+            if item >= prog.prelude_from { continue; }
+            let def = &prog.structs[sid];
+            if def.base.is_some() { continue; }
+            for (vi, variant) in def.variants.iter().enumerate() {
+                if ambiguous.contains(variant.name.as_str()) {
+                    candidates.get_mut(variant.name.as_str()).unwrap().push((sid as u32, vi));
+                }
+            }
+        }
+    }
+    for (name, variants) in candidates {
+        let mut highest = 0;
+        let mut winner = None;
+        for &(sid, vi) in &variants {
+            let enum_name = |id: u32| prog.structs[id as usize].name.strip_prefix("__p_").unwrap_or(&prog.structs[id as usize].name);
+            let enum_side = |id: u32| prog.struct_item[id as usize] >= prog.prelude_from;
+            let from_std = enum_side(sid);
+            let same_name = variants.iter().any(|&(other, _)| enum_side(other) != from_std && enum_name(other) == enum_name(sid));
+            let rank = priority(enum_name(sid), name, same_name.then_some(from_std));
+            if rank > highest {
+                highest = rank;
+                winner = Some((sid, vi));
+            } else if rank == highest {
+                winner = None;
+            }
+        }
+        if highest > 0 {
+            prog.variant_names.insert(name.to_string(), winner);
+        }
+    }
 }
 
 /// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash,
@@ -10629,7 +10714,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
     let p = &a.prog;
     let mut inl = acg::Inline::default();
     let special = [
-        crate::prelude::DROP_GLUE, "__exr_hash", "__exr_cmp", "__exr_eq", "__exr_clone", "__exr_default", "__exr_display", "__exr_debug",
+        crate::prelude::DROP_GLUE, "__exr_hash", "__exr_derived_hash", "__exr_cmp", "__exr_eq", "__exr_clone", "__exr_default", "__exr_display", "__exr_debug",
         "__exr_rt_init", "__exr_on_trap", "Option::unwrap", "Option::expect", "Result::unwrap", "Result::expect", "Result::unwrap_err", "Result::expect_err",
     ];
     // (read once: getenv scans the whole environment)
@@ -10961,7 +11046,7 @@ impl Session {
             Some(inst) => {
                 let mut h = KeyHasher::new();
                 h.add(&k);
-                h.add(&7u8);
+                h.add(&if inst.once { 8u8 } else { 7u8 });
                 for &t in &inst.args {
                     a.prog.hash_ty(t, &mut h);
                 }
@@ -11090,32 +11175,14 @@ fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize)
 fn leading_attrs(t: &str) -> &str {
     let b = t.as_bytes();
     let mut i = 0;
-    while b.get(i) == Some(&b'#') && b.get(i + 1) == Some(&b'[') {
-        let mut d = 0;
-        while i < b.len() {
-            match b[i] {
-                b'[' => d += 1,
-                b']' => d -= 1,
-                _ => {}
-            }
-            i += 1;
-            if d == 0 && b[i - 1] == b']' {
-                break;
-            }
+    while b.get(i) == Some(&b'#') {
+        // Macro expansion can spell an outer attribute as `# [doc = "..."]`.
+        let open = skip_space(b, i + 1);
+        if b.get(open) != Some(&b'[') {
+            break;
         }
-        // (the space and the comments after it: `#[deny(x)] // note`)
-        loop {
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if b[i..].starts_with(b"//") {
-                i += b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
-            } else if b[i..].starts_with(b"/*") {
-                i += t[i + 2..].find("*/").map_or(b.len() - i, |k| k + 4);
-            } else {
-                break;
-            }
-        }
+        let Some(close) = attr_close(b, open) else { return t };
+        i = skip_space(b, close + 1);
     }
     &t[..i]
 }
@@ -11155,7 +11222,7 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
     let mut d = 0i32;
     while i < b.len() {
-        if let Some(e) = literal_or_comment_end(b, i) {
+        if let Some(e) = lit_end(b, i) {
             i = e.max(i + 1);
             continue;
         }
@@ -11606,11 +11673,24 @@ impl Session {
 fn lower_blob(_: &Analysis, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
 
 impl Session {
-    /// An error of the analysis at a line past the program's own (an item hoisted out of a fn body, prep::HOIST_MARK):
-    /// at the line it was written on. The text is preprocessed again for it, only when there is such an error
+    /// Map an analysis error to the original source for both builds and diagnostics.
     #[cold]
     #[inline(never)]
-    pub(crate) fn unhoist_analysis_err(&self, src0: &str, e: String) -> String {
+    pub(crate) fn analysis_error_location(&self, src: &str, e: String) -> String {
+        let e = self.unhoist_analysis_err(src, e);
+        if e.contains("found `") && src.contains("macro_rules!") {
+            let d = Diagnostic::parse(&e);
+            let found = d.msg.strip_prefix("expected ").and_then(|m| m.rsplit_once("found `")).and_then(|(_, r)| r.split_once('`'));
+            if let Some((l, c)) = found.and_then(|(t, _)| macro_body_at(src, d.line, d.col, t)) {
+                return format!("{l}:{c}: {}", d.msg);
+            }
+        }
+        e
+    }
+
+    /// An error of the analysis at a line past the program's own (an item hoisted out of a fn body, prep::HOIST_MARK):
+    /// at the line it was written on. The text is preprocessed again for it, only when there is such an error
+    fn unhoist_analysis_err(&self, src0: &str, e: String) -> String {
         let d = Diagnostic::parse(&e);
         let user_lines = src0.bytes().filter(|&c| c == b'\n').count() + 1;
         if d.line <= user_lines || !e.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !hoisted_err_holds(&d.msg) {
@@ -13791,8 +13871,8 @@ pub(crate) fn unhoist_err(a: &Analysis, e: String) -> String {
 }
 
 /// When line of src calls a macro that src defines (`name!(..)` of `macro_rules! name`), the place of the token t in
-/// the transcribers of its rules, where a parse error of its expansion comes from: only when t is there once, and not
-/// in the call's arguments (where a fragment could have brought it)
+/// the selected rule's transcriber that produced the parse error. A token from the arguments
+/// stays at the call unless its origin can be distinguished.
 #[cold]
 #[inline(never)]
 fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, usize)> {
@@ -13801,7 +13881,8 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
     }
     let text = src.lines().nth(line.checked_sub(1)?)?;
     // (the token at the place reported: the error is in the program's own text, not in an expansion)
-    if col.checked_sub(1).and_then(|c| text.get(c..)).is_some_and(|r| r.starts_with(t)) {
+    let byte_col = col.checked_sub(1).and_then(|c| text.char_indices().nth(c)).map(|(i, _)| i);
+    if byte_col.is_some_and(|i| text[i..].starts_with(t)) {
         return None;
     }
     let sb = src.as_bytes();
@@ -13809,17 +13890,13 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let op = |c: u8| b"=<>!+-*/%&|^:.".contains(&c);
     // (the end of the line at k, in bytes: a source can have other characters than ASCII)
-    let eol = |k: usize| sb[k..].iter().position(|&c| c == b'\n').map_or(sb.len(), |e| k + e);
     let skip_ws = |mut i: usize| {
-        loop {
-            while i < sb.len() && sb[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if !sb[i..].starts_with(b"//") {
-                return i;
-            }
-            i = eol(i);
+        while i < sb.len() {
+            if sb[i].is_ascii_whitespace() { i += 1; }
+            else if sb[i] == b'/' && let Some(end) = literal_or_comment_end(sb, i) { i = end; }
+            else { break; }
         }
+        i
     };
     // (the closing delimiter of the group that opens at i, past comments and string literals)
     let close = |i: usize| -> Option<usize> {
@@ -13831,33 +13908,8 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
         };
         let (mut d, mut e) = (0i32, i);
         while e < sb.len() {
+            if let Some(end) = literal_or_comment_end(sb, e) { e = end; continue; }
             match sb[e] {
-                b'/' if sb.get(e + 1) == Some(&b'/') => e = eol(e),
-                // (a block comment, nested ones in it too: `/* } */` closes nothing)
-                b'/' if sb.get(e + 1) == Some(&b'*') => {
-                    let mut n = 0i32;
-                    while e < sb.len() {
-                        if sb[e..].starts_with(b"/*") {
-                            n += 1;
-                            e += 2;
-                        } else if sb[e..].starts_with(b"*/") {
-                            n -= 1;
-                            e += 2;
-                            if n == 0 {
-                                break;
-                            }
-                        } else {
-                            e += 1;
-                        }
-                    }
-                    continue;
-                }
-                b'"' => {
-                    e += 1;
-                    while e < sb.len() && sb[e] != b'"' {
-                        e += if sb[e] == b'\\' { 2 } else { 1 };
-                    }
-                }
                 x if x == o => d += 1,
                 x if x == c => {
                     d -= 1;
@@ -13877,27 +13929,9 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
         let mut out = vec![];
         let mut k = from;
         while k < to {
-            if sb[k..].starts_with(b"//") {
-                k = eol(k);
-                continue;
-            }
-            // (a block comment, nested ones in it too: `/* ; */` holds no token)
-            if sb[k..].starts_with(b"/*") {
-                let mut n = 0i32;
-                while k < to {
-                    if sb[k..].starts_with(b"/*") {
-                        n += 1;
-                        k += 2;
-                    } else if sb[k..].starts_with(b"*/") {
-                        n -= 1;
-                        k += 2;
-                        if n == 0 {
-                            break;
-                        }
-                    } else {
-                        k += 1;
-                    }
-                }
+            if let Some(end) = literal_or_comment_end(sb, k) {
+                if end <= to && &sb[k..end] == tb { out.push(k); }
+                k = end;
                 continue;
             }
             if k + tb.len() <= to && sb[k..].starts_with(tb) {
@@ -13946,7 +13980,7 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
             calls.push((s0, n, i));
         }
     }
-    if let Some(&c) = calls.iter().find(|c| c.0 + 1 == col) {
+    if let Some(&c) = calls.iter().find(|c| Some(c.0) == byte_col) {
         calls = vec![c];
     } else if calls.len() > 1 {
         return None;
@@ -13969,6 +14003,7 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
         let end = close(open)?;
         // (the rules: a matcher, `=>`, a transcriber (its tokens and its closing delimiter), and `;` between them)
         let mut hits = vec![];
+        let mut bodies = vec![];
         let mut r = skip_ws(open + 1);
         while r < end {
             r = skip_ws(close(r)? + 1);
@@ -13978,13 +14013,33 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str) -> Option<(usize, 
             r = skip_ws(r + 2);
             let te = close(r)?;
             hits.extend(occurs(r + 1, te + 1));
+            bodies.push((r, te));
             r = skip_ws(te + 1);
             if sb.get(r) == Some(&b';') {
                 r = skip_ws(r + 1);
             }
         }
+        if hits.len() > 1 {
+            let selected = if bodies.len() == 1 { Some(0) } else { crate::macros::matching_rule(&src[open + 1..end], &src[a + 1..ae]) };
+            if let Some(&(o, c)) = selected.and_then(|i| bodies.get(i)) {
+                hits.retain(|&off| o < off && off <= c);
+                // Parse a literal block in its original coordinates to distinguish repeated tokens
+                // in the same rule. Captured tokens need expansion before they can be parsed.
+                if hits.len() > 1 && sb[o] == b'{' && !toks.iter().any(|&(_, a, b)| o < a && a < c && &sb[a..b] == b"$")
+                    && let Err(e) = crate::parse::parse_expr(&src[o..=c])
+                {
+                    let d = Diagnostic::parse(&e);
+                    hits.retain(|&off| {
+                        let prefix = &src[o..off];
+                        let row = prefix.matches('\n').count() + 1;
+                        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                        (row, column) == (d.line, d.col)
+                    });
+                }
+            }
+        }
         if let [off] = hits[..] {
-            return Some((src[..off].matches('\n').count() + 1, off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1));
+            return Some((src[..off].matches('\n').count() + 1, src[..off].rsplit('\n').next()?.chars().count() + 1));
         }
     }
     None
@@ -14094,14 +14149,7 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let mut d = Diagnostic::parse(&self.unhoist_analysis_err(src, diff_marker_first(src, e)));
-                // (a parse error in a macro's expansion, reported at the call: at the token of the rule's body that was
-                // found, as rustc)
-                let found = d.msg.strip_prefix("expected ").and_then(|m| m.rsplit_once("found `")).and_then(|(_, r)| r.rsplit_once('`'));
-                if let Some((l, c)) = found.and_then(|(t, _)| macro_body_at(src, d.line, d.col, t)) {
-                    d.line = l;
-                    d.col = c;
-                }
+                let d = Diagnostic::parse(&self.analysis_error_location(src, diff_marker_first(src, e)));
                 // (a std collection named with no `use` of it, at an earlier line: rustc reports it first)
                 if let Some(u) = undeclared_std_collection(src).map(|u| Diagnostic::parse(&u)).filter(|u| (u.line, u.col) < (d.line, d.col)) {
                     return vec![u, d];
@@ -14273,7 +14321,7 @@ impl Session {
                                         }
                                     }
                                 }
-                                None => errs.push(const_err_line(e, src, &a.prog)),
+                                None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
                             Some(vec![])
@@ -14370,44 +14418,7 @@ impl Session {
             self.type_table = rec.table(&a);
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
-        // (E0080: each integer or bool constant of the program is evaluated, used or not, as rustc's; not only where a
-        // fn reads it, whose check stops at its first error (`let _ = (A, B);` reports A's only). At the operation, of
-        // the constant that has it: not of one that reads that constant. The same error found in a fn is one.
-        // One with no operator or call of its own (`= 1;`, `= u8::MAX;`, `= A;`) has none. One that is not placed is
-        // at the constant's line, as before)
-        if !self.const_lines.is_empty() {
-            let mut placed = vec![];
-            // (each one's error, and whether it is placed at its operation; the others' at their lines)
-            let mut errs_of: FxMap<&str, (String, bool)> = FxMap::default();
-            let mut at_lines: Vec<(&str, String)> = vec![];
-            let own = |c: &crate::program::ConstDef| c.item < a.prog.prelude_from && !a.ext_items.get(c.item as usize).copied().unwrap_or(false) && !c.name.contains("::");
-            // (an operator, `<<` and `==` too, or a call: `T::W & 1` reads a failing associated constant)
-            let ops = |e: &str| e.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) || e.contains("==");
-            for c in a.prog.consts.iter().filter(|c| (c.ty.is_int() || c.ty == Ty::Bool) && own(c) && ops(&c.expr)) {
-                let Err(e) = a.prog.const_int(&c.name, 0) else { continue };
-                if !e.ends_with("(E0080)") {
-                    continue;
-                }
-                // (at its line in the source, or its item's (one a macro wrote))
-                let eq = const_init_eq(src, &c.name);
-                let at_line = match eq {
-                    Some(eq) => format!("{}:1: in constant `{}`: {e}", src[..eq.min(src.len())].matches('\n').count() + 1, c.name),
-                    None => unhoist_err(&a, format!("{}:1: in constant `{}`: {e}", a.items[c.item as usize].line, c.name)),
-                };
-                let at_op = eq.and_then(|eq| const_op_err(&a.prog, &c.name, src, eq)).flatten();
-                errs_of.insert(&c.name, (e, at_op.is_some()));
-                match at_op {
-                    Some(m) => placed.push(m),
-                    None => at_lines.push((&c.name, at_line)),
-                }
-            }
-            // (and not at a constant whose error is that of a constant it reads that has it placed, `const X: u8 = Y +
-            // 0;` (where a fn read it too); one that reads an associated constant has it at its line)
-            let reads_placed = |n: &str, m: &str| const_reads(&a.prog, n).iter().any(|r| const_err_placed(&a.prog, &errs_of, r, m, 0));
-            errs.retain(|e| !(e.ends_with("(E0080)") && e.split_once(": in constant `").and_then(|x| x.1.split_once("`: ")).is_some_and(|(n, m)| reads_placed(n, m))));
-            errs.extend(placed);
-            errs.extend(at_lines.into_iter().filter(|(n, e)| !e.split_once("`: ").is_some_and(|(_, m)| reads_placed(n, m))).map(|x| x.1));
-        }
+        collect_const_errors(&a, src, &mut errs);
         self.const_lines.clear();
         if errs.is_empty() {
             errs.extend(a.late_err.clone());
@@ -14457,10 +14468,87 @@ impl Session {
     }
 }
 
+/// Check concrete constant initializers even if no function refers to them. An associated
+/// constant is evaluated when a non-generic use needs its value.
+fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
+    let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
+    for c in named.chain(&a.prog.anonymous_consts) {
+        if a.ext_items.get(c.item as usize) == Some(&true) || c.name.contains("::") { continue; }
+        if !c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':')) { continue; }
+        let scalar = c.ty.is_int() || c.ty == Ty::Bool;
+        let error = a.prog.const_error_origin(|| {
+            if scalar && a.prog.const_index.contains_key(&c.name) {
+                a.prog.const_int(&c.name, 0).err()
+            } else if scalar || matches!(c.ty, Ty::Array(..) | Ty::Struct(_)) {
+                crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
+            } else { None }
+        });
+        let Some((msg, root)) = error else { continue };
+        let root = root.unwrap_or(c);
+        let msg = msg.split_once(": ").filter(|(p, _)| p.split(':').all(|x| x.parse::<usize>().is_ok())).map_or(msg.as_str(), |(_, m)| m);
+        let diagnostic = place_const_error(a, src, root, msg);
+        if !errors.contains(&diagnostic) { errors.push(diagnostic); }
+    }
+}
+
+/// Evaluate a scalar in its declared type, descending into explicitly constructed aggregate
+/// fields with their own types. Preserve the location carried by the parsed expression.
+fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<String> {
+    use crate::parse::Expr;
+    if ty.is_int() || ty == Ty::Bool {
+        return prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)"));
+    }
+    let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
+        [crate::parse::Stmt::Expr(x, false)] => const_value_error(prog, x, ty),
+        _ => None,
+    };
+    let fields = |p: &crate::parse::Path, sid: u32| {
+        let sd = &prog.structs[sid as usize];
+        if !sd.is_enum { return Some(sd.fields.as_slice()); }
+        let (base, v) = prog.variant_by_p(&crate::program::PPath::of(p), None)?;
+        (prog.base_of(base) == prog.base_of(sid)).then(|| sd.variants[v].fields.as_slice())
+    };
+    match (e, ty) {
+        (Expr::Paren(x), _) => const_value_error(prog, x, ty),
+        (Expr::Block(None, _, b), _) => tail(b),
+        (Expr::If(c, b, Some(other)), _) => match prog.eval_const_placed(c, Ty::Bool) {
+            Ok(0) => const_value_error(prog, other, ty),
+            Ok(_) => tail(b),
+            Err(m) if m.ends_with("(E0080)") => Some(m),
+            _ => None,
+        },
+        (Expr::Array(xs), Ty::Array(t, _)) => xs.iter().find_map(|x| const_value_error(prog, x, *t)),
+        (Expr::Repeat(x, _), Ty::Array(t, _)) => const_value_error(prog, x, *t),
+        (Expr::Tuple(xs), Ty::Struct(s)) => xs.iter().zip(&prog.structs[s as usize].fields).find_map(|(x, f)| const_value_error(prog, x, f.1)),
+        (Expr::Call(f, xs), Ty::Struct(s)) => {
+            let Expr::Path(None, p) = &**f else { return None };
+            let base = prog.base_of(s);
+            if !prog.structs[s as usize].is_enum && !p.segs.last().is_some_and(|n| prog.struct_index.get(&n.name) == Some(&base)) { return None; }
+            xs.iter().zip(fields(p, s)?).find_map(|(x, f)| const_value_error(prog, x, f.1))
+        }
+        (Expr::Struct(p, xs, base), Ty::Struct(s)) => {
+            let fs = fields(p, s)?;
+            xs.iter().find_map(|(n, x)| fs.iter().find(|f| f.0 == *n).and_then(|f| const_value_error(prog, x, f.1)))
+                .or_else(|| base.as_deref().and_then(|x| const_value_error(prog, x, ty)))
+        }
+        _ => None,
+    }
+}
+
+fn place_const_error(a: &Analysis, src: &str, c: &crate::program::ConstDef, msg: &str) -> String {
+    let line = a.items[c.item as usize].line;
+    if let Some(eq) = const_init_eq(src, &c.name, Some(line), Some(&c.expr)) {
+        if let Some(placed) = const_op_err(&a.prog, c.ty, src, eq).filter(|m| m.split_once(": ").is_some_and(|(_, detail)| detail == msg)) { return placed; }
+        let written = src[..eq].bytes().filter(|&b| b == b'\n').count() + 1;
+        return format!("{written}:1: in constant `{}`: {msg}", c.name);
+    }
+    unhoist_err(a, format!("{line}:1: in constant `{}`: {msg}", c.name))
+}
+
 /// An error of a constant's evaluation that has no place (`0:1: in constant `X`: overflow in constant`): at the line
 /// of its initializer in the source (`const X: u8 = ..`, the `=`), as rustc's E0080; a position inside the message is
 /// left out. rustc's E0080 of an operation (`attempt to compute ..`) is at the operation, without the constant's name
-fn const_err_line(e: String, src: &str, prog: &Program) -> String {
+fn const_err_line(e: String, src: &str, a: &Analysis) -> String {
     let Some(rest) = e.strip_prefix("0:1: in constant `") else { return e };
     let Some((full, tail)) = rest.split_once("`: ") else { return e };
     // (what rustc reports at the constant: an overflow, a transmute of sizes, mismatched types, a value made a `dyn
@@ -14469,18 +14557,18 @@ fn const_err_line(e: String, src: &str, prog: &Program) -> String {
     if !placed.iter().any(|m| tail.contains(m)) && !tail.ends_with("(E0080)") {
         return e;
     }
-    let name = full.rsplit("::").next().unwrap_or(full);
-    let Some(eq) = const_init_eq(src, name) else { return e };
-    let line = src[..eq.min(src.len())].matches('\n').count() + 1;
     // (a position inside: `21:2: overflow in constant`)
     let msg = match tail.split_once(": ") {
         Some((pos, m)) if pos.split(':').all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit())) => m,
         _ => tail,
     };
-    // (at the line, as before, when the operation is in another constant it reads or is not placed)
-    if let Some(Some(m)) = msg.ends_with("(E0080)").then(|| const_op_err(prog, full, src, eq)).flatten() {
-        return m;
+    if msg.ends_with("(E0080)") {
+        if let Some((_, Some(root))) = a.prog.const_error_origin(|| a.prog.const_int(full, 0).err()) { return place_const_error(a, src, root, msg); }
     }
+    let name = full.rsplit("::").next().unwrap_or(full);
+    let item_line = a.prog.const_index.get(full).map(|&ci| a.items[a.prog.consts[ci as usize].item as usize].line);
+    let Some(eq) = const_init_eq(src, full, item_line, None) else { return e };
+    let line = src[..eq].bytes().filter(|&b| b == b'\n').count() + 1;
     format!("{line}:1: in constant `{name}`: {msg}")
 }
 
@@ -14520,40 +14608,78 @@ fn literal_or_comment_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// Where the `=` of the initializer of the constant or static `name` is in the source (`const X: u8 = ..`; not one
 /// inside its type's brackets, `[u8; N]`), or its `;` when it has none
-fn const_init_eq(src: &str, name: &str) -> Option<usize> {
+fn const_init_eq(src: &str, name: &str, item_line: Option<usize>, value: Option<&str>) -> Option<usize> {
     let b = src.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    // (outside comments and literals: not `// const A: u8 = 1 / 0;`)
-    let mut at = 0;
-    loop {
-        if at >= b.len() {
-            return None;
+    let toks = lexer::tokenize(b);
+    let token = |i: usize| toks.get(i).map_or("", |t| &src[t.1..t.2]);
+    let ends = delimiter_ends(b, &toks);
+    let name = name.rsplit("::").next().unwrap_or(name);
+    let leaf = name.rsplit("__").next().unwrap_or(name);
+    let line = item_line.and_then(|l| {
+        let start = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).nth(l.checked_sub(1)?)?;
+        Some(start..start + src[start..].find('\n').unwrap_or(src.len() - start))
+    });
+    let mut calls = Vec::new();
+    if let Some(line) = &line {
+        let first = toks.partition_point(|t| t.1 < line.start);
+        for k in first..toks.partition_point(|t| t.1 < line.end) {
+            if toks[k].0 == 0 && token(k + 1) == "!" && token(k) != "macro_rules" { calls.push(token(k)); }
         }
-        if let Some(e) = literal_or_comment_end(b, at) {
-            at = e;
-            continue;
-        }
-        if b[at..].starts_with(name.as_bytes()) && (at == 0 || !word(b[at - 1])) && b.get(at + name.len()).is_none_or(|&c| !word(c)) {
-            let before = src[..at].trim_end();
-            if before.ends_with("const") || before.ends_with("static") {
-                break;
+    }
+    // Tokens from a macro must agree with the analyzed initializer. This also distinguishes
+    // arms that declare the same name. A substituted expression can fall back to its call site.
+    let expected = value.map(|v| lexer::tokenize(v.as_bytes()).into_iter().map(|(_, a, b)| &v[a..b]).collect::<Vec<_>>());
+    let mut macro_end = 0;
+    let mut active_end = 0;
+    let mut written = Vec::new();
+    let mut transcribed = Vec::new();
+    for k in 0..toks.len() {
+        let kw = token(k);
+        if kw == "!" && k > 0 && toks[k - 1].0 == 0 {
+            let definition = token(k - 1) == "macro_rules";
+            let open = k + if definition { 2 } else { 1 };
+            if let Some(&end) = ends.get(open).filter(|&&e| e != usize::MAX) {
+                macro_end = macro_end.max(end);
+                if definition && calls.contains(&token(k + 1)) { active_end = end; }
             }
         }
-        at += 1;
-    }
-    let mut eq = at + name.len();
-    let mut depth = 0i32;
-    while eq < b.len() {
-        match b[eq] {
-            b'[' | b'(' | b'{' => depth += 1,
-            b']' | b')' | b'}' => depth -= 1,
-            b';' if depth <= 0 => break,
-            b'=' if depth <= 0 && !matches!(b.get(eq + 1), Some(b'=') | Some(b'>')) && !matches!(b.get(eq.wrapping_sub(1)), Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>')) => break,
-            _ => {}
+        if !matches!(kw, "const" | "static") { continue; }
+        let mut n = k + 1 + usize::from(kw == "static" && token(k + 1) == "mut");
+        let expanded_name = k < active_end && token(n) == "$" && toks.get(n + 1).is_some_and(|t| t.0 == 0);
+        if expanded_name { n += 1; }
+        if !expanded_name && token(n) != name && token(n) != leaf || token(n + 1) != ":" || token(n + 2) == ":" { continue; }
+        let mut j = n + 2;
+        let mut angle = 0usize;
+        while j < toks.len() {
+            match token(j) {
+                "(" | "[" | "{" if ends[j] != usize::MAX => j = ends[j],
+                "<" => angle += 1,
+                ">" if j > 0 && token(j - 1) == "-" && toks[j - 1].2 == toks[j].1 => {}
+                ">" if angle != 0 => angle -= 1,
+                "=" | ";" if angle == 0 => {
+                    let candidate = (toks[k].1, toks[j].1, token(n) == name);
+                    if k >= macro_end {
+                        written.push(candidate);
+                    } else if k < active_end && expected.as_ref().is_some_and(|v| v.iter().enumerate().all(|(i, &t)| token(j + 1 + i) == t) && token(j + 1 + v.len()) == ";") {
+                        transcribed.push(candidate);
+                    }
+                    break;
+                }
+                ">" | "," | "}" if angle == 0 => break,
+                _ => {}
+            }
+            j += 1;
         }
-        eq += 1;
     }
-    Some(eq)
+    if let Some(line) = &line {
+        let mut local = written.iter().filter(|(start, _, _)| line.contains(start));
+        if let Some((_, eq, _)) = local.next() { return local.next().is_none().then_some(*eq); }
+    }
+    if let [(_, eq, _)] = transcribed[..] { return Some(eq); }
+    if transcribed.is_empty() {
+        if let [(_, eq, true)] = written[..] { return Some(eq); }
+    }
+    None
 }
 
 /// E0605 of a constant of the program's whose value casts a reference to a fn item of the program's to a reference to
@@ -14579,7 +14705,7 @@ fn fn_ref_cast_const(prog: &Program, src: &str) -> Option<String> {
         if !to_fn {
             continue;
         }
-        let eq = const_init_eq(src, &c.name)?;
+        let eq = const_init_eq(src, &c.name, None, Some(&c.expr))?;
         let amp = eq + src.get(eq..)?.find('&')?;
         let line = src[..amp].matches('\n').count() + 1;
         let col = amp - src[..amp].rfind('\n').map_or(0, |p| p + 1) + 1;
@@ -14588,50 +14714,9 @@ fn fn_ref_cast_const(prog: &Program, src: &str) -> Option<String> {
     None
 }
 
-/// The constants constant `n`'s initializer names (`A`, `T::W`)
+/// Re-evaluate an initializer at its source coordinates to locate the operation that failed.
 #[cold]
-fn const_reads(prog: &Program, n: &str) -> Vec<String> {
-    use crate::parse::TokKind;
-    let Some(ts) = prog.const_index.get(n).and_then(|&ci| crate::parse::tokenize(&prog.consts[ci as usize].expr).ok()) else { return vec![] };
-    let mut out = vec![];
-    let colons = |k: usize| ts.get(k).is_some_and(|t| t.text == ":") && ts.get(k + 1).is_some_and(|t| t.text == ":");
-    for (k, t) in ts.iter().enumerate().filter(|(_, t)| t.kind == TokKind::Ident) {
-        // (`T::W`: an associated constant's two names; not `T` alone)
-        if colons(k + 1) {
-            continue;
-        }
-        let x = if k >= 3 && colons(k - 2) && ts[k - 3].kind == TokKind::Ident { format!("{}::{}", ts[k - 3].text, t.text) } else { t.text.clone() };
-        // (once each: `C1 + C1` is followed once)
-        if prog.const_index.contains_key(x.as_str()) && !out.contains(&x) {
-            out.push(x);
-        }
-    }
-    out
-}
-
-/// Whether the E0080 `msg` of a constant that reads constant `n` is n's, placed at n's operation, or that of a
-/// constant n reads, placed so (errs_of: the error of each constant of the unused-constant pass, and whether it is
-/// placed): so that it is not reported again at the constant that reads it
-#[cold]
-fn const_err_placed(prog: &Program, errs_of: &FxMap<&str, (String, bool)>, n: &str, msg: &str, depth: u32) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    match errs_of.get(n) {
-        Some((m, true)) => m == msg,
-        Some((m, false)) if m != msg => false,
-        // (one the pass does not take, an associated constant: its error must be msg too)
-        None if !prog.const_int(n, 0).is_err_and(|e| e == msg) => false,
-        _ => const_reads(prog, n).iter().any(|r| const_err_placed(prog, errs_of, r, msg, depth + 1)),
-    }
-}
-
-/// The E0080 of constant `name`, whose initializer follows the `=` at src[eq], at the operation: the initializer
-/// evaluated again as parsed at its place in the source, Some(Some(`L:C: attempt to compute ..`)). Some(None) when
-/// the operation is in another constant it reads (the error has no place in this one), None when the initializer is
-/// not read back so (no `=`, a text that does not parse, or another result)
-#[cold]
-fn const_op_err(prog: &Program, name: &str, src: &str, eq: usize) -> Option<Option<String>> {
+fn const_op_err(prog: &Program, ty: Ty, src: &str, eq: usize) -> Option<String> {
     use crate::parse::{parse_expr_at, pos_at, Pos};
     let b = src.as_bytes();
     if b.get(eq) != Some(&b'=') {
@@ -14657,11 +14742,10 @@ fn const_op_err(prog: &Program, name: &str, src: &str, eq: usize) -> Option<Opti
         end
     };
     let parse_at = |from: usize, end: usize| parse_expr_at(src.get(from..end)?, pos_at(src, from, Pos { line: 1, col: 0 })).ok();
-    let ty = prog.consts[*prog.const_index.get(name)? as usize].ty;
-    let m = prog.eval_const_placed(&parse_at(eq + 1, close(eq + 1, b';'))?, ty).err().filter(|m| m.ends_with("(E0080)"))?;
+    let m = const_value_error(prog, &parse_at(eq + 1, close(eq + 1, b';'))?, ty)?;
     let place = m.split_once(": ").and_then(|(pos, msg)| Some((pos.split(':').map(|x| x.parse().ok()).collect::<Option<Vec<usize>>>()?, msg)));
-    let Some((p, msg)) = place else { return Some(None) };
-    let [line, col, al, ac] = p[..] else { return Some(None) };
+    let Some((p, msg)) = place else { return None };
+    let [line, col, al, ac] = p[..] else { return None };
     // (the operation's start: its line's start, then col - 1 chars)
     let ls = if line <= 1 { 0 } else { src.match_indices('\n').nth(line - 2)?.0 + 1 };
     let mut start = ls + src[ls..].char_indices().nth(col - 1)?.0;
@@ -14685,7 +14769,7 @@ fn const_op_err(prog: &Program, name: &str, src: &str, eq: usize) -> Option<Opti
     }
     let l = src[..start].matches('\n').count() + 1;
     let c = src[..start].rsplit('\n').next().map_or(0, |s| s.chars().count()) + 1;
-    Some(Some(format!("{l}:{c}: {msg}")))
+    Some(format!("{l}:{c}: {msg}"))
 }
 
 /// The line (1-based) in the source of line `line` of the prepared text, past the source's `user_lines`: in the
@@ -19794,8 +19878,9 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
     let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
     let sym = |k: usize, c: &str| k < toks.len() && toks[k].0 == 1 && tx(k) == c;
+    let mut attr_end = 0;
     for k in 0..toks.len() {
-        if !sym(k, "#") {
+        if !sym(k, "#") || toks[k].1 < attr_end {
             continue;
         }
         let mut j = k + 1;
@@ -19805,6 +19890,8 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
         if !sym(j, "[") {
             continue;
         }
+        // An attribute may itself contain macro input, e.g. `doc = stringify!(#[used(linker)])`.
+        attr_end = attr_close(&b[from..to], toks[j].1)? + 1;
         j += 1;
         // (`#[unsafe(ffi_const)]`)
         if j + 1 < toks.len() && toks[j].0 == 0 && tx(j) == "unsafe" && sym(j + 1, "(") {
@@ -19814,10 +19901,11 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             continue;
         }
         let name = tx(j);
-        let at = |k: usize| {
-            let i = from + toks[k].1;
+        let attr_start = from + toks[k].1;
+        let at = |i: usize| {
             let line = src[..i].matches('\n').count() + 1;
-            (line, i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1)
+            let start = src[..i].rfind('\n').map_or(0, |n| n + 1);
+            (line, src[start..i].chars().count() + 1)
         };
         // (`#[target_feature(enable = "apxf,avx2")]`: a feature of the target that is unstable)
         if name == "target_feature" {
@@ -19828,7 +19916,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                         let Some(gate) = unstable_target_feature(tf) else { continue };
                         let enabled = feats.get_or_insert_with(|| enabled_features(src));
                         if !enabled.iter().any(|f| f == gate) {
-                            let (line, col) = at(k);
+                            let (line, col) = at(attr_start);
                             return Some(format!("{line}:{col}: the target feature `{tf}` is currently unstable (E0658)"));
                         }
                     }
@@ -19839,6 +19927,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
         }
         // (the first-level names of its arguments: `doc(cfg(..))` / `repr(C, simd)`)
         let mut args: Vec<&str> = vec![];
+        let mut linkage = None;
         if sym(j + 1, "(") {
             let (mut q, mut d) = (j + 2, 1);
             while q < toks.len() && d > 0 {
@@ -19850,6 +19939,11 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
                     args.push(tx(q));
                 }
                 q += 1;
+            }
+            if d == 0 && matches!(name, "link" | "used") {
+                let start = from + toks[j + 1].2;
+                let list = &src[start..from + toks[q - 1].1];
+                linkage = linkage_arg_gate(name, list, attr_start, start);
             }
         }
         // (`#[repr(transparent)] union U`: rustc points at the union)
@@ -19931,19 +20025,43 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             }
             if rw(q) == "union" && !feats.get_or_insert_with(|| enabled_features(src)).iter().any(|f| f == "transparent_unions") {
                 let i = start + rt[q].1;
-                let line = src[..i].matches('\n').count() + 1;
-                return Some(format!("{line}:{}: transparent unions are unstable (E0658)", i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1));
+                let (line, col) = at(i);
+                return Some(format!("{line}:{col}: transparent unions are unstable (E0658)"));
             }
         }
-        let Some((feat, msg)) = attr_gate(name, &args) else { continue };
+        let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| (f, m, attr_start))) else { continue };
         // (the source's enabled features: read once, at the first gated attribute)
         let enabled = feats.get_or_insert_with(|| enabled_features(src));
         if !enabled.iter().any(|f| f == feat) {
-            let (line, col) = at(k);
+            let (line, col) = at(pos);
             return Some(format!("{line}:{col}: {msg} (E0658)"));
         }
     }
     None
+}
+
+/// The gate and its source position for `#[used(linker|compiler)]` and a `cfg(predicate)` in `#[link(..)]`.
+fn linkage_arg_gate(name: &str, list: &str, attr_start: usize, list_start: usize) -> Option<(&'static str, String, usize)> {
+    let list = crate::cfg::blank_comments(list);
+    let entries = attr_entries(&list);
+    if name == "used" {
+        let [arg] = entries.as_slice() else { return None };
+        let arg = arg.strip_prefix("r#").unwrap_or(arg);
+        return matches!(arg, "linker" | "compiler").then(|| ("used_with_arg", format!("`#[used({arg})]` is currently unstable"), attr_start));
+    }
+    entries.into_iter().find_map(|entry| {
+        let (key, predicate) = entry.strip_suffix(')')?.split_once('(')?;
+        if !matches!(key.trim_end(), "cfg" | "r#cfg") {
+            return None;
+        }
+        let predicates = attr_entries(predicate);
+        if !matches!(predicates.as_slice(), [p] if !p.is_empty()) {
+            return None;
+        }
+        // attr_entries returns subslices and blank_comments preserves their byte offsets.
+        let pos = list_start + (entry.as_ptr() as usize - list.as_ptr() as usize);
+        Some(("link_cfg", "link cfg is unstable".to_string(), pos))
+    })
 }
 
 /// The feature gate of an attribute named `name` with the first-level argument names `args`, and rustc's message
@@ -20154,77 +20272,38 @@ fn unstable_target_feature(tf: &str) -> Option<&'static str> {
     })
 }
 
-/// The attributes `#[..]` / `#![..]` at the start of b, with the space and comments between them: Some(their length)
-/// when one is behind a feature gate, None when none is. A raw string or a character literal inside one gives up and
-/// reads all of b (the tokens then tell what they are)
+/// The end of the leading attributes if any may be gated. Include an extern block's foreign items too.
 fn gated_attrs_len(b: &[u8]) -> Option<usize> {
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut i = 0;
+    let mut i = skip_space(b, 0);
     let mut gated = false;
-    loop {
-        i = skip_space(b, i);
-        if i >= b.len() || b[i] != b'#' {
-            // (an extern block after its outer attributes: its items' attributes are read too, the whole item)
-            if extern_block(b, i) {
-                return Some(b.len());
-            }
-            return gated.then_some(i);
+    while b.get(i) == Some(&b'#') {
+        let mut open = skip_space(b, i + 1);
+        if b.get(open) == Some(&b'!') {
+            open = skip_space(b, open + 1);
         }
-        i += 1;
-        let mut depth = 0;
-        while i < b.len() {
-            match b[i] {
-                b'[' if depth == 0 => {
-                    depth = 1;
-                    // (the attribute's name: `#[name`, `#[unsafe(name`; not a path `#[tool::name`)
-                    let mut j = i + 1;
-                    let skip = |j: &mut usize| *j = skip_space(b, *j);
-                    skip(&mut j);
-                    if b[j..].starts_with(b"unsafe") && !b.get(j + 6).is_some_and(|&c| ident(c)) {
-                        let mut k = j + 6;
-                        skip(&mut k);
-                        if b.get(k) == Some(&b'(') {
-                            depth = 2;
-                            j = k + 1;
-                            skip(&mut j);
-                        }
-                    }
-                    let n0 = j;
-                    while j < b.len() && ident(b[j]) {
-                        j += 1;
-                    }
-                    let name = &b[n0..j];
-                    skip(&mut j);
-                    // (a name some gate is on: `attr_gate`'s, or one whose arguments decide, `doc(..)` / `repr(..)`)
-                    let gate_named = std::str::from_utf8(name).is_ok_and(|n| attr_gate(n, &[]).is_some() || matches!(n, "doc" | "repr" | "target_feature"));
-                    if !name.is_empty() && b.get(j) != Some(&b':') && gate_named {
-                        gated = true;
-                    }
-                    i = j;
-                    continue;
-                }
-                b'[' | b'(' | b'{' => depth += 1,
-                b']' | b')' | b'}' => {
-                    depth -= 1;
-                    if depth <= 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                b'"' => {
-                    i += 1;
-                    while i < b.len() && b[i] != b'"' {
-                        i += if b[i] == b'\\' { 2 } else { 1 };
-                    }
-                }
-                b'\'' => return Some(b.len()),
-                b'r' if matches!(b.get(i + 1), Some(b'#' | b'"')) => return Some(b.len()),
-                _ => {}
-            }
-            i += 1;
+        if b.get(open) != Some(&b'[') {
+            break;
         }
-        i = i.min(b.len());
+        let close = attr_close(b, open)?;
+        let mut start = skip_space(b, open + 1);
+        if b[start..].starts_with(b"unsafe") {
+            let paren = skip_space(b, start + 6);
+            if b.get(paren) == Some(&b'(') {
+                start = skip_space(b, paren + 1);
+            }
+        }
+        let mut end = start;
+        while b.get(end).is_some_and(|&c| ident(c)) {
+            end += 1;
+        }
+        if end > start && b.get(skip_space(b, end)) != Some(&b':') {
+            let name = std::str::from_utf8(&b[start..end]).ok()?;
+            gated |= matches!(name, "doc" | "repr" | "target_feature" | "link" | "used") || attr_gate(name, &[]).is_some();
+        }
+        i = skip_space(b, close + 1);
     }
+    if extern_block(b, i) { Some(b.len()) } else { gated.then_some(i) }
 }
 
 /// An extern block starts at b[i..]: `extern "C" {` / `unsafe extern {`, not an `extern "C" fn` (whose body's macro

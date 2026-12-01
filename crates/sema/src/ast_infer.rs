@@ -47,6 +47,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "checked_sub"
             | "checked_mul"
             | "checked_div"
+            | "checked_ilog10"
             | "wrapping_shl"
             | "wrapping_shr"
             | "checked_shl"
@@ -336,6 +337,29 @@ pub fn infer_ctx_margs(
     gen_params: &[(String, Ty)],
 ) -> (Full, MacroArgs, TextTypes) {
 
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params)
+}
+
+/// The concrete type before a static's pointee is coerced to a trait object.
+pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
+    let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
+    let ((_, ty, _), _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[]);
+    ty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_block(
+    prog: &Program,
+    recv: bool,
+    params: &[(Pat, PTy)],
+    body: &Block,
+    (param_types, generics): (&[Ty], &[(String, Vec<String>)]),
+    env: &TyEnv,
+    extra: &[(String, Ty)],
+    ret: Option<Ty>,
+    root: Option<(u32, u32)>,
+    gen_params: &[(String, Ty)],
+) -> (Full, MacroArgs, TextTypes) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -355,7 +379,7 @@ pub fn infer_ctx_margs(
             }
         }
     };
-    as_targets(&sig.generics);
+    as_targets(generics);
     if let Some((r, _)) = root {
         as_targets(&prog.sigs[r as usize].generics);
     }
@@ -409,7 +433,7 @@ pub fn infer_ctx_margs(
             _ => None,
         });
     }
-    for (name, &t) in names.into_iter().zip(&sig.params) {
+    for (name, &t) in names.into_iter().zip(param_types) {
         let Some(name) = name else {
             let v = s.var();
             pvars.push(v);
@@ -426,11 +450,11 @@ pub fn infer_ctx_margs(
     }
     // (`x: U` with `U: Into<X>`, X a type with no parameters of its own; looked for only where a bound names Into)
     let root_gens = root.map(|(r, _)| prog.sigs[r as usize].generics.as_slice()).unwrap_or(&[]);
-    let into_bound = sig.generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
+    let into_bound = generics.iter().chain(root_gens).any(|(_, bs)| bs.iter().any(|b| b.contains("Into")));
     for (k, (p, pty)) in params.iter().enumerate().filter(|_| into_bound) {
         let (Pat::Ident(_, _, _, None), PTy::Path(None, tp)) = (p, pty) else { continue };
         let [seg] = &tp.segs[..] else { continue };
-        let Some((_, bs)) = sig.generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
+        let Some((_, bs)) = generics.iter().chain(root_gens).find(|g| g.0 == seg.name) else { continue };
         let targets: Vec<Ty> = bs
             .iter()
             .filter_map(|b| {
@@ -697,17 +721,6 @@ impl Inf<'_> {
         self.known_g(ret, &mut pv)
     }
 
-    /// 式が (参照越しの) 配列 / スライスなら Some。受け手の型を見るためだけに先に推論する
-    fn expr_peek_elem(&mut self, e: &Expr) -> Option<u32> {
-        let v = self.expr(e);
-        let d = self.deref_expr(v);
-        let r = self.find(d);
-        if !matches!(self.shape[r as usize], Some(Shape::Arr(..)) | Some(Shape::Slc(_))) {
-            return None;
-        }
-        self.elem_of(v)
-    }
-
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
@@ -768,48 +781,65 @@ impl Inf<'_> {
         Some(ki)
     }
 
-    /// 書式マクロの引数 (`println!("{}", (1..4).map(..))`) も推論する (読んだ構文木の上で記録する)
-    fn fmt_args(&mut self, g: &str) {
+    /// Infer each supplied formatting argument once. A named width or precision constrains
+    /// its supplied expression to usize, or the captured local when no expression was supplied.
+    fn fmt_width_vars(&mut self, g: &str) {
         let Some(ki) = self.macro_args_kept(g) else { return };
-        let mut xs: Vec<*const Expr> = vec![];
-        for a in &self.keep[ki] {
-            match a {
+        let mut widths = Vec::new();
+        if g.contains(['$', '\\']) {
+            let fmt = self.keep[ki].iter().find_map(|e| match e {
+                Expr::Lit(t, _) => crate::ast_consteval::str_lit(t).map(|(_, b)| b),
+                _ => None,
+            });
+            if let Some(bytes) = fmt {
+                let text = String::from_utf8_lossy(&bytes);
+                let mut rest = text.as_ref();
+                while let Some((_, field)) = rest.split_once('{') {
+                    if let Some(escaped) = field.strip_prefix('{') {
+                        rest = escaped;
+                        continue;
+                    }
+                    let Some((field, after)) = field.split_once('}') else { break };
+                    rest = after;
+                    let Some((_, spec)) = field.split_once(':') else { continue };
+                    for (i, _) in spec.match_indices('$') {
+                        let before = &spec[..i];
+                        let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                        let name = word.trim_start_matches('0');
+                        if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+                            widths.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut args = vec![];
+        for arg in &self.keep[ki] {
+            match arg {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
-                Expr::Assign(_, r) => xs.push(&**r as *const Expr),
-                a => xs.push(a as *const Expr),
+                Expr::Assign(left, right) => {
+                    let name = match &**left { Expr::Path(None, p) => ident(p), _ => None };
+                    let is_width = name.is_some_and(|n| widths.iter().any(|w| w == n));
+                    if is_width {
+                        widths.retain(|w| Some(w.as_str()) != name);
+                    }
+                    args.push((&**right as *const Expr, is_width));
+                }
+                e => args.push((e as *const Expr, false)),
             }
         }
         self.pos_record += 1;
-        for x in xs {
-            // SAFETY: keep の要素は推論の終わりまで動かさない
-            self.expr(unsafe { &*x });
+        for (arg, is_width) in args {
+            // SAFETY: the cached argument trees stay allocated through inference.
+            let v = self.expr(unsafe { &*arg });
+            if is_width {
+                let u = self.known(Ty::Usize);
+                self.unify(v, u);
+            }
         }
         self.pos_record -= 1;
-    }
-
-    /// 書式文字列の幅・精度に名前で使う変数 (`{:w$}` / `{:.p$}`) は usize
-    fn fmt_width_vars(&mut self, g: &str) {
-        self.fmt_args(g);
-        let Ok(toks) = crate::parse::tokenize(g) else { return };
-        let Some(lit) = toks.iter().find(|t| t.kind == crate::parse::TokKind::Lit && t.text.starts_with('"')) else { return };
-        let Some((_, bytes)) = crate::ast_consteval::str_lit(&lit.text) else { return };
-        let s = String::from_utf8_lossy(&bytes).into_owned();
-        if !s.contains('$') {
-            return;
-        }
-        let b = s.as_bytes();
-        for (i, _) in s.match_indices('$') {
-            let mut k = i;
-            while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
-                k -= 1;
-            }
-            let name = &s[k..i];
-            if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
-                continue;
-            }
-            // (a named argument's name (`{r:rw$}` with `rw = width`): the variable it is given is the usize)
-            let var = named_fmt_arg(g, name).unwrap_or(name);
-            if let Some(v) = self.lookup(var) {
+        for name in widths {
+            if let Some(v) = self.lookup(&name) {
                 let u = self.known(Ty::Usize);
                 self.unify(v, u);
             }
@@ -1153,6 +1183,12 @@ impl Inf<'_> {
                     return;
                 };
                 self.pat_elems(elems, &fts, mode);
+            }
+            // (`|()| 3`: the unit type, not the struct of an empty tuple (`E::<_>(|()| 3)` with `struct E<I>(fn(I) -> u8)`))
+            Pat::Tuple(elems) if elems.is_empty() => {
+                let (v, _) = self.auto_deref(v, mode);
+                let u = self.known(Ty::Unit);
+                self.unify(v, u);
             }
             Pat::Tuple(elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
@@ -1623,6 +1659,9 @@ impl Inf<'_> {
             if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
                 let tr = &q.segs[0].name;
                 let ms = &q.segs[1].name;
+                if self.prog.has_user_blanket_impl(tr) || self.prog.trait_method_shares_builtin_name(tr, ms) {
+                    return None;
+                }
                 if let Some(ds) = self.prog.traits.get(tr) {
                     let selfm = ds
                         .iter()
@@ -2512,8 +2551,8 @@ impl Inf<'_> {
         // (`slice::from_raw_parts(p, n)` / `_mut` (`ptr::slice_from_raw_parts` too): a slice of p's pointee, so a
         // `p.cast()` without a turbofish points to what the use wants: hashbrown's
         // `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]`. And
-        // `ptr::without_provenance(n)` / `_mut` / `ptr::dangling()` / `_mut`: a pointer to what the use wants
-        // (hashbrown's `if T::IS_ZERO_SIZED { ptr::without_provenance_mut(index + 1) } else { base.sub(index) }`)
+        // `ptr::null::<T>()` likewise supplies the pointee for a method such as `wrapping_add`.
+        // `ptr::dangling()` and `ptr::without_provenance(n)` can also infer it from their uses.
         if let Expr::Path(None, p) = f {
             let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
             let in_ptr = p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "ptr");
@@ -2531,7 +2570,12 @@ impl Inf<'_> {
                 let sl = self.with(crate::solver::Shape::Slc(e));
                 return if raw { self.with(crate::solver::Shape::Ptr(m, sl)) } else { self.with(crate::solver::Shape::Ref(m, sl)) };
             }
-            if matches!(last, "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut") && in_ptr && self.fn_by_name_absent(p) {
+            let null = matches!(last, "null" | "null_mut") && args.is_empty() && p.segs.last().is_some_and(|s| {
+                matches!(s.args.first(), Some(GArg::Ty(t)) if !matches!(t, PTy::Infer))
+            })
+                && (p.segs.len() != 1 || self.lookup(last).is_none())
+                && self.prog.fn_by_p(&PPath::of(p), self.env.self_sid).is_none();
+            if (null || matches!(last, "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")) && in_ptr && self.fn_by_name_absent(p) {
                 for a in args {
                     let av = self.expr(a);
                     let u = self.known(Ty::Usize);
@@ -3027,7 +3071,7 @@ impl Inf<'_> {
             .filter(|&c| {
                 let sig = &p.sigs[c as usize];
                 let mut sol = vec![None; sig.generics.len()];
-                sig.self_ty.is_some_and(|st| p.match_ty(st, t, &mut sol) && p.arg_refs_agree(st, t))
+                sig.self_ty.is_some_and(|st| p.match_ty(st, t, &mut sol) && p.impl_sized_args_fit(c, &sol) && p.arg_refs_agree(st, t))
             })
             .collect();
         match fit.as_slice() {
@@ -3473,10 +3517,12 @@ impl Inf<'_> {
             self.unify(avs[1], k);
             return self.known(Ty::Unit);
         }
-        if self.expr_peek_elem(recv).is_some() {
-            return self.seq_method(recv, n, args);
-        }
         let r = self.expr(recv);
+        let mut rv = self.deref_expr(r);
+        let mut root = self.find(rv);
+        if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
+            return self.seq_method(r, el, n, args);
+        }
         if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
             let declared = self.gen_root.zip(self.gen_ty(recv, 0));
             if let Some(t) = self.resolve(r).and_then(|t| self.prog.manually_drop_ref_clone(t, declared)) {
@@ -3495,8 +3541,6 @@ impl Inf<'_> {
                 }
             }
         }
-        let mut rv = self.deref_expr(r);
-        let mut root = self.find(rv);
         // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
         // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take
         // other methods)
@@ -3987,8 +4031,8 @@ impl Inf<'_> {
                     // (splitn's pattern is its second argument)
                     let k = (n == "splitn") as usize;
                     let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
-                    let h = if n == "split" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
-                        "split_str".to_string()
+                    let h = if n == "split" && !fn_pat {
+                        self.str_split_helper(avs.first().copied()).to_string()
                     } else if n == "split_whitespace" {
                         "split_ws".to_string()
                     } else if fn_pat && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
@@ -4089,9 +4133,7 @@ impl Inf<'_> {
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
-    fn seq_method(&mut self, recv: &Expr, n: &str, args: &[Expr]) -> u32 {
-        let r = self.expr(recv);
-        let el = self.elem_of(r).unwrap();
+    fn seq_method(&mut self, r: u32, el: u32, n: &str, args: &[Expr]) -> u32 {
         let mut avs = vec![];
         for a in args {
             avs.push(self.expr(a));
@@ -4100,7 +4142,7 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -4234,6 +4276,38 @@ impl Inf<'_> {
         })
     }
 
+    fn str_split_helper(&mut self, pat: Option<u32>) -> &'static str {
+        let Some(pat) = pat else { return "split" };
+        if let Some(t) = self.resolve(pat) {
+            return if crate::program::is_split_chars_pattern(t) {
+                "split_chars"
+            } else if t == Ty::Char {
+                "split"
+            } else {
+                "split_str"
+            };
+        }
+        let root = self.find(pat);
+        let elem = match self.shape[root as usize] {
+            Some(Shape::Arr(e, _)) => Some(e),
+            Some(Shape::Ref(false, inner)) => {
+                let root = self.find(inner);
+                match self.shape[root as usize] {
+                    Some(Shape::Arr(e, _) | Shape::Slc(e)) => Some(e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // `s.split([])` infers the array element even when there is no literal to supply it.
+        if let Some(e) = elem {
+            let c = self.known(Ty::Char);
+            self.unify(e, c);
+            return "split_chars";
+        }
+        "split_str"
+    }
+
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
         let root = self.find(rv);
@@ -4250,8 +4324,8 @@ impl Inf<'_> {
             let name = if pre == "__exr_str_" { zust_syntax::prelude::str_method_name(name) } else { name };
             let k = (name == "splitn") as usize;
             let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
-            let h = if name == "split" && pre == "__exr_str_" && !fn_pat && avs.first().is_some_and(|&a| self.resolve(a) != Some(Ty::Char)) {
-                "split_str".to_string()
+            let h = if name == "split" && pre == "__exr_str_" && !fn_pat {
+                self.str_split_helper(avs.first().copied()).to_string()
             } else if name == "split_whitespace" {
                 "split_ws".to_string()
             } else if fn_pat && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
@@ -4459,6 +4533,10 @@ impl Inf<'_> {
             }
             "leading_ones" | "trailing_ones" => self.known(Ty::U32),
             "checked_abs" | "checked_neg" => self.option_of(rv),
+            "checked_ilog10" => {
+                let digits = self.known(Ty::U32);
+                self.option_of(digits)
+            }
             "wrapping_abs" | "saturating_abs" | "saturating_neg" => rv,
             "overflowing_neg" | "overflowing_abs" => {
                 let b = self.known(Ty::Bool);
@@ -4567,66 +4645,6 @@ fn lets_in_expr(e: &Expr, out: &mut Vec<*const Stmt>) {
         }
         _ => ast_closure::each_child_pub(e, &mut |c| lets_in_expr(c, out)),
     }
-}
-
-/// The variable a format macro's named argument `name = var` is given (`println!("{:w$}", x, w = width)`), when it is
-/// one: the arguments after the format string, at the top level of the call
-fn named_fmt_arg<'a>(g: &'a str, name: &str) -> Option<&'a str> {
-    let b = g.as_bytes();
-    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            // (a raw string, `r#".."#` / `br".."`, to its end: what it holds is no argument)
-            b'r' if (i == 0 || !id(b[i - 1]) || (b[i - 1] == b'b' && (i == 1 || !id(b[i - 2])))) && matches!(b.get(i + 1), Some(b'"' | b'#')) => {
-                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                if b.get(i + 1 + hashes) == Some(&b'"') {
-                    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-                    let from = i + 2 + hashes;
-                    i = b[from..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| from + p + close.len() - 1);
-                }
-            }
-            // (a char literal, `'"'`, `'('`, `'\''`: what it holds is no delimiter; a lifetime's quote is left alone)
-            b'\'' if b.get(i + 1) == Some(&b'\\') => {
-                if let Some(e) = b[i + 2..].iter().position(|&c| c == b'\'') {
-                    i += 2 + e;
-                }
-            }
-            b'\'' if {
-                let l = b.get(i + 1).map_or(1, |&c| if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 });
-                b.get(i + 1 + l) == Some(&b'\'')
-            } =>
-            {
-                let l = b.get(i + 1).map_or(1, |&c| if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 });
-                i += 1 + l;
-            }
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b',' if depth <= 1 => {
-                let rest = g[i + 1..].trim_start();
-                if let Some(r) = rest.strip_prefix(name).filter(|r| !r.starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())) {
-                    if let Some(r) = r.trim_start().strip_prefix('=').filter(|r| !r.starts_with('=')) {
-                        let r = r.trim_start();
-                        let n = r.bytes().take_while(|&c| id(c)).count();
-                        let after = r[n..].trim_start();
-                        if n > 0 && !r.as_bytes()[0].is_ascii_digit() && (after.is_empty() || after.starts_with([',', ')', ']', '}'])) {
-                            return Some(&r[..n]);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Whether type inference has met a range value where a range is read (`s[r]`, `b.get(r)`, #304): the lowering looks

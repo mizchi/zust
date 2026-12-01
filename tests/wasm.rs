@@ -102,6 +102,21 @@ fn ready() -> bool {
     true
 }
 
+#[test]
+fn wasm_process_abort_terminates_without_running_drops() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_abort");
+    let src = Path::new("tests/acg/process_abort.rs");
+    let module = dir.0.join("abort.wasm");
+    build_wasm(src, &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("process::abort did not terminate");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(134), "{stderr}");
+    assert_eq!(stderr, "before abort\n");
+}
+
 fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()

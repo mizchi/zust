@@ -21,8 +21,9 @@ def body(p):
     return open(p).read()
 
 items = max(glob.glob("target/release/build/zust-syntax*/**/prelude_items.rs", recursive=True), key=os.path.getmtime)
+prelude_source = os.path.relpath(os.path.join(os.path.dirname(items), "prelude_source.rs.in"), "out/selfhost")
 prelude = (body("crates/syntax/src/prelude.rs")
-    .replace('include_str!("prelude_lib.rs.in")', 'include_str!("../../crates/syntax/src/prelude_lib.rs.in")')
+    .replace('include_str!(concat!(env!("OUT_DIR"), "/prelude_source.rs.in"))', f'include_str!("{prelude_source}")')
     .replace('include!(concat!(env!("OUT_DIR"), "/prelude_items.rs"));', open(items).read()))
 
 # Replace `pub mod clif;` / `mod p1_expr;` in acg/mod.rs with their contents

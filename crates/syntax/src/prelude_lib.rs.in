@@ -1590,6 +1590,14 @@ fn __exr_slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) 
     unsafe { (core::slice::from_raw_parts_mut(p, mid), core::slice::from_raw_parts_mut(p.add(mid), n - mid)) }
 }
 
+fn __exr_slice_split_at_checked<T>(s: &[T], mid: usize) -> Option<(&[T], &[T])> {
+    if mid <= s.len() {
+        Some(__exr_slice_split_at(s, mid))
+    } else {
+        None
+    }
+}
+
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
 fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     if s.len() == 0 {
@@ -6855,6 +6863,7 @@ impl Write for Cursor<Vec<u8>> {
 pub trait BufRead {
     fn fill_buf(&mut self) -> Result<&[u8], IoError>;
     fn consume(&mut self, amt: usize);
+    fn read_line(&mut self, line: &mut String) -> Result<usize, IoError> { __exr_buf_read_line(self, line) }
 }
 
 impl Read for &[u8] {
@@ -6867,6 +6876,30 @@ impl Read for &[u8] {
         }
         *self = &self[n..];
         Ok(n)
+    }
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), IoError> {
+        if buf.len() > self.len() {
+            *self = &[];
+            return Err(IoError { code: -3, os: false, cx: 0 });
+        }
+        (*self).read(buf)?;
+        Ok(())
+    }
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> {
+        let n = self.len();
+        buf.extend_from_slice(*self);
+        *self = &[];
+        Ok(n)
+    }
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> {
+        match str::from_utf8(*self) {
+            Ok(s) => {
+                buf.push_str(s);
+                *self = &[];
+                Ok(s.len())
+            }
+            Err(_) => Err(IoError { code: -1, os: false, cx: 0 }),
+        }
     }
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
         let mut i = 0;
@@ -6881,6 +6914,7 @@ impl Read for &[u8] {
 }
 
 impl BufRead for &[u8] {
+    fn read_line(&mut self, line: &mut String) -> Result<usize, IoError> { __exr_buf_read_line(self, line) }
     fn fill_buf(&mut self) -> Result<&[u8], IoError> {
         Ok(*self)
     }
@@ -6941,8 +6975,17 @@ impl<R: Read> BufRead for BufReader<R> {
     }
 }
 
+impl<R: Read + ?Sized> Read for &mut R {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, IoError> { R::read(&mut **self, out) }
+    fn read_vectored(&mut self, out: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> { R::read_vectored(&mut **self, out) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), IoError> { R::read_exact(&mut **self, out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, IoError> { R::read_to_end(&mut **self, out) }
+    fn read_to_string(&mut self, out: &mut String) -> Result<usize, IoError> { R::read_to_string(&mut **self, out) }
+}
+
 // (`adler32(&mut reader)` where `R: BufRead` is asked for: std's `impl<B: BufRead + ?Sized> BufRead for &mut B`)
-impl<B: BufRead> BufRead for &mut B {
+impl<B: BufRead + ?Sized> BufRead for &mut B {
+    fn read_line(&mut self, line: &mut String) -> Result<usize, IoError> { B::read_line(&mut **self, line) }
     fn fill_buf(&mut self) -> Result<&[u8], IoError> {
         B::fill_buf(&mut **self)
     }
@@ -9836,6 +9879,11 @@ pub fn __core_process_exit(code: i32) -> ! {
     loop {}
 }
 
+pub fn __core_process_abort() -> ! {
+    unsafe { __exr_abort(); }
+    loop {}
+}
+
 fn __exr_eprint<G>(s: &String) {
     unsafe {
         __exr_write(2, s.vec.ptr as *const u8, s.vec.len);
@@ -11813,8 +11861,14 @@ impl Drop for Thread {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThreadId(u64);
+
+impl Hash for ThreadId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0);
+    }
+}
 
 impl Thread {
     pub fn id(&self) -> ThreadId {
@@ -12121,10 +12175,17 @@ impl SubAssign<Duration> for SystemTime {
 }
 
 // `std::time::Duration` (seconds and nanoseconds, as std)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Duration {
     secs: u64,
     nanos: u32,
+}
+
+impl Hash for Duration {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.secs);
+        state.write_u32(self.nanos);
+    }
 }
 
 impl Duration {
@@ -13854,7 +13915,7 @@ pub trait Rem {
     fn rem(self, rhs: Self) -> Self::Output;
 }
 // std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
-pub trait Error {
+pub trait Error: Debug + Display {
     fn __err_mark(&self) {}
     /// (the lower-level error, none unless the impl says: std's default)
     fn source(&self) -> Option<&(dyn Error + 'static)> {
@@ -14928,6 +14989,9 @@ fn __exr_min<T>(a: T, b: T) -> T {
 
 // --- HashMap<K, V> (オープンアドレス法・線形探索。ハッシュは型ごとに codegen が作る __exr_hash) --
 
+// The compiler lowers this body for each derived type and concrete state.
+fn __exr_derived_hash<T, H>(__hv: &T, __hs: &mut H) {}
+
 fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
@@ -15193,6 +15257,9 @@ impl<K, V> HashMap<K, V> {
         self.len = 0;
         self.used = 0;
         v.into_iter()
+    }
+    pub fn __extend_pair_refs<I: Iterator<Item = (&K, &V)>>(&mut self, mut iter: I) where K: Copy, V: Copy {
+        while let Some((k, v)) = iter.next() { self.insert(*k, *v); }
     }
     pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) {
         let mut it = it;
@@ -15483,6 +15550,9 @@ impl<T> HashSet<T> {
     pub fn new() -> HashSet<T> {
         HashSet { m: HashMap::new() }
     }
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.insert(*x); }
+    }
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
         while let Some(x) = it.next() {
@@ -15629,6 +15699,9 @@ pub struct BTreeMap<K, V> {
 }
 
 impl<K, V> BTreeMap<K, V> {
+    pub fn __extend_pair_refs<I: Iterator<Item = (&K, &V)>>(&mut self, mut iter: I) where K: Copy, V: Copy {
+        while let Some((k, v)) = iter.next() { self.insert(*k, *v); }
+    }
     pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) {
         let mut it = it;
         while let Some((k, v)) = it.next() {
@@ -15937,6 +16010,9 @@ impl<T> BTreeSet<T> {
     pub fn new() -> BTreeSet<T> {
         BTreeSet { v: Vec::new() }
     }
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.insert(*x); }
+    }
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
         while let Some(x) = it.next() {
@@ -16070,6 +16146,12 @@ pub struct VecDeque<T> {
 }
 
 impl<T> VecDeque<T> {
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.push_back(*x); }
+    }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Some(x) = iter.next() { self.push_back(x); }
+    }
     pub fn new() -> VecDeque<T> {
         VecDeque { ptr: core::ptr::null_mut(), cap: 0, head: 0, len: 0 }
     }
@@ -16125,6 +16207,19 @@ impl<T> VecDeque<T> {
     }
     pub fn capacity(&self) -> usize {
         self.cap
+    }
+    pub fn as_slices(&self) -> (&[T], &[T]) {
+        let first = self.len.min(self.cap - self.head);
+        let (head, base) = if self.len == 0 || core::mem::size_of::<T>() == 0 {
+            let ptr = NonNull::<T>::dangling().as_ptr();
+            (ptr, ptr)
+        } else {
+            (self.dq_at(0), self.ptr)
+        };
+        // The first run stops at the end of the allocation. Any remaining elements start at index zero.
+        unsafe {
+            (core::slice::from_raw_parts(head, first), core::slice::from_raw_parts(base, self.len - first))
+        }
     }
     // (CVE-2018-1000657 was std's reserve mis-copying a wrapped buffer: dq_grow copies the elements in order into a
     // new block, whatever the head)
@@ -18094,7 +18189,7 @@ fn __exr_str_parse<T: FromStr>(s: &str) -> Result<T, T::Err> {
     <T as FromStr>::from_str(s)
 }
 
-// char のメソッド (Unicode の表は持たないので、ASCII と Latin-1 / ギリシャ文字 / キリル文字 / 仮名・漢字の範囲で近似する)
+// char のメソッド
 // `char::is_ascii_digit` のような関数の値 (std では &self を取る)
 fn __exr_charfn_is_ascii_digit<G>(c: &char) -> bool {
     (*c).is_ascii_digit()
@@ -18140,28 +18235,88 @@ fn __exr_charfn_to_ascii_lowercase<G>(c: &char) -> char {
     (*c).to_ascii_lowercase()
 }
 
-fn __exr_char_is_alphabetic<G>(c: char) -> bool {
-    let u = c as u32;
-    if u < 0x80 {
-        return (u >= 65 && u <= 90) || (u >= 97 && u <= 122);
+fn __exr_char_read_u24(table: &[u8], at: usize) -> u32 {
+    (table[at] as u32) | ((table[at + 1] as u32) << 8) | ((table[at + 2] as u32) << 16)
+}
+
+fn __exr_char_properties(u: u32, index: &[u8], properties: &[u8]) -> u32 {
+    // Each index row names the first range in a group of 16 and its byte offset.
+    // Inside each group, the remaining ranges use variable-length start deltas.
+    let mut lo = 0usize;
+    let mut hi = index.len() / 5;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if __exr_char_read_u24(index, mid * 5) >> 2 <= u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
     }
-    (u >= 0xC0 && u <= 0x2FF && u != 0xD7 && u != 0xF7)
-        || u == 0xAA
-        || u == 0xB5
-        || u == 0xBA
-        || (u >= 0x370 && u <= 0x52F && u != 0x375 && u != 0x37E && u != 0x384 && u != 0x385 && u != 0x387)
-        || (u >= 0x3041 && u <= 0x30FF && u != 0x30A0 && u != 0x30FB)
-        || (u >= 0x4E00 && u <= 0x9FFF)
-        || (u >= 0xAC00 && u <= 0xD7A3)
+    let start = __exr_char_read_u24(index, lo * 5);
+    let mut codepoint = start >> 2;
+    let mut flags = start & 3;
+    let mut at = (index[lo * 5 + 3] as usize) | ((index[lo * 5 + 4] as usize) << 8);
+    let mut ranges = 1;
+    while ranges < 16 && at < properties.len() {
+        let mut delta = 0u32;
+        let mut shift = 0;
+        loop {
+            let byte = properties[at];
+            at += 1;
+            delta |= ((byte & 127) as u32) << shift;
+            if byte < 128 {
+                break;
+            }
+            shift += 7;
+        }
+        codepoint += delta >> 2;
+        if codepoint > u {
+            break;
+        }
+        flags = delta & 3;
+        ranges += 1;
+    }
+    flags
+}
+
+fn __exr_char_alphanumeric_properties(c: char) -> u32 {
+    let u = c as u32;
+    if u >= 0x80 {
+        return __exr_char_properties(u, __EXR_CHAR_ALPHANUMERIC_INDEX, __EXR_CHAR_ALPHANUMERIC_PROPERTIES);
+    }
+    if (u >= 65 && u <= 90) || (u >= 97 && u <= 122) {
+        return 1;
+    }
+    if u >= 48 && u <= 57 {
+        return 2;
+    }
+    0
+}
+
+fn __exr_char_case_properties(c: char) -> u32 {
+    let u = c as u32;
+    if u >= 0x80 {
+        return __exr_char_properties(u, __EXR_CHAR_CASE_INDEX, __EXR_CHAR_CASE_PROPERTIES);
+    }
+    if u >= 65 && u <= 90 {
+        return 1;
+    }
+    if u >= 97 && u <= 122 {
+        return 2;
+    }
+    0
+}
+
+fn __exr_char_is_alphabetic<G>(c: char) -> bool {
+    __exr_char_alphanumeric_properties(c) & 1 != 0
 }
 
 fn __exr_char_is_numeric<G>(c: char) -> bool {
-    let u = c as u32;
-    (u >= 48 && u <= 57) || u == 0xB2 || u == 0xB3 || u == 0xB9 || (u >= 0xBC && u <= 0xBE)
+    __exr_char_alphanumeric_properties(c) & 2 != 0
 }
 
 fn __exr_char_is_alphanumeric<G>(c: char) -> bool {
-    __exr_char_is_alphabetic::<()>(c) || __exr_char_is_numeric::<()>(c)
+    __exr_char_alphanumeric_properties(c) != 0
 }
 
 fn __exr_char_is_whitespace<G>(c: char) -> bool {
@@ -18176,14 +18331,11 @@ fn __exr_char_is_control<G>(c: char) -> bool {
 }
 
 fn __exr_char_is_uppercase<G>(c: char) -> bool {
-    let u = c as u32;
-    (u >= 65 && u <= 90) || (u >= 0xC0 && u <= 0xDE && u != 0xD7) || (u >= 0x391 && u <= 0x3A9) || (u >= 0x410 && u <= 0x42F)
+    __exr_char_case_properties(c) & 1 != 0
 }
 
 fn __exr_char_is_lowercase<G>(c: char) -> bool {
-    let u = c as u32;
-    (u >= 97 && u <= 122) || u == 0xAA || u == 0xB5 || u == 0xBA || (u >= 0xDF && u <= 0xFF && u != 0xF7)
-        || (u >= 0x3B1 && u <= 0x3C9) || (u >= 0x430 && u <= 0x44F)
+    __exr_char_case_properties(c) & 2 != 0
 }
 
 fn __exr_char_to_digit<G>(c: char, radix: u32) -> Option<u32> {
@@ -18254,20 +18406,22 @@ fn __exr_char_lower1<G>(c: char) -> char {
     unsafe { __exr_char_from_u32(r) }
 }
 
-// `c.to_uppercase()` / `to_lowercase()`: 1 文字のイテレータ (`.next()` / `collect` / `{}`)
+// `c.to_uppercase()` / `to_lowercase()` can yield up to three scalar values.
 pub struct ToCase {
-    c: char,
-    done: bool,
+    values: [char; 3],
+    at: usize,
+    len: usize,
 }
 
 impl Iterator for ToCase {
     type Item = char;
     fn next(&mut self) -> Option<char> {
-        if self.done {
+        if self.at == self.len {
             None
         } else {
-            self.done = true;
-            Some(self.c)
+            let c = self.values[self.at];
+            self.at += 1;
+            Some(c)
         }
     }
 }
@@ -18275,17 +18429,67 @@ impl Iterator for ToCase {
 impl Display for ToCase {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let mut s = String::new();
-        s.push(self.c);
+        let mut at = self.at;
+        while at < self.len {
+            s.push(self.values[at]);
+            at += 1;
+        }
         f.pad(s.as_str())
     }
 }
 
+fn __exr_char_case(c: char, table: &[u8], multi: &[u8]) -> ToCase {
+    // Each row is a start scalar, a count and stride, and a mapped start or expansion offset.
+    let mut lo = 0usize;
+    let mut hi = table.len() / 7;
+    let c0 = c as u32;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let row = mid * 7;
+        let key = __exr_char_read_u24(table, row);
+        let start = key & 0x1FFFFF;
+        let span = table[row + 3];
+        let stride = if span & 128 != 0 { 2 } else { 1 };
+        let end = start + (span & 127) as u32 * stride;
+        if c0 < start {
+            hi = mid;
+        } else if c0 > end {
+            lo = mid + 1;
+        } else {
+            let mapped = __exr_char_read_u24(table, row + 4);
+            if key & 0x800000 != 0 {
+                let at = mapped as usize;
+                let first = __exr_char_read_u24(multi, at);
+                let second = __exr_char_read_u24(multi, at + 3);
+                let third = __exr_char_read_u24(multi, at + 6);
+                let values = unsafe { [__exr_char_from_u32(first), __exr_char_from_u32(second), __exr_char_from_u32(third)] };
+                return ToCase { values, at: 0, len: if third == 0 { 2 } else { 3 } };
+            }
+            let offset = c0 - start;
+            if offset % stride == 0 {
+                let scalar = unsafe { __exr_char_from_u32(mapped + offset) };
+                return ToCase { values: [scalar, '\0', '\0'], at: 0, len: 1 };
+            }
+            break;
+        }
+    }
+    ToCase { values: [c, '\0', '\0'], at: 0, len: 1 }
+}
+
 fn __exr_char_to_uppercase<G>(c: char) -> ToCase {
-    ToCase { c: __exr_char_upper1::<()>(c), done: false }
+    if c.is_ascii() {
+        ToCase { values: [c.to_ascii_uppercase(), '\0', '\0'], at: 0, len: 1 }
+    } else {
+        __exr_char_case(c, __EXR_CHAR_UPPERCASE, __EXR_CHAR_UPPERCASE_MULTI)
+    }
 }
 
 fn __exr_char_to_lowercase<G>(c: char) -> ToCase {
-    ToCase { c: __exr_char_lower1::<()>(c), done: false }
+    if c.is_ascii() {
+        ToCase { values: [c.to_ascii_lowercase(), '\0', '\0'], at: 0, len: 1 }
+    } else {
+        __exr_char_case(c, __EXR_CHAR_LOWERCASE, __EXR_CHAR_LOWERCASE_MULTI)
+    }
 }
 
 // `c.escape_unicode()` / `c.escape_default()`: the escape's characters (`.next()` / `collect` / `{}`)
@@ -18547,6 +18751,87 @@ fn __exr_is_space<G>(b: u8) -> bool {
 
 fn __exr_str_split<G>(s: &str, c: char) -> Split {
     Split { p: s.as_ptr(), len: s.len(), i: 0, sep: c as u8, mode: 0, done: false, bk: false }
+}
+
+// `s.split(['.', '-'])`: the iterator keeps the pattern by value, including borrowed patterns.
+pub trait __SplitCharsPattern {
+    fn __split_chars(&self) -> &[char];
+}
+
+impl<const N: usize> __SplitCharsPattern for [char; N] {
+    fn __split_chars(&self) -> &[char] {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> __SplitCharsPattern for &[char; N] {
+    fn __split_chars(&self) -> &[char] {
+        (*self).as_slice()
+    }
+}
+
+impl __SplitCharsPattern for &[char] {
+    fn __split_chars(&self) -> &[char] {
+        *self
+    }
+}
+
+#[derive(Clone)]
+pub struct SplitChars<'a, P> {
+    text: &'a str,
+    pattern: P,
+    front: usize,
+    back: usize,
+    done: bool,
+}
+
+impl<'a, P: __SplitCharsPattern> Iterator for SplitChars<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let chars = self.pattern.__split_chars();
+        let ptr = self.text.as_ptr();
+        let start = self.front;
+        let mut it = CharIndices { ptr: ptr, i: start, len: self.back };
+        while let Some((i, c)) = it.next() {
+            if chars.contains(&c) {
+                self.front = it.i;
+                return Some(__exr_sub::<()>(unsafe { ptr.add(start) }, i - start));
+            }
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { ptr.add(start) }, self.back - start))
+    }
+}
+
+impl<'a, P: __SplitCharsPattern> DoubleEndedIterator for SplitChars<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let chars = self.pattern.__split_chars();
+        let ptr = self.text.as_ptr();
+        let end = self.back;
+        let mut it = CharIndices { ptr: ptr, i: self.front, len: end };
+        while let Some((i, c)) = it.next_back() {
+            if chars.contains(&c) {
+                self.back = i;
+                let after = i + __exr_char_len_utf8::<()>(c);
+                return Some(__exr_sub::<()>(unsafe { ptr.add(after) }, end - after));
+            }
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { ptr.add(self.front) }, end - self.front))
+    }
+}
+
+impl<'a, P: __SplitCharsPattern> FusedIterator for SplitChars<'a, P> {}
+
+fn __exr_str_split_chars<'a, P: __SplitCharsPattern>(s: &'a str, pattern: P) -> SplitChars<'a, P> {
+    SplitChars { text: s, pattern: pattern, front: 0, back: s.len(), done: false }
 }
 
 // `s.split(|c| ..)`: 条件に合う文字で区切る
@@ -19481,6 +19766,34 @@ pub fn __core_metadata<P>(path: P) -> Result<Metadata, IoError> {
     Ok(m)
 }
 
+fn __exr_buf_read_line<B: BufRead + ?Sized>(reader: &mut B, line: &mut String) -> Result<usize, IoError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let result = loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                if e.code == 4 && (e.os || e.cx != 0) { continue; }
+                break Err(e);
+            }
+        };
+        if chunk.is_empty() { break Ok(bytes.len()); }
+        let mut n = 0;
+        while n < chunk.len() && chunk[n] != b'\n' { n += 1; }
+        let found = n < chunk.len();
+        if found { n += 1; }
+        bytes.extend_from_slice(&chunk[..n]);
+        reader.consume(n);
+        if found { break Ok(bytes.len()); }
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => { line.push_str(&text); result }
+        Err(_) => match result {
+            Err(e) => Err(e),
+            Ok(_) => Err(IoError { code: -1, os: false, cx: 0 }),
+        },
+    }
+}
+
 // (Read's read_to_end / read_to_string, here at the end, where a program that uses none of them gets no lines of theirs)
 fn __exr_read_to_end<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> Result<usize, IoError> {
     let start = buf.len();
@@ -20058,11 +20371,17 @@ fn __exr_fmt_pointer<T: Pointer>(x: &T, f: &mut Formatter) {
 }
 
 // `std::time::Instant`: CLOCK_MONOTONIC's time (through the threads' `__exr_clock_gettime`)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
     // (CLOCK_MONOTONIC's time plus __EXR_INSTANT_BASE: an Instant before the clock's origin, `now - 1 day` on a
     // machine up for an hour, as std's signed seconds can)
     __in_d: Duration,
+}
+
+impl Hash for Instant {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.__in_d.hash(state);
+    }
 }
 
 const __EXR_INSTANT_BASE: u64 = 4294967296;

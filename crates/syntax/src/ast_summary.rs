@@ -2539,6 +2539,7 @@ fn ret_from(sig: &PSig) -> u64 {
 /// every lifetime in scope (the arguments' elided ones too) unless `use<..>` lists them; 2021 only those its bounds
 /// name (`impl Display + 'a`). 0 (not known) for another opaque result, or more than 31 arguments
 fn opaque_from(sig: &PSig) -> u64 {
+    use crate::parse::GArg;
     let Some(PTy::Impl(bs)) = &sig.ret else { return 0 };
     let mut inputs: Vec<&PTy> = vec![];
     if let Some(r) = &sig.recv_ty {
@@ -2549,12 +2550,36 @@ fn opaque_from(sig: &PSig) -> u64 {
         return 0;
     }
     // (`use<'a, T>`: parsed as a bound named `use`)
-    let used: Option<Vec<String>> = bs.iter().find_map(|b| match b {
-        Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => {
-            Some(p.segs[0].args.iter().filter_map(|a| if let crate::parse::GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect())
-        }
+    let used = bs.iter().find_map(|b| match b {
+        Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => Some(p.segs[0].args.as_slice()),
         _ => None,
     });
+    let callable = |bounds: &[Bound]| bounds.iter().any(|b| {
+        matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.fn_args.is_some()
+            && matches!(s.name.as_str(), "FnOnce" | "FnMut" | "Fn")))
+    });
+    fn type_name(t: &PTy) -> Option<&str> {
+        let PTy::Path(None, p) = t else { return None };
+        let [seg] = p.segs.as_slice() else { return None };
+        (!p.global && seg.args.is_empty() && seg.fn_args.is_none()).then_some(seg.name.as_str())
+    }
+    // A callable passed by value can be held by an opaque return even when
+    // the argument has no lifetime written in the signature.
+    let captured_callable = |t: &PTy| {
+        if let PTy::Impl(bounds) = t {
+            return used.is_none() && callable(bounds);
+        }
+        let Some(name) = type_name(t) else { return false };
+        if used.is_some_and(|args| !args.iter().any(|a| matches!(a, GArg::Ty(t) if type_name(t) == Some(name)))) {
+            return false;
+        }
+        let declared = sig.generics.params.iter().find_map(|param| match param {
+            GParam::Ty(n, bounds, _) if n == name => Some(bounds),
+            _ => None,
+        });
+        declared.is_some_and(|bounds| callable(bounds) || sig.generics.preds.iter().any(|(t, bounds)| type_name(t) == Some(name) && callable(bounds)))
+    };
+    let captured_mask = inputs.iter().enumerate().filter(|(_, t)| captured_callable(t)).fold(0, |mask, (i, _)| mask | 1 << i);
     let mut named: Vec<String> = vec![];
     for b in bs {
         match b {
@@ -2580,12 +2605,12 @@ fn opaque_from(sig: &PSig) -> u64 {
     };
     let (m24, m21) = match &used {
         Some(u) => {
-            let m = mask(&|l: &[String], _: bool| l.iter().any(|x| u.contains(x)));
+            let m = mask(&|l: &[String], _: bool| l.iter().any(|x| u.iter().any(|a| matches!(a, GArg::Lifetime(n) if n == x))));
             (m, m)
         }
         None => (mask(&|l: &[String], e: bool| e || !l.is_empty()), mask(&|l: &[String], _: bool| l.iter().any(|x| named.contains(x)))),
     };
-    crate::types::OPAQUE_FROM | m24 | m21 << 31
+    crate::types::OPAQUE_FROM | (m24 | captured_mask) | (m21 | captured_mask) << 31
 }
 
 /// A bound's reading, kept by its text for the thread: the readers below parse the bound as a file of its own each
@@ -3866,7 +3891,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 continue;
             }
             if let Some(s) = p.segs.last() {
-                if !matches!(s.name.as_str(), "Sized" | "Send" | "Sync" | "Copy" | "Clone" | "Unpin" | "Any" | "Debug" | "Display") {
+                if !matches!(s.name.as_str(), "Sized" | "Send" | "Sync" | "Copy" | "Clone" | "Unpin" | "Any") {
                     sup.push(s.name.clone());
                 }
                 if matches!(s.name.as_str(), "Copy" | "Clone") {

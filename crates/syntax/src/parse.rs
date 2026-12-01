@@ -535,6 +535,134 @@ pub fn expr_pos(e: &Expr) -> Pos {
 
 /// An error at e (`line:col: msg`, the line in the item's own text, which the caller places), or with no position
 /// when e has none
+/// A closure trait's segment under a binder of its own (`for<'b> Fn(&'b u8) -> &'b u8`) with the binder's lifetimes
+/// erased (`Fn(&u8) -> &u8`), where lifetime elision gives the same signature: each of them is the lifetime of one
+/// reference among the parameters, those of no two, and the result's references name one of them only when the
+/// parameters have one lifetime in all. Unchanged otherwise (one of them in a path's arguments, a nested fn type ..)
+fn erase_elidable_binder(seg: &mut Seg, lts: &[String]) {
+    #[derive(Default)]
+    struct Lts {
+        named: Vec<String>,
+        elided: usize,
+        // (a lifetime not of a reference, or a type whose lifetimes this does not read)
+        opaque: bool,
+    }
+    fn walk(t: &Ty, o: &mut Lts, depth: u32) {
+        if depth > 16 {
+            o.opaque = true;
+            return;
+        }
+        match t {
+            Ty::Ref(l, _, i) => {
+                match l {
+                    Some(l) => o.named.push(l.clone()),
+                    None => o.elided += 1,
+                }
+                walk(i, o, depth + 1);
+            }
+            Ty::Ptr(_, i) | Ty::Slice(i) => walk(i, o, depth + 1),
+            Ty::Array(i, _) => walk(i, o, depth + 1),
+            Ty::Tuple(ts) => ts.iter().for_each(|t| walk(t, o, depth + 1)),
+            Ty::Path(None, p) => {
+                for sg in &p.segs {
+                    if sg.fn_args.is_some() {
+                        o.opaque = true;
+                    }
+                    for a in &sg.args {
+                        match a {
+                            GArg::Ty(a) | GArg::Bind(_, a) => walk(a, o, depth + 1),
+                            GArg::Lifetime(_) => o.opaque = true,
+                            GArg::Const(_) => {}
+                        }
+                    }
+                }
+            }
+            Ty::Never | Ty::Infer => {}
+            _ => o.opaque = true,
+        }
+    }
+    let Some((ps, r)) = seg.fn_args.as_ref() else { return };
+    if lts.is_empty() || !seg.args.is_empty() {
+        return;
+    }
+    let mut inp = Lts::default();
+    ps.iter().for_each(|t| walk(t, &mut inp, 0));
+    let mut out = Lts::default();
+    if let Some(r) = r {
+        walk(r, &mut out, 0);
+    }
+    if inp.opaque || out.opaque {
+        return;
+    }
+    let bound = |l: &String| lts.contains(l);
+    // (each binder lifetime the lifetime of one parameter reference: elision gives each its own)
+    for l in lts {
+        if inp.named.iter().filter(|x| *x == l).count() != 1 {
+            return;
+        }
+    }
+    // (the result's: elision ties them to the parameters' one lifetime, so only where there is one)
+    if out.named.iter().any(bound) {
+        if inp.named.len() + inp.elided != 1 || out.named.iter().any(|l| !bound(l)) || out.elided > 0 {
+            return;
+        }
+    } else if out.elided > 0 && inp.named.len() + inp.elided == 1 {
+        // (`for<'a> Fn(&'a u8) -> &u8` is already elision's)
+    }
+    fn clear(t: &mut Ty, lts: &[String]) {
+        match t {
+            Ty::Ref(l, _, i) => {
+                if l.as_ref().is_some_and(|x| lts.contains(x)) {
+                    *l = None;
+                }
+                clear(i, lts);
+            }
+            Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => clear(i, lts),
+            Ty::Tuple(ts) => ts.iter_mut().for_each(|t| clear(t, lts)),
+            Ty::Path(None, p) => {
+                for sg in &mut p.segs {
+                    for a in &mut sg.args {
+                        if let GArg::Ty(a) | GArg::Bind(_, a) = a {
+                            clear(a, lts);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // (the text, as display spaces it: `Fn(& 'b u8)` loses `'b `)
+    let mut text = seg.text.clone();
+    for l in lts {
+        let mut outs = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(i) = rest.find(l.as_str()) {
+            let after = &rest[i + l.len()..];
+            let boundary = !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let before = rest[..i].trim_end();
+            if boundary && before.ends_with('&') {
+                outs.push_str(&rest[..i]);
+                rest = after.strip_prefix(' ').unwrap_or(after);
+            } else {
+                outs.push_str(&rest[..i + l.len()]);
+                rest = after;
+            }
+        }
+        outs.push_str(rest);
+        text = outs;
+    }
+    if lts.iter().any(|l| text.contains(&format!("{l} ")) || text.contains(&format!("{l})")) || text.contains(&format!("{l},")) || text.ends_with(l.as_str())) {
+        return;
+    }
+    if let Some((ps, r)) = seg.fn_args.as_mut() {
+        ps.iter_mut().for_each(|t| clear(t, lts));
+        if let Some(r) = r {
+            clear(r, lts);
+        }
+    }
+    seg.text = text;
+}
+
 /// where_clause's E0261 of a predicate whose type (tokens ty) declares lifetimes in a binder of its own (`dyn
 /// for<'a> ..`, `for<'a> fn(..)`) that its bounds (tokens bs) use outside any binder that declares them: neither the
 /// predicate's (`binder`), the item's (g), nor one within the bounds (`: for<'a> Tr<'a>`)
@@ -1448,7 +1576,10 @@ impl Parser {
             } else if self.punct_at(0, "::") && self.punct_at(2, "<") {
                 self.i += 3;
                 seg.args = self.generic_args()?;
-            } else if in_ty && self.is_open("(") && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") {
+            } else if in_ty && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+                && (self.is_open("(") || self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "("))
+            {
+                if self.punct_at(0, "::") { self.i += 2; }
                 self.i += 1;
                 let mut ps = Vec::new();
                 while !self.is_close() {
@@ -1461,7 +1592,13 @@ impl Parser {
                 let ret = if self.eat_punct("->") { Some(Box::new(self.ty_no_bounds()?)) } else { None };
                 seg.fn_args = Some((ps, ret));
             }
-            seg.text = self.tokens_text(st, self.i);
+            // Bound lookup uses the segment text as its key. Both spellings denote
+            // the same callable trait, including when used to construct a trait object.
+            seg.text = if seg.fn_args.is_some() && self.toks[st + 1].text == ":" {
+                format!("{}{}", seg.name, self.tokens_text(st + 3, self.i))
+            } else {
+                self.tokens_text(st, self.i)
+            };
             segs.push(seg);
             if self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.kind == TokKind::Ident) {
                 if !segs[segs.len() - 1].args.is_empty() {
@@ -1555,11 +1692,20 @@ impl Parser {
         let lts: Vec<String> = binder.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
         let framed = !lts.is_empty() && self.outer_bounds != 0;
         if framed {
-            self.hr_frames.push((lts, self.outer_bounds, self.in_params));
+            self.hr_frames.push((lts.clone(), self.outer_bounds, self.in_params));
         }
-        let r = self.path(true);
+        let mut r = self.path(true);
         if framed {
             self.hr_frames.pop();
+        }
+        // (`dyn for<'b> Fn(&'b u8)` is `dyn Fn(&u8)`: the binder's lifetimes erased where elision gives the same
+        // signature, so both are one type (codegen/issue-55976))
+        if framed && self.outer_bounds == 2 {
+            if let Ok(p) = &mut r {
+                if let Some(seg) = p.segs.last_mut() {
+                    erase_elidable_binder(seg, &lts);
+                }
+            }
         }
         self.pred_binder = pb;
         r
@@ -2487,6 +2633,46 @@ impl Parser {
 
     /// Keep the first validation error, at token `at` (see `deferred`)
     #[cold]
+    /// E0275 of a struct's where clause with no bounds whose type names the struct itself (`struct Bar where for<'a>
+    /// &'a mut Self:;`, `where Vec<Bar>:`): such a predicate asks that its type be well formed, which asks the struct's
+    /// where clauses again (rustc's "overflow evaluating whether `&'a mut Bar` is well-formed",
+    /// higher-ranked/trait-bounds/issue-95230.rs). The where clause read from token `from` to here
+    fn self_wf_overflow(&mut self, from: usize, n: &str) {
+        let end = self.i.min(self.toks.len());
+        if from >= end || self.toks[from].text != "where" {
+            return;
+        }
+        let mut depth = 0i32;
+        let mut start = from + 1;
+        for k in from + 1..end {
+            match self.toks[k].text.as_str() {
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                ">>" => depth -= 2,
+                "," if depth == 0 => start = k + 1,
+                ":" if depth == 0 => {
+                    let empty = self.toks.get(k + 1).is_none_or(|t| matches!(t.text.as_str(), "," | ";" | "{" | "(")) || k + 1 >= end;
+                    let names = self.toks[start..k].iter().any(|t| t.kind == TokKind::Ident && (t.text == "Self" || t.text == n));
+                    if empty && names {
+                        // (the type as rustc shows it: without the binder, `Self` by the struct's name)
+                        let mut a = start;
+                        if self.toks.get(a).is_some_and(|t| t.text == "for") && self.toks.get(a + 1).is_some_and(|t| t.text == "<") {
+                            while a < k && self.toks[a].text != ">" {
+                                a += 1;
+                            }
+                            a += 1;
+                        }
+                        let shown: Vec<String> = self.toks[a.min(k)..k].iter().map(|t| if t.text == "Self" { n.to_string() } else { t.text.clone() }).collect();
+                        let shown = norm_tokens(&shown.join(" ")).unwrap_or_else(|| shown.join(" "));
+                        self.defer(k, &format!("overflow evaluating whether `{shown}` is well-formed (E0275)"));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn defer(&mut self, at: usize, msg: &str) {
         if self.deferred.is_none() {
             if let Some(t) = self.toks.get(at) {
@@ -3618,9 +3804,13 @@ impl Parser {
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, true);
                 }
+                let w0 = self.i;
                 self.where_clause(&mut g)?;
+                self.self_wf_overflow(w0, &n);
                 let f = self.fields()?;
+                let w1 = self.i;
                 self.where_clause(&mut g)?;
+                self.self_wf_overflow(w1, &n);
                 self.eat_punct(";");
                 if kw == "union" {
                     return Ok(ItemKind::Union(n, g, f));

@@ -1130,6 +1130,41 @@ mod tests {
         assert!(out.contains("pub use error::Error;"), "{out}");
     }
 
+    #[test]
+    fn a_local_enum_shadows_a_module_trait_import() {
+        let src = r#"
+mod dep {
+    pub mod traits { pub trait Cast {} }
+    pub mod other { pub enum Cast { Variant } }
+    pub mod values { pub fn Cast() {} }
+    pub mod value_user {
+        use crate::values::Cast;
+        pub fn run() { enum Cast {} let call = Cast; call(); Cast(); }
+    }
+    pub mod user {
+        use crate::traits::Cast;
+        pub fn run() {
+            enum Cast {}
+            impl crate::traits::Cast for Cast {}
+            fn take<T: crate::traits::Cast>() {}
+            take::<Cast>();
+            {
+                use crate::other::Cast;
+                let _ = Cast::Variant;
+            }
+        }
+    }
+}
+"#;
+        let out = flatten_modules_in(src, &["dep".to_string()]).unwrap();
+        assert!(out.contains("enum Cast {}"), "{out}");
+        assert!(out.contains("impl dep__traits__Cast for Cast {}"), "{out}");
+        assert!(out.contains("take::<Cast>();"), "{out}");
+        assert!(out.contains("let call = dep__values__Cast;"), "{out}");
+        assert!(out.contains("dep__values__Cast();"), "{out}");
+        assert!(out.contains("dep__other__Cast::Variant"), "{out}");
+    }
+
     /// A `self` entry brings the type namespace only (#254 review): `use crate::a::m::{self};` is the module m, not a's
     /// fn m beside it, so `m()` is the one a glob brings
     #[test]
@@ -2061,6 +2096,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
         let c = s[i];
         if c.is_ascii_whitespace() {
             i += 1;
+            while i < n && s[i].is_ascii_whitespace() { i += 1; }
             continue;
         }
         if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
@@ -2094,6 +2130,7 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
         }
         if is_ident_start(c) {
             let st = i;
+            i += 1;
             while i < n && is_ident_cont(s[i]) {
                 i += 1;
             }
@@ -3848,6 +3885,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt", b"Error") => NS_ANY,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        (b"process", b"abort") => NS_VALUE,
         _ => 0,
     }
 }
@@ -5253,6 +5291,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             k = b;
         }
     }
+    // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
+    // declarations, which have no value constructor of their own, until the item hoister runs.
+    let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -5297,6 +5338,18 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 stack.pop();
             } else {
                 out[k] = stack.last().copied().unwrap_or(false);
+                if !out[k] && toks[k].0 == 0 && matches!(tok(k), b"enum" | b"trait" | b"type" | b"union")
+                    && k + 1 < toks.len() && toks[k + 1].0 == 0 && !def_tok[k + 1]
+                {
+                    let sc = scope_of(k);
+                    let block = block_of[k];
+                    let own = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
+                    if block != own {
+                        if let Some(&end) = close_at.get(&block) {
+                            block_types.entry(tok(k + 1)).or_default().push((block, end, sc));
+                        }
+                    }
+                }
             }
         }
         out
@@ -5359,6 +5412,17 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             segs.push(tok(jj).to_vec());
         }
         let sc = scope_of(k);
+        let block_type = !leading && !block_types.is_empty() && block_types.get(tok(k)).is_some_and(|defs| {
+            let nearest = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max();
+            nearest.is_some_and(|at| {
+                !block_alias.iter().chain(&block_mods).any(|&(start, end, ref name, _, module)| at < start && start < k && k < end && module == sc && name.as_slice() == tok(k))
+                    && !block_imports.iter().any(|&(start, end, ref name, _, module, ns)| at < start && start < k && k < end && module == sc && ns & NS_TYPE != 0 && name.as_slice() == tok(k))
+            })
+        });
+        if block_type && j > k {
+            k = j + 1;
+            continue;
+        }
         // (a type's place looks only at types: `*mut stat` beside `fn stat` is the struct a glob brings. Not a path a `(`
         //  follows, after its last segment: a call, `0 < dep::f()`)
         let call = j + 1 < toks.len() && (is_sym(j + 1, b'(') || is_sym(j + 1, b'!'));
@@ -5517,6 +5581,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // (and so is a `where` clause's bounded name, `where Ident: PartialEq<I>`: a type)
             let w = if j > k || (want == NS_ANY && next_colon && !is_def && in_where()) { NS_TYPE } else { want };
             let w = if w == NS_ANY && !is_def && names.split_ns(sc, n) && !(k >= 1 && (value_place() || call_arg())) { NS_TYPE } else { w };
+            let w = if block_type && w != NS_VALUE {
+                if w == NS_ANY && k >= 1 && (value_place() || call_arg()) {
+                    NS_VALUE
+                } else {
+                    k += 1;
+                    continue;
+                }
+            } else {
+                w
+            };
             // (in the place's namespaces: a block's `use crate::a::E::{self};` is the type, not the call `E()` nor the
             //  value of `let f = E;` (a value's place, as for a primitive's name above). A type's place that finds none
             //  takes any, as `lookup` does, but not for a primitive's name)

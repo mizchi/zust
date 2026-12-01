@@ -1055,6 +1055,18 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) 
     Some(format!("{line}:{}: no rules expected `{what}`", col + 1))
 }
 
+/// The rule expansion selects, used to locate a parse error in the selected transcriber.
+pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
+    let args: Vec<_> = TokenStream::from_str(arguments).ok()?.into_iter().collect();
+    let rules = parse_rules(definition).ok()?;
+    FRAG_FATAL.with(|fatal| {
+        let previous = fatal.replace(false);
+        let selected = rules.iter().position(|r| !fatal.get() && match_pat(&r.pat, &args, &mut HashMap::default()));
+        fatal.set(previous);
+        selected
+    })
+}
+
 fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>) -> bool {
     match match_prefix(pat, toks, binds, None, true) {
         Some(n) => n == toks.len(),
@@ -1997,6 +2009,7 @@ fn split_items(body: &str) -> Option<(String, String)> {
         let is_item = k < n && toks[k].0 == 0 && KW.contains(&tk(k));
         // (`static` / `type` / `use` end at the `;`; the others at it or at their first `{ .. }`)
         let semi_only = k < n && matches!(tk(k), b"static" | b"type" | b"use");
+        let block_item = is_item && !semi_only;
         // (a braced macro call is a statement by itself, `crate::m! { .. }`, up to its `}`: not on to the items after it)
         let braced_call = !is_item && {
             let mut c = k;
@@ -2011,13 +2024,22 @@ fn split_items(body: &str) -> Option<(String, String)> {
         // the statement's end
         let mut j = k.max(st);
         let mut d = 0i32;
+        let mut angles = 0u32;
         let mut end = n;
         while j < n {
-            if sym(j, b'(') || sym(j, b'[') || sym(j, b'{') {
+            if block_item && d == 0 && sym(j, b'<') {
+                angles += 1;
+            } else if angles > 0 && d == 0 && sym(j, b'>') {
+                let at = toks[j].1;
+                if at == 0 || !matches!(b[at - 1], b'-' | b'=') {
+                    angles -= 1;
+                }
+            } else if sym(j, b'(') || sym(j, b'[') || sym(j, b'{') {
                 d += 1;
             } else if sym(j, b')') || sym(j, b']') || sym(j, b'}') {
                 d -= 1;
-                if d == 0 && sym(j, b'}') && ((is_item && !semi_only) || braced_call) {
+                // A const argument can contain a block before the actual item body.
+                if d == 0 && angles == 0 && sym(j, b'}') && (block_item || braced_call) {
                     end = if sym(j + 1, b';') { j + 2 } else { j + 1 };
                     break;
                 }
@@ -3882,6 +3904,27 @@ mod env_tests {
         let norm: String = out.split_whitespace().collect();
         assert!(!norm.contains("({"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    #[test]
+    fn statement_expansion_keeps_const_arguments_in_impl_headers() {
+        let source = r#"
+trait Field<F, const VARIANT: u32, const INDEX: u32> { fn get() -> u32; }
+const VARIANT: u32 = 0;
+macro_rules! field_id { ($slot:literal) => { $slot }; }
+macro_rules! tuple_impl {
+    ($slot:literal) => {
+        impl<T> Field<fn() -> u32, { crate::VARIANT }, { field_id!($slot) }> for (T,) {
+            #[inline]
+            fn get() -> u32 { $slot }
+        }
+    }
+}
+const _: () = { tuple_impl!(3); };
+fn main() { println!("{}", <(u8,) as Field<fn() -> u32, 0, 3>>::get()); }
+"#;
+        let expanded = expand_cfg(source, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        assert!(crate::parse::parse_file(&expanded).is_ok(), "{expanded}");
     }
 
     /// A body's `let x: ::std::primitive::u8` binds x (the annotation's `:` stands alone before the type's `::`), so
