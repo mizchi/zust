@@ -65,7 +65,14 @@ fn owner_shadow() -> u8 {
     impl Light { const Red: crate::Light = crate::Light::Blue; }
     match red_light { crate::Light::Red => 7, _ => 0 }
 }
+mod traffic { pub enum Signal { Red = 8 } }
+fn imported_owner() -> u8 {
+    use Light::Red as choice;
+    use traffic::Signal as Light;
+    choice as u8
+}
 fn main() {
+    println!("{}", imported_owner());
     println!("{}", owner_shadow());
     println!("{}", item_shadow());
     println!("{} {}", grouped(Light::Blue), grouped(Light::Yellow));

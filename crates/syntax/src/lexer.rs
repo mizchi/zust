@@ -5595,6 +5595,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // (the namespaces of the names `use` imports: (scope, name) -> namespaces)
     let mut import_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
+    // A variant's owner can itself be a type import, including a subsequent use or a re-export.
+    let mut pending_variants = vec![];
     let final_globs = globs.clone();
     let use_names = names_with!(&final_globs, &no_imports);
     let mut k = 0;
@@ -5690,34 +5692,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 outer == module_brace(scope_of(mods[m].1.saturating_sub(1)))
                     || close_at.get(&outer).is_some_and(|&end| outer < k && k < end)
             }).map(|m| (m, def_ns.get(&(m, name[0].clone())).copied().unwrap_or(NS_ANY) & want));
-            // An explicitly renamed variant belongs to the use's module or block. Qualify it
-            // before flattening erases that scope, so a sibling can still bind the same name.
-            if found.is_none() && variant_aliases && local != name[0] {
-                let (en, modules) = mpath.split_last().unwrap();
-                let root = crate_root(sc);
-                let scope = if modules.is_empty() {
-                    let mut block = block_of[k];
-                    loop {
-                        if enum_variants.contains_key(&(block, en.clone())) { break Some((sc, block)); }
-                        if block == own_brace || block == usize::MAX { break Some((root, module_brace(root))); }
-                        block = block_of[block];
-                    }
-                } else {
-                    resolve_path(sc, modules, k, &use_names, use_lead(k)).map(|m| (m, module_brace(m)))
-                };
-                if let Some((parent, block, &record)) = scope.and_then(|(m, b)| enum_variants.get(&(b, en.clone()))?.get(&name[0]).map(|r| (m, b, r))) {
-                    let mut qualified = if block == module_brace(parent) { renamed_in(parent, en).unwrap_or_else(|| en.clone()) } else { en.clone() };
-                    if block == module_brace(parent) {
-                        // A local type, generic or import can shadow any module-owned enum.
-                        // After flattening its definition is rooted at the crate level.
-                        qualified.splice(..0, b"crate::".iter().copied());
-                    }
-                    qualified.extend_from_slice(b"::");
-                    qualified.extend_from_slice(&name[0]);
-                    if record { record_variant_paths.insert(qualified.clone()); } else { value_variant_aliases.insert(local.clone()); }
-                    add(local, qualified, if record { NS_TYPE } else { NS_VALUE });
-                    continue;
-                }
+            // Defer variant owners until their type imports have been resolved.
+            if found.is_none() && variant_aliases {
+                pending_variants.push((sc, k, in_block, mpath.to_vec(), name[0].clone(), local));
+                continue;
             }
             if let Some((m, ns)) = found.filter(|f| f.1 != 0) {
                 if let Some(nn) = renamed_in(m, &name[0]) {
@@ -5795,7 +5773,60 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
         pending = rest;
         if found_any.is_empty() {
-            break;
+            if pending_variants.is_empty() { break; }
+            let names = names_with!(&final_globs, &map);
+            // Flattened type names identify module-owned enums, including ones reached through imports.
+            let mut owners = LMap::default();
+            for ((block, en), variants) in &enum_variants {
+                let parent = if *block == usize::MAX { usize::MAX } else { scope_of(*block + 1) };
+                if *block == module_brace(parent) {
+                    owners.insert(renamed_in(parent, en).unwrap_or_else(|| en.clone()), variants);
+                }
+            }
+            for (sc, k, in_block, mpath, variant, local) in std::mem::take(&mut pending_variants) {
+                let (en, modules) = mpath.split_last().unwrap();
+                let imported = |nn: Vec<u8>| owners.get(&nn)?.get(&variant).map(|&record| (nn, true, record));
+                let module_owner = |m| match names.item_at(sc, m, en, NS_TYPE) {
+                    GlobHit::Item(nn, _) => imported(nn),
+                    GlobHit::Own(m) => imported(renamed_in(m, en).unwrap_or_else(|| en.clone())),
+                    _ => None,
+                };
+                let owner = if modules.is_empty() {
+                    let mut block = block_of[k];
+                    loop {
+                        if block == module_brace(sc) || block == usize::MAX {
+                            break module_owner(sc).or_else(|| module_owner(crate_root(sc)));
+                        }
+                        if let Some(variants) = enum_variants.get(&(block, en.clone())) {
+                            break variants.get(&variant).map(|&record| (en.clone(), false, record));
+                        }
+                        if let Some(i) = block_imports.iter().find(|i| i.0 == block && i.2 == *en && i.5 & NS_TYPE != 0) {
+                            break imported(i.3.clone());
+                        }
+                        block = block_of[block];
+                    }
+                } else {
+                    resolve_path(sc, modules, k, &names, use_lead(k)).and_then(module_owner)
+                };
+                let Some((mut qualified, rooted, record)) = owner else { continue };
+                if rooted { qualified.splice(..0, b"crate::".iter().copied()); }
+                qualified.extend_from_slice(b"::");
+                qualified.extend_from_slice(&variant);
+                let ns = if record {
+                    record_variant_paths.insert(qualified.clone());
+                    NS_TYPE
+                } else {
+                    value_variant_aliases.insert(local.clone());
+                    NS_VALUE
+                };
+                if let Some((o, c)) = in_block {
+                    block_imports.push((o, c, local, qualified, sc, ns));
+                } else {
+                    import_ns.insert((sc, local.clone()), ns);
+                    imports.push((sc, local, qualified));
+                }
+            }
+            continue;
         }
         for (sc, k2, n2, other) in seconds {
             import_ns.insert((sc, k2.clone()), other);
