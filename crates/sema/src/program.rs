@@ -725,6 +725,9 @@ pub struct Program {
     /// checked_mul(&self, ..) }`, rustls-pki-types'): on a value of a type parameter, the bound's, not the number's own
     /// (#306). With ref_dispatch, what turns on the generic types of a body's values (gen_tracked)
     pub num_trait_methods: FxSet<String>,
+    /// Method names shared by a user trait and an inherent impl. The generic body's
+    /// written receiver type decides these calls before monomorphization.
+    pub bound_inherent_methods: FxSet<String>,
     /// The associated consts a program trait declares of type Self, as `Trait::NAME` (`trait H { const ZERO: Self; }`):
     /// `T::ZERO` of a `T: H` is a value of T (gen_ty), not a `const N: u32`'s
     pub self_consts: FxSet<String>,
@@ -1889,6 +1892,7 @@ impl Program {
             blanket_traits: Default::default(),
             ref_dispatch: FxMap::default(),
             num_trait_methods: FxSet::default(),
+            bound_inherent_methods: FxSet::default(),
             self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
@@ -5678,8 +5682,13 @@ impl Program {
     /// numbers are of std's traits)
     pub fn note_num_trait_methods(&mut self) {
         let mut out = FxSet::default();
+        let mut inherent = FxSet::default();
         for (i, sig) in self.sigs.iter().enumerate() {
             let own = self.item_of.get(i).copied().flatten().is_some_and(|it| it < self.prelude_from);
+            if own && sig.has_self && sig.impl_trait.is_none() && matches!(sig.self_ty, Some(Ty::Struct(_))) {
+                let name = self.names[i].rsplit("::").next().unwrap_or("");
+                inherent.insert(name.split('#').next().unwrap_or(name));
+            }
             if let (Some(t), Some(_), true, true) = (sig.self_ty, sig.impl_trait.as_ref(), sig.has_self, own) {
                 if t.is_int() || t.is_float() {
                     // (a later overload's name has a `#N` suffix, `u8::checked_mul#1`: the method's name without it)
@@ -5691,6 +5700,10 @@ impl Program {
                 }
             }
         }
+        self.bound_inherent_methods = self.user_traits.iter().filter_map(|tr| self.traits.get(tr)).flatten().filter_map(|&id| {
+            let name = self.names[id as usize].rsplit("::").next()?;
+            (self.sigs[id as usize].has_self && inherent.contains(name)).then(|| name.to_string())
+        }).collect();
         self.num_trait_methods = out;
     }
 

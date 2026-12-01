@@ -6180,6 +6180,7 @@ impl Cx<'_> {
             },
             _ => None,
         };
+        let mut explicit_impl = None;
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
             let n = p.segs.len();
@@ -6195,7 +6196,15 @@ impl Cx<'_> {
                 if !tys.is_empty() {
                     let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
                     if wa.len() == tys.len() {
-                        if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
+                        if let Some(st) = self.seg_self {
+                            let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
+                            explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
+                                self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
+                            });
+                        }
+                        if let Some(selected) = explicit_impl {
+                            id = selected;
+                        } else if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
                             let m = p.segs[1].name.as_str();
                             if let Some(d) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))) {
                                 id = d;
@@ -6366,6 +6375,12 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        if let Some(one) = explicit_impl {
+            // The qualified trait arguments fix the impl before literals are inferred.
+            chosen = one;
+            self.keep_overload.set(Some(one));
+            kept = true;
         }
         let id = chosen;
         let r = self.call_fn(id, None, &args, tf, expected, SP);
