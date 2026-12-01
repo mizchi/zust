@@ -8559,6 +8559,11 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     errors_at("trait T<'a> {}\npub fn f<'a>(v: &'a dyn T) -> &'a dyn T<'static> { let local = v; local }\nfn main() {}\n", &[(2, "mismatched types")], "a local copied from an elided input");
     errors_at("trait T<'a> {}\nstruct S; impl<'a> T<'a> for S {}\nfn f<'a>(s: &'a S) -> &'a dyn T<'a> { let x: &dyn T<'_> = s; x }\nfn main() {}\n", &[], "explicit inference at concrete unsizing");
     assert!(check_ed("trait T<'a> {}\nfn f<'a>(s: &'a mut T<'a>) -> &'a mut dyn T<'a> { s }\nfn main() {}\n", 2015).is_empty());
+    let reb = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\n";
+    errors_at(&format!("{reb}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; &*x }}\nfn main() {{}}"), &[], "reborrow of a freshly unsized object");
+    let fixed = "trait T<'a> {} struct S; impl T<'static> for S {}\n";
+    errors_at(&format!("{fixed}fn f(s: &S) -> &dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the selected impl fixes the omitted argument to static");
+    errors_at(&format!("{fixed}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "")], "a fixed static argument cannot become an arbitrary lifetime");
     let obj = "trait T<'a,'b> {}\nstruct S;\n";
     let body = "pub fn f<'a,'b>(s: &'a S) -> &'a dyn T<'a,'b> { let x: &dyn T = s; x }\nfn main() {}\n";
     errors_at(&format!("{obj}impl<'a,'b> T<'a,'b> for S {{}}\n{body}"), &[], "each trait lifetime is independently selectable");

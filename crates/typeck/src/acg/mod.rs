@@ -2005,43 +2005,56 @@ impl Cx<'_> {
     /// An elided trait argument can be chosen at a concrete unsizing site if the
     /// selected impl accepts every choice. An argument already passed as a trait
     /// object has a fixed (possibly unnamed) lifetime.
-    fn fresh_dyn_lifetimes(&self, e: &Expr, target: Ty) -> bool {
+    fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<(Ty, bool)> {
         let obj = match target {
             Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) => s,
-            _ => return false,
+            _ => return None,
         };
-        let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return false };
+        let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return None };
         let (lifetimes, types) = args.split_at(args.iter().take_while(|l| l.starts_with('\'')).count());
-        if lifetimes.iter().any(|&l| l != "'_") { return false; }
-        if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) { return false; }
+        if lifetimes.iter().any(|&l| l != "'_") { return None; }
+        if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) { return None; }
         let expr = strip_paren(e);
         let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
         let local = match source {
             Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)),
             _ => None,
         };
-        if local.is_some_and(|(loc, _)| self.rg.fresh_dyn_locals.contains(&loc)) { return true; }
+        if self.dyn_input(source).is_some_and(|(root, _)| self.rg.fresh_dyn_locals.contains(&root)) {
+            return Some((target, true));
+        }
         // The inferred expression type may already include the destination coercion.
         let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
         let concrete = match (target, source_ty) {
             (Ty::Ref(_, _), Some(Ty::Ref(_, t))) | (Ty::Box(_), Some(Ty::Box(t))) if !matches!(t, Ty::Dyn(_)) => *t,
-            _ => return false,
+            _ => return None,
         };
         let mut type_args = Vec::with_capacity(types.len());
         for arg in types {
-            let Ok(Expr::Cast(_, ty)) = crate::parse::parse_expr(&format!("0 as {arg}")) else { return false };
-            let Ok(ty) = self.parse_ty(&ty) else { return false };
+            let Ok(Expr::Cast(_, ty)) = crate::parse::parse_expr(&format!("0 as {arg}")) else { return None };
+            let Ok(ty) = self.parse_ty(&ty) else { return None };
             type_args.push(ty);
         }
-        let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, name, (!types.is_empty()).then_some(type_args.as_slice())) else { return false };
-        let Some(head) = clause.head.as_ref() else { return false };
-        !head.trait_lts.is_empty() && (lifetimes.is_empty() || lifetimes.len() == head.trait_lts.len())
-            && head.self_slots.iter().all(|&s| s == crate::types::R_ELIDED_ADT)
+        let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, name, (!types.is_empty()).then_some(type_args.as_slice())) else { return None };
+        let Some(head) = clause.head.as_ref() else { return None };
+        if head.trait_lts.is_empty() || !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
+        if head.trait_lts.contains(&crate::types::R_STATIC) {
+            // The impl fixes these positions even if they were omitted at the coercion site.
+            let mut params: Vec<_> = head.trait_lts.iter().map(|&lt| if lt == crate::types::R_STATIC { "'static" } else { "'_" }).collect();
+            params.extend(types.iter().copied());
+            let suffix = &obj[crate::types::dyn_autos(obj).0.len()..];
+            let text = crate::parse::norm_tokens(&format!("{name}<{}>{suffix}", params.join(",")))?;
+            let inner = intern(Ty::Dyn(crate::types::intern_str(&text)));
+            let fixed = match target { Ty::Ref(m, _) => Ty::Ref(m, inner), Ty::Box(_) => Ty::Box(inner), _ => return None };
+            return Some((fixed, false));
+        }
+        let fresh = head.self_slots.iter().all(|&s| s == crate::types::R_ELIDED_ADT)
             && head.outlives.is_empty() && head.ty_outlives.is_empty()
             && head.trait_lts.iter().enumerate().all(|(i, &lt)| {
                 (lt as usize) < head.lts.len() && !head.trait_lts[..i].contains(&lt)
                     && !head.trait_args.iter().flatten().any(|&arg| arg == lt)
-            })
+            });
+        fresh.then_some((target, true))
     }
 
     /// Whether got is a trait object type that elides the lifetimes want names, and want's are the fn's own (its or
@@ -3602,7 +3615,9 @@ impl Cx<'_> {
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
                     let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
-                    let fresh_dyn = pat_mut(pat) == Some(false) && self.fresh_dyn_lifetimes(init, ty);
+                    let (ty, fresh_dyn) = if pat_mut(pat) == Some(false) {
+                        self.dyn_coercion_lifetimes(init, ty).unwrap_or((ty, false))
+                    } else { (ty, false) };
                     let origin = if pat_mut(pat) == Some(false) && matches!(ty, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_))) {
                         self.dyn_input(init)
                     } else { None };
