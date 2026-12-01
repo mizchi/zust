@@ -2424,6 +2424,23 @@ impl Inf<'_> {
                 return r;
             }
         }
+        // (`u16::try_from(x)` of a number or a char: `x.try_into()` into that integer type, as the lowering makes it, so
+        // that a method of its value is the integer's (flate2's `(u16::try_from(n).expect(..)).to_le_bytes()`). Not
+        // where the program implements TryFrom for that type)
+        if let (Expr::Path(None, p), [x]) = (f, args) {
+            if p.segs.len() == 2 && p.segs[1].name == "try_from" && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.struct_index.contains_key("Result") {
+                if let Some(t) = Ty::from_suffix(&p.segs[0].name).filter(|t| t.is_int()) {
+                    if !self.prog.index.contains_key(&format!("{}::try_from", p.segs[0].name)) {
+                        let r = self.method_call(x, "try_into", &vec![], &[]);
+                        let rb = self.prog.struct_index["Result"];
+                        let (tv, ev) = (self.known(t), self.var());
+                        let want = self.adt(rb, vec![tv, ev]);
+                        self.unify(r, want);
+                        return r;
+                    }
+                }
+            }
+        }
         // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
         // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
         // x's own type)
