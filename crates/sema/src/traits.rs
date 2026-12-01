@@ -104,6 +104,10 @@ pub struct Clause {
 #[derive(Default, Debug, Clone)]
 pub struct TraitDb {
     pub clauses: FxMap<String, Vec<Clause>>,
+    /// whether a clause's where clauses have one under a binder of its own (`impl<'s, T> Outer for &'s T where for<'a>
+    /// (&'a (), Self): Need`, which the driver adds with add_where): a method call of such an impl makes its obligation
+    /// (acg's method_hr_where)
+    pub hr_where: bool,
     /// the program's traits (only these are solved here; the rest are asked of `implements`)
     pub user: crate::fxhash::FxSet<String>,
     /// the traits the prelude declares: `implements` judges these exactly for scalars and plain structs
@@ -423,6 +427,7 @@ impl TraitDb {
     /// (`where T::Assoc: Foo`, `where (): Array<Element = &()>`): added to its clause; `all`: every one was read
     pub fn add_where(&mut self, item: usize, preds: Vec<Pred>, all: bool) {
         let lt = !preds.is_empty();
+        self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
         for cs in self.clauses.values_mut() {
             for c in cs.iter_mut().filter(|c| c.item == item) {
                 c.body.extend(preds.iter().cloned());

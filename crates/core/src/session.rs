@@ -17645,6 +17645,12 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                         out.push((x, n));
                     }
                 }
+                // (a generic associated type applied to type arguments, `T::Ty<dyn Inner>`: its base is the first part)
+                if let (Some(g), TySyn::Tuple(ps)) = (n.strip_prefix(crate::ast_types::GAT_PREFIX), &**b) {
+                    if let Some(TySyn::Named(x)) = ps.first() {
+                        out.push((x, g));
+                    }
+                }
                 shorthands(b, out);
             }
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => shorthands(i, out),

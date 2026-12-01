@@ -7748,3 +7748,12 @@ fn part90_closure_parameters_and_lets_are_well_formed() {
     errors_at("trait Bound {}\nimpl Bound for u32 {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[], "a bound that holds");
     errors_at("trait Bound {}\nimpl Bound for u8 {}\nimpl<'a> Bound for &'a u16 {}\ntrait Blanket {}\nimpl<T: Copy> Blanket for T {}\ntrait Wide {}\nimpl<T> Wide for Vec<T> {}\nstruct NeedsBound<T: Bound>(T);\nstruct NeedsBlanket<T: Blanket>(T);\nstruct NeedsWide<T: Wide>(T);\nstruct NeedsClone<T: Clone>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn generic<T: Bound>(x: T) -> NeedsBound<T> {\n    let y: NeedsBound<T> = NeedsBound(x);\n    y\n}\n\nfn main() {\n    constrain_inner(1u8, |&(), _| ());\n    let a: NeedsBound<u8> = NeedsBound(1);\n    let b: Option<NeedsBound<&u16>> = None;\n    let c: NeedsBlanket<u32> = NeedsBlanket(3);\n    let d: NeedsWide<Vec<String>> = NeedsWide(vec![]);\n    let e: NeedsClone<String> = NeedsClone(String::new());\n    let f = |x: NeedsBound<u8>, y: &NeedsBlanket<char>| x.0 as u32 + y.0 as u32;\n    let g: Box<NeedsBound<u8>> = Box::new(generic(2u8));\n    println!(\"{} {} {} {} {} {}\", a.0, b.is_none(), c.0, d.0.len(), e.0, f(NeedsBound(1), &NeedsBlanket('a')) + g.0 as u32);\n}\n", &[], "bounds that hold, by impls, blanket impls, the fn's parameters; std's traits not read");
 }
+
+#[test]
+fn part90_gat_shorthands_of_higher_ranked_bounds() {
+    // (`T::Ty<dyn Inner>` of `T: for<'r> Outer<'r>`, a generic associated type applied to type arguments: the trait's
+    // lifetime is the binder's, which nothing infers there (E0212, object-lifetime/object-lifetime-default-type-relative-
+    // gat.rs, rustc 1.97))
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
+}
