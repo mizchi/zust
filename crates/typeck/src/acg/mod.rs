@@ -4642,8 +4642,9 @@ fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// A type's text without its lifetimes, their commas and the angle brackets left empty, and without spaces: `dyn
-/// Bar<'a, ()>` and `dyn Bar<()>` are one, and so are `dyn Bar<'a>` and `dyn Bar`
+/// A type's text without its lifetimes, their commas and `+`s and the angle brackets left empty, and without spaces:
+/// `dyn Bar<'a, ()>` and `dyn Bar<()>` are one, and so are `dyn Bar<'a>` and `dyn Bar`, and `dyn Inner + 'r` and `dyn
+/// Inner`
 fn lifetimes_erased(x: &str) -> String {
     let mut out = String::with_capacity(x.len());
     let mut it = x.chars().peekable();
@@ -4657,7 +4658,10 @@ fn lifetimes_erased(x: &str) -> String {
         }
     }
     loop {
-        let n = out.replace("<,", "<").replace(",,", ",").replace(",>", ">").replace("<>", "");
+        let mut n = out.replace("<,", "<").replace(",,", ",").replace(",>", ">").replace("<>", "").replace("++", "+").replace("+>", ">").replace("+,", ",").replace("+)", ")");
+        if n.ends_with('+') {
+            n.pop();
+        }
         if n == out {
             return out;
         }

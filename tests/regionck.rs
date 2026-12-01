@@ -8489,6 +8489,12 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a, ()> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar<()>> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetimes for the callee's");
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m5(b: &dyn Bar<'_, u8>) -> u8 { g(b) }\nfn main() {}\n", &[(3, "mismatched types")], "elided dyn lifetimes, other type argument");
     errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
+    // (a default object lifetime of the callee's, from its trait's `T: 'a` (`Box<dyn Outer<'r, dyn Inner>>`), given a
+    // `dyn Inner + 'r` (object-lifetime/object-lifetime-default-trait-ref, a check-pass test of the suite's rustc;
+    // rustc 1.97 reports E0228 there, the off-by-one the test is about))
+    errors_at("trait Outer<'a, T: 'a + ?Sized> { fn o(&self) {} }\ntrait Inner {}\nfn dyn_trait<'r>(_: Box<dyn Outer<'r, dyn Inner>>) {}\npub fn check_dyn_trait<'r>(x: Box<dyn Outer<'r, dyn Inner + 'r>>) { dyn_trait(x) }\nfn main() {}\n", &[], "default object lifetime of the callee's");
+    // (one that names no lifetime of the callee's is still apart: `Box<dyn Tr>` is `+ 'static`)
+    errors_at("trait Tr {}\nfn take(_: Box<dyn Tr>) {}\npub fn give<'a>(x: Box<dyn Tr + 'a>) { take(x) }\nfn main() {}\n", &[(3, "")], "default 'static object lifetime");
 }
 
 #[test]
