@@ -7534,3 +7534,23 @@ fn part81_default_methods_of_impls_for_boxes() {
     errors_at("trait L {}\ntrait B { fn b(&self) {} }\nimpl B for Box<dyn L> {}\nfn g<'a>(y: Box<dyn L + 'a>) { y.b() }\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a receiver of a shorter object lifetime");
     errors_at("trait L {}\ntrait B { fn b(&self) {} fn c(&mut self) {} }\nimpl B for Box<dyn L> {}\ntrait C { fn k(&self) -> u8 { 9 } }\nimpl C for Box<u8> {}\nimpl C for u8 { fn k(&self) -> u8 { 2 } }\ntrait D { fn d(&self) {} }\nimpl D for Box<Box<u8>> {}\nfn g(y: &Box<dyn L>) { y.b(); B::b(y); }\nfn h(mut y: Box<dyn L>, z: Box<u8>, w: Box<Box<u8>>) { y.b(); y.c(); let _ = z.k() + (*z).k(); w.d(); }\nfn main() {}\n", &[], "Box<dyn L>, Box<u8>, Box<Box<u8>>");
 }
+
+#[test]
+fn part81_written_object_lifetimes_of_type_arguments() {
+    // (a trait object type argument's own lifetime where it is written, `take::<dyn Animal + 'a>()` with `trait Animal:
+    // 'static`: 'a must outlive 'static; not where it is the default or 'static. Each checked with rustc 1.97)
+    errors_at("trait Animal: 'static {}\nfn take<T: Animal + ?Sized>() {}\nfn g<'a>(x: &'a u8) { take::<dyn Animal + 'a>(); let _ = x; }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "`dyn Animal + 'a`");
+    errors_at("trait Animal: 'static {}\nfn take<T: Animal + ?Sized>(_: &T) {}\nfn takeb<T: Animal + ?Sized>() {}\nfn g<'a>(x: &'a (dyn Animal + 'static)) { take(x); takeb::<dyn Animal + 'static>(); takeb::<dyn Animal>(); }\nfn h<'a>(x: &'a dyn Animal) { take::<dyn Animal>(x); }\nfn main() {}\n", &[], "'static and default object lifetimes");
+}
+
+#[test]
+fn part82_hidden_types_of_impl_trait_results_capture_lifetimes_of_their_bounds() {
+    // (before edition 2024, each region of an `impl Trait` result's hidden type is one of the lifetimes its bounds name,
+    // or 'static: E0700 where none is outlived by all that flows into it and outlives all it flows into
+    // (impl-trait/region-escape-via-bound.rs, impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs, -unrelated.rs).
+    // Each checked with rustc 1.97)
+    errors_at("use std::cell::Cell;\ntrait Trait<'a> {}\nimpl<'a, 'b> Trait<'b> for Cell<&'a u32> {}\nfn foo<'x, 'y>(x: Cell<&'x u32>) -> impl Trait<'y> where 'x: 'y {\n    x\n}\nfn main() {}\n", &[(5, "(E0700)")], "an invariant region not among the bounds'");
+    errors_at("trait Trait<'a, 'b> {}\nimpl<T> Trait<'_, '_> for T {}\nstruct Ordinary<'a>(&'a u8);\nfn upper<'a, 'b>(a: Ordinary<'a>, b: Ordinary<'b>) -> impl Trait<'a, 'b> {\n    if c() { a } else { b }\n}\nfn c() -> bool { true }\nfn main() {}\n", &[(5, "(E0700)")], "two lifetimes, neither outlived by both");
+    errors_at("trait Trait<'a, 'b> {}\nimpl<T> Trait<'_, '_> for T {}\nstruct Ordinary<'a>(&'a u8);\nfn upper<'a, 'b, 'd, 'e>(a: Ordinary<'a>, b: Ordinary<'b>) -> impl Trait<'d, 'e> where 'a: 'e, 'b: 'd {\n    if c() { a } else { b }\n}\nfn c() -> bool { true }\nfn main() {}\n", &[(5, "(E0700)")], "each outlives another of the bounds'");
+    errors_at("use std::cell::Cell;\ntrait Trait<'a> {}\nimpl<'a, T> Trait<'a> for T {}\nstruct S<'a> { v: &'a [u8], c: Cell<&'a u8> }\nimpl<'a> S<'a> {\n    fn it(&self) -> impl Iterator<Item = &'a u8> + 'a { self.v.iter() }\n    fn cell(self) -> impl Trait<'a> { self.c }\n    fn first(&self) -> impl Sized + 'a { self.v.first() }\n}\nfn a<'a>(x: &'a [u8]) -> impl Iterator<Item = &'a u8> { x.iter() }\n\nfn c<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Trait<'a> + 'a where 'b: 'a { if *x > 0 { x } else { y } }\nfn d<'x, 'y>(x: &'x u32) -> impl Trait<'y> where 'x: 'y { x }\nfn e<'a>(x: &'a u8) -> impl Sized + 'a { (x, 5u8, \"lit\") }\nfn f<'a>(x: &'a str) -> impl Iterator<Item = &'a str> + 'a { x.split(' ').map(|s| s.trim()) }\nfn g<'a>(x: Cell<&'a u8>) -> impl Trait<'a> { x }\nfn h<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Sized + 'a + 'b where 'a: 'b, 'b: 'a { (x, y) }\nfn i<'a>(x: &'a [u8]) -> impl Iterator<Item = u8> + 'a { x.iter().copied().filter(|v| *v > 1) }\nfn j<'a>(x: &'static u8, _y: &'a u8) -> impl Sized + 'a { x }\nfn main() {\n    let v = vec![1u8, 2];\n    let s = S { v: &v, c: Cell::new(&v[0]) };\n    println!(\"{}\", s.it().count() + a(&v).count());\n    let _ = (s.first(), e(&v[0]), j(&3, &v[0]));\n}\n", &[], "covariant regions shortened to a bound's, 'static, two equal lifetimes, an impl's lifetime");
+}

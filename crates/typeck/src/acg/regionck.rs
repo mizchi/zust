@@ -82,6 +82,9 @@ pub struct Rg {
     pub force: bool,
     /// The result is `impl Trait + 'static`: its hidden type's regions are 'static whatever the parameters are
     pub static_opaque: bool,
+    /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
+    /// hidden type must be one of them or 'static (rustc's member constraints, E0700)
+    pub member_lts: Option<Vec<String>>,
     pub began_late: bool,
     pub rerun: bool,
     /// Nesting of call_fn (this and what follows: where lowering is, written whether the check is on or not)
@@ -238,6 +241,10 @@ pub struct RgSt {
     /// Trait obligations whose impl is not general enough as their types show (a fn pointer type's binder against
     /// a region of the impl's that is not bound there): where, and the message
     pub hr_errs: Vec<(Sp, String)>,
+    /// The regions of an `impl Trait` result's hidden type (Rg::member_lts), and the regions each must be one of: the
+    /// lifetimes its bounds name, and 'static
+    pub members: Vec<u32>,
+    pub member_choices: Vec<u32>,
     /// How deep rel is in fn pointer types (rel_fn)
     pub fn_depth: u32,
     /// The pairs of regions (the value's, the place's, the variance) rel_fn relates within the outermost fn pointer
@@ -840,7 +847,8 @@ fn bound_self_static(prog: &Program, memo: &mut HashMap<String, bool>, b: &str) 
 }
 
 /// The lifetimes the trait objects in t name in their traits' arguments (`dyn Animal<&'a i32>`: 'a, `dyn Animal<fn(&'a
-/// i32)>` too), which a trait object's region tree (its own lifetime only) does not hold. Not those a type alias's
+/// i32)>` too), which a trait object's region tree (its own lifetime only) does not hold, and their own lifetimes where
+/// written (`dyn Animal + 'a`), which the tree may have as a reference's around them. Not those a type alias's
 /// arguments name, which its body may not use (`type Erased<'a> = u8`); a fn pointer's binder lifetimes are no
 /// function's lifetimes, which the caller looks the names up among
 fn dyn_arg_lts(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::TySyn)>, out: &mut Vec<String>, depth: u32) {
@@ -910,8 +918,11 @@ fn dyn_arg_lts(t: &PTy, aliases: &HashMap<String, (Vec<String>, crate::types::Ty
     match t {
         PTy::Dyn(bs) => {
             for b in bs {
-                if let crate::parse::Bound::Trait(_, p) = b {
-                    args(p, out, true);
+                match b {
+                    crate::parse::Bound::Trait(_, p) => args(p, out, true),
+                    // (and the object's own lifetime where it is written, `take::<dyn Animal + 'a>()`: not the default,
+                    // which the tree has as the reference's around it)
+                    crate::parse::Bound::Lifetime(l) => out.push(l.clone()),
                 }
             }
         }
@@ -2518,6 +2529,55 @@ impl RgSt {
                 _ => {}
             }
         }
+        // (an `impl Trait` result's hidden type, before edition 2024: each of its regions is one of the lifetimes the
+        // bounds name, or 'static, that every universal region flowing into it outlives and that outlives every one it
+        // flows into (rustc's member constraints): with none, it captures a lifetime that does not appear in the
+        // bounds (E0700). `if c { a } else { b }` of `Ordinary<'a>` and `Ordinary<'b>` as `impl Trait<'a, 'b>`: neither
+        // 'a nor 'b is outlived by both)
+        if !self.members.is_empty() {
+            let mut radj: Vec<Vec<(u32, Sp)>> = vec![vec![]; n];
+            for &(a, b, sp) in &self.edges {
+                if (a as usize) < n && (b as usize) < n {
+                    radj[b as usize].push((a, sp));
+                }
+            }
+            // (the universal regions (and 'static) first met from r along g, with the edge that meets each)
+            let first_univ = |r: u32, g: &[Vec<(u32, Sp)>]| -> Vec<(usize, Sp)> {
+                let mut seen = vec![false; n];
+                seen[r as usize] = true;
+                let (mut st, mut out) = (vec![r], vec![]);
+                while let Some(x) = st.pop() {
+                    for &(y, sp) in &g[x as usize] {
+                        if seen[y as usize] {
+                            continue;
+                        }
+                        seen[y as usize] = true;
+                        match ix(y) {
+                            Some(j) => out.push((j, sp)),
+                            None => st.push(y),
+                        }
+                    }
+                }
+                out
+            };
+            let choices: Vec<usize> = self.member_choices.iter().filter_map(|&c| ix(c)).collect();
+            for &r in &self.members {
+                if (r as usize) >= n || ix(r).is_some() {
+                    continue;
+                }
+                let lower = first_univ(r, &radj);
+                if lower.is_empty() {
+                    continue;
+                }
+                let upper = first_univ(r, &adj);
+                let fits = |c: usize| lower.iter().all(|&(l, _)| k[l][c]) && upper.iter().all(|&(u, _)| k[c][u]);
+                if !choices.iter().any(|&c| fits(c)) {
+                    if let Some(&(_, sp)) = lower.iter().max_by_key(|x| (x.1.line, x.1.col)) {
+                        errs.push((sp, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
+                    }
+                }
+            }
+        }
         // (a trait obligation's placeholder: it is none of the regions of the outer universe, made before the
         // obligation (rustc's universes: `want_hrtb::<&u32>()` with `impl<'a> Foo<&'a isize> for &'a u32`), and it
         // outlives no region but those it is (it contains no point of the body: rustc's check_bound_universal_region,
@@ -2796,6 +2856,20 @@ impl Cx<'_> {
                     let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
                     if let (Some(x), Some(y)) = (m(a), m(b)) {
                         rg.known.push((x, y));
+                    }
+                }
+            }
+            // (an `impl Trait` result whose bounds name lifetimes, before edition 2024: its hidden type's regions, fresh,
+            // each to be one of those lifetimes or 'static (`impl Trait<'y>` of a `Cell<&'x u32>`: 'x must be 'y,
+            // impl-trait/region-escape-via-bound.rs). Not of a closure, whose tree is of its captures)
+            if let Some(names) = rg.member_lts.take().filter(|_| rg.ret.is_none() && !holds_closure(prog, ret_t, 0)) {
+                let choices: Option<Vec<u32>> = names.iter().map(|l| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect();
+                if let Some(mut choices) = choices {
+                    if let Some(tr) = rg.fresh(prog, ret_t).filter(|t| !t.is_empty()) {
+                        choices.push(STATIC);
+                        rg.members = tr.clone();
+                        rg.member_choices = choices;
+                        rg.ret = Some(tr);
                     }
                 }
             }

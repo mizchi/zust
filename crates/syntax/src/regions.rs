@@ -259,6 +259,61 @@ pub fn writes_lifetime(e: &crate::parse::Expr) -> bool {
 
 /// The bounds of an `impl Trait` result capture no lifetime (before edition 2024): none named or elided in them, no
 /// reference, no `dyn`, and a `use<..>` that lists none. Conservative: a bound it cannot read says it may capture one
+/// The lifetimes an `impl Trait` result's bounds name, which its hidden type may capture before edition 2024 (`impl
+/// Trait<'y>`: 'y; `impl Iterator<Item = &'a u8> + 'b`: 'a and 'b). None where a bound elides one or may bind its own
+/// (`+ '_`, `&u8`, `impl Fn(&u8)`, a trait object or an `impl Trait` in it, a path whose type `elides` says has
+/// lifetimes not written), or writes `use<..>`: what it captures is then not all read
+pub fn opaque_captures(bs: &[Bound], elides: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    fn ty(t: &PTy, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        match t {
+            PTy::Ref(Some(l), _, i) if l != "'_" => {
+                out.push(l.clone());
+                ty(i, elides, out, depth + 1)
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty(i, elides, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().try_for_each(|t| ty(t, elides, out, depth + 1)),
+            PTy::Path(None, p) => path(p, elides, out, depth),
+            PTy::Never | PTy::Infer => Some(()),
+            _ => None,
+        }
+    }
+    fn path(p: &crate::parse::Path, elides: &dyn Fn(&str) -> bool, out: &mut Vec<String>, depth: u32) -> Option<()> {
+        let last = p.segs.last()?;
+        if !last.args.iter().any(|a| matches!(a, GArg::Lifetime(_))) && elides(&last.name) {
+            return None;
+        }
+        for s in &p.segs {
+            if s.fn_args.is_some() {
+                return None;
+            }
+            for a in &s.args {
+                match a {
+                    GArg::Lifetime(l) if l != "'_" => out.push(l.clone()),
+                    GArg::Lifetime(_) => return None,
+                    GArg::Ty(t) | GArg::Bind(_, t) => ty(t, elides, out, depth + 1)?,
+                    GArg::Const(_) => {}
+                }
+            }
+        }
+        Some(())
+    }
+    let mut out = vec![];
+    for b in bs {
+        match b {
+            Bound::Lifetime(l) if l != "'_" => out.push(l.clone()),
+            Bound::Lifetime(_) => return None,
+            Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" => return None,
+            Bound::Trait(_, p) => path(p, elides, &mut out, 0)?,
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 pub fn captures_no_lifetime(bs: &[Bound]) -> bool {
     fn ty_ok(t: &PTy, depth: u32) -> bool {
         depth < 16
