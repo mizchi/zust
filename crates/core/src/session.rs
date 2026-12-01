@@ -2673,6 +2673,10 @@ impl Session {
                 }
                 _ => continue,
             };
+            // A block import was qualified before hoisting. It cannot make an
+            // unqualified variant visible to a sibling block or another function.
+            let line_start = src[..it.start].rfind('\n').map_or(0, |i| i + 1);
+            if src[line_start..it.start].starts_with(crate::prep::HOIST_MARK) { continue; }
             let tree = src[start..it.end].as_bytes();
             let toks = lexer::tokenize(tree);
             let close = delimiter_ends(tree, &toks);

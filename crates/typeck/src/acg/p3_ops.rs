@@ -949,7 +949,10 @@ impl Cx<'_> {
                 t => vec![(t, true)],
             }
         };
-        for &id in cands {
+        // A bounded generic signature can match structurally even though the concrete
+        // RHS does not satisfy its bound. A matching concrete impl is unambiguous.
+        let concrete = |id: &&u32| !self.prog.sigs[**id as usize].is_generic();
+        for &id in cands.iter().filter(concrete).chain(cands.iter().filter(|id| !concrete(id))) {
             let sig = &self.prog.sigs[id as usize];
             let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
                 continue;

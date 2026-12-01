@@ -7883,9 +7883,21 @@ impl Program {
         for &id in &self.peq {
             let sig = &self.sigs[id as usize];
             let [Ty::Ref(_, left), Ty::Ref(_, right)] = sig.params.as_slice() else { continue };
-            if **left != lhs || sig.is_generic() || !(if float { right.is_float() } else { right.is_int() }) { continue; }
-            if found.is_some_and(|t| t != **right) { return None; }
-            found = Some(**right);
+            let rhs = if sig.is_generic() {
+                let mut sol = vec![None; sig.generics.len()];
+                if !self.match_ty_exact(**left, lhs, &mut sol) { continue; }
+                match **right {
+                    Ty::Param(i) => sol.get(i as usize).copied().flatten()?,
+                    Ty::Assoc(_) => return None,
+                    t => t,
+                }
+            } else {
+                if **left != lhs { continue; }
+                **right
+            };
+            if !(if float { rhs.is_float() } else { rhs.is_int() }) { continue; }
+            if found.is_some_and(|t| t != rhs) { return None; }
+            found = Some(rhs);
         }
         found
     }

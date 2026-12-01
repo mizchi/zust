@@ -6,7 +6,18 @@ impl PartialEq<u8> for Left {
 fn left() -> Left { Left }
 fn id<T>(value: T) -> T { value }
 
+trait Marker {}
+impl Marker for i32 {}
+struct Choice;
+impl<T: Marker> PartialEq<T> for Choice {
+    fn eq(&self, _: &T) -> bool { false }
+}
+impl PartialEq<u8> for Choice {
+    fn eq(&self, _: &u8) -> bool { true }
+}
+
 fn main() {
+    println!("{} {}", Choice == id(1), Choice == id(1u8));
     assert_eq!(left(), id(200));
     println!("{} {}", left() == id(200), left() != id(10));
 }
