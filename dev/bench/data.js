@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796091232637,
+  "lastUpdate": 1796091236209,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -198265,6 +198265,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1610,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 77.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 105,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 76.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5627,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "37bb98c6ec8de373f2fa5fbe69028be178b4a6b2",
+          "message": "Region check part 78: holes of fn pointer annotations inferred from their uses (higher-ranked bounds, 36) (#493)\n\nRegion check part 78: holes of fn pointer annotations inferred from their uses (higher-ranked bounds, 36)",
+          "timestamp": "2026-12-01T11:06:13+09:00",
+          "tree_id": "144f21316b7c416b3c75043723c193bebe87486f",
+          "url": "https://github.com/mizchi/zust/commit/37bb98c6ec8de373f2fa5fbe69028be178b4a6b2"
+        },
+        "date": 1796091235702,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 83.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2011,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 88.86,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1611,
             "unit": "tests"
           },
           {
