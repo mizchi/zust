@@ -8240,3 +8240,13 @@ fn part102_paths_through_associated_types_of_type_parameters() {
     // it))
     errors_at("use std::marker::PhantomData;\npub trait Inject {\n    fn inject(_: &()) -> u8;\n}\npub struct Fam<T>(PhantomData<T>);\nimpl<T: 'static> Inject for Fam<T> {\n    fn inject(_: &()) -> u8 {\n        1\n    }\n}\npub trait Execute {\n    type E: Inject;\n    fn execute(self, v: u8);\n}\npub struct W<Q>(PhantomData<Q>);\nimpl<Q: Inject> Execute for W<Q> {\n    type E = Q;\n    fn execute(self, _v: u8) {}\n}\npub fn task<P: Execute>(p: P) {\n    let q = P::E::inject(&());\n    p.execute(q);\n}\npub fn main2() {\n    task(W::<Fam<usize>>(PhantomData));\n}\nfn main() {}\n", &[], "assoc path");
 }
+
+#[test]
+fn part102_type_parameters_from_where_clauses_only_candidate() {
+    // (a type parameter that only a where clause on another type names: the one impl of the trait for that type
+    // decides it, under a binder too, and in a generic body the caller's where clause does
+    // (normalize-under-binder/issue-80706); each checked against rustc 1.97)
+    errors_at("trait Tr<S> {}\nstruct A;\nstruct M;\nimpl Tr<M> for A {}\nfn run<S>() where A: Tr<S> {}\ntrait Hr<S> { fn get(&self) -> S; }\nstruct B<'a>(&'a u8);\nimpl<'a> Hr<u32> for B<'a> { fn get(&self) -> u32 { *self.0 as u32 } }\nfn make<S: Default>() -> S where for<'a> B<'a>: Hr<S> { S::default() }\nfn inner<S>() -> usize where for<'a> B<'a>: Hr<S> { std::mem::size_of::<S>() }\nfn outer<S>() -> usize where for<'a> B<'a>: Hr<S> { inner() }\npub fn f() -> u32 {\n    run();\n    let x = make();\n    x + outer::<u32>() as u32\n}\nfn main() {}\n", &[], "only candidate");
+    // (two impls (rustc's E0283), or none for the type (E0277): still not inferred)
+    errors_at("trait Tr<S> {}\nstruct A;\nstruct C;\nstruct M;\nstruct N;\nimpl Tr<M> for A {}\nimpl Tr<N> for A {}\nimpl Tr<M> for C {}\nfn run<S>() where A: Tr<S> {}\nfn other<S>() where M: Tr<S> {}\npub fn f() {\n    run();\n}\npub fn g() {\n    other();\n}\nfn main() {}\n", &[(12, "cannot infer type parameter `S`"), (15, "cannot infer type parameter `S`")], "no single candidate");
+}
