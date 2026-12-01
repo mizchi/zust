@@ -728,6 +728,9 @@ pub struct Program {
     /// Method names shared by a user trait and an inherent impl. The generic body's
     /// written receiver type decides these calls before monomorphization.
     pub bound_inherent_methods: FxSet<String>,
+    /// The program's generic fns whose items name `clone`: their bodies follow the generic types of their values too
+    /// (gen_params_of), as the clone of a reference is what its written type chooses (ref_clone)
+    pub clone_gen: FxSet<u32>,
     /// The associated consts a program trait declares of type Self, as `Trait::NAME` (`trait H { const ZERO: Self; }`):
     /// `T::ZERO` of a `T: H` is a value of T (gen_ty), not a `const N: u32`'s
     pub self_consts: FxSet<String>,
@@ -1893,6 +1896,7 @@ impl Program {
             ref_dispatch: FxMap::default(),
             num_trait_methods: FxSet::default(),
             bound_inherent_methods: FxSet::default(),
+            clone_gen: FxSet::default(),
             self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
@@ -5707,6 +5711,21 @@ impl Program {
         self.num_trait_methods = out;
     }
 
+    /// clone_gen, of the program's own items (src's, as `items` index them)
+    pub fn note_clone_gen(&mut self, src: &str, items: &[SrcItem]) {
+        let mut out = FxSet::default();
+        for (id, sig) in self.sigs.iter().enumerate() {
+            if sig.generics.is_empty() || !sig.has_body {
+                continue;
+            }
+            let Some(it) = self.item_of.get(id).copied().flatten().and_then(|ii| items.get(ii as usize)) else { continue };
+            if it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize) == Some("clone")) {
+                out.insert(id as u32);
+            }
+        }
+        self.clone_gen = out;
+    }
+
     /// Whether the generic types of a body's values are followed (the code generator's gen_ty, inference's gen_vars):
     /// for impls for references (ref_dispatch) and number-named trait methods (num_trait_methods)
     pub fn gen_tracked(&self) -> bool {
@@ -7776,7 +7795,7 @@ impl Program {
     }
 
     /// The shared reference cloned by a method call on references to std's ManuallyDrop, if it is not the wrapper's Clone.
-    pub fn manually_drop_ref_clone(&self, mut receiver: Ty, declared: Option<(u32, Ty)>) -> Option<Ty> {
+    pub fn manually_drop_ref_clone(&self, receiver: Ty, declared: Option<(u32, Ty)>) -> Option<Ty> {
         if !matches!(receiver, Ty::Ref(..)) {
             return None;
         }
@@ -7785,13 +7804,38 @@ impl Program {
             value = *inner;
         }
         self.manually_drop_payload(value)?;
+        self.ref_clone_impl(receiver, declared, true)
+    }
 
+    /// The type of `r.clone()` where rustc's probe picks a reference's own Clone, a copy of a reference: at a `&&X`
+    /// receiver the `&X` (`<&X as Clone>::clone` takes the receiver as it is, before any deref), at `& &mut X` the
+    /// receiver itself (by the autoref), and in generic code what the written type's bounds choose, whatever the
+    /// instance's type is (`t.clone()` of `t: &T` is the `&T` without `T: Clone`, and the T with it, also when T is a
+    /// reference). None where it is the value's own clone (`&S` with S: Clone), which the callers take as before
+    pub fn ref_clone(&self, receiver: Ty, declared: Option<(u32, Ty)>) -> Option<Ty> {
+        if !matches!(receiver, Ty::Ref(..)) || self.trait_clone_fns {
+            return None;
+        }
+        // (std's ManuallyDrop: manually_drop_ref_clone's)
+        let mut value = receiver;
+        while let Ty::Ref(_, inner) = value {
+            value = *inner;
+        }
+        if self.manually_drop_payload(value).is_some() {
+            return None;
+        }
+        self.ref_clone_impl(receiver, declared, false)
+    }
+
+    fn ref_clone_impl(&self, mut receiver: Ty, declared: Option<(u32, Ty)>, wrapper: bool) -> Option<Ty> {
         // In generic code the receiver's written bounds choose the Clone impl, even when the instantiated type has others.
         let mut written = receiver;
+        let mut generic = false;
         if let Some((root, ty)) = declared.filter(|(_, ty)| self.has_param(*ty)) {
             let generics = &self.sigs.get(root as usize)?.generics;
             let args: Vec<Ty> = generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
             written = self.subst(ty, &args);
+            generic = true;
         }
 
         while let (Ty::Ref(true, written_inner), Ty::Ref(_, inner)) = (written, receiver) {
@@ -7800,12 +7844,14 @@ impl Program {
         }
         let Ty::Ref(false, inner) = receiver else { return None };
         let Ty::Ref(false, written_inner) = written else {
-            return (matches!(written, Ty::Struct(sid) if self.is_placeholder(sid)) && !self.surely_not_clone_impl(written, 0, true)).then_some(receiver);
+            return (matches!(written, Ty::Struct(sid) if self.is_placeholder(sid)) && !self.surely_not_clone_impl(written, 0, wrapper)).then_some(receiver);
         };
         match *written_inner {
             Ty::Ref(false, _) => Some(*inner),
             Ty::Ref(true, _) => Some(receiver),
-            ty if self.maybe_unsized(ty) || self.surely_not_clone_impl(ty, 0, true) => Some(receiver),
+            // (a value of a type of its own, `&S`: the callers' (its clone, or the reference's when S is surely not
+            // Clone); not for a wrapper, whose Clone asks it of its payload)
+            ty if self.maybe_unsized(ty) || ((wrapper || generic) && self.surely_not_clone_impl(ty, 0, wrapper)) => Some(receiver),
             _ => matches!(*inner, Ty::Ref(false, _)).then_some(*inner),
         }
     }
