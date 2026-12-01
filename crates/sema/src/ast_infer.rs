@@ -3078,7 +3078,7 @@ impl Inf<'_> {
             .filter(|&c| {
                 let sig = &p.sigs[c as usize];
                 let mut sol = vec![None; sig.generics.len()];
-                sig.self_ty.is_some_and(|st| p.match_ty(st, t, &mut sol) && p.arg_refs_agree(st, t))
+                sig.self_ty.is_some_and(|st| p.match_ty(st, t, &mut sol) && p.impl_sized_args_fit(c, &sol) && p.arg_refs_agree(st, t))
             })
             .collect();
         match fit.as_slice() {
