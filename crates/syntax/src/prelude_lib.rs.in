@@ -530,6 +530,27 @@ impl<T: Clone, E> Result<&T, E> {
     }
 }
 
+// (`r.transpose()` / `o.transpose()`: a Result of an Option as an Option of a Result, and back (regex-automata's
+// backtrack))
+impl<T, E> Result<Option<T>, E> {
+    pub fn transpose(self) -> Option<Result<T, E>> {
+        match self {
+            Ok(Some(x)) => Some(Ok(x)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+impl<T, E> Option<Result<T, E>> {
+    pub fn transpose(self) -> Result<Option<T>, E> {
+        match self {
+            Some(Ok(x)) => Ok(Some(x)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+}
+
 impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
     pub fn iter(&self) -> OptIter<&T> {
@@ -4081,6 +4102,17 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
     }
 }
 
+// (an enumerated exact-size iterator's last: its index is the count so far and the length left, less one
+// (regex-automata's `flags.iter().enumerate().next_back()`); gated (`__enumerate_back`), only for a program that
+// calls next_back itself)
+impl<J: Iterator> Enumerate<J> {
+    pub fn next_back(&mut self) -> Option<(usize, J::Item)> {
+        let left = self.iter.size_hint().0;
+        let x = self.iter.next_back()?;
+        Some((self.n + left - 1, x))
+    }
+}
+
 impl<A: Iterator, B: Iterator> Chain<A, B> {
     pub fn next_back(&mut self) -> Option<A::Item> {
         match self.b.next_back() {
@@ -4222,6 +4254,17 @@ impl<T: Copy + Ord> Iterator for Range<T> {
 impl<T> Range<T> {
     pub fn __bt_span<V>(&self, m: &BTreeMap<T, V>) -> (usize, usize) {
         (m.bt_find(&self.start).0, m.bt_find(&self.end).0)
+    }
+}
+
+// (`r.start()` / `r.end()`: its bounds (regex-automata's range trie); gated (`__rangeincl_bounds`), as the names are
+// common)
+impl<B> RangeInclusive<B> {
+    pub fn start(&self) -> &B {
+        &self.start
+    }
+    pub fn end(&self) -> &B {
+        &self.end
     }
 }
 
