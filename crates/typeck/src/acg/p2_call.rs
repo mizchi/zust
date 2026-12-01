@@ -2481,6 +2481,9 @@ impl Cx<'_> {
             self.bk_frame();
         }
         self.check_unsafe_call(id, msp.start)?;
+        if self.prog.tdb.hr_where {
+            self.method_hr_where(id, recv, borrowck::pos(e));
+        }
         // (a receiver borrowed for a lifetime the signature names (`fn insert(&'a mut self)` in `impl<'a> Foo<'a>`):
         // checked from here on, as the borrow may last as long as the value)
         if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && matches!(recv_ty, Ty::Ref(..)) {
@@ -6410,6 +6413,29 @@ impl Cx<'_> {
         Ok(pick)
     }
 
+    /// A method of an impl whose where clauses are under binders of their own (`impl<'s, T> Outer for &'s T where
+    /// for<'a> (&'a (), Self): Need`): the impl's obligation of the receiver's type, as a qualified path's
+    /// (rg_qpath_obligation) makes it, the check begun for it where the gate left the function out. Called where the
+    /// program has such an impl (TraitDb::hr_where)
+    #[cold]
+    #[inline(never)]
+    fn method_hr_where(&mut self, id: u32, recv: &Expr, sp: crate::acg::Sp) {
+        if !self.user_code || self.inline_depth > 0 {
+            return;
+        }
+        let prog = self.prog;
+        let Some(tr) = prog.sigs[id as usize].impl_trait.as_deref() else { return };
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        if !prog.tdb.clauses.get(tr).is_some_and(|cs| cs.iter().any(|c| c.body.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty())))) {
+            return;
+        }
+        if !self.rg.on && self.rg.eligible {
+            self.rg_late_on();
+        }
+        self.rg_method_impl_obligation(recv, tr, sp);
+    }
+
     /// The call ref_impl_pick chose: the receiver through its derefs and the autoref (a `&mut` passed on as it is is
     /// reborrowed, `&mut *b`, so that b is not moved), then f with Self = the reference
     #[cold]
@@ -6417,6 +6443,9 @@ impl Cx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn ref_impl_call(&mut self, recv: &Expr, f: u32, derefs: usize, autoref: Option<bool>, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, msp: crate::parse::Span) -> R<V> {
         self.check_unsafe_call(f, msp.start)?;
+        if self.prog.tdb.hr_where {
+            self.method_hr_where(f, recv, msp.at);
+        }
         let rt = self.peek(recv);
         let mut t = rt;
         let mut d = recv.clone();

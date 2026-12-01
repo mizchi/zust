@@ -7709,3 +7709,51 @@ fn part89_gat_bindings_under_binders_at_closures() {
     errors_at("pub trait Get { type Value<'a> where Self: 'a; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn b<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn c<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let f = || 1; f(); }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn e<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || 1; }\nfn main() {}\n", &[(3, "`T` does not live long enough")], "a closure in the body");
     errors_at("pub trait Get { type Value<'a> where Self: 'a; }\npub trait Plain { type Value<'a>; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn p<T>(x: T) where for<'a> T: Plain<Value<'a> = ()> { || { let _x = x; }; }\nfn main() {}\n", &[], "no closure, a 'static T, a GAT without the clause");
 }
+
+#[test]
+fn part90_method_calls_of_impls_with_where_clauses_under_binders() {
+    // (a method call of an impl whose where clause is under a binder of its own (`x.go()` with `impl<'s, T> Outer for
+    // &'s T where for<'a> (&'a (), Self): Need`): the impl's obligation of the receiver's type, as the qualified path's
+    // (part 86). Checked with rustc 1.97, which reports E0599 there)
+    errors_at("trait Need {}\nimpl<U> Need for (&'static (), U) {}\ntrait Outer { fn go(self) -> u8; }\nimpl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need { fn go(self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { x.go() }\nfn main() {}\n", &[(5, "implementation of `Need` is not general enough")], "a method call on a reference");
+}
+
+#[test]
+fn part90_trait_objects_with_binders_of_their_own() {
+    // (`dyn for<'a> Tr<..>`: the trait past the object's binder, for E0038 (a GAT) and E0191 (an associated type left
+    // without a value, shown with the binder and reported from its `for`, as rustc 1.97))
+    errors_at("trait StreamingIterator {\n    type Item<'a> where Self: 'a;\n    fn size_hint(&self) -> (usize, Option<usize>);\n}\n\nfn min_size(x: &mut dyn for<'a> StreamingIterator<Item<'a> = &'a i32>) -> usize {\n    x.size_hint().0\n}\n\nfn main() {}\n", &[(6, "the trait `StreamingIterator` is not dyn compatible (E0038)")], "a GAT under the object's binder");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\n\nfn f(x: &dyn for<'a> Tr<'a>) -> u8 {\n    x.get()\n}\n\nfn main() {}\n", &[(6, "the value of the associated type `Out` in `for<'a> Tr<'a>` must be specified (E0191)")], "an associated type left out");
+    errors_at("trait Tr<'a> {\n    type Out;\n    fn get(&self) -> u8;\n}\nstruct S;\nimpl<'a> Tr<'a> for S {\n    type Out = u8;\n    fn get(&self) -> u8 { 1 }\n}\ntrait Plain<'a> {\n    fn get(&self) -> u8;\n}\nimpl<'a> Plain<'a> for S {\n    fn get(&self) -> u8 { 2 }\n}\nfn f(x: &dyn for<'a> Tr<'a, Out = u8>) -> u8 {\n    x.get()\n}\nfn g(x: &dyn for<'a> Plain<'a>) -> u8 {\n    x.get()\n}\nfn h(x: &dyn for<'a> Fn(&'a u8) -> &'a u8) -> u8 {\n    *x(&3)\n}\nfn k(x: Box<dyn for<'a> Plain<'a> + Send>) -> u8 {\n    x.get()\n}\nfn main() {\n    let s = S;\n    println!(\"{} {} {} {}\", f(&s), g(&s), h(&|x| x), k(Box::new(S)));\n}\n", &[], "binders of objects whose types are given");
+}
+
+#[test]
+fn part90_associated_type_values_of_impls_are_well_formed() {
+    // (an impl's associated type value names a struct of the program's whose parameter's bound does not hold: at the
+    // struct's name in the value, as rustc 1.97 (wf/wf-impl-associated-type-trait.rs, wf/wf-complex-assoc-type.rs))
+    errors_at("pub trait MyHash { }\npub struct MySet<T: MyHash> {\n    data: Vec<T>\n}\npub trait Foo {\n    type Bar;\n}\nimpl<T> Foo for T {\n    type Bar = MySet<T>;\n}\nfn main() { }\n", &[(9, "the trait bound `T: MyHash` is not satisfied (E0277)")], "a parameter of a blanket impl");
+    errors_at("trait MyTrait {}\nstruct AssertMyTrait<T: MyTrait>(T);\ntrait HelperTrait {\n    type MyItem;\n}\nimpl HelperTrait for () {\n    type MyItem = Option<((AssertMyTrait<bool>, u8))>;\n}\nfn main() {}\n", &[(7, "the trait bound `bool: MyTrait` is not satisfied (E0277)")], "a concrete type in a tuple");
+    errors_at("pub trait MyHash { }\nimpl MyHash for u8 {}\n\npub struct MySet<T: MyHash> {\n    data: Vec<T>\n}\n\npub trait Foo {\n    type Bar;\n}\n\nimpl<T: MyHash> Foo for T {\n    type Bar = MySet<T>;\n}\n\npub trait Foo2 {\n    type Bar;\n}\n\nimpl<T> Foo2 for Vec<T> where T: MyHash {\n    type Bar = Option<(MySet<T>, u8)>;\n}\n\npub trait Foo3 {\n    type Bar;\n}\n\nimpl Foo3 for () {\n    type Bar = (MySet<u8>, Vec<MySet<u8>>);\n}\n\npub trait Lend {\n    type Item<'a> where Self: 'a;\n}\n\nimpl<T> Lend for Option<T> {\n    type Item<'a> = &'a T where Self: 'a;\n}\n\nfn main() { }\n", &[], "bounds that hold, by the impl's parameters, where clauses or impls; a GAT's own");
+}
+
+#[test]
+fn part90_closure_parameters_and_lets_are_well_formed() {
+    // (a closure's parameter whose type, as the callee's higher-ranked bound gives it, names a struct of the
+    // program's whose parameter's bound does not hold: rustc checks it at the closure, the binder keeping it from the
+    // callee's signature (wf/closure-wf.rs); written on the parameter, or on a `let`, the same (rustc 1.97))
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[(7, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a parameter the bound gives");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _: NeedsBound<u32>| ());\n}\n", &[(7, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a parameter written");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn main() {\n    let f = |_: NeedsBound<u32>| ();\n}\n", &[(5, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a closure's own parameter");
+    errors_at("trait Bound {}\nstruct NeedsBound<T: Bound>(T);\n\nfn main() {\n    let x: Option<NeedsBound<u32>> = None;\n}\n", &[(5, "the trait bound `u32: Bound` is not satisfied (E0277)")], "a let's type");
+    errors_at("trait Bound {}\nimpl Bound for u32 {}\nstruct NeedsBound<T: Bound>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn main() {\n    constrain_inner(1u32, |&(), _| ());\n}\n", &[], "a bound that holds");
+    errors_at("trait Bound {}\nimpl Bound for u8 {}\nimpl<'a> Bound for &'a u16 {}\ntrait Blanket {}\nimpl<T: Copy> Blanket for T {}\ntrait Wide {}\nimpl<T> Wide for Vec<T> {}\nstruct NeedsBound<T: Bound>(T);\nstruct NeedsBlanket<T: Blanket>(T);\nstruct NeedsWide<T: Wide>(T);\nstruct NeedsClone<T: Clone>(T);\n\nfn constrain_inner<T, F: for<'a> FnOnce(&'a (), NeedsBound<T>)>(_: T, _: F) {}\n\nfn generic<T: Bound>(x: T) -> NeedsBound<T> {\n    let y: NeedsBound<T> = NeedsBound(x);\n    y\n}\n\nfn main() {\n    constrain_inner(1u8, |&(), _| ());\n    let a: NeedsBound<u8> = NeedsBound(1);\n    let b: Option<NeedsBound<&u16>> = None;\n    let c: NeedsBlanket<u32> = NeedsBlanket(3);\n    let d: NeedsWide<Vec<String>> = NeedsWide(vec![]);\n    let e: NeedsClone<String> = NeedsClone(String::new());\n    let f = |x: NeedsBound<u8>, y: &NeedsBlanket<char>| x.0 as u32 + y.0 as u32;\n    let g: Box<NeedsBound<u8>> = Box::new(generic(2u8));\n    println!(\"{} {} {} {} {} {}\", a.0, b.is_none(), c.0, d.0.len(), e.0, f(NeedsBound(1), &NeedsBlanket('a')) + g.0 as u32);\n}\n", &[], "bounds that hold, by impls, blanket impls, the fn's parameters; std's traits not read");
+}
+
+#[test]
+fn part90_gat_shorthands_of_higher_ranked_bounds() {
+    // (`T::Ty<dyn Inner>` of `T: for<'r> Outer<'r>`, a generic associated type applied to type arguments: the trait's
+    // lifetime is the binder's, which nothing infers there (E0212, object-lifetime/object-lifetime-default-type-relative-
+    // gat.rs, rustc 1.97))
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
+    errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
+}

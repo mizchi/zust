@@ -4828,7 +4828,8 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
         let it = &items[i];
         // (`dyn Handler` of a trait with no associated types and no supertraits, `dyn Any` of a trait this does not
         // know: settled by the name after `dyn`, when it is the whole path, without reading tokens)
-        if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n)) {
+        // (`dyn for<'a> Tr<'a>`: the trait is past the binder, read from the tokens)
+        if let Some(n) = next.filter(|&(a, b)| src[off + 3..a as usize].trim().is_empty() && sb.get(b as usize) != Some(&b':')).map(|x| id(&x)).filter(|n| !AUTO.contains(n) && *n != "for") {
             let simple = match traits.get(n) {
                 Some(Some((a, sups, (req, _), _))) => a.is_empty() && sups.is_empty() && *req == 0,
                 Some(None) => true,
@@ -4986,6 +4987,10 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
             if !known || missing.is_empty() {
                 continue;
             }
+            // (a binder of the object's own, `dyn for<'a> Tr<'a>`: rustc shows the trait with it and reports from its
+            // `for`)
+            let binder = (1..q).rev().find(|&p| w(p) == "for" && sym(p + 1, b'<')).filter(|&p| angle_parts(&t, b, p + 1).is_some_and(|(_, c)| c + 1 == q));
+            let of_principal: Vec<bool> = missing.iter().map(|m| order.first().is_some_and(|o| o.1 == m.1)).collect();
             // (as rustc prints a trait: without the trailing arguments that are its defaults, `Base<u8>` of `trait
             // Base<T = u8>` is `Base`)
             for (_, ts) in missing.iter_mut() {
@@ -5002,6 +5007,12 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                     *ts = if keep == 0 { base.to_string() } else { format!("{base}<{}>", all[..keep].join(", ")) };
                 }
             }
+            if let Some(p) = binder {
+                let lts = text[t[p + 1].1..t[q - 1].2].split_whitespace().collect::<String>().replace(',', ", ");
+                for (m, _) in missing.iter_mut().zip(&of_principal).filter(|(_, o)| **o) {
+                    m.1 = format!("for{lts} {}", m.1);
+                }
+            }
             // (one trait: its types in the order it declares them; several: each `X` in `Tr`, sorted)
             let what = if missing.iter().all(|m| m.1 == missing[0].1) {
                 let names: Vec<String> = missing.iter().map(|m| format!("`{}`", m.0)).collect();
@@ -5015,7 +5026,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
                 each.sort();
                 format!("types {}", each.join(", "))
             };
-            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[q].1);
+            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off - it.start + t[binder.unwrap_or(q)].1);
             return Some(format!("{line}:{col}: the value of the associated {what} must be specified (E0191)"));
         }
     }
@@ -17634,6 +17645,12 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                         out.push((x, n));
                     }
                 }
+                // (a generic associated type applied to type arguments, `T::Ty<dyn Inner>`: its base is the first part)
+                if let (Some(g), TySyn::Tuple(ps)) = (n.strip_prefix(crate::ast_types::GAT_PREFIX), &**b) {
+                    if let Some(TySyn::Named(x)) = ps.first() {
+                        out.push((x, g));
+                    }
+                }
                 shorthands(b, out);
             }
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => shorthands(i, out),
@@ -18122,6 +18139,19 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
     None
 }
 
+/// The offset in an item's text of the first name of a struct or an enum of the program's with a bounded parameter
+/// (as a whole word, past the `=` of a `type X = ..;`)
+fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize> {
+    let from = text.find('=').map_or(0, |e| e + 1);
+    let names: Vec<&str> = sums[..user.min(sums.len())].iter().filter(|sm| !sm.adt_bounds.is_empty()).filter_map(|sm| sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str()))).collect();
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    names
+        .iter()
+        .filter_map(|n| text[from..].match_indices(n).map(|(i, _)| from + i).find(|&i| (i == 0 || !word(b[i - 1])) && b.get(i + n.len()).is_none_or(|&c| !word(c))))
+        .min()
+}
+
 /// Well-formedness of the program's struct fields and impl headers: a type that names a struct of the program's whose
 /// parameter is bounded (`struct S<T: Tr>`) needs the bound of what it gives the parameter (E0277). A parameter of
 /// the enclosing item holds it when its own bounds give it, or when the item names the trait anywhere (a where clause
@@ -18264,6 +18294,41 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
         if let Some(m) = failing(&ns, &gens, &bounds, &text) {
             return Some(format!("{}:1: {m}", items[ii].line));
+        }
+    }
+    // (the associated types' values of the program's impls: `type Bar = MySet<T>;` of `impl<T> Foo for T` with `struct
+    // MySet<T: MyHash>`, at the struct's name in the value, as rustc's well-formedness check of the impl)
+    for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        let ItemKind::ImplMember(h) = items[ii].kind else { continue };
+        if sm.assocs.is_empty() {
+            continue;
+        }
+        let Some(hd) = sums.get(h as usize) else { continue };
+        for a in &sm.assocs {
+            // (the impl's parameters; a generic associated type's own are not read)
+            if a.generics.iter().any(|g| g == "#gat") {
+                continue;
+            }
+            let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
+            let Ok(v) = prog.resolve_g(&a.value, &gn) else { continue };
+            let mut ns = vec![];
+            needs(prog, sums, user, v, &mut ns, 0);
+            if ns.is_empty() {
+                continue;
+            }
+            let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
+            let bounds = |n: &str| hd.impl_generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
+            // (the header's text for its where clauses, and the member's)
+            let head = blank_comments(src.get(items[h as usize].start..items[h as usize].end).unwrap_or(""));
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(m) = failing(&ns, &gens, &bounds, &format!("{head}\n{text}")) {
+                // (at the first of the bounded structs the value names)
+                let at = bounded_struct_at(sums, user, &text);
+                let k = at.unwrap_or(0);
+                let abs = items[ii].start + k;
+                let (l, c) = (text[..k].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1);
+                return Some(format!("{}:{c}: {m}", items[ii].line + l));
+            }
         }
     }
     // (the names of the program's structs and enums with a bounded parameter)
