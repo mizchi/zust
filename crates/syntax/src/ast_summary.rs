@@ -204,7 +204,7 @@ fn impl_keyword_in(t: &str) -> bool {
     t.match_indices("impl").any(|(i, _)| (i == 0 || !(id(b[i - 1]) || b[i - 1] == b'#')) && b.get(i + 4).is_none_or(|&c| !id(c)))
 }
 
-fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, outer_lts: &[String]) -> R<()> {
+fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
     for p in &g.params {
         if let GParam::Ty(_, bs, _) = p {
@@ -270,7 +270,7 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, outer_lt
             })),
         }
     }
-    if let Some(e) = ambiguous_bounds(g, outer_lts) {
+    if let Some(e) = enforced.and_then(|outer| ambiguous_bounds(g, outer)) {
         return Err(e);
     }
     for (t, bs) in &g.preds {
@@ -328,16 +328,17 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
     let declared = |l: &str| l == "'static" || l == "'_" || outer_lts.iter().any(|n| n == l)
         || g.params.iter().any(|p| matches!(p, GParam::Lifetime(n) if n == l));
     let mut seen: Vec<(_, String, crate::parse::Pos, bool)> = Vec::new();
-    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), bs.as_slice(), Vec::new())) } else { None })
-        .chain(g.preds.iter().map(|(t, bs)| {
+    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), n.as_str(), bs.as_slice(), Vec::new())) } else { None })
+        .chain(g.preds.iter().enumerate().map(|(idx, (t, bs))| {
             let mut lts = Vec::new();
             named_lifetimes_deep(t, &mut lts, 0);
-            (crate::parse::ty_text(t), bs.as_slice(), lts)
+            let original = g.predicate_subjects.iter().find(|(i, _)| *i == idx).map_or("", |(_, text)| text);
+            (crate::parse::ty_text(t), original, bs.as_slice(), lts)
         }));
-    for (subj, bs, subj_lts) in subjects {
-        // The displayed subject omits a const expression or array length. Those
-        // predicates need semantic comparison, so leave them to trait selection.
-        if subj.starts_with('\'') || subj.contains("{const}") || subj.contains("; N]") { continue; }
+    for (subj, original, bs, subj_lts) in subjects {
+        if subj.starts_with('\'') { continue; }
+        let original = if original.is_empty() { subj.as_str() } else { original };
+        let shown = if subj.contains("fn(") || subj.contains("; N]") || subj.contains("{const}") { original } else { subj.as_str() };
         for b in bs {
             let Bound::Trait(false, p) = b else { continue };
             let Some(last) = p.segs.last() else { continue };
@@ -346,12 +347,12 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
             }
             let bound = crate::parse::path_text(p);
             if matches!(bound.trim_start_matches("::"), "Sized" | "core::marker::Sized" | "std::marker::Sized") { continue; }
-            let written = format!("{subj}: {bound}");
+            let written = format!("{shown}: {bound}");
             if !written.contains('\'') {
                 continue;
             }
             let path = p.segs.iter().map(|seg| seg.text.as_str()).collect::<Vec<_>>().join("::");
-            let key = (lifetime_key(&subj)?, p.global, lifetime_key(&path)?);
+            let key = (lifetime_key(original)?, p.global, lifetime_key(&path)?);
             let mut lts = Vec::new();
             crate::regions::path_lts(p, &mut lts);
             if lts.is_empty() && subj_lts.is_empty() { continue; }
@@ -488,7 +489,7 @@ fn adt_defaults(g: &Generics, names: &[String]) -> R<Vec<Option<TySyn>>> {
 
 fn adt_params(g: &Generics) -> R<Vec<String>> {
     let mut v = Vec::new();
-    collect_generics(g, &mut v, &[])?;
+    collect_generics(g, &mut v, Some(&[]))?;
     Ok(v.into_iter().map(|x| x.0).collect())
 }
 
@@ -721,7 +722,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let mut generics = owner.map(|o| o.generics.clone()).unwrap_or_default();
     // (the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to: regions)
     let mut impl_lts: Vec<(String, String)> = vec![];
-    collect_generics(&sig.generics, &mut generics, owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts))?;
+    collect_generics(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)))?;
     if is_extern && !generics.is_empty() {
         return err("extern fns cannot be generic");
     }
@@ -3851,7 +3852,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
 /// [`summarize`] of a type alias (`type Key = u128;`)
 fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
     let mut gs = Vec::new();
-    collect_generics(g, &mut gs, &[])?;
+    // Ordinary type alias bounds are recorded, but Rust does not enforce them here.
+    collect_generics(g, &mut gs, None)?;
     let consts: Vec<&str> = g.params.iter().filter_map(|p| match p {
         GParam::Const(n, ..) => Some(n.as_str()),
         _ => None,
@@ -3926,7 +3928,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             let t = PTy::Path(None, p.clone());
             let mut ls = vec![];
             named_lifetimes_deep(&t, &mut ls, 0);
-            if ls.is_empty() || !ls.iter().all(|l| l == "'static" || own.contains(&l.as_str())) || !crate::wf::bounds_have_refs(&Generics { params: vec![], preds: vec![(t.clone(), vec![])] }) {
+            if ls.is_empty() || !ls.iter().all(|l| l == "'static" || own.contains(&l.as_str())) || !crate::wf::bounds_have_refs(&Generics { preds: vec![(t.clone(), vec![])], ..Default::default() }) {
                 continue;
             }
             let mut k = crate::wf::Known::default();
@@ -3998,7 +4000,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             }
         }
     }
-    collect_generics(g, &mut sm.trait_generics, &[])?;
+    collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
     for (t, bs) in &g.preds {
@@ -4184,7 +4186,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             }
         }
     }
-    collect_generics(g, &mut sm.impl_generics, &[])?;
+    collect_generics(g, &mut sm.impl_generics, Some(&[]))?;
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
     // (E0207: a type parameter must appear in the self type or the trait; a where clause counts too)

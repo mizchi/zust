@@ -8537,6 +8537,9 @@ fn part106_ref_mut_bindings_of_parameter_patterns() {
 
 #[test]
 fn part106_bounds_apart_in_lifetimes_only() {
+    errors_at("trait Tr<'a> {}\ntype S<'a,'b,T> where T: Tr<'a> + Tr<'b> = T;\nfn main() {}\n", &[], "unenforced alias bounds");
+    errors_at("trait Tr<'a> {}\nfn f<'a,'b>() where unsafe fn(&'a ()): Tr<'a>, fn(&'b ()): Tr<'a> {}\nfn main() {}\n", &[], "different function pointer safety");
+    errors_at("trait Tr<'a> {}\nfn f<'a,'b>() where extern \"C\" fn(&'a ()): Tr<'a>, fn(&'b ()): Tr<'a> {}\nfn main() {}\n", &[], "different function pointer ABIs");
     errors_at("trait Tr<'a,T> {}\nfn f<'a,'b,T:Tr<'a,[u8;1]> + Tr<'b,[u8;2]>>() {}\nfn main() {}\n", &[], "two distinct array lengths");
     errors_at("trait Tr<'a,T> {}\nfn f<'a,'b,T:Tr<'a,[u8;2]> + Tr<'b,[u8;2]>>() {}\nfn main() {}\n", &[(2, "cannot satisfy")], "one array length");
     errors_at("fn f<'a,'b>() where &'a (): Sized, &'b (): Sized {}\nfn main() {}\n", &[], "the built-in Sized bound");

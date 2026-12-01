@@ -10573,7 +10573,7 @@ pub fn synth_closure(c: &Expr, in_unsafe: bool) -> ItemFn {
     }
     let sig = crate::parse::FnSig {
         name: "call".into(),
-        generics: crate::parse::Generics { params: vec![], preds: vec![] },
+        generics: crate::parse::Generics::default(),
         recv: None,
         recv_ty: None,
         params,

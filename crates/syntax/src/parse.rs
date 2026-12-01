@@ -833,10 +833,13 @@ pub enum Stmt {
     Item(Item),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Generics {
     pub params: Vec<GParam>,
     pub preds: Vec<(Ty, Vec<Bound>)>,
+    /// Original subject tokens of compound predicates. Ty discards array lengths in
+    /// its display and erases a function pointer's qualifiers during parsing.
+    pub predicate_subjects: Vec<(usize, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -3284,7 +3287,7 @@ impl Parser {
     // ------------------------------------------------ Items
 
     fn generics(&mut self) -> R<Generics> {
-        let mut g = Generics { params: Vec::new(), preds: Vec::new() };
+        let mut g = Generics::default();
         self.gdefaults.clear();
         if !self.is_punct("<") {
             return Ok(g);
@@ -3423,6 +3426,9 @@ impl Parser {
                 let t = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
                 if let Ty::Path(None, p) = &t {
                     constraint_check(&self.toks, p, st)?;
+                }
+                if self.i > st + 1 {
+                    g.predicate_subjects.push((g.preds.len(), self.tokens_text(st, self.i)));
                 }
                 self.expect_punct(":")?;
                 let at = self.i;
@@ -3888,7 +3894,7 @@ impl Parser {
             }
             "impl" => {
                 self.i += 1;
-                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") { self.generics()? } else { Generics { params: Vec::new(), preds: Vec::new() } };
+                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") { self.generics()? } else { Generics::default() };
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, false);
                 }
