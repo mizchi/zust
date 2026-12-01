@@ -4819,14 +4819,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 _ => {}
             }
         }
-        // stringify! quotes its input before any value-name resolution.
-        if src.contains("stringify") {
-            for k in 0..toks.len().saturating_sub(2) {
-                if is_id(k, b"stringify") && is_sym(k + 1, b'!') && close[k + 2] != usize::MAX {
-                    skip[k + 2..=close[k + 2]].fill(true);
-                }
-            }
-        }
         // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
         // is the local)
         let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
@@ -6433,27 +6425,32 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
     let mut out = vec![false; toks.len()];
     let mut k = 0;
     while k + 2 < toks.len() {
-        if sym(k, b'#') && (sym(k + 1, b'[') || (sym(k + 1, b'!') && sym(k + 2, b'['))) {
-            let open = if sym(k + 1, b'[') { k + 1 } else { k + 2 };
+        let protected = if sym(k, b'#') && (sym(k + 1, b'[') || (sym(k + 1, b'!') && sym(k + 2, b'['))) {
+            Some(if sym(k + 1, b'[') { k + 1 } else { k + 2 })
+        } else if toks[k].0 == 0 && sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) {
+            out[k] = true;
+            // stringify! quotes its token tree before value-name resolution.
+            (&s[toks[k].1..toks[k].2] == b"stringify").then_some(k + 2)
+        } else {
+            None
+        };
+        if let Some(open) = protected {
+            let left = s[toks[open].1];
+            let right = match left { b'(' => b')', b'[' => b']', _ => b'}' };
             let mut d = 0usize;
             let mut e = open;
             while e < toks.len() {
-                if sym(e, b'[') {
+                if sym(e, left) {
                     d += 1;
-                } else if sym(e, b']') {
+                } else if sym(e, right) {
                     d -= 1;
-                    if d == 0 {
-                        break;
-                    }
+                    if d == 0 { break; }
                 }
                 e += 1;
             }
             out[open..e.min(toks.len())].fill(true);
             k = e + 1;
             continue;
-        }
-        if toks[k].0 == 0 && sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) {
-            out[k] = true;
         }
         k += 1;
     }
