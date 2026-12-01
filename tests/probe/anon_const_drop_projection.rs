@@ -15,11 +15,26 @@ struct Tag;
 #[allow(non_upper_case_globals)]
 const _: () = { const answer: u8 = 7; fn value() -> u8 { answer } struct Data { value: u8, answer: u8 } impl Tag { fn get() -> u8 { let d = Data { value: value(), answer }; d.value + d.answer + other::answer } } };
 
+mod first { pub const N: u8 = 2; }
+mod second { pub const N: u8 = 5; }
+const N: u8 = 9;
+mod names { pub const SHARED: u8 = 3; }
+mod by_name { pub use crate::names::SHARED; }
+mod by_glob { pub use crate::names::*; }
+struct First;
+struct Second;
+struct Shared;
+const _: () = { use crate::first::*; const VALUE: u8 = N; impl First { fn get() -> u8 { VALUE } } };
+const _: () = { use crate::second::*; const VALUE: u8 = N; impl Second { fn get() -> u8 { VALUE } } };
+
+const _: () = { use crate::by_name::*; use crate::by_glob::*; const VALUE: u8 = SHARED; impl Shared { fn get() -> u8 { VALUE } } };
+
 fn main() {
     let mut h = Holder { list: vec![1u8, 2] };
     h.project().list.push(3);
     drop(h);
     drop(Other(4));
     println!("tag {}", Tag::get());
+    println!("globs {} {} {} {}", First::get(), Second::get(), N, Shared::get());
     println!("end");
 }
