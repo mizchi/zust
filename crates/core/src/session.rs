@@ -11039,32 +11039,14 @@ fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize)
 fn leading_attrs(t: &str) -> &str {
     let b = t.as_bytes();
     let mut i = 0;
-    while b.get(i) == Some(&b'#') && b.get(i + 1) == Some(&b'[') {
-        let mut d = 0;
-        while i < b.len() {
-            match b[i] {
-                b'[' => d += 1,
-                b']' => d -= 1,
-                _ => {}
-            }
-            i += 1;
-            if d == 0 && b[i - 1] == b']' {
-                break;
-            }
+    while b.get(i) == Some(&b'#') {
+        // Macro expansion can spell an outer attribute as `# [doc = "..."]`.
+        let open = skip_space(b, i + 1);
+        if b.get(open) != Some(&b'[') {
+            break;
         }
-        // (the space and the comments after it: `#[deny(x)] // note`)
-        loop {
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if b[i..].starts_with(b"//") {
-                i += b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
-            } else if b[i..].starts_with(b"/*") {
-                i += t[i + 2..].find("*/").map_or(b.len() - i, |k| k + 4);
-            } else {
-                break;
-            }
-        }
+        let Some(close) = attr_close(b, open) else { return t };
+        i = skip_space(b, close + 1);
     }
     &t[..i]
 }
