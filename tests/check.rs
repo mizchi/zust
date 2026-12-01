@@ -3591,6 +3591,20 @@ fn macro_reexport_respects_local_root_modules() {
 }
 
 #[test]
+fn macro_generated_modules_and_uses_in_reexport_resolution() {
+    let wrapper = "macro_rules! emit { ($item:item) => { $item }; }";
+    let make = |item: &str, import: &str| format!("{wrapper}\nemit! {{ {item} }}\n{import}\n#[macro_export] macro_rules! write {{ () => {{}} }}\nfn main() {{}}");
+    let valid = make("mod local { pub fn write() {} }", "use local as std; use std::write;");
+    let invalid = make("pub use std::write;", "");
+    let mut session = Session::new(Options::default());
+    session.keep_for_edits();
+    for src in [&valid, &invalid, &valid] {
+        let ds = session.check(src);
+        assert_eq!(ds.iter().any(|d| d.msg.contains("E0255")), src == &invalid, "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn macro_wrapper_reexport_collision() {
     let mut session = Session::new(Options::default());
     let wrap = "macro_rules! wrap { ($item:item) => { $item }; }";

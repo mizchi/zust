@@ -1242,8 +1242,15 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
-        if let Some(e) = export_beside_std_reexport(src0, self.opts.edition) {
-            return Err(e);
+        // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
+        // whole expanded module tree when this crate can export macros.
+        let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
+        if has_exports || self.sel.prep.was_incremental() && src0.contains("macro_export") {
+            crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
+            let expanded = crate::macros::expand_cfg(src0, Some(&cfg))?;
+            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition) {
+                return Err(e);
+            }
         }
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
@@ -13262,7 +13269,7 @@ const NON_PRELUDE_TRAITS: &[&str] = &[
 /// module or fn of the name is in another namespace)
 #[cold]
 #[inline(never)]
-fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> {
+fn export_beside_std_reexport<'a>(original: &str, src: &'a str, edition: u16) -> Option<String> {
     let exported = crate::macros::EXPORTED.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if exported.is_empty() || !src.contains("use") {
         return None;
@@ -13278,23 +13285,16 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
     let mut module = vec![&b"crate"[..]];
     let mut module_ends = vec![];
     let mut externs = vec![];
-    let mut definitions = vec![];
     let mut depth = 0usize;
-    let mut export_attr = false;
     let mut k = 0;
     while k < toks.len() {
         match t(k) {
             b"#" if t(k + 1) == b"[" => {
-                export_attr |= t(k + 2) == b"macro_export";
                 k = close[k + 1].saturating_add(1);
                 continue;
             }
             b"macro_rules" if t(k + 1) == b"!" && matches!(t(k + 3), b"{" | b"(" | b"[") => {
-                if export_attr && exported.iter().any(|n| n.as_bytes() == t(k + 2)) {
-                    definitions.push((t(k + 2), toks[k].1));
-                }
                 k = close[k + 3].saturating_add(1);
-                export_attr = false;
                 continue;
             }
             b"mod" | b"struct" | b"enum" | b"union" | b"type" | b"trait" if depth == module.len() - 1 => {
@@ -13324,12 +13324,10 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
                     dst.push(name);
                     imports.push((dst, path, at, module_only));
                 }
-                export_attr = false;
                 continue;
             }
             b"!" if matches!(t(k + 1), b"{" | b"(" | b"[") => {
                 k = close[k + 1].saturating_add(1);
-                export_attr = false;
                 continue;
             }
             b"{" => depth += 1,
@@ -13342,7 +13340,6 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
             }
             _ => {}
         }
-        export_attr = false;
         k += 1;
     }
     let collides = |dst: &[&[u8]]| dst.len() == 2 && exported.iter().any(|n| n.as_bytes() == dst[1]);
@@ -13422,9 +13419,21 @@ fn export_beside_std_reexport<'a>(src: &'a str, edition: u16) -> Option<String> 
     // Expansion decides which definitions exist. Source tokens supply their diagnostic locations,
     // including a definition passed through an item macro. A synthesized name can point at its import.
     let (name, import_at) = (dst[1], toks[*at].1);
-    let at = definitions.into_iter().find(|(n, _)| *n == name).map(|(_, at)| at).or_else(|| {
-        (0..toks.len()).find(|&i| t(i) == b"macro_rules" && t(i + 1) == b"!" && t(i + 2) == name).map(|i| toks[i].1)
-    }).unwrap_or(import_at);
+    let raw = original.as_bytes();
+    let raw_tokens = lexer::tokenize(raw);
+    let word = |i: usize| raw_tokens.get(i).map_or(&b""[..], |&(_, a, e)| &raw[a..e]);
+    let mut spelled = None;
+    let mut annotated = None;
+    for i in 0..raw_tokens.len() {
+        if word(i) == b"macro_rules" && word(i + 1) == b"!" && word(i + 2) == name {
+            spelled.get_or_insert(raw_tokens[i].1);
+            if i >= 4 && word(i - 4) == b"#" && word(i - 3) == b"[" && word(i - 2) == b"macro_export" && word(i - 1) == b"]" {
+                annotated = Some(raw_tokens[i].1);
+                break;
+            }
+        }
+    }
+    let (src, at) = annotated.or(spelled).map_or((src, import_at), |at| (original, at));
     let line = src[..at].bytes().filter(|&c| c == b'\n').count() + 1;
     let col = src[..at].rsplit('\n').next()?.chars().count() + 1;
     Some(format!("{line}:{col}: the name `{}` is defined multiple times (E0255)", std::str::from_utf8(name).ok()?))

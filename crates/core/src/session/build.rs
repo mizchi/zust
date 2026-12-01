@@ -1955,17 +1955,22 @@ impl Session {
                     let cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let expanded = crate::macros::expand_with(&full, Some(&cfg), &pms).and_then(|expanded| {
-                        match export_beside_std_reexport(&text, self.opts.edition) {
+                        let own = match expanded {
+                            Some(mut result) => {
+                                if let Some(k) = result.find(marker) {
+                                    result.truncate(k);
+                                }
+                                result
+                            }
+                            None => text.clone(),
+                        };
+                        match export_beside_std_reexport(&text, &own, self.opts.edition) {
                             Some(err) => Err(err),
-                            None => Ok(expanded),
+                            None => Ok(own),
                         }
                     });
                     match expanded {
-                        Ok(Some(t)) => match t.find(marker) {
-                            Some(k) => t[..k].to_string(),
-                            None => t,
-                        },
-                        Ok(None) => text.clone(),
+                        Ok(own) => own,
                         Err(e) if checking => {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;
