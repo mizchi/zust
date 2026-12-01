@@ -7992,3 +7992,22 @@ fn part97_copies_out_of_a_matched_reference() {
     // (a reference into the place itself still borrows it)
     errors_at("pub struct W {\n    next: Option<u8>,\n}\npub struct C {\n    state: W,\n}\nimpl C {\n    pub fn f(&mut self) -> u8 {\n        let W { next } = &mut self.state;\n        let r = &*next;\n        self.state = W { next: None };\n        r.unwrap_or(0)\n    }\n}\nfn main() {}\n", &[(11, "cannot assign to `self.state` because it is borrowed")], "a reference into it");
 }
+
+#[test]
+fn part97_copy_captures_holding_references() {
+    // (a capture of a Copy type that holds references, which the closure only reads as a value: the result holds what
+    // the capture holds, not a borrow of it (jobserver's `.map(|&env| env::var_os(env).map(|var| (env, var)))`,
+    // chrono's `parsed.to_naive_date().map(|d| (d, remainder))`, rustc 1.97 accepts each))
+    errors_at("pub fn g(e: &'static str) -> Option<(&'static str, u8)> {\n    Some(1u8).map(|x| (e, x))\n}\npub fn h(e: &'static str) -> Option<(&'static str, u8)> {\n    let r = Some(1u8).map(|x| (e, x));\n    r\n}\npub fn f() -> Option<(&'static str, String)> {\n    [\"A\", \"B\"].iter().map(|&env| std::env::var(env).ok().map(|var| (env, var))).find_map(|p| p)\n}\npub fn p<'a>(s: &'a str) -> Result<(u8, &'a str), ()> {\n    let rem = &s[1..];\n    Ok::<u8, ()>(1).map(|d| (d, rem))\n}\nfn main() {}\n", &[], "value captures");
+    // (what the capture holds is still checked, and a borrow of the capture itself still borrows it)
+    errors_at("pub fn n<'a>(_: &'a u8) -> Option<(&'a str, u8)> {\n    let s = String::from(\"a\");\n    let e = s.as_str();\n    Some(1u8).map(|x| (e, x))\n}\npub fn m(e: &'static str) -> Option<(&'static &'static str, u8)> {\n    Some(1u8).map(|x| (&e, x))\n}\nfn main() {}\n", &[(4, "cannot return a reference to a local variable: `s`"), (7, "closure may outlive the current function, but it borrows `e`")], "what they hold");
+}
+
+#[test]
+fn part97_moves_of_values_whose_shared_references_are_borrowed() {
+    // (a borrow through a shared reference a value holds is not of the value: the value may be moved while it lives
+    // (lock_api's `let raw = &s.mutex.raw; mem::forget(s);`, rustc's ignore_borrow))
+    errors_at("pub struct M {\n    pub raw: u8,\n}\npub struct G<'a> {\n    pub m: &'a M,\n}\npub struct MG<'a> {\n    pub raw: &'a u8,\n}\npub fn map<'a>(s: G<'a>) -> MG<'a> {\n    let raw = &s.m.raw;\n    std::mem::forget(s);\n    MG { raw }\n}\nfn main() {}\n", &[], "shared");
+    // (not through a field it owns, nor through a `&mut` it holds (E0505))
+    errors_at("pub struct M {\n    pub raw: u8,\n}\npub struct G<'a> {\n    pub m: &'a M,\n    pub own: M,\n}\npub struct H<'a> {\n    pub m: &'a mut M,\n}\npub fn b<'a>(s: G<'a>) -> u8 {\n    let r = &s.own.raw;\n    drop(s);\n    *r\n}\npub fn c<'a>(s: H<'a>) -> u8 {\n    let r = &s.m.raw;\n    drop(s);\n    *r\n}\nfn main() {}\n", &[(13, "cannot move out of `s` because it is borrowed"), (18, "cannot move out of `s` because it is borrowed")], "owned and mutable");
+}

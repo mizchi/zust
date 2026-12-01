@@ -348,6 +348,10 @@ pub struct Bk {
     /// What such a closure borrows reaches no value but the closure and what holds it: a call's result of a type that
     /// cannot hold it does not hold them (`v.iter().filter(|i| i.starts_with(&prefix)).collect::<Vec<&str>>()`)
     pub confined: HashMap<u32, u32>,
+    /// Of confined's loans, those of a capture of a Copy type that holds references, which the body only reads as a
+    /// value: by the loan, the captured local. A result that cannot hold the closure holds what the local holds, not
+    /// the loan (`Some(1).map(|x| (e, x))` with `e: &'static str` returned)
+    pub confined_as: HashMap<u32, u32>,
     /// The use in a closure's body of the place a capture loan borrows itself (the first, not a part's: `p` of
     /// `println!("{:?}", p)` where `p.x += 5` makes the loan mutable), by the loan: where rustc reports its E0597
     pub cap_path_at: HashMap<u32, Sp>,
@@ -2413,6 +2417,9 @@ impl Bk {
                         || prefix(&lo.place.proj, &p.proj)
                         || union_overlap(&p.proj, &lo.place.proj)
                 }
+                // (moving a value out does not touch what a shared reference in it points to: `let raw = &s.m.raw;
+                // mem::forget(s);` with `m: &'a M`, rustc's ignore_borrow. The loan's region still bounds raw)
+                Acc::Move => overlap(&lo.place, p) && !(prefix(&p.proj, &lo.place.proj) && lo.place.proj[p.proj.len()..].contains(&Proj::Shr)),
                 _ => overlap(&lo.place, p),
             };
             if !conflict {
@@ -4925,6 +4932,15 @@ impl Cx<'_> {
         }
     }
 
+    /// What a value that cannot hold a closure holds of s: nothing of a confined loan, or what the captured local
+    /// holds of one in confined_as (Bk::confined)
+    fn bk_unconfined(&self, s: Src) -> Option<Src> {
+        match s {
+            Src::Loan(ln) if self.bk.confined.contains_key(&ln) => self.bk.confined_as.get(&ln).map(|&l| Src::Local(l)),
+            _ => Some(s),
+        }
+    }
+
     /// The local named n (just bound from init) holds what the frame collected
     pub(crate) fn bk_def_named(&mut self, n: &str, srcs: &[Src], init: &Expr) {
         if !self.bk_on() || srcs.is_empty() {
@@ -4941,7 +4957,7 @@ impl Cx<'_> {
                 // not what the closures whose results hold no reference borrow (Bk::confined))
                 let ty = self.bk.locals[l as usize].ty;
                 if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty, 0) {
-                    let kept: Vec<Src> = srcs.iter().copied().filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    let kept: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
                     self.bk_ev(Ev::Def(l, kept));
                 } else {
                     self.bk_ev(Ev::Def(l, srcs.to_vec()));
@@ -5249,7 +5265,7 @@ impl Cx<'_> {
                 // (a result that cannot hold a closure (`collect()`'s `Vec<&str>`): not what the closures of the chain
                 // whose results hold no reference borrow (Bk::confined))
                 if out.len() > n0 && !self.bk.confined.is_empty() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t, 0)) {
-                    let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(ln) if self.bk.confined.contains_key(ln))).collect();
+                    let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
                     out.extend(tail);
                 }
             }
