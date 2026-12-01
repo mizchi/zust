@@ -503,9 +503,75 @@ fn crate_level_diagnostics() {
     assert!(r.contains(&(uri("src/c.rs"), vec![])), "{r:?}");
     // (a check's result for a version older than the document's is dropped: the newer one's check follows)
     let b = dir.join("src/b.rs").canonicalize().unwrap();
-    let stale = zust_analyzer::Ev::Shown(vec![(b.clone(), vec![])], vec![(b, json!(1), 0)], Default::default());
+    let stale = zust_analyzer::Ev::Checked {
+        close_generation: 0, versions: vec![(b.clone(), json!(1), 0)], not_owned: vec![],
+        shown: Some((vec![(b, vec![])], Default::default())), accepted: std::sync::mpsc::channel().0,
+    };
     assert!(srv.on_event(stale).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hold the worker's result until after didClose, so the race does not depend on scheduling.
+#[test]
+fn closing_a_document_discards_its_pending_crate_check() {
+    use zust_analyzer::{Ev, Server};
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("lsp_close_pending");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let put = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+    put("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    put("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    put("src/main.rs", "mod a;\nfn main() {\n    let n: bool = a::f();\n}\n");
+    put("src/a.rs", "pub fn f() -> bool { true }\n");
+    put("src/removed.rs", "pub fn g() -> bool { 1 }\n");
+
+    let mut srv = Server::new();
+    let (_, rx) = srv.run_async();
+    let root = format!("file://{}", dir.display());
+    let main = format!("{root}/src/main.rs");
+    let module = format!("{root}/src/a.rs");
+    let removed = format!("{root}/src/removed.rs");
+    let next_check = |srv: &mut Server| loop {
+        let event = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("worker result");
+        match event {
+            Ev::Done | Ev::Planned(Ok(())) => { srv.on_event(event); }
+            _ => break event,
+        }
+    };
+    let open = |srv: &mut Server, uri: &str, text: &str| {
+        srv.handle(&json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "version": 1, "text": text}}}).to_string());
+    };
+    let diagnostics = |messages: &[String], uri: &str| {
+        messages.iter().map(|m| serde_json::from_str::<Value>(m).unwrap()["params"].clone())
+            .find(|p| p["uri"] == uri).unwrap_or_else(|| panic!("no diagnostics for {uri} in {messages:?}"))
+    };
+    srv.handle(&json!({"id": 1, "method": "initialize", "params": {"rootUri": root}}).to_string());
+    open(&mut srv, &module, "pub fn f() -> u32 { 1 }\n");
+    let event = next_check(&mut srv);
+    srv.on_event(event);
+    open(&mut srv, &main, "mod a;\nmod removed;\nfn main() { removed::g(); }\n");
+    let event = next_check(&mut srv);
+    let old = diagnostics(&srv.on_event(event), &removed);
+    assert!(!old["diagnostics"].as_array().unwrap().is_empty(), "{old}");
+
+    srv.handle(&json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": main, "version": 2},
+        "contentChanges": [{"text": "mod a;\nfn main() { let n: bool = 0; }\n"}]}}).to_string());
+    let stale = next_check(&mut srv);
+    // An unowned file in the queue makes the worker rediscover the module tree on retry.
+    open(&mut srv, &format!("{root}/scratch.rs"), "fn main() {}");
+    let clear = srv.handle(&json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": main}}}).to_string());
+    assert_eq!(diagnostics(&clear, &main)["diagnostics"], json!([]));
+    assert!(srv.on_event(stale).is_empty(), "the discarded overlay was published");
+
+    let event = next_check(&mut srv);
+    let fresh = srv.on_event(event);
+    let saved = diagnostics(&fresh, &main);
+    assert!(saved["version"].is_null(), "{saved}");
+    assert_eq!(saved["diagnostics"].as_array().unwrap().len(), 1, "{saved}");
+    assert_eq!(saved["diagnostics"][0]["range"]["start"]["line"], 2, "{saved}");
+    assert_eq!(diagnostics(&fresh, &module)["version"], 1);
+    // The discarded check also removed this module. Its diagnostic still needs clearing.
+    assert_eq!(diagnostics(&fresh, &removed)["diagnostics"], json!([]));
 }
 
 /// Over stdio the crate checks run on the worker and their diagnostics come when ready: a two-file crate's documents
@@ -680,7 +746,10 @@ fn types_from_the_crate_check() {
     let (li, l) = b.lines().enumerate().find(|(_, l)| l.contains("let n: u64 = v")).unwrap();
     let at = li as u32 + 1;
     let fake: zust_analyzer::ws::Types = vec![zust_analyzer::ws::TypeSeg { root: "z".into(), start: at, end: at, reach: at, off: 0, col0: 0, ents: std::sync::Arc::new(vec![(at, l.rfind('v').unwrap() as u32, "bool".into())]) }];
-    let old = zust_analyzer::Ev::Shown(vec![], vec![(bp.clone(), json!(1), 0)], [(bp.clone(), Some(fake))].into_iter().collect());
+    let old = zust_analyzer::Ev::Checked {
+        close_generation: 0, versions: vec![(bp.clone(), json!(1), 0)], not_owned: vec![],
+        shown: Some((vec![], [(bp, Some(fake))].into_iter().collect())), accepted: std::sync::mpsc::channel().0,
+    };
     srv.on_event(old);
     assert!(ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
     // (`mod b;` taken out of the crate: b.rs's table is not its crate's any more)
