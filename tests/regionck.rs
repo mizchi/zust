@@ -7709,3 +7709,11 @@ fn part89_gat_bindings_under_binders_at_closures() {
     errors_at("pub trait Get { type Value<'a> where Self: 'a; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn b<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn c<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let f = || 1; f(); }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn e<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { || 1; }\nfn main() {}\n", &[(3, "`T` does not live long enough")], "a closure in the body");
     errors_at("pub trait Get { type Value<'a> where Self: 'a; }\npub trait Plain { type Value<'a>; }\nfn a<T>(x: T) where for<'a> T: Get<Value<'a> = ()> { let _x = x; }\nfn d<T: 'static>(x: T) where for<'a> T: Get<Value<'a> = ()> { || { let _x = x; }; }\nfn p<T>(x: T) where for<'a> T: Plain<Value<'a> = ()> { || { let _x = x; }; }\nfn main() {}\n", &[], "no closure, a 'static T, a GAT without the clause");
 }
+
+#[test]
+fn part90_method_calls_of_impls_with_where_clauses_under_binders() {
+    // (a method call of an impl whose where clause is under a binder of its own (`x.go()` with `impl<'s, T> Outer for
+    // &'s T where for<'a> (&'a (), Self): Need`): the impl's obligation of the receiver's type, as the qualified path's
+    // (part 86). Checked with rustc 1.97, which reports E0599 there)
+    errors_at("trait Need {}\nimpl<U> Need for (&'static (), U) {}\ntrait Outer { fn go(self) -> u8; }\nimpl<'s, T> Outer for &'s T where for<'a> (&'a (), Self): Need { fn go(self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { x.go() }\nfn main() {}\n", &[(5, "implementation of `Need` is not general enough")], "a method call on a reference");
+}
