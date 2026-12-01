@@ -2686,6 +2686,29 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     || is_id(q - 1, b"move")
                     || is_id(q - 1, b"return"))
         };
+        // Function and closure parameters use the same patterns. A field label, path, or
+        // type annotation never shadows a value elsewhere in the body.
+        let parameter_names = |start: usize, end: usize| {
+            let mut names = vec![];
+            let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
+            for j in start..end {
+                if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') { depth += 1; }
+                else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') { depth -= 1; }
+                else if ty && is_sym(j, b'<') { angle += 1; }
+                else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') { angle -= 1; }
+                else if depth == 0 && angle <= 0 && is_sym(j, b',') { ty = false; angle = 0; }
+                else if depth == 0 && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') { ty = true; }
+                else if !ty && toks[j].0 == 0 && is_renamed(tok(j)) && !item_pattern(j)
+                    && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
+                    && !(j >= 2 && is_sym(j - 1, b':') && is_sym(j - 2, b':'))
+                    && !(is_sym(j + 1, b':') && (depth > 0 || is_sym(j + 2, b':')))
+                    && !matches!(tok(j + 1), b"(" | b"{" | b"!" | b"<")
+                {
+                    names.push(j);
+                }
+            }
+            names
+        };
         // (no name to bind: nothing for a function to make local)
         let mut fi = if renamed_names.is_empty() { fns.len() } else { 0 };
         let mut k = 0;
@@ -2719,11 +2742,6 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 continue;
             }
             let pe = close[p];
-            for q in p + 1..pe {
-                if toks[q].0 == 0 && q + 2 <= pe && is_sym(q + 1, b':') && !is_sym(q + 2, b':') && is_renamed(tok(q)) {
-                    bound.push((tok(q), p + 1, usize::MAX));
-                }
-            }
             // (the body: the first `{` after the parameters, or none (`;`: then the signature's end))
             let mut b = pe + 1;
             while b < toks.len() && !is_sym(b, b'{') && !is_sym(b, b';') {
@@ -2731,6 +2749,10 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             }
             let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
             let be = if body { close[b] } else { b.min(toks.len() - 1) };
+            for q in parameter_names(p + 1, pe) {
+                bound.push((tok(q), q, q));
+                if body { bound.push((tok(q), b + 1, be)); }
+            }
             for q in (b + 1..be).filter(|_| body) {
                 if is_id(q, b"let") {
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
@@ -2796,38 +2818,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
                         continue;
                     }
-                    // (only a parameter's pattern binds, not its type: `|x: (N,)|` names the import N, `|(a, b): (T, U)|`
-                    // binds a and b. A type runs from the pattern's `:` to the next `,` outside brackets, `<..>` too)
-                    let mut in_type = vec![false; c.saturating_sub(q)];
-                    {
-                        let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
-                        for j in q + 1..c {
-                            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') {
-                                depth += 1;
-                            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') {
-                                depth -= 1;
-                            } else if ty && is_sym(j, b'<') {
-                                angle += 1;
-                            } else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') {
-                                angle -= 1;
-                            } else if depth == 0 && angle <= 0 && is_sym(j, b',') {
-                                ty = false;
-                                angle = 0;
-                            } else if depth == 0 && !ty && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
-                                ty = true;
-                            }
-                            in_type[j - q] = ty;
-                        }
-                    }
-                    let names: Vec<usize> = (q + 1..c)
-                        .filter(|&j| {
-                            toks[j].0 == 0
-                                && !in_type[j - q]
-                                && is_renamed(tok(j))
-                                && (is_sym(j - 1, b'|') || is_sym(j - 1, b',') || is_sym(j - 1, b'(') || is_sym(j - 1, b'&') || is_id(j - 1, b"mut") || is_id(j - 1, b"ref"))
-                                && (is_sym(j + 1, b':') && !is_sym(j + 2, b':') || is_sym(j + 1, b',') || is_sym(j + 1, b'|') || is_sym(j + 1, b')'))
-                        })
-                        .collect();
+                    let names = parameter_names(q + 1, c.min(be));
                     if !names.is_empty() && c < be {
                         let mut e = c + 1;
                         if e + 1 < be && is_sym(e, b'-') && is_sym(e + 1, b'>') {

@@ -23,7 +23,10 @@ const _: () = { const VALUE: u8 = 7; enum E { #[allow(non_camel_case_types)] VAL
 #[allow(non_upper_case_globals)]
 const _: () = { const answer: u8 = 7; fn value() -> u8 { answer } struct Data { value: u8, answer: u8 } impl Tag { fn get() -> u8 { let d = Data { value: value(), answer }; d.value + d.answer + other::answer } } };
 
+struct Args;
+const _: () = { const N: u8 = 7; fn value() -> u8 { N } struct Data { value: u8 } impl Args { fn get(Data { value: x }: Data) -> u8 { x + value() } fn run() -> u8 { Self::get(Data { value: 2 }) } } };
 fn main() {
+    println!("args {}", Args::run());
     let mut h = Holder { list: vec![1u8, 2] };
     h.project().list.push(3);
     drop(h);
