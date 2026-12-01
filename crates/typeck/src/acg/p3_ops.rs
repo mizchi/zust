@@ -1954,6 +1954,14 @@ impl Cx<'_> {
 
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)
     pub(crate) fn indexable(&mut self, e: &Expr) -> R<(Value, Value, Ty)> {
+        // (a range of a range, `v[a..][..n]` (aho-corasick's `dfa.trans[sid..][..stride]`): the inner range as the
+        // slice it borrows, `&v[a..]` / `&mut v[a..]` in a place written through)
+        if let Expr::Index(_, ix, _) = strip_paren(e) {
+            if matches!(&**ix, Expr::Range(..)) {
+                let r = self.keep_expr(Expr::Ref(self.bk.place_mut, Box::new(e.clone())));
+                return self.indexable(r);
+            }
+        }
         let own = std::mem::take(&mut self.index_owns);
         // (`g[i]` (g: MutexGuard<Vec<T>> and so on): `(*g)[i]`)
         if let Some(d) = self.user_deref(e) {

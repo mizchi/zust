@@ -720,6 +720,21 @@ impl Cx<'_> {
             let n = self.prog.tn(t).replace('#', "");
             return Err(self.at(expr_start(e), format!("`{n}` is not an iterator (E0277)")));
         }
+        // (a range written with no reference, `for x in v[1..]`: the unsized slice, no iterator (E0277), as rustc)
+        if by_ref.is_none() && sub {
+            if let Expr::Index(b, _, _) = e {
+                let el = match self.peek(b).map(|t| self.strip_refs(t)) {
+                    Some(Ty::Array(el, _) | Ty::Slice(el)) => Some(format!("[{}]", self.prog.tn(*el))),
+                    Some(Ty::Struct(sid)) if self.vec_fields(sid).is_some() => self.vec_fields(sid).map(|f| format!("[{}]", self.prog.tn(f.2))),
+                    Some(Ty::Str) => Some("str".into()),
+                    Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String" => Some("str".into()),
+                    _ => None,
+                };
+                if let Some(n) = el {
+                    return Err(self.at(expr_start(e), format!("`{n}` is not an iterator (E0277)")));
+                }
+            }
+        }
         let (ptr, len, elem) = self.indexable(if sub { e } else { base_e })?;
         let mut mode = by_ref;
         let base_is_ref = by_ref.is_none() && matches!(self.peek(base_e), Some(Ty::Ref(..)));

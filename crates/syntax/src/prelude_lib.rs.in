@@ -1168,6 +1168,29 @@ impl<T> Vec<T> {
         }
         self.len = w;
     }
+    // (`same_bucket(a, b)` with a the element and b the last one kept, as std's: a goes when it says so)
+    pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, same_bucket: F) {
+        let mut f = same_bucket;
+        if self.len < 2 {
+            return;
+        }
+        let mut w = 1;
+        let mut i = 1;
+        while i < self.len {
+            unsafe {
+                if f(&mut *self.ptr.add(i), &mut *self.ptr.add(w - 1)) {
+                    __exr_drop_in_place(self.ptr.add(i));
+                } else {
+                    if w != i {
+                        self.ptr.add(w).write(self.ptr.add(i).read());
+                    }
+                    w += 1;
+                }
+            }
+            i += 1;
+        }
+        self.len = w;
+    }
     pub fn dedup_by_key<K: PartialEq, F: FnMut(&mut T) -> K>(&mut self, f: F) {
         let mut f = f;
         if self.len < 2 {
@@ -6568,6 +6591,14 @@ pub trait __FWr {
 impl __FWr for String {
     fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
         self.push_str(s);
+        Ok(())
+    }
+}
+
+// (std's `impl Write for Formatter`: a `&mut Formatter` given for `W: fmt::Write`, regex-syntax's printer)
+impl __FWr for Formatter {
+    fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
+        self.buf.push_str(s);
         Ok(())
     }
 }
@@ -17736,6 +17767,21 @@ impl Display for TryFromIntError {
     }
 }
 
+// `'日'.try_into()` into a u8 / u16 that cannot hold it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryFromCharError(());
+
+impl Display for TryFromCharError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_fmt_str::<()>(f, "unicode code point out of range");
+        Ok(())
+    }
+}
+
+impl Error for TryFromCharError {
+    fn __err_mark(&self) {}
+}
+
 // `std::ffi::c_void` (only behind a pointer)
 #[repr(u8)]
 pub enum c_void {
@@ -18217,6 +18263,63 @@ fn __exr_char_escape_default<G>(c: char) -> CharEscape {
     __exr_char_esc_of::<()>(s.as_str())
 }
 
+// `core::ascii::escape_default(b)`: the bytes of a byte's escape (`\t`, `\r`, `\n`, `\'`, `\"`, `\\`, `\xNN` past
+// the printable ASCII), an iterator of u8 and a Display of them
+pub struct AsciiEscape {
+    buf: [u8; 4],
+    n: usize,
+    i: usize,
+}
+
+impl Iterator for AsciiEscape {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        if self.i < self.n {
+            let b = self.buf[self.i];
+            self.i += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+}
+
+impl Display for AsciiEscape {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut s = String::new();
+        let mut k = self.i;
+        while k < self.n {
+            s.push(self.buf[k] as char);
+            k += 1;
+        }
+        f.write_str(s.as_str())
+    }
+}
+
+pub fn escape_default(c: u8) -> AsciiEscape {
+    let mut e = AsciiEscape { buf: [0; 4], n: 2, i: 0 };
+    e.buf[0] = b'\\';
+    if c == b'\t' {
+        e.buf[1] = b't';
+    } else if c == b'\r' {
+        e.buf[1] = b'r';
+    } else if c == b'\n' {
+        e.buf[1] = b'n';
+    } else if c == b'\'' || c == b'"' || c == b'\\' {
+        e.buf[1] = c;
+    } else if c >= 0x20 && c <= 0x7e {
+        e.buf[0] = c;
+        e.n = 1;
+    } else {
+        let hex = b"0123456789abcdef";
+        e.buf[1] = b'x';
+        e.buf[2] = hex[(c >> 4) as usize];
+        e.buf[3] = hex[(c & 15) as usize];
+        e.n = 4;
+    }
+    e
+}
+
 // `c.escape_debug()`: std's escapes of `{:?}` (`\0`, `\t`, `\r`, `\n`, `\\`, `\'`, `\"`), `\u{..}` for what std
 // does not print as itself, approximated by the runs of its tables in the common ranges (controls, the non-ASCII
 // spaces, the soft hyphen, the combining marks U+0300..U+036F, the zero-width and bidi marks and separators, the
@@ -18297,6 +18400,52 @@ fn __exr_char_from_u32_checked<G>(u: u32) -> Option<char> {
     } else {
         Some(unsafe { __exr_char_from_u32(u) })
     }
+}
+
+// `char::try_from(x)` of a u8 or a u32: the char of that code point, or std's CharTryFromError (a u8's never fails)
+pub struct CharTryFromError(());
+
+impl Debug for CharTryFromError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("CharTryFromError(())")
+    }
+}
+
+impl Display for CharTryFromError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("converted integer out of range for `char`")
+    }
+}
+
+impl Error for CharTryFromError {
+    fn __err_mark(&self) {}
+}
+
+// (each source its own error, as std's impls: a u8's is Infallible, a u32's CharTryFromError)
+pub trait __CharCode {
+    type Err;
+    fn __char(self) -> Result<char, Self::Err>;
+}
+
+impl __CharCode for u8 {
+    type Err = Infallible;
+    fn __char(self) -> Result<char, Infallible> {
+        Ok(self as char)
+    }
+}
+
+impl __CharCode for u32 {
+    type Err = CharTryFromError;
+    fn __char(self) -> Result<char, CharTryFromError> {
+        match __exr_char_from_u32_checked::<()>(self) {
+            Some(c) => Ok(c),
+            None => Err(CharTryFromError(())),
+        }
+    }
+}
+
+fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, T::Err> {
+    x.__char()
 }
 
 fn __exr_is_space<G>(b: u8) -> bool {

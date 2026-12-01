@@ -1,0 +1,2 @@
+Class { set: [] } Class { set: [R(1, 2)] }
+Lit { bytes: [] } Lit { bytes: [97, 98] }

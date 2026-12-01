@@ -6,13 +6,13 @@
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
 no-op build	0.591	2	61c00e5b
-edit one fn	583.86	0.5	3506ae1a
+edit one fn	587.14	0.5	06917312
 check	3945.612	0.5	eb96499b
 cache	1903.2	0.5	61c00e5b
 LSP session	10.0865	1	61c00e5b
-traits check	1163.945	0.5	52c578ba
+traits check	1170.485	0.5	a5489060
 traits edit	334.935	0.5	16ce832c
 crates no-op	11.247	2	61c00e5b
 crates edit	342.029	0.5	f1bbb5f8
 patterns check	761.882	0.5	9108e9f8
-patterns edit	267.38	0.5	3506ae1a
+patterns edit	268.744	0.5	76868931

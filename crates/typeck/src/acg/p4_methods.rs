@@ -68,6 +68,41 @@ impl Cx<'_> {
         Ok((Some(out), Ty::Struct(rs)))
     }
 
+    /// `v.try_into()` of a `Vec<T>` into a `[T; N]` (aho-corasick's `<[Vec<PatternID>; N]>::try_from(vec![..])`), rs
+    /// the Result: the elements moved into the array when the length is N (the buffer freed, as the Vec is left
+    /// empty), else Err with the Vec back
+    pub(crate) fn vec_try_into_array(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+        let (v, vt) = self.expr(recv, None)?;
+        let Some(v) = v else { return Ok((None, Ty::Never)) };
+        let Ty::Struct(vsid) = vt else { return err(SP, "internal: a Vec's try_into") };
+        let Some((po, lo, et)) = self.vec_fields(vsid) else { return err(SP, "internal: a Vec's try_into") };
+        let vs = &self.prog.structs[rs as usize].variants;
+        let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
+        let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
+        let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
+        let p = self.b.ins().load(PTR, mf(), v, po as i32);
+        let len = self.b.ins().load(types::I64, mf(), v, lo as i32);
+        let out = self.temp(Ty::Struct(rs));
+        let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
+        let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(c, yes, &[], no, &[]);
+        self.b.switch_to_block(yes);
+        self.store_tag(out, rs, okv);
+        let dst = self.addr_plus(out, ok_off as i32);
+        self.copy(dst, p, Ty::Array(intern(et), n));
+        let z = self.b.ins().iconst(types::I64, 0);
+        self.b.ins().store(mf(), z, v, lo as i32);
+        self.drop_in_place(v, vt);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(no);
+        self.store_tag(out, rs, errv);
+        let dst = self.addr_plus(out, err_off as i32);
+        self.copy(dst, v, vt);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok((Some(out), Ty::Struct(rs)))
+    }
+
     pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
@@ -1064,7 +1099,8 @@ impl Cx<'_> {
         }
         // (a bool's or char's are `min` / `max` and the ASCII ones: another of the names is a trait's method the program
         // implements for it, `true.saturating_mul(3)` with `impl Sat for bool`)
-        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name.as_str(), "min" | "max") && !name.contains("ascii") {
+        // (a char's `try_into` an integer is std's `TryFrom<char>` for u8 / u16 (and the widening ones): its code point)
+        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name.as_str(), "min" | "max") && !name.contains("ascii") && !(t == Ty::Char && name == "try_into") {
             return Ok(None);
         }
         // (the names that exist only for signed or only for unsigned types: on the others they are no built-in
@@ -1660,7 +1696,10 @@ impl Cx<'_> {
             "try_into" => {
                 // the type comes from type inference's record (Result<T, TryFromIntError>)
                 let hint = self.try_into_hint.take();
-                let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| self.result_of(hint?, "TryFromIntError")).or_else(|| {
+                let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| {
+                    let dst = hint?;
+                    self.result_of(dst, if t == Ty::Char { crate::types::char_to_int_error(dst)? } else { "TryFromIntError" })
+                }).or_else(|| {
                     // (our own syntax tree has no pos_key records, so use peek)
                     if self.in_fmt_args > 0 {
                         self.peek(mc)
@@ -1677,6 +1716,17 @@ impl Cx<'_> {
                 if !dt.is_int() {
                     return err(SP, "`try_into` is only supported between integer types");
                 }
+                let rs = if t == Ty::Char {
+                    let Some(error) = crate::types::char_to_int_error(dt) else {
+                        return err(SP, format!("cannot convert `char` to `{}` with `try_into`", self.prog.tn(dt)));
+                    };
+                    let Some(Ty::Struct(rs)) = self.result_of(dt, error) else {
+                        return err(SP, "cannot find the result type of `try_into`");
+                    };
+                    rs
+                } else {
+                    rs
+                };
                 // widen to i128 and check the range (the upper half of u128 is compared unsigned)
                 let w = if ct == types::I128 {
                     a

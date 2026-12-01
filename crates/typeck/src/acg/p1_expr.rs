@@ -814,7 +814,8 @@ impl Cx<'_> {
         }
         let base = self.peek(b).map(|t| self.strip_refs(t));
         let seq = match base {
-            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            // (a str's too, `impl Index<Span> for str` (aho-corasick))
+            Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str) => true,
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
             _ => false,
         };
@@ -916,8 +917,43 @@ impl Cx<'_> {
                 seq.then(|| Expr::Index(b.clone(), Box::new(r), *sp))
             }
             Expr::Ref(m, x) if matches!(&**x, Expr::Index(..)) => {
-                let ni = self.range_value_index(x)?;
-                Some(Expr::Ref(*m, Box::new(ni)))
+                if let Some(ni) = self.range_value_index(x) {
+                    return Some(Expr::Ref(*m, Box::new(ni)));
+                }
+                // (a range a call gives, `&s[span.range()]` (aho-corasick's `impl Index<Span> for str`): evaluated once,
+                // `{ let __exr_rv = span.range(); &s[__exr_rv.start..__exr_rv.end] }`)
+                let Expr::Index(b, k, sp) = &**x else { return None };
+                if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
+                    return None;
+                }
+                let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
+                let base = self.prog.base_of(sid) as usize;
+                if !self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from) {
+                    return None;
+                }
+                let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
+                    Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
+                    Some(Ty::Struct(s)) => self.vec_fields(s).is_some() || self.prog.structs[self.prog.base_of(s) as usize].name == "String",
+                    _ => false,
+                };
+                if !seq {
+                    return None;
+                }
+                // (the base is evaluated before the range, as rustc does: a base with effects is bound first where it is a
+                // reference; an owned one with effects, whose temporary the result would borrow, is left as written)
+                let mut stmts = vec![];
+                let b = if self.pure_place(b) {
+                    b.clone()
+                } else if matches!(self.peek(b), Some(Ty::Ref(..))) {
+                    stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some((**b).clone()), None, Default::default()));
+                    Box::new(path_expr("__exr_rb"))
+                } else {
+                    return None;
+                };
+                let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
+                stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()));
+                stmts.push(Stmt::Expr(Expr::Ref(*m, Box::new(Expr::Index(b, Box::new(r), *sp))), false));
+                Some(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }))
             }
             _ => None,
         }
@@ -5412,6 +5448,25 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's)
+        if let Expr::Call(f, args) = c {
+            if let (Expr::Path(Some(q), p), [x]) = (&**f, &args[..]) {
+                if matches!(&**q, crate::parse::Ty::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
+                    let rt = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+                    // (the argument itself, which inference recorded (a `vec![..]`'s elements))
+                    if let (Some(Ty::Struct(rs)), Some(Ty::Struct(vs))) = (rt, self.peek(x)) {
+                        if let (Some(&Ty::Array(_, n)), true) = (self.prog.structs[rs as usize].args.first(), self.vec_fields(vs).is_some()) {
+                            return self.vec_try_into_array(x, rs, n);
+                        }
+                    }
+                    let ne: &Expr = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
+                    if let Some(t) = rt {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.expr(ne, rt);
+                }
+            }
+        }
         // (`<S as Tr>::m(..)`: Tr's impl among the overloads of `S::m`, as a call that named its trait; any other call
         // names none, also inside the arguments of one that did)
         let forced = match c {

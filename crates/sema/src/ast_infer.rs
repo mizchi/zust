@@ -296,6 +296,8 @@ struct Inf<'p> {
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
+    /// A `char` conversion's success and error variables. The destination selects the error type.
+    char_try_into: Vec<(u32, u32)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -418,6 +420,7 @@ pub fn infer_ctx_margs(
         asmut,
         into_of: vec![],
         box_try_into: vec![],
+        char_try_into: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -497,6 +500,14 @@ pub fn infer_ctx_margs(
     s.finish_collects();
     s.finish_assocs();
     s.finish_gen_fns();
+    for (dst, error) in std::mem::take(&mut s.char_try_into) {
+        if let Some(name) = s.resolve(dst).and_then(crate::types::char_to_int_error) {
+            if let Some(&id) = s.prog.struct_index.get(name) {
+                let known = s.known(Ty::Struct(id));
+                s.unify(error, known);
+            }
+        }
+    }
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -982,9 +993,33 @@ impl Inf<'_> {
     /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
     fn finish_box_try_into(&mut self) {
         for (t, el) in std::mem::take(&mut self.box_try_into) {
-            if let Some(Ty::Box(Ty::Array(e, _))) = self.resolve(t) {
-                let k = self.known(**e);
-                self.unify(el, k);
+            // (an array whose element is not known yet, `<[_; 2]>::try_from(v)`: its element variable itself)
+            let r = self.find(t);
+            let arr = match self.shape[r as usize] {
+                Some(Shape::Arr(e, _)) => Some(e),
+                Some(Shape::Bx(b)) => {
+                    let rb = self.find(b);
+                    match self.shape[rb as usize] {
+                        Some(Shape::Arr(e, _)) => Some(e),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(e) = arr {
+                self.unify(el, e);
+                continue;
+            }
+            match self.resolve(t) {
+                Some(Ty::Box(Ty::Array(e, _))) => {
+                    let k = self.known(**e);
+                    self.unify(el, k);
+                }
+                Some(Ty::Array(e, _)) => {
+                    let k = self.known(*e);
+                    self.unify(el, k);
+                }
+                _ => {}
             }
         }
     }
@@ -2377,6 +2412,18 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr]) -> u32 {
+        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets))
+        if let (Expr::Path(Some(q), p), [x]) = (f, args) {
+            if matches!(&**q, PTy::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
+                let target = self.ty_var(q);
+                let r = self.method_call(x, "try_into", &vec![], &[]);
+                let rb = self.prog.struct_index["Result"];
+                let ev = self.var();
+                let want = self.adt(rb, vec![target, ev]);
+                self.unify(r, want);
+                return r;
+            }
+        }
         // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
         // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
         // x's own type)
@@ -3412,6 +3459,26 @@ impl Inf<'_> {
             let rr = self.with(Shape::Ref(n == "get_mut", sl));
             return self.option_of(rr);
         }
+        // (a Vec's `try_into()`, into an array: `Result<[T; N], Vec<T>>`, its T the array's the uses decide
+        // (finish_box_try_into))
+        if n == "try_into" && args.is_empty() && self.prog.struct_index.contains_key("Result") {
+            let r = self.expr(recv);
+            let root = self.find(r);
+            let vb = self.prog.struct_index.get("Vec").copied();
+            let is_vec = match self.shape[root as usize] {
+                Some(Shape::Adt(b, _, _)) => Some(b) == vb,
+                Some(Shape::Known(Ty::Struct(sid))) => Some(self.prog.base_of(sid)) == vb,
+                _ => false,
+            };
+            if is_vec {
+                if let Some(el) = self.elem_of(r) {
+                    let rb = self.prog.struct_index["Result"];
+                    let t = self.var();
+                    self.box_try_into.push((t, el));
+                    return self.adt(rb, vec![t, r]);
+                }
+            }
+        }
         // (`copy_within(a..=b, d)` of a slice, an array or a Vec: a range of usize and a usize, the range as written)
         if n == "copy_within" && args.len() == 2 && {
             let r = self.expr(recv);
@@ -4399,6 +4466,13 @@ impl Inf<'_> {
                 let b = self.known(Ty::Bool);
                 let tb = self.prog.tuple_base(2);
                 self.adt(tb, vec![rv, b])
+            }
+            "try_into" if recv_ty == Some(Ty::Char) => {
+                let Some(&rb) = self.prog.struct_index.get("Result") else { return self.var() };
+                let dst = self.var();
+                let error = self.var();
+                self.char_try_into.push((dst, error));
+                self.adt(rb, vec![dst, error])
             }
             "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
                 (Some(rb), Some(eb)) => {

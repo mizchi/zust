@@ -4464,8 +4464,31 @@ impl Program {
             // (t itself, compared without lifetimes: `Range<Cursor>: Into<Range<Cursor<'a>>>` (syn's Error::new_range),
             // by std's `impl<T> From<T> for T`)
             let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
-            if !self.has_param(t) && plain(x) == plain(&self.tn(t)) {
+            let target = plain(x);
+            if !self.has_param(t) && target == plain(&self.tn(t)) {
                 return true;
+            }
+            // (std's `From<&str> / From<String> for Vec<u8>` and `From<&[T]> for Vec<T>` (regex-syntax's
+            // `B: Into<Vec<u8>>` given a `&str`))
+            if target.starts_with("Vec<") {
+                let from = match t {
+                    Ty::Ref(false, Ty::Str) => Some("Vec<u8>".to_string()),
+                    // (`From<&[T]>` / `From<&[T; N]>` ask `T: Clone`)
+                    Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) if self.implements(**e, "Clone") => Some(format!("Vec<{}>", self.tn(**e))),
+                    Ty::Struct(sid) if self.structs[self.base_of(sid) as usize].name == "String" => Some("Vec<u8>".to_string()),
+                    _ => None,
+                };
+                if from.is_some_and(|f| plain(&f) == target) {
+                    return true;
+                }
+            }
+            // (std's `From<Vec<T>> for Box<[T]>` and `From<String> for Box<str>` (regex-syntax's `B: Into<Box<[u8]>>`))
+            if target.starts_with("Box<") && let Ty::Struct(sid) = t {
+                match self.structs[self.base_of(sid) as usize].name.as_str() {
+                    "Vec" if self.structs[sid as usize].args.first().is_some_and(|&e| target == plain(&format!("Box<[{}]>", self.tn(e)))) => return true,
+                    "String" if target == "Box<str>" => return true,
+                    _ => {}
+                }
             }
             if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
                 let xt = Ty::Struct(xs);
@@ -4596,6 +4619,9 @@ impl Program {
                 None => matches!(tr, "Fn" | "FnMut" | "FnOnce" | "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
             Ty::Ref(false, Ty::Slice(_)) if self.ref_slice_traits.contains(tr) => true,
+            // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
+            // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
+            Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
             Ty::Box(_) => matches!(tr, "Sized" | "Drop"),
