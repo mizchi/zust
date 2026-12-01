@@ -65,6 +65,50 @@ fn check(src: &str) -> Vec<(usize, String)> {
     s.check(src).into_iter().map(|d| (d.line, d.msg)).collect()
 }
 
+#[test]
+fn captured_callable_accepts_borrows_local_to_the_closure() {
+    let source = r#"
+struct Counter(u64);
+impl Counter {
+    fn advance(&mut self) -> u64 { self.0 += 1; self.0 }
+}
+std::thread_local! { static SLOT: std::cell::Cell<u64> = std::cell::Cell::new(5); }
+fn with_counter<R>(f: impl FnOnce(&mut Counter) -> R) -> Result<R, std::thread::AccessError> {
+    SLOT.try_with(|slot| {
+        let mut counter = Counter(slot.get());
+        f(&mut counter)
+    })
+}
+fn main() { assert_eq!(with_counter(Counter::advance).unwrap(), 6); }
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let too_specific = source.replace("fn advance(&mut self)", "fn advance(self: &'static mut Self)");
+    let errors = check(&too_specific);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("not general enough"), "{errors:?}");
+}
+
+#[test]
+fn elided_callable_inputs_are_independent() {
+    let source = r#"
+fn same<'a>(_: &'a mut u32, _: &'a mut u32) {}
+fn independent(_: &mut u32, _: &mut u32) {}
+fn call(f: impl FnOnce(&mut u32, &mut u32)) {
+    let mut first = 0;
+    let mut second = 1;
+    f(&mut first, &mut second);
+}
+fn main() { call(independent); }
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source.replace("call(independent)", "call(same)"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("not general enough"), "{errors:?}");
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });

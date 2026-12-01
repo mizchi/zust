@@ -298,6 +298,25 @@ pub const CLO_U: u8 = 0x80;
 /// closure owns may be borrowed for it, what else it is related to is not known
 pub const CLO_S: u8 = 0xC0;
 
+// Capture codes reuse the placeholder range for regions bound by a captured fn pointer's own type.
+// The captures and the closure signature have separate binders.
+const CAP_BOUND_END: u8 = CLO_E;
+
+/// The simple callable bounds whose region tree consists of one late-bound region per elided input reference.
+/// Skip nested or named regions and results that carry regions until those can use the full bound syntax.
+fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str) -> bool {
+    let Ty::Fn(ft) = t else { return false };
+    if !bound.contains('&') || bound.contains('\'') || count(prog, ft.ret, 0) != Some(0) {
+        return false;
+    }
+    let Some((_, inputs, _)) = crate::ast_summary::parse_fn_bound(bound) else { return false };
+    inputs.len() == ft.params.len()
+        && inputs.iter().zip(&ft.params).all(|(input, &t)| match (input, t) {
+            (crate::types::TySyn::Ref(_, _), Ty::Ref(_, referent)) => count(prog, *referent, 0) == Some(0),
+            _ => count(prog, t, 0) == Some(0),
+        })
+}
+
 /// How a closure's signature names its regions, while its codes are made
 struct CloCodes<'a> {
     /// The lifetimes and type parameters of the callee (from outside the closure)
@@ -2733,7 +2752,17 @@ impl Cx<'_> {
         // (an instance: the generic signature's types, with fresh trees for the type parameters)
         let gsig = &prog.sigs[rg.base as usize];
         let generic = !rg.inst_args.is_empty() && gsig.params.len() == params.len();
-        let targs: Vec<Option<RT>> = if generic { rg.inst_args.clone().into_iter().map(|t| rg.fresh(prog, t)).collect() } else { vec![] };
+        let targs: Vec<Option<RT>> = if generic {
+            rg.inst_args.clone().into_iter().enumerate().map(|(i, t)| {
+                let tree = rg.fresh(prog, t)?;
+                if matches!(t, Ty::Fn(_)) && gsig.generics.get(i).is_some_and(|(_, bounds)| bounds.iter().any(|b| elided_callable_inputs(prog, t, b))) {
+                    rg.late_bound.extend(&tree);
+                }
+                Some(tree)
+            }).collect()
+        } else {
+            vec![]
+        };
         // (a placeholder's associated types its bounds' traits declare (`<T# as MyTrait<'a>>::Output`): a region each,
         // the same wherever the type is (a parameter's `&'x T::Foo` too), universal (below). It outlives what the
         // trait's declaration bounds it by (`type Output: 'a`), what the function's where clauses do (`T::Output:
@@ -3923,6 +3952,34 @@ impl Cx<'_> {
             sol.push(t);
         }
         self.rt_fn_sig(id, &sol, &targs)
+    }
+
+    /// A function pointer used for `F: Fn(&T)` must accept a borrow of any duration.
+    pub(crate) fn rg_callable_accepts_any_borrow(&mut self, arg: &Expr, t: Ty, bound: &str) -> bool {
+        if !elided_callable_inputs(self.prog, t, bound) {
+            return true;
+        }
+        let Some((actual, tree)) = self.rt_expr(arg) else { return true };
+        if actual != t {
+            return true;
+        }
+        if tree.iter().enumerate().any(|(i, v)| {
+            if self.rg.late_bound.contains(v) {
+                tree[..i].contains(v)
+            } else {
+                *v == STATIC || self.rg.univ.iter().any(|(u, _)| u == v) || self.rg.call_lts.contains(v)
+            }
+        }) {
+            return false;
+        }
+        // A function item's own lifetime is early-bound when used in an outlives bound.
+        let regions = self.fn_item(strip(arg)).and_then(|id| self.prog.sigs[id as usize].regions.as_deref());
+        let Ty::Fn(ft) = t else { return true };
+        !regions.is_some_and(|r| {
+            r.slots.iter().take(ft.params.len()).filter_map(|slots| slots.first().copied()).any(|c| {
+                c < R_STATIC && (c < r.outer || r.outlives.iter().any(|&(a, b)| a == c || b == c) || r.ty_outlives.iter().any(|(_, b)| *b == c))
+            })
+        })
     }
 
     fn rt_fn_sig(&mut self, id: u32, sol: &[Ty], targs: &[Option<RT>]) -> Option<(Ty, RT)> {
@@ -5730,7 +5787,7 @@ impl Cx<'_> {
         let prog = self.prog;
         // (its captures' regions that are universal here: the function's own, related as it knows)
         let (caps, known, lts) = self.rg_capture_codes(cid);
-        let any_cap = caps.iter().flatten().flatten().any(|&c| c >= CLO_U);
+        let any_cap = caps.iter().flatten().flatten().any(|&c| c >= CLO_U || c < CAP_BOUND_END);
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
         // (or one that writes a lifetime the function names, or `'static`, with nothing else that asks: writes_lifetime)
@@ -5962,6 +6019,7 @@ impl Cx<'_> {
                 tr.iter()
                     .map(|&v| match v {
                         STATIC => R_STATIC,
+                        v if self.rg.late_bound.contains(&v) => tr.iter().position(|&r| r == v).filter(|&i| i < CAP_BOUND_END as usize).map_or(R_ELIDED, |i| i as u8),
                         v if univ.contains(&v) => code(&mut us, v),
                         _ => R_ELIDED,
                     })
@@ -6185,7 +6243,22 @@ impl Cx<'_> {
         let tr = match codes {
             _ if static_ph && count(prog, t, 0) == Some(1) => Some(vec![STATIC]),
             // (one of the function's universal regions: that; one of its locals' (not universal there): as above)
-            Some(cs) if count(prog, t, 0) == Some(cs.len()) => Some(cs.iter().map(|&c| if c == R_ELIDED { cap(&mut self.rg) } else { self.rg.clo_reg(c) }).collect()),
+            Some(cs) if count(prog, t, 0) == Some(cs.len()) => {
+                let mut binders = vec![];
+                Some(cs.iter().map(|&c| match c {
+                    R_ELIDED => cap(&mut self.rg),
+                    c if c < CAP_BOUND_END => {
+                        if let Some(&(_, v)) = binders.iter().find(|(b, _)| *b == c) {
+                            return v;
+                        }
+                        let v = self.rg.var();
+                        self.rg.late_bound.push(v);
+                        binders.push((c, v));
+                        v
+                    }
+                    _ => self.rg.clo_reg(c),
+                }).collect())
+            }
             _ => self.rg.fresh(prog, t).map(|tr| tr.iter().map(|_| cap(&mut self.rg)).collect()),
         };
         if let Some(tr) = tr {
