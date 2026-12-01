@@ -1238,6 +1238,17 @@ const _: () = { use std::io::Write as Io; const N: u8 = 2; impl B { fn f() { Wri
     }
 
     #[test]
+    fn lifted_impls_keep_locally_declared_traits_in_scope() {
+        let src = r#"struct Writer; struct A; struct B;
+const _: () = { trait Value { fn value(&self) -> u8; } impl Value for Writer { fn value(&self) -> u8 { 3 } } const N: u8 = 1; impl A { fn f() -> u8 { Writer.value() + N } } };
+const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } trait Value { fn value(&self) -> u8; } impl Value for Writer { fn value(&self) -> u8 { 6 } } };"#;
+        let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
+        let out = hoist_nested_items(&flat).unwrap_or(flat);
+        assert!(out.contains("const _: () = { trait Value"), "{out}");
+        assert!(out.contains("const _: () = { const N: u8 = 2; impl B"), "{out}");
+    }
+
+    #[test]
     fn lifted_foreign_statics_keep_their_link_symbols() {
         let src = r#"struct A; struct B;
 const _: () = { const N: u8 = 1; unsafe extern "C" { static X: u8; } impl A { fn get() -> u8 { unsafe { X + N } } } };
@@ -2357,7 +2368,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
     let mut names: Vec<&[u8]> = vec![];
     // (and the consts and statics, which stay too)
     let mut values: Vec<&[u8]> = vec![];
-    let mut scoped_import = false;
+    let mut scoped_traits = false;
     let mut d = 0i32;
     let mut j = k + 1;
     while j < toks.len() {
@@ -2368,8 +2379,8 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
                 break;
             }
             d -= 1;
-        } else if d == 0 && ident(j) && tok(j) == b"use" {
-            scoped_import = true;
+        } else if d == 0 && ident(j) && matches!(tok(j), b"use" | b"trait") {
+            scoped_traits = true;
         } else if d == 0 && ident(j) && matches!(tok(j), b"struct" | b"enum" | b"union" | b"type") && j + 1 < toks.len() && ident(j + 1) && item_start(j) {
             names.push(tok(j + 1));
         } else if d == 0 && ident(j) && matches!(tok(j), b"const" | b"static") && j + 2 < toks.len() && item_start(j) {
@@ -2432,9 +2443,9 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         outer_impl |= kind == Some(b"impl") && !local_impl;
         depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
         if outer_impl && depends_on_local {
-            // An import can introduce trait methods without any reference to its binding name.
+            // A trait declaration or import can introduce methods without a reference to the trait name.
             // Preserve the original block when lifting its items would change lexical resolution.
-            return Some(if scoped_import { AnonBody::Keep } else { AnonBody::HoistTogether });
+            return Some(if scoped_traits { AnonBody::Keep } else { AnonBody::HoistTogether });
         }
         i = end + 1;
     }
