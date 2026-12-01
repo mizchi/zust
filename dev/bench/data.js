@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796144107938,
+  "lastUpdate": 1796144111482,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -175166,6 +175166,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/774f63f621d88c15b40f3a78d9ffbb63368b5213"
         },
         "date": 1796143585304,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 72.727,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.628,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "758ab9b114f98dd518130d75f133499d8285fe35",
+          "message": "Merge pull request #546 from mizchi/fix/zustscript-specialization-symbols\n\nKeep distinct Wasm exports for specializations and double-underscore names",
+          "timestamp": "2026-12-02T01:43:38+09:00",
+          "tree_id": "ef8184facd5e6397cda66cc7fe3b333784a60d0c",
+          "url": "https://github.com/mizchi/zust/commit/758ab9b114f98dd518130d75f133499d8285fe35"
+        },
+        "date": 1796144111094,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
