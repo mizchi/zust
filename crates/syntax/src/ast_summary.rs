@@ -954,7 +954,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret_from: ret_from(sig),
         regions: {
             let otp: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
-            crate::regions::sig_regions(lifted_sig.as_ref().unwrap_or(sig), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
+            let base = lifted_sig.as_ref().unwrap_or(sig);
+            // (a trait impl's `Self::Item`: its regions are those of the impl's value, which this item does not see. Not
+            // read (R_UNKNOWN), rather than taken as an ADT that elides its lifetimes, which would tie them to `&mut self`)
+            let masked = owner.filter(|o| !o.is_trait && o.impl_trait.is_some()).and_then(|_| mask_self_assoc(base));
+            crate::regions::sig_regions(masked.as_ref().unwrap_or(base), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
         },
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
@@ -1883,6 +1887,61 @@ fn path_names(t: &PTy, depth: u32) -> Vec<String> {
         _ => {}
     }
     out
+}
+
+/// A signature whose parameters' and result's `Self::X` paths are made `_` (whose regions are not read), or None when it
+/// writes none
+fn mask_self_assoc(sig: &PSig) -> Option<PSig> {
+    fn is_self_assoc(t: &PTy) -> bool {
+        matches!(t, PTy::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Self" && p.segs[0].args.is_empty())
+    }
+    fn has(t: &PTy, depth: u32) -> bool {
+        depth < 16
+            && (is_self_assoc(t)
+                || match t {
+                    PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has(i, depth + 1),
+                    PTy::Tuple(ts) => ts.iter().any(|t| has(t, depth + 1)),
+                    PTy::Fn(ps, r) => ps.iter().any(|t| has(t, depth + 1)) || has(r, depth + 1),
+                    PTy::Path(None, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if has(t, depth + 1)))),
+                    _ => false,
+                })
+    }
+    fn mask(t: &mut PTy, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        if is_self_assoc(t) {
+            *t = PTy::Infer;
+            return;
+        }
+        match t {
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => mask(i, depth + 1),
+            PTy::Tuple(ts) => ts.iter_mut().for_each(|t| mask(t, depth + 1)),
+            PTy::Fn(ps, r) => {
+                ps.iter_mut().for_each(|t| mask(t, depth + 1));
+                mask(r, depth + 1);
+            }
+            PTy::Path(None, p) => {
+                for s in &mut p.segs {
+                    for a in &mut s.args {
+                        if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a {
+                            mask(t, depth + 1);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !sig.params.iter().any(|(_, t)| has(t, 0)) && !sig.ret.as_ref().is_some_and(|t| has(t, 0)) {
+        return None;
+    }
+    let mut s = sig.clone();
+    s.params.iter_mut().for_each(|(_, t)| mask(t, 0));
+    if let Some(r) = &mut s.ret {
+        mask(r, 0);
+    }
+    Some(s)
 }
 
 /// An impl's associated type's value against the lifetime bounds its trait's declaration gives it (`type Value:

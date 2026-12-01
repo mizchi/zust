@@ -7877,4 +7877,20 @@ fn part95_review_gat_checks_in_other_shapes() {
     errors_at("pub trait A {\n    type X<'a>: 'a;\n}\nimpl<'s> A for &'s () {\n    #[doc = \"a value\"]\n    type X<'a> =\n        &'s ();\n}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "an attribute");
     errors_at("pub trait A {\n    type X<'a>;\n}\nimpl A for \n    &u8 {\n    type X<'a> = () where Self: 'a;\n}\nfn main() {}\n", &[(6, "impl has stricter requirements than trait")], "a header over lines");
     errors_at("pub type Erased<'s> = ();\npub trait A<T> {\n    type X<'a> where Self: 'a;\n}\nimpl<'s> A<&'s ()> for Erased<'s> {\n    type X<'a> = ();\n}\npub trait B<'x, T> {\n    type X<'a> where Self: 'x;\n}\nimpl<'s, 't> B<'s, &'s &'t ()> for &'t () {\n    type X<'a> = ();\n}\nfn main() {}\n", &[], "an alias, the trait's arguments");
+
+fn part96_implied_bounds_of_an_impls_self_type() {
+    // (`&'a self` of `impl<K> M<K>` implies `K: 'a`, so a method's where clause may write `&'a K` (indexmap's
+    // `binary_search_by`); without it, `&'a Self` in a bound needs `K: 'a` (E0309, rustc 1.97))
+    errors_at("use std::cmp::Ordering;\npub struct M<K, V> {\n    k: Vec<K>,\n    v: Vec<V>,\n}\nimpl<K, V> M<K, V> {\n    pub fn bs<'a, F>(&'a self, f: F) -> usize\n    where\n        F: FnMut(&'a K, &'a V) -> Ordering,\n    {\n        let _ = f;\n        0\n    }\n}\nfn main() {}\n", &[], "a where clause");
+    errors_at("pub struct M2<'b, K> {\n    k: &'b Vec<K>,\n}\nimpl<'b, K> M2<'b, K> {\n    pub fn f<'a, F: Fn(&'a &'b u8)>(&'a self, f: F) {\n        let _ = f;\n    }\n}\nimpl<K: Clone> M<K> {\n    pub fn g<'a, F>(&'a self, f: F) where F: FnMut(&'a K) {\n        let _ = f;\n    }\n}\npub struct M<K> {\n    k: Vec<K>,\n}\nfn main() {}\n", &[], "a lifetime of the self type, a bounded impl");
+    errors_at("pub struct M<K> {\n    k: Vec<K>,\n}\nimpl<K> M<K> {\n    pub fn f<'a, F: Fn(&'a Self)>(f: F) {\n        let _ = f;\n    }\n}\nfn main() {}\n", &[(5, "the parameter type `K` may not live long enough")], "no receiver");
+}
+
+#[test]
+fn part96_self_assoc_types_of_trait_impl_methods() {
+    // (`fn next(&mut self) -> Option<Self::Item>` of `type Item = MutBorrowedBit<'a>`, invariant in 'a: the result is
+    // the impl's 'a, not the `&mut self` borrow's (bit-vec's IterMut; rustc 1.97 accepts it); a reference to a local
+    // returned as `Self::Item` is still E0515)
+    errors_at("use std::cell::RefCell;\npub struct MutBorrowedBit<'a> {\n    vec: RefCell<&'a mut Vec<u8>>,\n}\npub struct IterMut<'a> {\n    vec: &'a mut Vec<u8>,\n}\nimpl<'a> IterMut<'a> {\n    fn get(&mut self) -> Option<MutBorrowedBit<'a>> {\n        None\n    }\n}\nimpl<'a> Iterator for IterMut<'a> {\n    type Item = MutBorrowedBit<'a>;\n    fn next(&mut self) -> Option<Self::Item> {\n        self.get()\n    }\n}\nfn main() {}\n", &[], "an invariant item");
+    errors_at("pub struct It<'a> {\n    v: &'a [u8],\n}\nimpl<'a> Iterator for It<'a> {\n    type Item = &'a u8;\n    fn next(&mut self) -> Option<Self::Item> {\n        let x = 5u8;\n        Some(&x)\n    }\n}\nfn main() {}\n", &[(8, "E0515")], "a local");
 }
