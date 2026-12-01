@@ -7349,6 +7349,7 @@ compile-fail	rfcs/rfc-2091-track-caller/only-for-fns.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/dont-infer-static.rs
 check-pass	rfcs/rfc-2093-infer-outlives/issue-54467.rs
 run-pass	rfcs/rfc-2093-infer-outlives/privacy.rs
+compile-fail	rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/regions-outlives-nominal-type-region-rev.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/regions-outlives-nominal-type-region.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/regions-outlives-nominal-type-type-rev.rs
@@ -8564,7 +8565,9 @@ run-pass	traits/object/exclusion.rs
 run-pass	traits/object/extern-c-trait-object-methods.rs
 check-pass	traits/object/infer-shadows-implied-projection.rs
 build-pass	traits/object/inherent-method-on-dyn-with-rc-coercion.rs
+compile-fail	traits/object/issue-44454-1.rs
 compile-fail	traits/object/issue-44454-2.rs
+compile-fail	traits/object/issue-44454-3.rs
 run-pass	traits/object/lifetime-first.rs
 compile-fail	traits/object/macro-matcher.rs
 run-pass	traits/object/nested-trait-method-call.rs
