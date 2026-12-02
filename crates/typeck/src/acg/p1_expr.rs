@@ -755,7 +755,8 @@ impl Cx<'_> {
             {
                 let Some(Ty::Struct(sid)) = self.peek_or_static(b).map(|t| self.strip_refs(t)) else { unreachable!() };
                 // (a read by value is index's, as rustc: the two impls may give different elements (index_read))
-                let read = std::mem::take(&mut self.index_read) == e as *const Expr as usize && self.prog.method(sid, "index").is_some();
+                // (and a place only read or borrowed shared, `items[k].get()` with `get(&self)`: Index's too)
+                let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.method(sid, "index").is_some();
                 let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(mcall(Expr::Paren(b.clone()), m, vec![(**k).clone()]));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
