@@ -2428,6 +2428,12 @@ impl Bk {
             if !lo.mutable && !wants_mut {
                 continue;
             }
+            // (a loan through a shared reference's deref past the place accessed, `self.nfa.patterns()` with `nfa: &'a
+            // Nfa` beside `self.add(p)` (regex-automata's determinize): nothing done to the reference's place
+            // invalidates it, rustc's ignore_borrow. Its region still bounds what it flows into)
+            if !lo.mutable && prefix(&p.proj, &lo.place.proj) && lo.place.proj[p.proj.len()..].contains(&Proj::Shr) {
+                continue;
+            }
             let conflict = match a {
                 // (overwriting a reference does not touch what it points to)
                 Acc::Write => {
