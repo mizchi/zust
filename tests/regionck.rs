@@ -8802,3 +8802,16 @@ fn part112_implied_bounds_of_a_projection_result() {
     errors_at("trait Ret { type Out; }\nimpl<'a> Ret for &'a str {\n    type Out = &'static str;\n}\nfn projected<'a>(_: &'a str) -> <&'a str as Ret>::Out {\n    \"ok\"\n}\nfn keep<'a>(x: &'a str) -> &'static str {\n    projected(x)\n}\nfn main() {}\n", &[], "a value of the impl's own");
     errors_at("type Flip<'a, 'b> = (&'b str, &'a str);\ntrait Identity { type Out; }\nimpl<T> Identity for T { type Out = T; }\nfn projected<'a, 'b>(x: &'b str, y: &'a str) -> <Flip<'a, 'b> as Identity>::Out {\n    (x, y)\n}\nfn use_it<'a, 'b>(x: &'b str, y: &'a str) -> (&'b str, &'a str) {\n    projected(x, y)\n}\nfn main() {}\n", &[], "a part that names an alias");
 }
+
+#[test]
+fn part113_closure_stores_a_parameter_in_a_capture() {
+    // (a closure passed where the bound gives its parameter the callee's lifetime (`impl FnOnce(&'a i32)` next to `_:
+    // &'a i32`), whose body stores the parameter in a capture: the capture holds what the argument for 'a borrows
+    // (closures/issue-113087.rs, as rustc's closure region requirements); not a copy of it, a vector of the loop's
+    // own, a local the body declares, nor a higher-ranked bound's parameter, each as rustc 1.97)
+    let f = "fn some_fn<'a>(_: &'a i32, f: impl FnOnce(&'a i32)) { f(&0) }\n";
+    errors_at(&format!("{f}fn main() {{\n    let mut v: Vec<&i32> = vec![];\n    for a in [1] {{\n        some_fn(&a, |c| v.push(c));\n    }}\n    drop(v);\n}}\n"), &[(5, "does not live long enough")], "push into a capture");
+    errors_at(&format!("{f}fn main() {{\n    let some_closure = |_| {{}};\n    for a in [1] {{\n        some_fn(&a, |c| {{\n            some_closure(c);\n        }});\n    }}\n}}\n"), &[(5, "does not live long enough")], "a captured closure of one region");
+    errors_at(&format!("{f}fn main() {{\n    let mut r: &i32 = &0;\n    for a in [1] {{\n        some_fn(&a, |c| r = c);\n    }}\n    println!(\"{{}}\", r);\n}}\n"), &[(5, "does not live long enough")], "an assignment to a capture");
+    errors_at(&format!("{f}fn main() {{\n    for a in [1] {{\n        let mut v: Vec<&i32> = vec![];\n        some_fn(&a, |c| v.push(c));\n        println!(\"{{}}\", v.len());\n    }}\n    let mut w: Vec<i32> = vec![];\n    for a in [1] {{\n        some_fn(&a, |c| w.push(*c));\n    }}\n    println!(\"{{}}\", w.len());\n    let mut s: Vec<&i32> = vec![];\n    for a in [1] {{\n        some_fn(&a, |c| {{ let mut s: Vec<&i32> = vec![]; s.push(c); }});\n    }}\n    s.push(&0);\n}}\n"), &[], "no error");
+}
