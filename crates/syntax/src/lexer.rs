@@ -2059,7 +2059,16 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
 }
 
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    if !(src.contains("::*") || src.contains("::{")) || src.matches("enum").nth(1).is_none() {
+    // (a glob, or a list through a type's name, `use Item::{Literal, Space};`: a module's list, `std::io::{..}`, has
+    // a lowercase segment before it)
+    let type_list = || src.match_indices("::{").any(|(i, _)| {
+        let head = &src.as_bytes()[..i];
+        let start = head.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+        head.get(start).is_some_and(|c| c.is_ascii_uppercase())
+    });
+    // (the cheap tests first: most sources have neither)
+    let glob = src.contains("::*");
+    if !(glob || src.contains("::{")) || src.matches("enum").nth(1).is_none() || !glob && !type_list() {
         return None;
     }
     let s = src.as_bytes();
@@ -3784,10 +3793,13 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         _ => HOIST_NS_BOTH,
                     };
                     let block = block_of(k);
-                    if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
-                        pattern_items.push((tok(nk), block));
+                    // (`const _` names nothing: lifted as it is, as any number of them may be at the top)
+                    if tok(nk) != b"_" {
+                        if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
+                            pattern_items.push((tok(nk), block));
+                        }
+                        nested_names.push((tok(nk).to_vec(), block, ns));
                     }
-                    nested_names.push((tok(nk).to_vec(), block, ns));
                 }
                 // Foreign items retain their link symbol if their Rust name changes.
                 if extern_block {

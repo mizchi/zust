@@ -16933,6 +16933,12 @@ impl<T> Iterator for DqIntoIter<T> {
     }
 }
 
+impl<T> DqIntoIter<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        self.d.pop_back()
+    }
+}
+
 /// `std::collections::LinkedList`: a VecDeque inside (the same operations at its ends; no cursors)
 #[derive(Clone, Default)]
 pub struct LinkedList<T> {

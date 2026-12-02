@@ -2922,7 +2922,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         op_impls.push("From");
         need.extend(["__cstring_from", "from"]);
     }
-    if need.contains("ErrorKind") && (need.contains("from") || need.contains("into") || need.contains("From")) {
+    // (the program's own text naming ErrorKind: the prelude's IoError names it too, for every program that prints)
+    if sc.has("ErrorKind") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
         need.extend(["__io_from_kind", "from"]);
     }
