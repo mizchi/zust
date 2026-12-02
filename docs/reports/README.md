@@ -210,3 +210,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-02 | [Region (lifetime) checking, part 110: type arguments only bounds name, struct bounds of parameter types (higher-ranked bounds, 68)](2026-12-02-03-region-check-110.md) |
 | 2026-12-02 | [Region (lifetime) checking, part 111: associated type bounds, trait objects' bindings, late-bound method lifetimes (higher-ranked bounds, 69)](2026-12-02-04-region-check-111.md) |
 | 2026-12-02 | [Region (lifetime) checking, part 112: implied bounds of projection results, early-bound lifetimes of fn items (higher-ranked bounds, 70)](2026-12-02-05-region-check-112.md) |
+| 2026-12-02 | [Region (lifetime) checking, part 113: a closure that stores its parameter in a capture (higher-ranked bounds, 71)](2026-12-02-06-region-check-113.md) |
