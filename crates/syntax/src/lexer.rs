@@ -1418,6 +1418,10 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
         let src = "mod a { fn spin_loop_hint() {} struct S; impl S { fn spin_loop_hint() {} fn run() { spin_loop_hint(); } } } mod b { fn spin_loop_hint() {} }";
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
         assert!(out.contains("fn spin_loop_hint() {} fn run() { a__spin_loop_hint(); }"), "{out}");
+
+        let src = "mod a { fn spin_loop_hint() {} fn run() { fn g<T, #[allow(non_upper_case_globals)] const spin_loop_hint: usize>() -> usize { spin_loop_hint } spin_loop_hint(); } } mod b { fn spin_loop_hint() {} }";
+        let out = super::rename_module_collisions_in(src, &[]).unwrap();
+        assert!(out.contains("usize { spin_loop_hint } a__spin_loop_hint();"), "{out}");
     }
 
     /// Review of #147: many glob providers before the one with the name (no cut-off at 64 modules)
@@ -4824,9 +4828,6 @@ fn renames_std(src: &str) -> bool {
     if !["use ", "use\n", "use\t", "use\r", "use\x0c"].iter().any(|kw| src.contains(kw)) {
         return false;
     }
-    if src.contains("spin_loop_hint") && src.contains("sync") {
-        return true;
-    }
     let b = src.as_bytes();
     let mut off = 0;
     for line in src.split('\n') {
@@ -4845,7 +4846,7 @@ fn renames_std(src: &str) -> bool {
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
-            if !(r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::")) {
+            if !["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::"))) {
                 continue;
             }
             let stmt = &r[..r.find(';').unwrap_or(r.len())];
@@ -4862,7 +4863,9 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
                 return true;
             }
-            if words().any(|w| matches!(w, "process" | "atomic")) || (stmt.contains('*') && words().any(|w| w == "sync")) {
+            if words().any(|w| matches!(w, "process" | "atomic"))
+                || words().any(|w| w == "sync") && (stmt.contains('*') || src.contains("spin_loop_hint"))
+            {
                 return true;
             }
         }
@@ -5309,8 +5312,13 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     }
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
-    let uses_spin_hint = src.contains("spin_loop_hint");
-    let uses_atomic = src.contains("atomic") || uses_spin_hint;
+    // A single-byte search skips most of the source before comparing either name.
+    let uses_spin_hint = src.match_indices('_').any(|(at, _)| {
+        at.checked_sub(4).is_some_and(|start| s[start..].starts_with(b"spin_loop_hint"))
+    });
+    let uses_atomic = uses_spin_hint || src.match_indices('c').any(|(at, _)| {
+        at.checked_sub(5).is_some_and(|start| &s[start..=at] == b"atomic")
+    });
     let mut k = 0;
     while k < toks.len() {
         if !is_id(k, b"use") {
@@ -5324,7 +5332,11 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
         let mut items = vec![];
         let mut selfs = vec![];
-        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
+        if uses_atomic {
+            use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
+        } else {
+            use_walk(&toks, s, k + 1, e, vec![], &mut items);
+        }
         // (in the module's own braces (or at the root), or in a block inside them)
         let own = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
         let block = block_of[k];
@@ -5333,7 +5345,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             if uses_spin_hint && !matches!(local.as_slice(), b"*" | b"_") && path.len() >= 2 {
                 sync_uses.push((k, path.clone(), local.clone()));
             }
-            if matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
+            if uses_atomic && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
                 explicit_atomic_imports.push((k, path.clone(), local.clone(), selfs.contains(&i)));
             }
             if local.as_slice() != b"*" && local.as_slice() != b"_" && !path.is_empty() {
@@ -5443,11 +5455,27 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         assoc && !is_fn
     };
     // A block's own item takes precedence over a standard glob in its namespace.
-    if src.contains("atomic") || src.contains("spin_loop_hint") {
+    if uses_atomic {
         for at in 1..toks.len() {
             let imported_ns = match tok(at) { b"atomic" => NS_TYPE, b"spin_loop_hint" => NS_VALUE, _ => continue };
             let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
             if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
+            if tok(kw) == b"const" {
+                // A const generic starts after '<' or ',', possibly after attributes.
+                let mut start = kw;
+                while start > 0 && is_sym(start - 1, b']') {
+                    let mut open = start - 1;
+                    let mut depth = 1usize;
+                    while open > 0 && depth != 0 {
+                        open -= 1;
+                        if is_sym(open, b']') { depth += 1; }
+                        if is_sym(open, b'[') { depth -= 1; }
+                    }
+                    if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
+                    start = open - 1;
+                }
+                if start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b',')) { continue; }
+            }
             let ns = match tok(kw) {
                 b"fn" | b"const" | b"static" => NS_VALUE,
                 b"struct" => {
@@ -5712,26 +5740,28 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
         // Qualify the atomic hint and its module when a std glob brings that name into this scope.
         // An item or an explicit import in the same scope takes precedence over the glob.
-        let glob_items: Vec<_> = items.iter().filter_map(|(path, local)| {
-            if local != b"*" || !path.first().is_some_and(|p| matches!(p.as_slice(), b"std" | b"core")) { return None; }
-            let child: &[u8] = match &path[1..] {
-                [sync, atomic] if sync == b"sync" && atomic == b"atomic" => b"spin_loop_hint",
-                [sync] if sync == b"sync" => b"atomic",
-                _ => return None,
-            };
-            let block = block_of[k];
-            let ns = if child == b"atomic" { NS_TYPE } else { NS_VALUE };
-            let key = (block, child.to_vec());
-            let explicit = atomic_import_ns.get(&key).copied().unwrap_or(0);
-            if named_atomic_imports.contains(&key) || explicit & ns != 0 {
-                return None;
-            }
-            let mut full = path.clone();
-            full.push(child.to_vec());
-            Some((full, child.to_vec()))
-        }).collect();
         let explicit_count = items.len();
-        items.extend(glob_items);
+        if uses_atomic {
+            let glob_items: Vec<_> = items.iter().filter_map(|(path, local)| {
+                if local != b"*" || !path.first().is_some_and(|p| matches!(p.as_slice(), b"std" | b"core")) { return None; }
+                let child: &[u8] = match &path[1..] {
+                    [sync, atomic] if sync == b"sync" && atomic == b"atomic" => b"spin_loop_hint",
+                    [sync] if sync == b"sync" => b"atomic",
+                    _ => return None,
+                };
+                let block = block_of[k];
+                let ns = if child == b"atomic" { NS_TYPE } else { NS_VALUE };
+                let key = (block, child.to_vec());
+                let explicit = atomic_import_ns.get(&key).copied().unwrap_or(0);
+                if named_atomic_imports.contains(&key) || explicit & ns != 0 {
+                    return None;
+                }
+                let mut full = path.clone();
+                full.push(child.to_vec());
+                Some((full, child.to_vec()))
+            }).collect();
+            items.extend(glob_items);
+        }
         // (a `pub use`: a glob of this module brings what it imports)
         if pub_before(&toks, s, k) {
             import_pub.extend(items.iter().filter(|it| !matches!(it.1.as_slice(), b"*" | b"_")).map(|it| (sc, it.1.clone())));

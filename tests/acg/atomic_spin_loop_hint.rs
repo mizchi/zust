@@ -27,6 +27,7 @@ fn main() {
     imported_module_shadowed_by_a_type::run();
     glob_shadowed_by_inner_imports::run();
     module_glob_shadowed_by_inner_imports::run();
+    unrelated_const_parameter::run();
 }
 
 fn imported() {
@@ -157,5 +158,18 @@ mod module_glob_shadowed_by_inner_imports {
             use own::*;
             assert_eq!(atomic::value(), 31);
         }
+    }
+}
+
+mod unrelated_const_parameter {
+    fn spin_loop_hint() -> u32 { 37 }
+
+    pub fn run() {
+        #[allow(non_upper_case_globals)]
+        fn generic<const spin_loop_hint: usize>() -> usize {
+            spin_loop_hint
+        }
+        assert_eq!(generic::<3>(), 3);
+        assert_eq!(spin_loop_hint(), 37);
     }
 }
