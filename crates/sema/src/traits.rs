@@ -1009,7 +1009,9 @@ fn merge_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
 impl TraitDb {
     /// `read_all(item)`: the caller's check that the impl's where clauses are all on its parameters (the summaries
     /// leave out the others without a trace: `where W<U>: Tr`)
-    pub fn conflict(&self, p: &Program, read_all: &dyn Fn(usize) -> bool) -> Option<(usize, usize, String, Option<Ty>)> {
+    /// `distinct(a, b)`: the impls' headers write types these do not tell apart (fn pointer types that differ in
+    /// `unsafe` or their ABI)
+    pub fn conflict(&self, p: &Program, read_all: &dyn Fn(usize) -> bool, distinct: &dyn Fn(usize, usize) -> bool) -> Option<(usize, usize, String, Option<Ty>)> {
         let mut trs: Vec<&String> = self.clauses.keys().collect();
         trs.sort();
         for tr in trs {
@@ -1038,7 +1040,7 @@ impl TraitDb {
                 }
                 for i in earlier {
                     let a = &cs[i];
-                    if two_written(p, a, b) {
+                    if two_written(p, a, b) || distinct(a.item, b.item) {
                         continue;
                     }
                     if let Some(g) = self.both_apply(p, a, b).filter(|_| read_all(a.item) && read_all(b.item)) {

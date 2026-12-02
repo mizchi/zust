@@ -536,6 +536,10 @@ pub struct Summary {
     /// The self type is written with a path, `impl From<TokenStream> for proc_macro::TokenStream`: another type than
     /// a same-named one of this module, though the summary's name may be the last segment
     pub impl_self_path: bool,
+    /// The fn pointer types an impl header writes, in order, by their qualifiers, which its types do not keep: `p` for
+    /// `fn`, `u` for `unsafe fn`, `e<abi>` for `extern "abi" fn` (`ue..` both), comma-separated. Empty for a header
+    /// with none. `impl Tr for Option<fn() -> M>` and `.. for Option<unsafe fn() -> M>` do not overlap (zerocopy)
+    pub impl_fn_quals: String,
     /// The type arguments of the trait of an `impl Trait<A, B> for S` header
     pub impl_trait_args: Vec<TySyn>,
     /// The header's trait path writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`): its regions are not
@@ -728,4 +732,11 @@ pub fn char_to_int_error(dst: Ty) -> Option<&'static str> {
         Ty::U8 | Ty::U16 | Ty::Usize => Some("TryFromCharError"),
         _ => None,
     }
+}
+
+/// Two impl headers whose fn pointer types differ in `unsafe` or their ABI (Summary::impl_fn_quals, each with as many):
+/// their types are others, which TySyn and Ty do not tell apart
+pub fn fn_quals_differ(a: &Summary, b: &Summary) -> bool {
+    let (qa, qb) = (&a.impl_fn_quals, &b.impl_fn_quals);
+    qa != qb && !qa.is_empty() && !qb.is_empty() && qa.matches(',').count() == qb.matches(',').count()
 }

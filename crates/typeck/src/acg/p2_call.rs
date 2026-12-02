@@ -6740,7 +6740,23 @@ impl Cx<'_> {
             if matches!(strip_paren(a), Expr::Path(..)) && self.fn_item(strip_paren(a)).is_some() {
                 return Err(self.at(sp, "can't pass a function item to a variadic function (E0617)".to_string()));
             }
-            let (v, t) = self.expr(a, None)?;
+            // (the loan of a `&x` / `&mut x` lasts until the call, as a named argument's: `f(0, &mut x, &mut x)`
+            // conflicts. The result borrows from none of them)
+            let top_ref = self.bk_on() && matches!(strip_paren(a), Expr::Ref(..));
+            if top_ref {
+                self.bk_frame();
+            }
+            let r = self.expr(a, None);
+            if top_ref {
+                let srcs = self.bk_frame_end_quiet();
+                for &s in &srcs {
+                    if matches!(s, borrowck::Src::Local(_)) {
+                        self.bk.src(s);
+                    }
+                }
+                self.bk_call_temp(&srcs, true);
+            }
+            let (v, t) = r?;
             let Some(v) = v else { return Ok(self.dead()) };
             // (C's default promotions are rustc's to ask for: a value C would promote is E0617)
             if matches!(t, Ty::F32 | Ty::Bool | Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16) || t.is_agg() || t.is_fat() {
@@ -6907,6 +6923,8 @@ impl Cx<'_> {
                 args.push(self.b.ins().load(ct, mf(), tmp, 8 * k as i32));
             }
         }
+        // (a variadic fn's arguments past its named ones, in their order: scalars, as E0617 leaves them)
+        args.extend(it);
         let rets: Vec<Type> = match &ret_regs {
             Some(c) => c.clone(),
             None if !sig.ret.is_agg() => clif_ty(sig.ret).into_iter().collect(),

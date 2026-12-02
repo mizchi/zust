@@ -3342,7 +3342,7 @@ impl Session {
                 }
             }
         }
-        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all) {
+        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y))) {
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());
@@ -4174,6 +4174,8 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
     }
     // (where an item starts in the file as written: its first line up to its `{` (a fn's body, which the items
     // hoisted out of it leave), found in the line it was written on)
+    // (the lines as written, split once: orig_at is asked for many items on one line, a macro's expansion)
+    let orig_lines: Vec<&str> = orig.split('\n').collect();
     let orig_at = |it: &SrcItem| -> Option<usize> {
         let text = text_of(it);
         let first = &text[..text.find('\n').unwrap_or(text.len())];
@@ -4181,7 +4183,7 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
         let first = first[skip..].trim_start();
         let head = first[..first.find('{').unwrap_or(first.len())].trim_end();
         let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
-        let l = orig.split('\n').nth(line.checked_sub(1)?)?;
+        let l = *orig_lines.get(line.checked_sub(1)?)?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + l.find(head).filter(|_| !head.is_empty())?)
     };
     // (the fn written at `a` has what is written at `b` in its body: no `}` closes the body between them)
@@ -4271,6 +4273,12 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             _ => vec![],
         }
     };
+    // (each item's lines once: the loop below asks them of every item for every hoisted one; its place as written and
+    // whether it has a fn, when asked)
+    let ranges: Vec<(usize, usize)> = items.iter().map(range).collect();
+    let at_cache: Vec<std::cell::OnceCell<Option<usize>>> = items.iter().map(|_| Default::default()).collect();
+    let orig_at_i = |i: usize| *at_cache[i].get_or_init(|| orig_at(&items[i]));
+    let has_fn: Vec<std::cell::OnceCell<bool>> = items.iter().map(|_| Default::default()).collect();
     for &h in &hoisted {
         let it = &items[h];
         let f = match parse_fn(src, it) {
@@ -4282,11 +4290,11 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             continue;
         }
         // (the locals of the fns it is written in)
-        let line = range(it).0;
+        let line = ranges[h].0;
         let mut outer: Vec<String> = vec![];
         for (g, gi) in items.iter().enumerate() {
-            let (a, b) = range(gi);
-            if g == h || !(a <= line && line <= b) || !text_of(gi).contains("fn ") {
+            let (a, b) = ranges[g];
+            if g == h || !(a <= line && line <= b) || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
                 continue;
             }
             // (on the line a fn starts or ends on, its columns say whether it is around: `fn a(x: u8) {} fn b() {
@@ -4294,13 +4302,13 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             // (when the text as written does not have them, a macro's expansion on one line, `closures! { .. }` with
             // its `const _: () = { fn invoke() .. }`, it is not known to be around: no E0434)
             if line == a || line == b {
-                match (orig_at(gi), orig_at(it)) {
+                match (orig_at_i(g), orig_at_i(h)) {
                     (Some(x), Some(y)) if encloses(x, y) => {}
                     _ => continue,
                 }
             }
             let Ok(Some(gf)) = parse_fn(src, gi) else { continue };
-            match orig_at(gi).zip(orig_at(it)).filter(|(x, y)| x < y).and_then(|(x, y)| scoped_lets(x, y)) {
+            match orig_at_i(g).zip(orig_at_i(h)).filter(|(x, y)| x < y).and_then(|(x, y)| scoped_lets(x, y)) {
                 Some(lets) => {
                     if gf.sig.recv.is_some() {
                         outer.push("self".to_string());

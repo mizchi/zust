@@ -399,6 +399,11 @@ impl Cx<'_> {
         let vec_slice = matches!(rt, Ty::Struct(sid) if self.vec_fields(sid).is_some() && self.prog.self_method(sid, &name).is_none());
         if let (Some((f, m)), true) = (slice_fn, vec_slice || matches!(rt, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)))) {
             if let Some(&id) = self.prog.index.get(f) {
+                // (E0596: a `&mut self` method of a slice through a `&[T]`, `s.split_at_mut_checked(1)` / `s.sort()`, as
+                // `get_mut`'s)
+                if m && matches!(rt, Ty::Ref(false, Ty::Slice(_))) {
+                    return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
+                }
                 // Make the receiver `&[T]` / `&mut [T]`, and pass the arguments (closures too) as the original expressions
                 // (not through a reference (`s.sort()` of `s: &mut [i32]` needs no `mut s`)
                 if m && is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {

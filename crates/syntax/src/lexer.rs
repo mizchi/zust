@@ -2346,8 +2346,9 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
                 path_of.remove(&k);
                 continue;
             }
-            // (an explicit import of the name in the glob's block or one inside it around k: that one's)
-            if only.is_none() && explicit.iter().any(|&(o2, n)| n == tok(k) && o <= o2 && o2 < k && k < close[o2]) {
+            // (an explicit import of the name in the glob's block or one inside it around k: that one's. For a list's
+            // name, `use E::{X};`, which is such an import itself, a block inside its own: `{ const X: u8 = 7; X }`)
+            if explicit.iter().any(|&(o2, n)| n == tok(k) && (o < o2 || only.is_none() && o == o2) && o2 < k && k < close[o2]) {
                 path_of.remove(&k);
                 continue;
             }
@@ -3831,7 +3832,16 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                     } else {
                         // (an anonymous const a macro wrote on one line (a proc macro's output, a `macro_rules!`
                         // expansion): its own rules, anon_body_types)
-                        let anon = if k >= 5 && is_sym(k - 1, b"=") && anon_const_head(s, &toks, k) { anon_body_types(s, &toks, k) } else { None };
+                        // (`const _: () = unsafe { .. };` too, zerocopy's impls of its unsafe traits)
+                        let eq_at = |k: usize| k >= 5 && (is_sym(k - 1, b"=") || toks[k - 1].0 == 0 && &s[toks[k - 1].1..toks[k - 1].2] == b"unsafe" && is_sym(k - 2, b"="));
+                        let eq = eq_at(k);
+                        // (a body that is one block, a macro's `{{ .. }}`, `const _: () = unsafe { { pub enum
+                        // CastToWrapper {} impl .. for CastToWrapper {} } };` in zerocopy: the inner block is the body)
+                        let wraps = |k: usize| is_sym(k + 1, b"{") && brace_close(s, &toks, k + 1) + 1 == brace_close(s, &toks, k);
+                        let head = eq && anon_const_head(s, &toks, k);
+                        let outer = head && wraps(k);
+                        let inner = !head && k >= 6 && is_sym(k - 1, b"{") && eq_at(k - 1) && anon_const_head(s, &toks, k - 1) && wraps(k - 1);
+                        let anon = if head && !outer || inner { anon_body_types(s, &toks, k) } else { None };
                         match anon {
                             Some(AnonBody::HoistTogether) => {
                                 fn_bodies.push((depth, k));
@@ -3851,7 +3861,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                             // (another top-level const's or static's initializer block, `const F: fn() = { fn broken()
                             // {..} broken };`, a hand-written anonymous const's too: its items go out as a fn body's do)
                             None => {
-                                if init_item && depth == 0 && k >= 1 && is_sym(k - 1, b"=") {
+                                if init_item && depth == 0 && eq && !outer {
                                     fn_bodies.push((depth, k));
                                 }
                             }
@@ -5918,7 +5928,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         // (a format string's inline capture of a renamed const or static, `format!("{TZ}/{n}")` in a crate's module:
         // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
         // a local, which this pass does not see inside the string)
-        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && in_macro_call(&toks, s, k) {
+        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && format_string_arg(&toks, s, k) {
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);
@@ -5935,7 +5945,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         e += 1;
                     }
                     if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
-                        let nn = names.lookup(scope_of(k), &lit[st..e], NS_VALUE).filter(|nn| !nn.contains(&b':'));
+                        // (a block's import of the name first, the nearest, as for a name written as a path)
+                        let (sc, name) = (scope_of(k), &lit[st..e]);
+                        let blk = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
+                        let nn = blk.or_else(|| names.lookup(sc, name, NS_VALUE)).filter(|nn| !nn.contains(&b':'));
                         if let Some(nn) = nn {
                             out.push(b'{');
                             out.extend_from_slice(&nn);
@@ -7050,35 +7063,51 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The tokens (lexer tokens, s their text) that name no item, which renaming an item leaves as they are: an
-/// attribute's, `#[derive(Eq, Debug)]` / `#[repr(C)]` / `#![allow(x)]` (its path and a derive's names are macros, the
-/// rest its own arguments), and a macro call's name, `write!(..)` / the `mac` of `m::mac![..]` (the macro namespace,
-/// where no item is). typenum's `#[derive(Eq, ..)]` took the `pub type Eq<A, B>` that `operator_aliases::*` brings,
-/// `typenum__operator_aliases__Eq`: no derive has that name. The modules before a macro's name are a path's, renamed
-/// with their module: two fn bodies' `mod m` hoisted as `m__h0` / `m__h1` have `m__h0::say!(..)` / `m__h1::say!(..)`
-/// Whether token k sits directly in a macro call's arguments, `name!(..)` / `name![..]` / `name!{..}` (not in a
-/// bracket nested in them)
-fn in_macro_call(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+/// Whether the string literal at token k is the format string of a std format macro (or log's, anyhow's), the argument
+/// it reads captures from: `format!("{X}")`, `write!(f, "{X}")`, `assert_eq!(a, b, "{X}")`; not another argument,
+/// `println!("{}", "{X}")`, nor a string of another macro, `concat!("{X}")`
+fn format_string_arg(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
     let sym = |j: usize| (toks[j].0 == 1 && toks[j].2 == toks[j].1 + 1).then(|| s[toks[j].1]);
-    let (mut j, mut d, mut steps) = (k, 0i32, 0);
-    while j > 0 && steps < 64 {
+    // (the argument alone: after the bracket or a comma, before a comma or the closing bracket)
+    if k == 0 || k + 1 >= toks.len() || !matches!(sym(k - 1), Some(b'(' | b'[' | b'{' | b',')) || !matches!(sym(k + 1), Some(b')' | b']' | b'}' | b',')) {
+        return false;
+    }
+    let (mut j, mut d, mut commas, mut steps) = (k, 0i32, 0usize, 0);
+    while j > 0 && steps < 256 {
         j -= 1;
         steps += 1;
         match sym(j) {
             Some(b')' | b']' | b'}') => d += 1,
             Some(b'(' | b'[' | b'{') => {
                 if d == 0 {
-                    return j >= 2 && sym(j - 1) == Some(b'!') && toks[j - 2].0 == 0;
+                    if !(j >= 2 && sym(j - 1) == Some(b'!') && toks[j - 2].0 == 0) {
+                        return false;
+                    }
+                    let want = match &s[toks[j - 2].1..toks[j - 2].2] {
+                        b"format" | b"format_args" | b"print" | b"println" | b"eprint" | b"eprintln" | b"panic" | b"unreachable" | b"todo"
+                        | b"unimplemented" | b"anyhow" | b"bail" | b"trace" | b"debug" | b"info" | b"warn" | b"error" => 0,
+                        b"write" | b"writeln" | b"assert" | b"debug_assert" | b"ensure" => 1,
+                        b"assert_eq" | b"assert_ne" | b"debug_assert_eq" | b"debug_assert_ne" => 2,
+                        _ => return false,
+                    };
+                    return commas == want;
                 }
                 d -= 1;
             }
-            Some(b';') => return false,
+            Some(b',') if d == 0 => commas += 1,
+            Some(b';') if d == 0 => return false,
             _ => {}
         }
     }
     false
 }
 
+/// The tokens (lexer tokens, s their text) that name no item, which renaming an item leaves as they are: an
+/// attribute's, `#[derive(Eq, Debug)]` / `#[repr(C)]` / `#![allow(x)]` (its path and a derive's names are macros, the
+/// rest its own arguments), and a macro call's name, `write!(..)` / the `mac` of `m::mac![..]` (the macro namespace,
+/// where no item is). typenum's `#[derive(Eq, ..)]` took the `pub type Eq<A, B>` that `operator_aliases::*` brings,
+/// `typenum__operator_aliases__Eq`: no derive has that name. The modules before a macro's name are a path's, renamed
+/// with their module: two fn bodies' `mod m` hoisted as `m__h0` / `m__h1` have `m__h0::say!(..)` / `m__h1::say!(..)`
 fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut out = vec![false; toks.len()];

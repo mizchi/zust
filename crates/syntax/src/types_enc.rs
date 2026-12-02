@@ -158,6 +158,7 @@ crate::enc_struct!(Summary {
     impl_generics,
     impl_self_ty,
     impl_self_path,
+    impl_fn_quals,
     consts,
     statics,
     closures,

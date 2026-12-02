@@ -7428,16 +7428,34 @@ impl Debug for IoError {
 }
 
 // (`io::Error::from(ErrorKind::UnexpectedEof)`: an error of the kind alone, std's `Kind(UnexpectedEof)`, shown as the
-// kind's description)
+// kind's description. Its payload is one per kind, made the first time and shared, so that errors made in a loop
+// (a `WouldBlock` per poll) take no memory each)
+static mut __EXR_IO_KINDS: [usize; 64] = [0; 64];
+
 impl From<ErrorKind> for IoError {
     fn from(kind: ErrorKind) -> IoError {
-        let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
+        let code = if matches!(kind, ErrorKind::Interrupted) { 4 } else { 0 };
         let name = format!("{:?}", kind);
+        let mut i = 0;
+        while i < 64 {
+            let q = unsafe { __EXR_IO_KINDS[i] };
+            if q == 0 {
+                break;
+            }
+            if unsafe { &*(q as *const __IoCustom) }.kind == name {
+                return IoError { code: code, os: false, cx: q };
+            }
+            i += 1;
+        }
+        let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         let msg = __exr_io_kind_desc::<()>(name.as_str()).to_string();
         unsafe {
             p.write(__IoCustom { kind: name, msg: msg, dbg: String::new(), simple: true });
+            if i < 64 {
+                __EXR_IO_KINDS[i] = p as usize;
+            }
         }
-        IoError { code: if matches!(kind, ErrorKind::Interrupted) { 4 } else { 0 }, os: false, cx: p as usize }
+        IoError { code: code, os: false, cx: p as usize }
     }
 }
 

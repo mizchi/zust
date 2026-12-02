@@ -4458,8 +4458,11 @@ impl Program {
             while let Ty::Ref(_, i) = b {
                 b = *i;
             }
+            // (std's String / Vec / PathBuf, not a program's type of the name)
             let name = match b {
-                Ty::Struct(sid) => self.structs[self.base_of(sid) as usize].name.as_str(),
+                Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
+                    self.structs[self.base_of(sid) as usize].name.as_str()
+                }
                 _ => "",
             };
             let text = b == Ty::Str || name == "String";
@@ -4470,7 +4473,7 @@ impl Program {
             // (std's AsRef<Path> / AsRef<OsStr> of str, String and PathBuf: the prelude's Path and OsStr are str, a
             // PathBuf its String)
             let os = inner.strip_prefix('<').and_then(|r| r.strip_suffix('>')).is_some_and(|i| self.std_text_alias(i));
-            let path_buf = matches!(b, Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)) && name == "PathBuf";
+            let path_buf = name == "PathBuf";
             if os && (text || path_buf) {
                 return true;
             }
@@ -10819,6 +10822,10 @@ impl Program {
             s.has_self,
             s.params.len(),
         ));
+        // (a C variadic fn takes more arguments than it names: a call's arity check depends on it)
+        if s.variadic {
+            h.add(&("variadic", true));
+        }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !s.generics.is_empty() || s.trait_of.is_some() || !s.has_body || s.impl_trait.is_some() {
             h.add(&(&s.generics, &s.trait_of, s.has_body, &s.impl_trait));
@@ -11126,6 +11133,9 @@ fn impl_overlaps<'a>(seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[S
         let (t, gs) = key(&sums[ii]);
         list.iter().any(|&k| {
             let (u, g) = key(&sums[k]);
+            if crate::types::fn_quals_differ(&sums[ii], &sums[k]) {
+                return false;
+            }
             let mut sub = vec![];
             // (not when a parameter meets a type its bound cannot hold for: `impl<T: Into<J>, E> Tr for Result<T, E>`
             // beside `impl<E> Tr for Result<(), E>`, with no `impl From<()> for J`)
@@ -11166,8 +11176,9 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
-    // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for)
-    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..)) {
+    // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for, or a fn pointer
+    // type: zerocopy's `impl<T: Immutable> Immutable for Option<T>` beside `.. for Option<fn() -> M>`)
+    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_)) {
         return false;
     }
     let user = user.min(sums.len());
@@ -11241,6 +11252,23 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             if var(b, sb).as_ref() == Some(&n) && sa == sb {
                 return true;
             }
+            // (the occurs check: `T` is no `Wrapping<T>`, so `impl<T> Tr<T> for M<T>` beside `impl<T> Tr<Wrapping<T>>
+            // for M<T>` (zerocopy's SizeEq) do not overlap)
+            // (b through the bindings first: a variable bound to n itself is n)
+            let (mut rb, mut rs) = (b.clone(), sb);
+            for _ in 0..32 {
+                let Some(m) = var(&rb, rs) else { break };
+                if rs == sa && m == n {
+                    return true;
+                }
+                match sub.iter().find(|x| x.0 == (rs, m.clone())) {
+                    Some((_, (s2, t2))) => (rb, rs) = (t2.clone(), *s2),
+                    None => break,
+                }
+            }
+            if occurs(&n, sa, &rb, rs, g, sub, 0) {
+                return false;
+            }
             sub.push(((sa, n), (sb, b.clone())));
             return true;
         }
@@ -11257,6 +11285,26 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, sa, y, sb, g, sub, d + 1))
             }
             (x, y) => x == y,
+        }
+    }
+    /// Whether the variable n of side sn is in t (of side st), through the bindings so far
+    fn occurs(n: &str, sn: bool, t: &TySyn, st: bool, g: [&[String]; 2], sub: &[((bool, String), (bool, TySyn))], d: u32) -> bool {
+        if d > 32 {
+            return false;
+        }
+        match t {
+            TySyn::Named(m) if g[st as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m) => {
+                if st == sn && m == n {
+                    return true;
+                }
+                match sub.iter().find(|x| x.0 .0 == st && x.0 .1 == *m) {
+                    Some((_, (s2, t2))) => occurs(n, sn, t2, *s2, g, sub, d + 1),
+                    None => false,
+                }
+            }
+            TySyn::Ref(_, x) | TySyn::Ptr(_, x) | TySyn::Slice(x) | TySyn::Array(x, _) => occurs(n, sn, x, st, g, sub, d + 1),
+            TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| occurs(n, sn, x, st, g, sub, d + 1)),
+            _ => false,
         }
     }
     go(a, false, b, true, [ga, gb], sub, 0)

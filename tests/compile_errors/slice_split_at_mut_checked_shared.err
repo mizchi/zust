@@ -1,0 +1,1 @@
+5:13: cannot borrow data in a `&` reference as mutable (E0596)
