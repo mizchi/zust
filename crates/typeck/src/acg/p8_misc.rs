@@ -465,6 +465,15 @@ impl Cx<'_> {
                     return Ok(Some(self.deref_refs(value, ty, want)));
                 }
             }
+            // (`r.clone()` with `r: &&X`: the `&X`, `<&X as Clone>::clone` at the receiver as it is; and in generic
+            // code what the written type's bounds choose (`t.clone()` of `t: &T` with T = &X: the &X, the T))
+            if matches!(pt, Ty::Ref(..)) && self.explicit_trait.as_ref().is_none_or(|(_, t)| t.rsplit("::").next() == Some("Clone")) {
+                let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
+                if let Some(want) = self.prog.ref_clone(pt, declared) {
+                    let (value, ty) = self.operand(receiver, Some(pt), false)?;
+                    return Ok(Some(self.deref_refs(value, ty, want)));
+                }
+            }
             // (`r.clone()` with `r: &S` and S not Clone: the reference's own clone, a copy of r (`&S`). Not Clone: a type
             // of the program with no clone and no derive, or an instance with such an argument (`Option<NoClone>`), but
             // for the shared pointers)

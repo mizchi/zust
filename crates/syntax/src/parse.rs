@@ -430,6 +430,9 @@ pub enum Bound {
     Lifetime(String),
 }
 
+/// FnSig::quals' mark of a C variadic fn, `fn printf(f: *const u8, ...)`
+pub const VARIADIC: &str = "...";
+
 /// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
 pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
 
@@ -833,10 +836,13 @@ pub enum Stmt {
     Item(Item),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Generics {
     pub params: Vec<GParam>,
     pub preds: Vec<(Ty, Vec<Bound>)>,
+    /// Original subject tokens of compound predicates. Ty discards array lengths in
+    /// its display and erases a function pointer's qualifiers during parsing.
+    pub predicate_subjects: Vec<(usize, String, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -929,7 +935,19 @@ pub struct File {
 
 // ---------------------------------------------------------------- Parsing
 
+/// Opening delimiters retained when parsing an item for unused_parens. The expression
+/// keys identify the inner boxes owned by the returned syntax tree.
+#[derive(Default)]
+pub struct ParsedParens {
+    pub expressions: crate::fxhash::FxMap<usize, usize>,
+    pub patterns: Vec<usize>,
+}
+
 pub struct Parser {
+    parens: Option<Box<ParsedParens>>,
+    /// A macro may capture syntax and discard it. Name resolution, type checks and
+    /// contextual diagnostics only apply when the transcriber emits that syntax.
+    fragment: bool,
     toks: Vec<Tok>,
     i: usize,
     init_text: String,
@@ -1050,8 +1068,17 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 }
 
 pub fn parse_file(src: &str) -> R<File> {
+    parse_file_recording(src, None).map(|(f, _)| f)
+}
+
+pub fn parse_file_with_parens(src: &str) -> R<(File, ParsedParens)> {
+    let (f, parens) = parse_file_recording(src, Some(Box::default()))?;
+    Ok((f, *parens.unwrap()))
+}
+
+fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, fragment: false, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1063,7 +1090,7 @@ pub fn parse_file(src: &str) -> R<File> {
     if let Some(d) = p.deferred {
         return Err(format!("\u{7}{d}"));
     }
-    Ok(File { attrs: attrs, items: items })
+    Ok((File { attrs, items }, p.parens))
 }
 
 /// The source position of byte offset off in text (which starts at position base)
@@ -1086,8 +1113,16 @@ pub fn parse_expr(src: &str) -> R<Expr> {
 
 /// Parses an expression. Positions are made relative to base (the source position of the start of src)
 pub fn parse_expr_at(src: &str, base: Pos) -> R<Expr> {
+    parse_expression(src, base, false)
+}
+
+pub(crate) fn valid_expr_fragment(src: &str) -> bool {
+    parse_expression(src, Pos::default(), true).is_ok()
+}
+
+fn parse_expression(src: &str, base: Pos, fragment: bool) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(true)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1102,7 +1137,7 @@ pub fn parse_pat_guard(src: &str) -> Option<(Pat, Option<Expr>)> {
 
 pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
@@ -1132,7 +1167,7 @@ impl Parser {
     /// E0582: a lifetime a binder (`for<'a>`) declares that the bound's result (`-> T`) or an associated type's binding
     /// (`Item = T`) names, but not its inputs (`Fn(..)`'s parameters, the trait's arguments): no type can be it
     fn hr_output_check(&self, binder: &[GArg], p: &Path, at: usize, self_ty: Option<&Ty>) -> R<()> {
-        if binder.is_empty() {
+        if self.fragment || binder.is_empty() {
             return Ok(());
         }
         let Some(last) = p.segs.last() else { return Ok(()) };
@@ -1444,7 +1479,7 @@ impl Parser {
         for (at, name) in names {
             let ok = matches!(name.as_str(), "allow" | "warn" | "deny" | "forbid" | "expect" | "doc" | "must_use" | "deprecated")
                 || (closure && matches!(name.as_str(), "inline" | "cold"));
-            if !ok {
+            if !ok && !self.fragment {
                 self.i = at;
                 if closure && name == "track_caller" {
                     return Err(self.err_plain("`#[track_caller]` on closures is currently unstable (E0658)"));
@@ -1601,7 +1636,7 @@ impl Parser {
             };
             segs.push(seg);
             if self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.kind == TokKind::Ident) {
-                if !segs[segs.len() - 1].args.is_empty() {
+                if !self.fragment && !segs[segs.len() - 1].args.is_empty() {
                     self.module_args(&segs, st)?;
                 }
                 self.i += 2;
@@ -1675,7 +1710,7 @@ impl Parser {
         if modifier {
             return Err(self.err_plain("`for<...>` binder should be placed before trait bound modifiers"));
         }
-        if self.pred_binder {
+        if self.pred_binder && !self.fragment {
             return Err(self.err_plain("nested quantification of lifetimes (E0316)"));
         }
         self.i += 1;
@@ -1760,7 +1795,7 @@ impl Parser {
             let t = self.ty_inner(plus)?;
             // (E0581: a lifetime the fn pointer type's binder declares that its result names but none of its
             // parameters: no call can choose it (`for<'a> fn() -> &'a u32`). At the result's first use of it)
-            if let Ty::Fn(ps, r) = &t {
+            if !self.fragment && let Ty::Fn(ps, r) = &t {
                 if let Some(l) = binder.iter().find(|l| crate::regions::mentions_lt(r, l) && !ps.iter().any(|p| crate::regions::constrains_lt(p, l))) {
                     let arrow = (at..self.i).find(|&k| self.toks[k].text == "-" && self.toks.get(k + 1).is_some_and(|t| t.text == ">"));
                     let pos = arrow.and_then(|a| (a..self.i).find(|&k| self.toks[k].kind == TokKind::Lifetime && self.toks[k].text == *l)).and_then(|k| self.toks.get(k));
@@ -1896,7 +1931,8 @@ impl Parser {
             if !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
             }
-            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))))));
+            // (not `Output = impl Tr`, which is parsed as `Output: Tr` is: impl-trait/in-trait/late-bound-in-object-assocty.rs)
+            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
             if atb {
                 return Err(self.err("associated type bounds are not allowed in `dyn` types"));
             }
@@ -2015,7 +2051,7 @@ impl Parser {
 
     /// E0416: a name bound twice in one pattern (`(x, x)`); the alternatives of `|` bind the same names
     fn no_double_binding(&self, p: &Pat) -> R<()> {
-        if self.no_dup_check {
+        if self.fragment || self.no_dup_check {
             return Ok(());
         }
         // (most patterns bind one name or none: no set for them)
@@ -2150,6 +2186,7 @@ impl Parser {
             return self.pat_ref_rest();
         }
         if self.is_open("(") {
+            let open = self.i;
             self.i += 1;
             // (a macro call in a pattern position, expanded as `({ p })`)
             if self.is_open("{") {
@@ -2170,7 +2207,26 @@ impl Parser {
             }
             self.expect_close(")")?;
             if v.len() == 1 && !comma {
-                return Ok(v.pop().unwrap());
+                let pattern = v.pop().unwrap();
+                if self.parens.is_some() {
+                    let prev = |n| open.checked_sub(n).map_or("", |i| self.toks[i].text.as_str());
+                    // A second enclosing group keeps an or-pattern grouped even if the
+                    // outer parentheses are dropped. Separate groups on each side of | do not.
+                    let nested = matches!(pattern, Pat::Or(..)) && self.toks[open + 1].text == "(" && self.toks[self.i - 2].text == ")"
+                        && self.toks[open + 2..self.i - 2].iter().try_fold(1i32, |depth, t| {
+                            let d = depth + i32::from(t.text == "(") - i32::from(t.text == ")");
+                            (d > 0).then_some(d)
+                        }) == Some(1);
+                    let prefix = matches!(prev(1), "&" | "@") || prev(1) == "mut" && prev(2) == "&";
+                    let needed = match &pattern {
+                        Pat::Range(..) | Pat::Rest => true,
+                        Pat::Or(..) => !nested && (prefix || !(self.punct_at(0, "=>") || self.is_ident("if") || prev(1) == "let" && matches!(prev(2), "if" | "while"))),
+                        Pat::Ident(false, true, _, _) => prev(1) == "&",
+                        _ => false,
+                    };
+                    if !needed { self.parens.as_mut().unwrap().patterns.push(self.toks[open].lo as usize); }
+                }
+                return Ok(pattern);
             }
             return Ok(Pat::Tuple(v));
         }
@@ -2285,7 +2341,8 @@ impl Parser {
             let r = self.assign_expr(ss)?;
             // (`_ = e;` too: `{ let _ = e; }`)
             if matches!(&l, Expr::Tuple(_) | Expr::Array(_)) || matches!(&l, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_") {
-                if let Some(e) = destructure_assign(&l, &r, start) {
+                // The parentheses lint needs the written assignment and its original operands.
+                if self.parens.is_none() && let Some(e) = destructure_assign(&l, &r, start) {
                     // (in parentheses: an assignment, not a block, so a statement of it still needs its `;`)
                     return Ok(Expr::Paren(Box::new(e)));
                 }
@@ -2802,7 +2859,11 @@ impl Parser {
                     }
                     self.expect_close(")")?;
                     if v.len() == 1 && !comma {
-                        return Ok(Expr::Paren(Box::new(v.pop().unwrap())));
+                        let inner = Box::new(v.pop().unwrap());
+                        if let Some(parens) = &mut self.parens {
+                            parens.expressions.insert(&*inner as *const Expr as usize, t.lo as usize);
+                        }
+                        return Ok(Expr::Paren(inner));
                     }
                     return Ok(Expr::Tuple(v));
                 }
@@ -2966,7 +3027,7 @@ impl Parser {
                 return self.closure();
             }
             "return" => {
-                if self.in_const {
+                if self.in_const && !self.fragment {
                     return Err(self.err_plain("return statement outside of function body (E0572)"));
                 }
                 let kw = self.pos();
@@ -3284,7 +3345,7 @@ impl Parser {
     // ------------------------------------------------ Items
 
     fn generics(&mut self) -> R<Generics> {
-        let mut g = Generics { params: Vec::new(), preds: Vec::new() };
+        let mut g = Generics::default();
         self.gdefaults.clear();
         if !self.is_punct("<") {
             return Ok(g);
@@ -3386,6 +3447,7 @@ impl Parser {
     /// defaults: (the parameter's index, the tokens of its default)
     #[cold]
     fn forward_default(&self, g: &Generics, defaults: &[(usize, usize, usize)]) -> R<()> {
+        if self.fragment { return Ok(()); }
         for &(pi, s, e) in defaults {
             for k in s..e {
                 let t = &self.toks[k];
@@ -3401,6 +3463,12 @@ impl Parser {
     }
 
     fn where_clause(&mut self, g: &mut Generics) -> R<()> {
+        let r = self.where_clause_inner(g);
+        desugar_assoc_type_bounds(g);
+        r
+    }
+
+    fn where_clause_inner(&mut self, g: &mut Generics) -> R<()> {
         if !self.eat_ident("where") {
             return Ok(());
         }
@@ -3424,6 +3492,11 @@ impl Parser {
                 if let Ty::Path(None, p) = &t {
                     constraint_check(&self.toks, p, st)?;
                 }
+                if self.i > st + 1 {
+                    let higher_ranked = binder.iter().any(|arg| matches!(arg, GArg::Lifetime(l)
+                        if self.toks[st..self.i].iter().any(|t| t.kind == TokKind::Lifetime && t.text == *l)));
+                    g.predicate_subjects.push((g.preds.len(), self.tokens_text(st, self.i), higher_ranked));
+                }
                 self.expect_punct(":")?;
                 let at = self.i;
                 let pb = std::mem::replace(&mut self.pred_binder, !binder.is_empty());
@@ -3432,7 +3505,7 @@ impl Parser {
                 let mut bs = bs?;
                 // (E0261: a lifetime of the bounds that only a binder within the type declares (`(dyn for<'a>
                 // Trait1<'a>): Trait1<'a>`): that binder's scope is its type, not the predicate)
-                if let Some(e) = binder_scope_error(&self.toks[st..at], &self.toks[at..self.i], &binder, g) {
+                if !self.fragment && let Some(e) = binder_scope_error(&self.toks[st..at], &self.toks[at..self.i], &binder, g) {
                     return Err(e);
                 }
                 for b in &bs {
@@ -3464,7 +3537,7 @@ impl Parser {
                 self.attrs()?;
                 self.vis()?;
                 let ft = self.ty()?;
-                if ty_has_infer(&ft) {
+                if !self.fragment && ty_has_infer(&ft) {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for structs (E0121)"));
                 }
                 v.push(ft);
@@ -3482,12 +3555,12 @@ impl Parser {
                 self.attrs()?;
                 self.vis()?;
                 let n = field_name(self.decl_ident()?);
-                if v.iter().any(|(m, _): &(String, Ty)| *m == n) {
+                if !self.fragment && v.iter().any(|(m, _): &(String, Ty)| *m == n) {
                     return Err(self.err(&format!("field `{n}` is already declared (E0124)")));
                 }
                 self.expect_punct(":")?;
                 let ft = self.ty()?;
-                if ty_has_infer(&ft) {
+                if !self.fragment && ty_has_infer(&ft) {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for structs (E0121)"));
                 }
                 v.push((n, ft));
@@ -3531,6 +3604,7 @@ impl Parser {
         let mut recv_ty: Option<Ty> = None;
         let mut params = Vec::new();
         let mut first = true;
+        let mut variadic = false;
         let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
@@ -3576,9 +3650,11 @@ impl Parser {
                 self.i = save;
             }
             first = false;
-            // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the rest is not checked)
+            // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the arguments past the named ones are passed
+            // as they are, FnSig::quals' VARIADIC)
             if self.punct_at(0, "...") {
                 self.i += 3;
+                variadic = true;
                 break;
             }
             let save = self.i;
@@ -3613,7 +3689,7 @@ impl Parser {
                 }
             };
             // (E0130: a foreign fn's parameters are names, `_` or plain)
-            if self.in_extern && !matches!(&p, Pat::Wild | Pat::Ident(false, false, _, None)) && !matches!(&p, Pat::Path(q) if q.segs.len() == 1) {
+            if self.in_extern && !self.fragment && !matches!(&p, Pat::Wild | Pat::Ident(false, false, _, None)) && !matches!(&p, Pat::Path(q) if q.segs.len() == 1) {
                 let t = &self.toks[save];
                 return Err(format!("{}:{}: patterns aren't allowed in foreign function declarations (E0130)", t.line, t.col + 1));
             }
@@ -3623,7 +3699,7 @@ impl Parser {
                 Ty::Infer
             } else {
                 let t = self.ty()?;
-                if ty_has_infer(&t) {
+                if !self.fragment && ty_has_infer(&t) {
                     return Err(self.err_plain(PLACEHOLDER_FN));
                 }
                 t
@@ -3637,13 +3713,16 @@ impl Parser {
         self.expect_close(")")?;
         let ret_at = self.i;
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
-        if ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer) {
+        if !self.fragment && (ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer)) {
             return Err(self.err_plain(PLACEHOLDER_FN));
         }
         // (an associated type binding to an `impl Trait` in the result, `-> impl Tr<Assoc = impl Sized>` (or `= (impl
         // Sized)`), which the type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own
         // (regionck's nested_opaque_binder_capture). Marked with the trait's and the binding's names, `#ret_binding_impl:Tr:Assoc`)
         let mut quals = quals;
+        if variadic {
+            quals.push(VARIADIC.to_string());
+        }
         if ret.is_some() {
             for k in ret_at + 1..self.i.saturating_sub(1) {
                 let is = |k: usize, kind: TokKind, s: &str| self.toks.get(k).is_some_and(|t| t.kind == kind && t.text == s);
@@ -3778,7 +3857,7 @@ impl Parser {
                 }
                 // (E0415: a name bound by two parameters of a fn with a body; a declaration (a trait's, an extern
                 // one) may repeat one)
-                if sig.params.len() > 1 && !sig.params.iter().all(|(p, _)| matches!(p, Pat::Wild)) {
+                if !self.fragment && sig.params.len() > 1 && !sig.params.iter().all(|(p, _)| matches!(p, Pat::Wild)) {
                     let mut seen = crate::fxhash::FxSet::default();
                     if let Some(n) = sig.params.iter().find_map(|(p, _)| double_binding(p, &mut seen)) {
                         return Err(self.err(&format!("identifier `{n}` is bound more than once in this parameter list (E0415)")));
@@ -3847,12 +3926,12 @@ impl Parser {
                     let vat = self.i;
                     let vn = self.decl_ident()?;
                     // (E0428: two variants of one name)
-                    if vs.iter().any(|v: &(String, Fields, Option<Expr>)| v.0 == vn) {
+                    if !self.fragment && vs.iter().any(|v: &(String, Fields, Option<Expr>)| v.0 == vn) {
                         let t = &self.toks[vat];
                         return Err(format!("{}:{}: the name `{vn}` is defined multiple times (E0428)", t.line, t.col + 1));
                     }
                     let f = self.fields()?;
-                    if let Some((line, col)) = derive_default {
+                    if !self.fragment && let Some((line, col)) = derive_default {
                         if defaults > 0 {
                             let at = &self.toks[vat];
                             let error = if defaults > 1 {
@@ -3879,7 +3958,7 @@ impl Parser {
                     }
                 }
                 self.expect_close("}")?;
-                if let Some((line, col)) = derive_default {
+                if !self.fragment && let Some((line, col)) = derive_default {
                     if enum_default.is_none() {
                         return Err(format!("{line}:{col}: `#[derive(Default)]` on enum with no `#[default]` (E0665)"));
                     }
@@ -3888,7 +3967,7 @@ impl Parser {
             }
             "impl" => {
                 self.i += 1;
-                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") { self.generics()? } else { Generics { params: Vec::new(), preds: Vec::new() } };
+                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") { self.generics()? } else { Generics::default() };
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, false);
                 }
@@ -3934,7 +4013,7 @@ impl Parser {
                 while !self.is_punct(";") {
                     let t = self.tok(0).ok_or_else(|| self.err("unterminated use"))?;
                     let leaf = t.kind == TokKind::Ident && t.text == "self" && path.is_empty() && (self.peek_is(1, "}") || self.peek_is(1, ",") || self.peek_is(1, ";"));
-                    if leaf {
+                    if leaf && !self.fragment {
                         // (`use self;`, `use {self};`, `use crate::{self};`, `use super::{self};`; not `use ::{self};`, which is
                         // another error, nor a module's `self`)
                         let outer = prefixes.last().map_or("", String::as_str);
@@ -3991,7 +4070,7 @@ impl Parser {
                     self.missing_item_type("const");
                 }
                 let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
-                if t.as_ref().is_some_and(ty_has_infer) {
+                if !self.fragment && t.as_ref().is_some_and(ty_has_infer) {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for constants (E0121)"));
                 }
                 let e = if self.eat_punct("=") {
@@ -4017,7 +4096,7 @@ impl Parser {
                     self.expect_punct(":")?;
                     self.ty()?
                 };
-                if !missing && ty_has_infer(&t) {
+                if !self.fragment && !missing && ty_has_infer(&t) {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for statics (E0121)"));
                 }
                 // (`static X: T;` in an extern block: a symbol of the program it links with, no initializer)
@@ -4044,7 +4123,7 @@ impl Parser {
                 self.where_clause(&mut g)?;
                 let t = if self.eat_punct("=") { Some(self.ty()?) } else { None };
                 // (not the parser's own `type __B = dyn ..;`, which reads a bound's text)
-                if n != "__B" && t.as_ref().is_some_and(ty_has_infer) {
+                if !self.fragment && n != "__B" && t.as_ref().is_some_and(ty_has_infer) {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for type aliases (E0121)"));
                 }
                 // (a generic associated type's where clause after the value: `type Item<'a> = &'a T where T: 'a;`)
@@ -4150,6 +4229,166 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
     }
     let t = crate::types::Ty::from_suffix(&t.name).filter(|t| t.is_int())?;
     Some((t, c))
+}
+
+/// Associated type bounds of a generic parameter's or a where clause's trait bound (`A: Iterator<Item: Copy>`): the
+/// bound without them (`A: Iterator`) and a predicate of each on its projection (`<A as Iterator>::Item: Copy`), as
+/// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
+/// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
+fn desugar_assoc_type_bounds(g: &mut Generics) {
+    // (`Item = impl Copy` is parsed as `Item: Copy` is: only the one written with `:` is a bound, and the other stays
+    // an error in generics)
+    fn has_atb(s: &Seg) -> bool {
+        s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n)))
+    }
+    let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(has_atb)));
+    if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs))) && !g.preds.iter().any(|(_, bs)| atb(bs)) {
+        return;
+    }
+    // (the predicates a bound's associated type bounds make, the bound left without them)
+    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32) {
+        // (the names that more than one of the bounds bounds)
+        let mut seen: Vec<&str> = vec![];
+        let mut shared: Vec<String> = vec![];
+        for b in bs.iter() {
+            let Bound::Trait(_, p) = b else { continue };
+            let Some(last) = p.segs.last() else { continue };
+            let mut mine: Vec<&str> = last.args.iter().filter_map(|a| match a {
+                GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n) => Some(n.as_str()),
+                _ => None,
+            }).collect();
+            mine.dedup();
+            for n in mine {
+                if seen.contains(&n) {
+                    shared.push(n.to_string());
+                } else {
+                    seen.push(n);
+                }
+            }
+        }
+        for b in bs.iter_mut() {
+            let Bound::Trait(_, p) = b else { continue };
+            let Some(last) = p.segs.last_mut() else { continue };
+            if !has_atb(last) {
+                continue;
+            }
+            let mut moved = vec![];
+            let bounds: Vec<bool> = last.args.iter().map(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n))).collect();
+            let mut k = 0;
+            last.args.retain(|a| {
+                k += 1;
+                match a {
+                    GArg::Bind(n, Ty::Impl(ibs)) if bounds[k - 1] => {
+                        moved.push((n.clone(), ibs.clone()));
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            // (the segment's text, what the summaries read, without them: the other arguments as written, `(u8,)` and
+            // `3` too)
+            let names: Vec<String> = moved.iter().map(|m| m.0.clone()).collect();
+            last.text = text_without_bounds(&last.text, &names);
+            for (n, mut ibs) in moved {
+                let qualified = shared.contains(&n);
+                let assoc = Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n };
+                // (`A::Item` of a type parameter, as a where clause would write it; else, or when another of its bounds
+                // bounds an associated type of that name too (`T: A<Item: Copy> + B<Item: Clone>`), `<T as Tr>::Item`)
+                let q = match subject {
+                    Ty::Path(None, sp) if !sp.global && sp.segs.len() == 1 && sp.segs[0].args.is_empty() && !qualified => {
+                        Ty::Path(None, Path { global: false, segs: vec![sp.segs[0].clone(), assoc], pos: Default::default() })
+                    }
+                    _ => {
+                        let mut qp = p.clone();
+                        qp.segs.push(assoc);
+                        Ty::Path(Some(Box::new(subject.clone())), qp)
+                    }
+                };
+                if depth < 4 {
+                    split(&q, &mut ibs, out, depth + 1);
+                }
+                out.push((q, ibs));
+            }
+        }
+    }
+    let mut extra = vec![];
+    for gp in g.params.iter_mut() {
+        if let GParam::Ty(n, bs, _) = gp {
+            let subject = Ty::Path(None, Path { global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
+            split(&subject, bs, &mut extra, 0);
+        }
+    }
+    for (t, bs) in g.preds.iter_mut() {
+        split(t, bs, &mut extra, 0);
+    }
+    g.preds.extend(extra);
+}
+
+/// A segment's text without its arguments that bound the associated types names (`Tr<(u8,), Item: Copy>` as
+/// `Tr<(u8,)>`): the others as written
+fn text_without_bounds(t: &str, names: &[String]) -> String {
+    let Some(open) = t.find('<') else { return t.to_string() };
+    let Some(inner) = t[open + 1..].trim_end().strip_suffix('>') else { return t.to_string() };
+    let b = inner.as_bytes();
+    let (mut args, mut depth, mut start) = (vec![], 0i32, 0);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'>' | b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    let is_bound = |a: &str| {
+        let a = a.trim();
+        let n = a.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(a.len());
+        if !names.iter().any(|x| x == &a[..n]) {
+            return false;
+        }
+        let rest = a[n..].trim_start();
+        let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+        rest.starts_with(':') && !rest.starts_with("::")
+    };
+    let kept: Vec<&str> = args.into_iter().filter(|a| !is_bound(a)).map(str::trim).filter(|a| !a.is_empty()).collect();
+    let name = t[..open].trim_end();
+    if kept.is_empty() { name.to_string() } else { format!("{name}<{}>", kept.join(", ")) }
+}
+
+/// Whether segment s writes its argument for associated type n as a bound (`Item: Copy`), not as a binding
+/// (`Item = impl Copy`), which the parser gives alike: by its text, at the top of its arguments
+pub fn bind_is_bound(s: &Seg, n: &str) -> bool {
+    let t = s.text.as_str();
+    let Some(open) = t.find('<') else { return false };
+    let b = t.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'>' | b')' | b']' => depth -= 1,
+            _ if depth == 1 && t.get(i..).is_some_and(|r| r.starts_with(n)) && !id(b[i - 1]) && b.get(i + n.len()).is_none_or(|&c| !id(c)) => {
+                let rest = t[i + n.len()..].trim_start();
+                // (a generic associated type's arguments first, `Item<'a>: Tr`)
+                let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+                if rest.starts_with(':') && !rest.starts_with("::") {
+                    return true;
+                }
+                if rest.starts_with('=') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn path_text(p: &Path) -> String {

@@ -466,6 +466,8 @@ impl Emitter {
 
     /// Registers the name of a fn to call
     pub fn import_function(&mut self, name: &str) -> FuncRef {
+        // (\u{2}: a variadic C fn's call, which sets al as every call to a fn not our own does)
+        let name = name.strip_prefix('\u{2}').unwrap_or(name);
         if let Some(i) = self.funcs.iter().position(|f| f == name) {
             return FuncRef(i as u32);
         }

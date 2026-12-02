@@ -204,7 +204,7 @@ fn impl_keyword_in(t: &str) -> bool {
     t.match_indices("impl").any(|(i, _)| (i == 0 || !(id(b[i - 1]) || b[i - 1] == b'#')) && b.get(i + 4).is_none_or(|&c| !id(c)))
 }
 
-fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()> {
+fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
     for p in &g.params {
         if let GParam::Ty(_, bs, _) = p {
@@ -270,6 +270,9 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()>
             })),
         }
     }
+    if let Some(e) = enforced.and_then(|outer| ambiguous_bounds(g, outer)) {
+        return Err(e);
+    }
     for (t, bs) in &g.preds {
         // (Bounds on anything other than type parameters are skipped)
         let PTy::Path(None, p) = t else { continue };
@@ -289,6 +292,87 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>) -> R<()>
         }
     }
     Ok(())
+}
+
+/// Compare the tokens of a bound with its lifetime names erased. Literal contents,
+/// array lengths and const expressions retain their original tokens.
+fn lifetime_key(src: &str) -> Option<Vec<String>> {
+    Some(crate::parse::tokenize(src).ok()?.into_iter().map(|t| {
+        if t.kind == crate::parse::TokKind::Lifetime { "'_".into() } else { t.text }
+    }).collect())
+}
+
+/// E0283: two bounds of one trait on one type that differ in lifetimes only (`T: Tr<'a> + Tr<'b>`, `where &'a ():
+/// Foo, &'static (): Foo`, `for<'x> Tr<'x> + Tr<'a>`): rustc's selection does not tell where clauses apart by
+/// regions, so proving either is ambiguous. Reported at the first that is not under a binder of its own, as rustc does
+/// (lifetimes/issue-34979.rs). Not a bound with bindings or `Fn(..)` sugar
+fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
+    // (only where two trait bounds name one trait: most generics have none, and nothing is written out for them)
+    let mut names: Vec<&str> = vec![];
+    let bounds = g.params.iter().filter_map(|p| if let GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(g.preds.iter().map(|(_, bs)| bs.as_slice()));
+    let mut twice = false;
+    for b in bounds.flatten() {
+        if let Bound::Trait(false, p) = b {
+            if let Some(last) = p.segs.last() {
+                if names.contains(&last.name.as_str()) {
+                    twice = true;
+                    break;
+                }
+                names.push(last.name.as_str());
+            }
+        }
+    }
+    if !twice {
+        return None;
+    }
+    let declared = |l: &str| l == "'static" || l == "'_" || outer_lts.iter().any(|n| n == l)
+        || g.params.iter().any(|p| matches!(p, GParam::Lifetime(n) if n == l));
+    let mut seen: Vec<(_, String, crate::parse::Pos, bool)> = Vec::new();
+    let subjects = g.params.iter().filter_map(|p| if let GParam::Ty(n, bs, _) = p { Some((n.clone(), n.as_str(), bs.as_slice(), Vec::new(), false)) } else { None })
+        .chain(g.preds.iter().enumerate().map(|(idx, (t, bs))| {
+            let mut lts = Vec::new();
+            let (original, higher_ranked) = g.predicate_subjects.iter().find(|(i, ..)| *i == idx)
+                .map_or(("", false), |(_, text, hr)| (text.as_str(), *hr));
+            if original.is_empty() {
+                named_lifetimes_deep(t, &mut lts, 0);
+            } else if let Ok(tokens) = crate::parse::tokenize(original) {
+                lts.extend(tokens.into_iter().filter(|t| t.kind == crate::parse::TokKind::Lifetime && declared(&t.text)).map(|t| t.text));
+            }
+            (crate::parse::ty_text(t), original, bs.as_slice(), lts, higher_ranked)
+        }));
+    for (subj, original, bs, subj_lts, subject_hr) in subjects {
+        if subj.starts_with('\'') { continue; }
+        let original = if original.is_empty() { subj.as_str() } else { original };
+        let shown = if subj.contains("fn(") || subj.contains("; N]") || subj.contains("{const}") { original } else { subj.as_str() };
+        for b in bs {
+            let Bound::Trait(false, p) = b else { continue };
+            let Some(last) = p.segs.last() else { continue };
+            if last.fn_args.is_some() || last.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) {
+                continue;
+            }
+            let bound = crate::parse::path_text(p);
+            if matches!(bound.trim_start_matches("::"), "Sized" | "core::marker::Sized" | "std::marker::Sized") { continue; }
+            let written = format!("{shown}: {bound}");
+            if !written.contains('\'') {
+                continue;
+            }
+            let path = p.segs.iter().map(|seg| seg.text.as_str()).collect::<Vec<_>>().join("::");
+            let key = (lifetime_key(original)?, p.global, lifetime_key(&path)?);
+            let mut lts = Vec::new();
+            crate::regions::path_lts(p, &mut lts);
+            if lts.is_empty() && subj_lts.is_empty() && !subject_hr { continue; }
+            let hr = subject_hr || lts.iter().chain(&subj_lts).any(|l| !declared(l));
+            // Two higher-ranked requirements can coexist even when their bound
+            // lifetimes have different equality patterns (Tr<'a, 'a> and Tr<'x, 'y>).
+            if let Some((_, w0, at0, hr0)) = seen.iter().find(|(k, w, _, h)| *k == key && *w != written && !(hr && *h)) {
+                let (at, shown) = if *hr0 && !hr { (p.pos, written.clone()) } else { (*at0, w0.clone()) };
+                let m = format!("type annotations needed: cannot satisfy `{shown}` (E0283)");
+                return Some(if at.line != 0 { format!("{}:{}: {m}", at.line, at.col + 1) } else { m });
+            }
+            seen.push((key, written, p.pos, hr));
+        }
+    }
+    None
 }
 
 /// The names of the concrete types bounded in the where clauses of an item (`where u64: Sized` → u64 is not a
@@ -410,7 +494,7 @@ fn adt_defaults(g: &Generics, names: &[String]) -> R<Vec<Option<TySyn>>> {
 
 fn adt_params(g: &Generics) -> R<Vec<String>> {
     let mut v = Vec::new();
-    collect_generics(g, &mut v)?;
+    collect_generics(g, &mut v, Some(&[]))?;
     Ok(v.into_iter().map(|x| x.0).collect())
 }
 
@@ -643,7 +727,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let mut generics = owner.map(|o| o.generics.clone()).unwrap_or_default();
     // (the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to: regions)
     let mut impl_lts: Vec<(String, String)> = vec![];
-    collect_generics(&sig.generics, &mut generics)?;
+    collect_generics(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)))?;
     if is_extern && !generics.is_empty() {
         return err("extern fns cannot be generic");
     }
@@ -910,7 +994,12 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let is_trait = owner.is_some_and(|o| o.is_trait);
     let preds = {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-        other_preds(&sig.generics, self_ty, &names)
+        let mut ps = other_preds(&sig.generics, self_ty, &names);
+        // (and the header's on its parameters' associated types: the member's environment too)
+        if let Some(o) = owner {
+            ps.extend(o.preds.iter().cloned());
+        }
+        ps
     };
     Ok(SigSyn {
         track_caller: false,
@@ -918,6 +1007,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret: ret,
         symbol: symbol,
         is_extern: is_extern,
+        variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
@@ -3773,7 +3863,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
 /// [`summarize`] of a type alias (`type Key = u128;`)
 fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
     let mut gs = Vec::new();
-    collect_generics(g, &mut gs)?;
+    // Ordinary type alias bounds are recorded, but Rust does not enforce them here.
+    collect_generics(g, &mut gs, None)?;
     let consts: Vec<&str> = g.params.iter().filter_map(|p| match p {
         GParam::Const(n, ..) => Some(n.as_str()),
         _ => None,
@@ -3798,7 +3889,13 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     // (the region codes of a body with a fn pointer type in it, of an alias without parameters: a use of it written
     // without lifetimes stands for them. Not one with a trait object (its default lifetime is the alias's own) or a
     // type the codes do not follow)
-    if g.params.is_empty() && crate::regions::has_fn_ptr(t, 0) {
+    // (and of an alias with lifetime parameters only, whose body names no other lifetime: its codes name its own
+    // lifetimes by their indices, which a use's lifetimes take the place of (`type Putter<'a> = Box<dyn FnMut() +
+    // 'a>`: `Putter` and `Putter<'_>` in a signature are an object of an elided lifetime, not 'static))
+    // (type parameters too: a use whose type arguments hold no region, `BoxFuture<'a, A>` of `type BoxFuture<'a, T> =
+    // Pin<Box<dyn Future<Output = T> + 'a + Send>>`, takes the codes as they are, the arguments' places having none)
+    let lt_only = !own.is_empty() && g.params.iter().all(|p| !matches!(p, GParam::Const(..))) && !sm.alias_fixed_lts.contains(n);
+    if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0)) {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);
@@ -3848,7 +3945,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             let t = PTy::Path(None, p.clone());
             let mut ls = vec![];
             named_lifetimes_deep(&t, &mut ls, 0);
-            if ls.is_empty() || !ls.iter().all(|l| l == "'static" || own.contains(&l.as_str())) || !crate::wf::bounds_have_refs(&Generics { params: vec![], preds: vec![(t.clone(), vec![])] }) {
+            if ls.is_empty() || !ls.iter().all(|l| l == "'static" || own.contains(&l.as_str())) || !crate::wf::bounds_have_refs(&Generics { preds: vec![(t.clone(), vec![])], ..Default::default() }) {
                 continue;
             }
             let mut k = crate::wf::Known::default();
@@ -3920,7 +4017,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             }
         }
     }
-    collect_generics(g, &mut sm.trait_generics)?;
+    collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
+    hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
     for (t, bs) in &g.preds {
@@ -4106,7 +4204,8 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             }
         }
     }
-    collect_generics(g, &mut sm.impl_generics)?;
+    collect_generics(g, &mut sm.impl_generics, Some(&[]))?;
+    hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
     // (E0207: a type parameter must appear in the self type or the trait; a where clause counts too)
@@ -4682,9 +4781,53 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
         }
     }
     let mut sm = summarize(item, owner)?;
+    if matches!(it.kind, LexKind::ImplHeader) && text.contains("fn") {
+        sm.impl_fn_quals = fn_quals(&text);
+    }
     mark_track_caller(item, &mut sm);
     where_types(item, owner, &mut sm.where_types);
     Ok(sm)
+}
+
+/// Summary::impl_fn_quals of an impl header's text
+fn fn_quals(text: &str) -> String {
+    let s = text.as_bytes();
+    let toks = crate::lexer::tokenize(s);
+    let word = |q: usize| if toks[q].0 == 0 { &s[toks[q].1..toks[q].2] } else { &b""[..] };
+    let mut out = vec![];
+    for q in 0..toks.len() {
+        if word(q) != b"fn" {
+            continue;
+        }
+        let mut b = q;
+        let mut abi = None;
+        let mut unsafe_ = false;
+        while b > 0 {
+            if word(b - 1) == b"unsafe" {
+                unsafe_ = true;
+            } else if word(b - 1) == b"extern" {
+                abi.get_or_insert("\"C\"");
+            } else if toks[b - 1].0 == 2 && b > 1 && word(b - 2) == b"extern" {
+                abi = std::str::from_utf8(&s[toks[b - 1].1..toks[b - 1].2]).ok();
+            } else {
+                break;
+            }
+            b -= 1;
+        }
+        let mut k = String::new();
+        if unsafe_ {
+            k.push('u');
+        }
+        if let Some(a) = abi {
+            k.push('e');
+            k.push_str(a.trim_matches('"'));
+        }
+        if k.is_empty() {
+            k.push('p');
+        }
+        out.push(k);
+    }
+    out.join(",")
 }
 
 /// A fn's `#[track_caller]` (not its closures', which are lifted into sm.closures)
@@ -4694,6 +4837,55 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
             sig.track_caller = true;
         }
     }
+}
+
+/// The where clauses of an impl / trait header g on an associated type of one of its type parameters (`A::Item:
+/// Copy`, as an associated type bound `A: Iterator<Item: Copy>` makes them too): `#hdr` entries of
+/// Summary::assoc_bounds, (the type's text, "", ["#hdr", bounds..]), which owner_of gives each member (Owner::preds)
+fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
+    let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
+    for (t, bs) in &g.preds {
+        // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
+        let tr = match t {
+            PTy::Path(None, p) => {
+                let [a, _] = p.segs.as_slice() else { continue };
+                if p.global || p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) {
+                    continue;
+                }
+                String::new()
+            }
+            PTy::Path(Some(q), p) => {
+                let PTy::Path(None, qp) = &**q else { continue };
+                let ([a], [.., tr, x]) = (qp.segs.as_slice(), p.segs.as_slice()) else { continue };
+                if qp.global || !a.args.is_empty() || !param(&a.name) || !x.args.is_empty() || x.fn_args.is_some() {
+                    continue;
+                }
+                tr.name.clone()
+            }
+            _ => continue,
+        };
+        let Ok(names) = bound_names(bs) else { continue };
+        if names.is_empty() {
+            continue;
+        }
+        out.push((crate::parse::ty_text(t), tr, std::iter::once("#hdr".to_string()).chain(names).collect()));
+    }
+}
+
+/// Owner::preds from a header's summary (hdr_assoc_preds)
+fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+    let mut out = vec![];
+    for (t, tr, bs) in &hs.assoc_bounds {
+        if bs.first().is_none_or(|b| b != "#hdr") {
+            continue;
+        }
+        let Ok(f) = crate::parse::parse_file(&format!("type __P = {t};")) else { continue };
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(pt))) = f.items.first().map(|i| &i.kind) else { continue };
+        if let Ok(ts) = tysyn(pt, None) {
+            out.push((ts, tr.clone(), bs[1..].to_vec()));
+        }
+    }
+    out
 }
 
 /// Makes the members' owner from the summary of an impl / trait header (same as driver.rs)
@@ -4709,6 +4901,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
                 generics: hs.impl_generics.clone(),
                 is_trait: false,
                 regions: hs.hdr_regions.clone(),
+                preds: hdr_preds_of(hs),
             })
         }
         LexKind::TraitMember(h) => sums[h as usize].trait_decl.clone().map(|n| Owner {
@@ -4719,6 +4912,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
             trait_args: vec![],
             is_trait: true,
             regions: sums[h as usize].hdr_regions.clone(),
+            preds: hdr_preds_of(&sums[h as usize]),
         }),
         _ => None,
     }

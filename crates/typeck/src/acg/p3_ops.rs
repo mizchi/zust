@@ -348,6 +348,15 @@ impl Cx<'_> {
                     };
                     return err(self.op_pos(e), m);
                 }
+                // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
+                // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
+                let rhs_arg = |b: &String| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
+                if !assign && bs.iter().any(rhs_arg) {
+                    let m = tr.to_ascii_lowercase();
+                    let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
+                    self.bk.op_call = ne as *const Expr as usize;
+                    return self.expr(ne, expected);
+                }
             }
         }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`
@@ -1168,6 +1177,18 @@ impl Cx<'_> {
                 }
                 Ok(acc)
             }
+            // (the prelude's Rc / Arc by their values, as std's `impl<T: ?Sized + PartialEq> PartialEq for Rc<T>`: the
+            // pointer field is laid out as a `&T`, thin or a pair)
+            Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                let inner = self.prog.structs[sid as usize].args.first().copied().unwrap_or(Ty::Unit);
+                let r = Ty::Ref(false, intern(inner));
+                if r.is_fat() {
+                    self.eq_at(a, b, r, span)
+                } else {
+                    let (pa, pb) = (self.b.ins().load(PTR, mf(), a, 0), self.b.ins().load(PTR, mf(), b, 0));
+                    self.eq_at(pa, pb, r, span)
+                }
+            }
             Ty::Struct(sid) => {
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {
@@ -1977,6 +1998,20 @@ impl Cx<'_> {
                 return self.indexable(r);
             }
         }
+        // (a place written or borrowed mutably through an Rc's / Arc's shared value, `&mut a[0]` of an `Rc<[u8]>`:
+        // rustc's E0596)
+        if self.bk.place_mut {
+            let mut pt = self.peek(e);
+            while let Some(Ty::Ref(_, i)) = pt {
+                pt = Some(*i);
+            }
+            if let Some(Ty::Struct(sid)) = pt {
+                if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                    let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    return err(expr_start(e), format!("cannot borrow data in an `{n}` as mutable (E0596)"));
+                }
+            }
+        }
         let own = std::mem::take(&mut self.index_owns);
         // (`g[i]` (g: MutexGuard<Vec<T>> and so on): `(*g)[i]`)
         if let Some(d) = self.user_deref(e) {
@@ -2010,9 +2045,17 @@ impl Cx<'_> {
             if self.vec_fields(sid).is_none() {
                 let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
                 if let Some(did) = self.prog.method(sid, m) {
-                    if matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, Ty::Slice(_))) {
+                    let ret = self.prog.sigs[did as usize].ret;
+                    if matches!(ret, Ty::Ref(_, Ty::Slice(_))) {
                         let d = self.keep_expr(mcall(paren(e), m, vec![]));
                         return self.indexable(d);
+                    }
+                    // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
+                    if self.prog.has_param(ret) {
+                        let d = self.keep_expr(mcall(paren(e), m, vec![]));
+                        if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Slice(_)))) {
+                            return self.indexable(d);
+                        }
                     }
                 }
             }
@@ -2093,10 +2136,44 @@ impl Cx<'_> {
         let bt = base_ty.map(|t| self.strip_refs(t));
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
+        // (`&s[a..b]` of a struct whose `Deref` is to `str` / a slice (`Rc<str>`, `Arc<[T]>`): `s.deref()[a..b]`)
+        if let (false, Some(Ty::Struct(sid))) = (is_string, bt) {
+            if self.vec_fields(sid).is_none() && self.prog.method(sid, "deref").is_some_and(|d| {
+                matches!(self.prog.sigs[d as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
+                    || self.prog.has_param(self.prog.sigs[d as usize].ret)
+            }) {
+                // (a `&mut` range of a type with no DerefMut (an Rc / Arc's shared value): rustc's E0596)
+                if m && self.prog.method(sid, "deref_mut").is_none() {
+                    let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    let what = if matches!(n.as_str(), "Rc" | "Arc") { format!("data in an `{n}`") } else { format!("data in dereference of `{}`", self.prog.tn(Ty::Struct(sid))) };
+                    return err(expr_start(base), format!("cannot borrow {what} as mutable (E0596)"));
+                }
+                let m2 = if m { "deref_mut" } else { "deref" };
+                let d = self.keep_expr(mcall(paren(base), m2, vec![]));
+                if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_)))) {
+                    return self.slice_range(d, rg, m);
+                }
+            }
+        }
+        // (`&b[a..b]` of a `Box<str>`, through references too (chrono's `&prefix[..]` with `ref prefix` of a Box<str>):
+        // the range of `&*b`, a `&str`)
+        // (`&b[a..b]` of a `Box<str>`, through references too (chrono's `&prefix[..]` with `ref prefix` of a Box<str>):
+        // the range of `&*b`, a `&str`)
+        let boxed_str = (!m && matches!(bt, Some(Ty::Box(Ty::Str)))).then(|| {
+            let mut x = base.clone();
+            let mut t = base_ty;
+            while let Some(Ty::Ref(_, i)) = t {
+                x = Expr::Unary("*".into(), Box::new(paren(&x)), Default::default());
+                t = Some(*i);
+            }
+            &*self.keep_expr(Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(paren(&x)), Default::default()))))
+        });
         let str_fat = if is_string {
             let ne = mcall(paren(base), "as_str", vec![]);
             let ne = self.keep_expr(ne);
             Some(self.expr(ne, None)?)
+        } else if let Some(d) = boxed_str {
+            Some(self.expr(d, Some(Ty::Ref(false, intern(Ty::Str))))?)
         } else if bt == Some(Ty::Str) {
             // A range can index through several references. Coerce the receiver to the
             // fat &str pair before reading its data pointer and length.
@@ -2282,7 +2359,12 @@ impl Cx<'_> {
                 Ok(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
                 Err(_) => {
                     // (an expression over other consts: Program evaluates its text)
-                    let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), None)
+                    // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
+                    let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
+                        t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
+                        t => crate::types::TySyn::Named(self.prog.tn(t)),
+                    });
+                    let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
                         .or_else(|er| err(SP, self.item_line_err(er)))?;
                     match self.prog.resolve(&ts) {
                         Ok(Ty::Array(_, n)) => Ok(n),

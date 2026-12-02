@@ -348,6 +348,13 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
+                    ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
+                    // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
+                    // as_deref: only for a program that names Rc / Arc with those)
+                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"From") => Some("__rc_from"),
+                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"AsRef") => Some("__rc_asref"),
+                    ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
                     // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
@@ -357,6 +364,10 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     // (option::IntoIter / Iter's double-ended, exact-size and Clone methods: only for a program that wants
                     // them (`__optiter_ext`), not for every one that iterates)
                     ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
+                    // (`r.start()` / `r.end()` of a RangeInclusive: only for a program that calls them)
+                    ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
+                    // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
+                    ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
                     _ if ws.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
                     _ => None,
@@ -385,6 +396,8 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    // (a Fn bound's `->` closes nothing: `impl<T, F: Fn() -> T> Deref for G<T, F>`)
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -421,6 +434,7 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -460,6 +474,7 @@ fn impls_cmp_trait(src: &str) -> bool {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -1656,6 +1671,37 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether the program names an Rc / Arc of a str or a slice: `Rc<str>`, `Arc<[u8]>`, as the byte index finds them
+/// written plainly, or spelled with a turbofish or spaces (`Arc::<str>::from`, `Arc <str>`), looked for only where the
+/// source has such a spelling at all
+fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
+    if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
+        return true;
+    }
+    // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
+    // right side only, not an array literal's `= [`)
+    if sc.has("type ")
+        && src.match_indices("type ").any(|(i, _)| {
+            let r = &src[i + 5..];
+            let r = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '\'');
+            r.strip_prefix('=').map(str::trim_start).is_some_and(|r| r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| r.trim_start().starts_with(';')))
+        })
+    {
+        return true;
+    }
+    if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
+        return false;
+    }
+    src.match_indices("Rc").any(|(i, _)| {
+        let r = src[i + 2..].trim_start();
+        let r = r.strip_prefix("::").map_or(r, str::trim_start);
+        r.strip_prefix('<').is_some_and(|r| {
+            let r = r.trim_start();
+            r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    })
+}
+
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
 fn box_of_slice_or_str(src: &str) -> bool {
     src.match_indices("Box").any(|(i, _)| {
@@ -1819,7 +1865,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn", "split_at_checked",
+            "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
             "abort",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
@@ -1957,6 +2003,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
+    let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
+    let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
+    let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
+        && (need.contains("next_back") || need.contains("rev"));
     let user_kind = need.contains("kind");
     // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
     // own name)
@@ -2037,6 +2087,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("to_string") || need.contains("to_owned") {
         need.extend(["String", "from"]);
+    }
+    // A raw pointer's as_ref/as_mut returns Option even if the caller never names it.
+    if need.contains("as_ref") || need.contains("as_mut") {
+        need.insert("Option");
     }
     // Add the iterator parts only when Iterator (an adapter or a consuming method) is used.
     // A bare `for x in v.iter()` needs none: codegen loops over it directly
@@ -2134,13 +2188,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr"]
+    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link"]
         .iter()
         .any(|n| sc.has(n))
     {
         need.extend([
             "Path", "OsStr", "OsString", "PathBuf", "__PathExt", "__AsPathStr", "__AsBytes", "__exr_path_new", "__exr_path_mode",
-            "__exr_fs_remove_file", "__exr_env_var_os", "__exr_env_split_paths", "IntoIter", "into_iter", "Deref", "deref",
+            "__exr_fs_remove_file", "__exr_fs_read_link", "from_utf8", "as_mut_ptr", "vec", "__exr_env_var_os", "__exr_env_split_paths", "IntoIter", "into_iter", "Deref", "deref",
             "Command", "__ExitStatus", "__ProcOutput", "IoError", "Result", "Option", "String", "Vec", "Display", "Debug", "push", "split",
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "extend_from_slice", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
@@ -2389,6 +2443,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("join") || need.contains("concat") {
         need.extend(["__exr_join_str", "__exr_join_string"]);
+        if need.contains("join") && need.contains("Cow") {
+            need.extend(["__exr_join_cow", "__exr_clone"]);
+        }
         if need.contains("concat") {
             need.insert("__exr_concat_vec");
         }
@@ -2402,6 +2459,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("drain") {
         need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
+    }
+    // (String::replace_range takes any range of usize)
+    if need.contains("replace_range") {
+        need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
     if cache.vec_drain {
@@ -2440,7 +2501,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first", "__exr_slice_split_first"),
         ("split_last", "__exr_slice_split_last"),
         ("split_at_checked", "__exr_slice_split_at_checked"),
+        ("split_at_mut_checked", "__exr_slice_split_at_mut_checked"),
         ("to_owned", "__exr_slice_to_vec"),
+        ("eq_ignore_ascii_case", "__exr_slice_eq_ignore_ascii_case"),
     ] {
         if need.contains(m) {
             need.insert(f);
@@ -2487,8 +2550,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
-    // `==` on a type recursive through Box goes through a glue function (expanding it in place never stops)
-    if (need.contains("Box") || sc.has("&'")) && sc.has("PartialEq") {
+    // `==` on a type recursive through Box (or an Rc / Arc, which compare by their values) goes through a glue
+    // function (expanding it in place never stops)
+    if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
     }
     if need.contains("BTreeMap") && sc.has(".range(") {
@@ -2773,6 +2837,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (a generic fn's `I: IntoIterator` with `iter.into_iter()`: fastrand's `choice`, #313. The trait's name is no
     // name the prelude defines, so it is looked for in the text)
+    // (a fn of an `I: IntoIterator` that only a `for` loop iterates still has the collections' `into_iter` called:
+    // the Item a Vec gives solves `Item = P`, and a slice's `iter()` passed to it is the slice's Iter (regex-syntax's
+    // `Properties::union(v.iter())`))
+    if sc.has("IntoIterator") {
+        need.insert("into_iter");
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")
@@ -2828,9 +2898,35 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
+    // (asked of the From and AsRef gates below, once)
+    let mut rc_unsized: Option<bool> = None;
+    let mut rc_unsized_of = |sc: &mut PreludeScan| *rc_unsized.get_or_insert_with(|| rc_of_unsized(sc, user_src));
+    // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
+    // beside a `String::from` takes none of them)
+    if (need.contains("Rc") || need.contains("Arc"))
+        && (need.contains("from") || need.contains("into") || need.contains("From"))
+        && rc_unsized_of(&mut sc)
+    {
+        op_impls.push("From");
+        need.insert("__rc_from");
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_unsized_of(&mut sc)) {
+        op_impls.push("AsRef");
+        // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
+        need.extend(["__rc_asref", "as_ref"]);
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
+        need.insert("__rc_as_deref");
+    }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
         need.extend(["__cstring_from", "from"]);
+    }
+    // (the program's own text naming ErrorKind: the prelude's IoError names it too, for every program that prints)
+    // (a `?` converts through From too, `Err(ErrorKind::Other)?` in a fn of io::Result)
+    if sc.has("ErrorKind") && (need.contains("from") || need.contains("into") || need.contains("From") || sc.has("?")) {
+        op_impls.push("From");
+        need.extend(["__io_from_kind", "from"]);
     }
     if need.contains("Mutex") {
         need.extend(["MutexGuard", "Deref", "deref", "Result"]);
@@ -2850,7 +2946,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__into_iter_mark", "Iterator", "next", "iter"]);
     }
     // (recursive types go through Box / Vec, so those add the glue; codegen expands other comparisons inline)
-    if ["Box", "Vec", "vec", "String"].iter().any(|n| need.contains(n)) {
+    if ["Box", "Vec", "vec", "String", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_cmp");
     }
     if cmp_impl {
@@ -2984,6 +3080,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // `write_str`. Every impl has it and the trait's defaults call it, so it comes with the trait (#148). In the
         // loop, as the trait can come in through another prelude item too)
         // (`dyn Any` (a panic's payload): the trait, whose one member is type_id, which the name alone would not bring)
+        if !need.contains("__enumerate_back") && need.contains("Enumerate") && enumerate_back {
+            changed = true;
+            need.insert("__enumerate_back");
+        }
+        // (a RangeInclusive's `start()` / `end()`, gated_impl's `__rangeincl_bounds`)
+        if !need.contains("__rangeincl_bounds") && need.contains("RangeInclusive") && range_bounds {
+            changed = true;
+            need.insert("__rangeincl_bounds");
+        }
         // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
         if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
             changed = true;
@@ -3113,6 +3218,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
+            // (vec::IntoIter's clone: only for a program that writes `Clone`, a bound of an iterator it is given (every
+            // program clones something; few clone an IntoIter))
+            // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
+            if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
+                let hdr = &items()[h as usize].0;
+                let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
+                // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
+                if hdr.idents.iter().any(|w| word(w) == "IntoIter") && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
+                    continue;
+                }
+            }
             if let (ItemKind::ImplMember(h), Some(n @ ("reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
                 let user_only = match n {
                     "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),

@@ -4653,6 +4653,33 @@ fn unused_parens_around_types() {
     assert_eq!(first("#![deny(unused_parens)]\n#![allow(dead_code)]\nstruct A { a: (u8,), b: (), c: (u8, u16) }\nfn f() -> u8 { 1u8 as u8 }\nfn main() {}\n"), None);
 }
 
+#[test]
+fn unused_parens_in_grouped_patterns_and_expressions() {
+    let mut session = Session::new(Options { no_cache: true, ..Default::default() });
+    for (body, at, what) in [
+        ("fn main(){let (x)=3;}", 15, "pattern"),
+        ("fn main(){let _=({1});}", 17, "assigned value"),
+        ("fn main(){let _=(..3);}", 17, "assigned value"),
+        ("fn main(){if let Some(n)=(Some(1)) {}}", 26, "`let` scrutinee expression"),
+        ("struct S;impl S{const C:u8=1;}fn main(){let _=(<S>::C);}", 47, "assigned value"),
+        ("fn main(){fn n()->i32{let v=(1);v} let _=n();}", 29, "assigned value"),
+    ] {
+        let ds = session.check(&format!("#![deny(unused_parens)]\n{body}"));
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.clone())), Some((2, at, format!("unnecessary parentheses around {what}"))), "{body}");
+    }
+    for body in [
+        "fn main(){loop { break (_ = 42); } return (_ = 42);}",
+        "fn main(){match &1 { &(1 | 2) => (), _ => () }}",
+        "fn main(){match 1 { n @ (1 | 2) => (), _ => () }}",
+        "fn main(){let (1 | 2) = 1 else {return;};}",
+        "fn main(){#[allow(unused_parens)] fn nested()->i32 { let v=(1);v } let _=nested();}",
+        "fn main(){#[cfg(any())] fn nested()->i32 {let v=(1);v} }",
+    ] {
+        let ds = session.check(&format!("#![deny(unused_parens)]\n{body}"));
+        assert!(ds.is_empty(), "{body}: {ds:?}");
+    }
+}
+
 /// A constant's or a static's initializer is checked in a fn of its own (const_check_item): an error in it is at its place
 /// in the initializer, as rustc 1.97 reports it, not at the line the initializer starts on; a constant written in a fn
 /// (hoisted) keeps its line
@@ -4711,4 +4738,33 @@ fn mut_self_method_stores_only_what_its_signature_lets() {
     };
     assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed)".to_string())));
     assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n    n: usize,\n}\nimpl<'a> H<'a> {\n    fn look(&mut self, x: &u8) -> usize {\n        self.n += *x as usize;\n        self.n\n    }\n}\nfn main() {\n    let z = 2;\n    let mut h = H { v: vec![&z], n: 0 };\n    {\n        let y = 1;\n        h.look(&y);\n    }\n    println!(\"{} {}\", h.v.len(), h.n);\n}\n"), None);
+}
+
+/// `inner.as_ref()` of a type parameter bounded `L: AsRef<Target>`, in a macro's match (either's `for_both!`): a
+/// `&Target`, the bound's, not the `&L` the prelude's name-only `AsRef` declares
+#[test]
+fn as_ref_of_a_bound_with_its_target() {
+    let src = "pub enum Either<L, R> { Left(L), Right(R) }
+macro_rules! for_both {
+    ($value:expr, $pattern:pat => $result:expr) => {
+        match $value {
+            $crate::Either::Left($pattern) => $result,
+            $crate::Either::Right($pattern) => $result,
+        }
+    };
+}
+impl<L, R, Target> AsRef<Target> for Either<L, R> where L: AsRef<Target>, R: AsRef<Target> {
+    fn as_ref(&self) -> &Target { for_both!(self, inner => inner.as_ref()) }
+}
+impl<L, R, Target> AsMut<Target> for Either<L, R> where L: AsMut<Target>, R: AsMut<Target> {
+    fn as_mut(&mut self) -> &mut Target { for_both!(self, inner => inner.as_mut()) }
+}
+impl<L, R> AsRef<str> for Either<L, R> where L: AsRef<str>, R: AsRef<str> {
+    fn as_ref(&self) -> &str { for_both!(self, inner => inner.as_ref()) }
+}
+fn main() {}
+";
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
 }

@@ -994,6 +994,15 @@ impl Solver<'_> {
             }
             let Some(v) = pv.get(g).copied().flatten() else { continue };
             let root = self.find(v);
+            // (or a reference to one, `load(&0)` with `fn load<T: LoadQuery<'a>>` and `impl<'a> LoadQuery<'a> for &'a u8`
+            // only: the integer type whose reference implements them (borrowck/implementation-not-general-enough-ice-133252))
+            if let Some(Shape::Ref(m, inner)) = self.shape[root as usize] {
+                let ir = self.find(inner);
+                if self.shape[ir as usize].is_none() && self.int_lit.get(ir as usize).copied().unwrap_or(false) {
+                    self.int_by_traits(inner, bounds, Some(m));
+                }
+                continue;
+            }
             if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false) {
                 continue;
             }

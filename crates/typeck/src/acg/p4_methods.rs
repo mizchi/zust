@@ -133,6 +133,7 @@ impl Cx<'_> {
             "split_at" => Some(("__exr_slice_split_at", false)),
             "split_at_mut" => Some(("__exr_slice_split_at_mut", true)),
             "split_at_checked" => Some(("__exr_slice_split_at_checked", false)),
+            "split_at_mut_checked" => Some(("__exr_slice_split_at_mut_checked", true)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
@@ -149,6 +150,8 @@ impl Cx<'_> {
             // (a slice's: not a str's, which has its own (a receiver known to be no text))
             "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),
             "ends_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_ends_with", false)),
+            // (`[u8]::eq_ignore_ascii_case`, chrono's scan.rs)
+            "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -175,6 +178,29 @@ impl Cx<'_> {
                         let (v, t) = self.call_named("__exr_concat_vec", vec![inner], &[(fat, st)], SP)?;
                         return Ok(Some((v, t)));
                     }
+                }
+                if let (Ty::Struct(es), "join", [separator]) = (elem, name.as_str(), &mc_args[..])
+                    && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es))
+                    && let Some(&inner) = self.prog.structs[es as usize].args.first()
+                {
+                    let contents = self.make_fat_v(base, len);
+                    let contents_ty = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    let one_ty = Ty::Ref(false, intern(inner));
+                    let slice_ty = Ty::Ref(false, intern(Ty::Slice(intern(inner))));
+                    let expected = match self.peek(separator) {
+                        Some(Ty::Ref(true, _)) => None,
+                        Some(Ty::Ref(false, Ty::Slice(i))) if **i == inner => Some(slice_ty),
+                        _ if matches!(strip_paren(separator), Expr::Ref(true, _)) => None,
+                        _ => Some(one_ty),
+                    };
+                    let (value, ty) = self.expr(separator, expected)?;
+                    let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
+                    let value = match ty {
+                        Ty::Ref(false, i) if *i == inner => self.make_fat(value, 1),
+                        Ty::Ref(false, Ty::Slice(i)) if **i == inner => value,
+                        _ => return err(SP, format!("invalid separator type for slice join: `{}`", self.prog.tn(ty))),
+                    };
+                    return self.call_named("__exr_join_cow", vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
                 }
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
@@ -315,8 +341,16 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name || name == "escape_debug" {
+                if str_method != name || matches!(name.as_str(), "char_indices" | "escape_debug") {
                     self.bk_builtin_recv(mc, r, false, true);
+                }
+                // A CharIndices keeps the loan of the String, including an explicitly borrowed temporary.
+                if name == "char_indices" && self.bk_on() {
+                    let source = match strip_paren(r) {
+                        Expr::Ref(_, source) => &**source,
+                        _ => r,
+                    };
+                    self.bk_char_indices_temp(mc, source, rt);
                 }
                 let e: Expr = Expr::MethodCall(
                     Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
@@ -365,6 +399,11 @@ impl Cx<'_> {
         let vec_slice = matches!(rt, Ty::Struct(sid) if self.vec_fields(sid).is_some() && self.prog.self_method(sid, &name).is_none());
         if let (Some((f, m)), true) = (slice_fn, vec_slice || matches!(rt, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)))) {
             if let Some(&id) = self.prog.index.get(f) {
+                // (E0596: a `&mut self` method of a slice through a `&[T]`, `s.split_at_mut_checked(1)` / `s.sort()`, as
+                // `get_mut`'s)
+                if m && matches!(rt, Ty::Ref(false, Ty::Slice(_))) {
+                    return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
+                }
                 // Make the receiver `&[T]` / `&mut [T]`, and pass the arguments (closures too) as the original expressions
                 // (not through a reference (`s.sort()` of `s: &mut [i32]` needs no `mut s`)
                 if m && is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {
@@ -734,7 +773,17 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
-        let (v, mut t) = self.expr(&*mc_recv, None)?;
+        let (v, mut t) = if mc_name == "char_indices" && self.bk_on() {
+            // Keep loans created by the string view on which char_indices is called.
+            let mark = self.bk.direct.len();
+            super::borrowck::direct_temps(self.prog, mc_recv, &mut self.bk.direct);
+            super::borrowck::direct_ref(self.prog, mc_recv, &mut self.bk.direct);
+            let result = self.expr(mc_recv, None);
+            self.bk.direct.truncate(mark);
+            result?
+        } else {
+            self.expr(mc_recv, None)?
+        };
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
@@ -959,9 +1008,38 @@ impl Cx<'_> {
 
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
-        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
+        let mutable = mc_name == "as_mut";
+        if mc_name == "as_ref" || mutable && matches!(pt, Ty::Ptr(true, _)) {
+            let lifetimes = mc_tf.iter().filter(|arg| matches!(arg, GArg::Lifetime(_))).count();
+            let extra = mc_tf.len() - lifetimes;
+            if extra > 0 {
+                let args = if extra == 1 { "argument was" } else { "arguments were" };
+                return err(span.at, format!("method takes 0 generic arguments but {extra} generic {args} supplied (E0107)"));
+            }
+            if lifetimes > 1 {
+                return err(span.at, format!("method takes 1 lifetime argument but {lifetimes} lifetime arguments were supplied (E0107)"));
+            }
+            if !mc_args.is_empty() {
+                return err(SP, format!("`{mc_name}` takes no arguments"));
+            }
+            self.check_unsafe_op(mc_name, span.at)?;
+            let (value, mut ty) = self.expr(mc_recv, Some(pt))?;
+            let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
+            while let Ty::Ref(_, inner) = ty {
+                ty = *inner;
+                if !ty.is_fat() {
+                    value = self.b.ins().load(PTR, mf(), value, 0);
+                }
+            }
+            // Only the data pointer determines nullness of a pointer to a DST.
+            let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
+            let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
+            let referent = Ty::Ref(mutable, intern(elem));
+            return self.option_if(value, referent, null).map(Some);
+        }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
         if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
@@ -1980,8 +2058,19 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
+    pub(crate) fn bk_char_indices_temp(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
+        if is_place_expr(source) || self.peek(source) != Some(ty) { return; }
+        let key = source as *const Expr as usize;
+        self.bk.direct.push(key);
+        self.bk_temp_borrow(source, false, ty);
+        self.bk.direct.pop();
+        if let Some(&loan) = self.bk.loan_of.get(&key) {
+            self.bk.loan_of.insert(mc as *const Expr as usize, loan);
+        }
+    }
+
     /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
-    fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+    pub(crate) fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
         if !self.bk_on() {
             return;
         }

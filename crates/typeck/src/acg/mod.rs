@@ -140,7 +140,7 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
         // with late-bound lifetimes (E0794, the late_bound_lifetime_arguments lint), another number of them (E0107))
         || e.ends_with("constant provided when a type was expected (E0747)")
         || e.contains("cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")
-        || (e.ends_with("(E0107)") && e.contains(" lifetime argument"))
+        || (e.ends_with("(E0107)") && (e.contains(" lifetime argument") || e.contains("method takes 0 generic arguments")))
         // (a generic fn passed where a bound gives its parameter a type of every lifetime (`f(data, identity)` with
         // `impl Fn(&T) -> S`): its own type parameter is one type, whatever the caller's are)
         || e.contains("is not general enough (the fn's type parameter is one type for one lifetime")
@@ -549,6 +549,7 @@ impl<'p> Cx<'p> {
             explicit_traits: HashMap::default(),
             explicit_trait: None,
             keep_overload: std::cell::Cell::new(None),
+            fn_value_bound: None,
             closure_hint: None,
             closure_bound: None,
             closure_prelude: false,
@@ -619,10 +620,10 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
 #[allow(clippy::too_many_arguments)]
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static), fnmut_ret, where_bound) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.contains(&id), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
     };
     // (zustc check's last round: instances with placeholders for type parameters, and those they request (only
     // there are placeholders): see below)
@@ -771,8 +772,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a fn whose instances give `Copy` types for its parameters, again with placeholders: what moving a T does is
     // reported, nothing else (the instances checked the rest). One whose body names a struct or an enum that
     // bounds a type parameter by 'static: what T: 'static its types need (E0310))
-    if recheck || recheck_static {
-        let kept = |e: &String| (recheck && (e.contains("moved value") || e.contains("cannot move out"))) || (recheck_static && e.contains("must outlive `'static`") && e.ends_with("(E0310)"));
+    // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
+    // (rg_env_bound_args), "lifetime may not live long enough")
+    if recheck || recheck_static || recheck_env {
+        let kept = |e: &String| {
+            (recheck && (e.contains("moved value") || e.contains("cannot move out")))
+                || (recheck_static && e.contains("must outlive `'static`") && e.ends_with("(E0310)"))
+                || (recheck_env && e.contains("lifetime may not live long enough"))
+        };
         let ok = r.is_ok();
         let mut e = match r {
             Err(e) => Some(e),
@@ -780,7 +787,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         };
         // (the region check, where the T: 'static of the types is required; run again forced as compile's other
         // instances are)
-        if recheck_static && ok && e.as_ref().is_none_or(|e| !kept(e)) {
+        if (recheck_static || recheck_env) && ok && e.as_ref().is_none_or(|e| !kept(e)) {
             if cx.rg.rerun && !force_rg {
                 *rerun_out = true;
             } else if let Err(re) = cx.rg_check() {
@@ -1489,6 +1496,9 @@ pub struct Cx<'p> {
     pub explicit_trait: Option<(String, String)>,
     /// an overload already chosen (`X::__ref_eq#1`, PartialEq's among a reference's `eq`s): pick_overload keeps it once
     pub keep_overload: std::cell::Cell<Option<u32>>,
+    /// The parameter types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of
+    /// `.map(P::from)`): of an overloaded fn passed by its path, the one they fit
+    pub fn_value_bound: Option<Vec<Ty>>,
     pub closure_hint: Option<(Vec<Ty>, Option<Ty>)>,
     /// The bound the closure being passed is checked against (`FnOnce(&u32) -> &u32`), with the callee's lifetimes and
     /// type parameters (regionck)
@@ -1688,18 +1698,6 @@ pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
         return None;
     }
     crate::ast_summary::assoc_bindings(b).into_iter().next()
-}
-
-/// Whether a and b are the same one of std's pointers (both an Rc, both an Arc), whatever they point to
-fn same_std_ptr(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
-    let ptr = |t: Ty| match t {
-        Ty::Struct(s) => {
-            let n = p.structs[p.base_of(s) as usize].name.as_str();
-            matches!(n, "Rc" | "Arc").then_some(n)
-        }
-        _ => None,
-    };
-    ptr(a).is_some_and(|n| ptr(b) == Some(n))
 }
 
 pub fn strip_paren(e: &Expr) -> &Expr {
@@ -2550,7 +2548,9 @@ impl Cx<'_> {
             // bounds a type parameter by 'static: its types' well-formedness may need T: 'static (`None::<Static<T>>`
             // with `struct Static<T: 'static>(T)`, E0310))
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() {
+            // (or a parameter's type that names a struct bounding its parameter by a trait whose impl may ask of its
+            // regions: rg_adt_bounds)
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied())) {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
                 self.rg.late = Some((se, f.sig.recv.is_some() && !se));
@@ -2680,8 +2680,22 @@ impl Cx<'_> {
             let env = env.ok_or("closure without environment")?;
             let first_capture = self.owned.len();
             let owns_env = sig.symbol.ends_with("#once");
+            let mut offs: Vec<u32> = vec![];
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
-                let a = if by_ref { self.b.ins().load(PTR, mf(), env, off as i32) } else { self.addr_plus(env, off as i32) };
+                // (captures of size 0 held by value share an offset, and their addresses are distinct values: each is a
+                // local of its own for the borrow checker, which knows a local by its location (`pa(p); pb(p)` of two
+                // `FnOnce` parameters))
+                let shared = !by_ref && offs.contains(&off);
+                let a = if by_ref {
+                    self.b.ins().load(PTR, mf(), env, off as i32)
+                } else if shared {
+                    self.b.ins().iadd_imm_s(env, off as i64)
+                } else {
+                    self.addr_plus(env, off as i32)
+                };
+                if !by_ref {
+                    offs.push(off);
+                }
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
@@ -2754,8 +2768,9 @@ impl Cx<'_> {
                 _ => SP,
             }
         };
-        // (`fn f(x: &&T) -> &T { x }`: the deref coercion)
-        let (v, t) = if t != self.ret { self.deref_coerce(v, t, self.ret) } else { (v, t) };
+        // (`fn f(x: &&T) -> &T { x }`: the deref coercion; not of a value that is the result type already but in its
+        // trait objects' lifetimes (`&'c &'b dyn Fn(&i32)` for `&'c &'b dyn Fn(&'static i32)`, a subtype))
+        let (v, t) = if t != self.ret && self.same(SP, t, self.ret).is_err() { self.deref_coerce(v, t, self.ret) } else { (v, t) };
         if let Err(m) = self.same(SP, t, self.ret) {
             return Err(self.at(tail(), m));
         }
@@ -3285,10 +3300,6 @@ impl Cx<'_> {
                     // (a type zustc cannot read yet (`[(); foo()]`, `dyn Send`, `std::num::NonZero<u64>`) is not checked;
                     // a name of none of the program's is an error)
                     let ann = match ann_ty.as_ref().map(|t| (t, self.parse_ty(t))) {
-                        // (`let _: Rc<dyn Send> = Rc::new(x);`: the unsizing of a std pointer other than Box, which zustc
-                        // does not do; the value is dropped at once, the same with its own type. Only of an Rc to an Rc
-                        // (an Arc to an Arc): `let _: Rc<dyn Send> = 1u8;` stays a mismatch)
-                        Some((_, Ok(a))) if self.prog.std_rc_of_dyn(a) && self.peek(init).is_none_or(|it| same_std_ptr(self.prog, it, a)) => None,
                         Some((_, Ok(a))) => Some(a),
                         Some((t, Err(e))) if e.contains("cannot find type") && !names_std_path(t) => return Err(e),
                         // (and a Sized error, whatever the initializer: `let _: Vec<str> = loop {};`)
@@ -3961,9 +3972,14 @@ impl Cx<'_> {
             {
                 Some(if p.segs.iter().any(|s| s.name == "f32") { Ty::F32 } else { Ty::F64 })
             }
-            // `u64::MAX` / `i128::MIN` / `u32::BITS`
-            Expr::Path(None, p) if p.segs.len() == 2 && matches!(p.segs[1].name.as_str(), "MAX" | "MIN" | "BITS") && Ty::from_suffix(&p.segs[0].name).is_some() => {
-                if p.segs[1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[0].name) }
+            // `u64::MAX` / `i128::MIN` / `u32::BITS`, also through std's root (`core::isize::MAX`)
+            Expr::Path(None, p)
+                if (p.segs.len() == 2 || p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "core" | "std"))
+                    && matches!(p.segs[p.segs.len() - 1].name.as_str(), "MAX" | "MIN" | "BITS")
+                    && Ty::from_suffix(&p.segs[p.segs.len() - 2].name).is_some() =>
+            {
+                let n = p.segs.len();
+                if p.segs[n - 1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[n - 2].name) }
             }
             Expr::Path(None, p) if p.segs.len() == 2 && self.const_of(e).is_some() => Some(self.prog.consts[self.const_of(e)? as usize].ty),
             Expr::Path(None, _) if self.const_generic(e).is_some() => Some(self.const_generic_ty(e).unwrap_or(Ty::Usize)),
@@ -4008,7 +4024,11 @@ impl Cx<'_> {
                     None => self.callee(f).map(|(_, s)| s.ret),
                 }
             }
-            Expr::Path(None, p) => ident_of(p).and_then(|id| self.lookup(id)).map(|(_, t)| t).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
+            Expr::Path(None, p) => ident_of(p).and_then(|n| {
+                self.lookup(n).map(|(_, t)| t).or_else(|| {
+                    self.unit_struct_named(n).then(|| Ty::Struct(self.prog.struct_index[n]))
+                })
+            }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
             Expr::Call(f, _) => match self.callee(f) {
                 Some((_, s)) => Some(s.ret).filter(|&t| !self.prog.has_param(t)),
@@ -4029,6 +4049,12 @@ impl Cx<'_> {
             }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
+                if let Some(key @ Ty::Struct(_)) = self.peek(ix)
+                    && let Some((_, _, out)) = self.prog.index_method(t, key, "index")
+                    && !self.prog.has_param(out)
+                {
+                    return Some(out);
+                }
                 loop {
                     match t {
                         Ty::Array(e, _) => return Some(*e),
@@ -4538,7 +4564,9 @@ impl Cx<'_> {
             return f;
         }
         let rets: Vec<Type> = clif_sig(sig).returns.iter().map(|p| p.value_type).collect();
-        let f = self.b.import_function(&sym_name('f', id), rets);
+        // (a variadic C fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
+        let name = if sig.variadic { format!("\u{2}{}", sym_name('f', id)) } else { sym_name('f', id) };
+        let f = self.b.import_function(&name, rets);
         self.frefs.insert(id, f);
         f
     }
@@ -4610,7 +4638,8 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
-    if !prog.gen_tracked() && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) {
+    let bound_receiver = !prog.bound_inherent_methods.is_empty() && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())));
+    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) {
         return vec![];
     }
     let mut out = vec![];

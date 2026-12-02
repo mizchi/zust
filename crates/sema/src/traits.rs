@@ -365,6 +365,10 @@ impl TraitDb {
             if !db.user.contains(&tr) {
                 continue;
             }
+            // (nor one for a type of a length zustc cannot hold, which would wrap onto another's: syn_long_len)
+            if s.impl_self_ty.as_ref().is_some_and(crate::program::syn_long_len) {
+                continue;
+            }
             let gn: Vec<&str> = s.impl_generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = s.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
             let mut args = Some(Vec::new());
@@ -894,6 +898,34 @@ impl TraitDb {
         found
     }
 
+    /// The impl a goal `t: tr<..>` selects by its self type alone, where the goal's trait arguments are not known
+    /// (a callee's type parameter that only the bound names, `U` of `T: Subtrait<U>`): exactly one impl's self type
+    /// matches t and its where clauses hold. Its clause and what its parameters are (those only its trait's
+    /// arguments name are None)
+    pub fn select_by_self(&self, p: &Program, t: Ty, tr: &str) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        if !ground(p, t, 0) {
+            return None;
+        }
+        let cs = self.clauses.get(tr)?;
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut found = None;
+        for c in cs {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            let Some(st) = c.self_ty else { return None };
+            if !mtch(p, st, t, &mut sol, false, 0) {
+                continue;
+            }
+            if found.is_some() || !c.exact || !c.where_ok || c.args.is_none() {
+                return None;
+            }
+            if cx.body(FUEL, c, &sol) != Ans::Yes {
+                return None;
+            }
+            found = Some((c, sol));
+        }
+        found
+    }
+
     /// holds_in of the trait named `tr` with the type arguments `args`, given as types
     pub fn holds_with(&self, p: &Program, t: Ty, tr: &str, args: Vec<Ty>) -> Ans {
         let Some(mut pr) = pred_of(p, t, tr, &[]) else { return Ans::Overflow };
@@ -981,7 +1013,9 @@ fn merge_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
 impl TraitDb {
     /// `read_all(item)`: the caller's check that the impl's where clauses are all on its parameters (the summaries
     /// leave out the others without a trace: `where W<U>: Tr`)
-    pub fn conflict(&self, p: &Program, read_all: &dyn Fn(usize) -> bool) -> Option<(usize, usize, String, Option<Ty>)> {
+    /// `distinct(a, b)`: the impls' headers write types these do not tell apart (fn pointer types that differ in
+    /// `unsafe` or their ABI)
+    pub fn conflict(&self, p: &Program, read_all: &dyn Fn(usize) -> bool, distinct: &dyn Fn(usize, usize) -> bool) -> Option<(usize, usize, String, Option<Ty>)> {
         let mut trs: Vec<&String> = self.clauses.keys().collect();
         trs.sort();
         for tr in trs {
@@ -1010,7 +1044,7 @@ impl TraitDb {
                 }
                 for i in earlier {
                     let a = &cs[i];
-                    if two_written(p, a, b) {
+                    if two_written(p, a, b) || distinct(a.item, b.item) {
                         continue;
                     }
                     if let Some(g) = self.both_apply(p, a, b).filter(|_| read_all(a.item) && read_all(b.item)) {
@@ -1600,7 +1634,7 @@ impl Cx<'_> {
                 }
                 for (n, x) in crate::ast_summary::assoc_bindings(part) {
                     let Ok(x) = self.p.resolve_g(&x, &[]) else { continue };
-                    for b in self.p.assoc_bounds.get(&(tr.to_string(), n.clone())).cloned().unwrap_or_default() {
+                    for b in self.p.assoc_bounds_of(tr, &n).cloned().unwrap_or_default() {
                         if let Some(pr) = pred_of(self.p, x, &b, &[]) {
                             if self.solve_pred(fuel - 1, &pr) == Ans::No {
                                 return Ans::No;

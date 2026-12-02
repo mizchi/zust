@@ -10,9 +10,9 @@ edit one fn	584.034	0.5	e569637f
 check	3945.612	0.5	eb96499b
 cache	1903.2	0.5	61c00e5b
 LSP session	10.0865	1	61c00e5b
-traits check	1139.246	0.5	3f30741c
+traits check	1145.0	0.5	d46abb4e
 traits edit	334.935	0.5	16ce832c
 crates no-op	11.247	2	61c00e5b
-crates edit	343.777	0.5	40015da0
-patterns check	747.668	0.5	3f30741c
+crates edit	340.915	0.5	16ebf32c
+patterns check	754.5	0.5	d46abb4e
 patterns edit	268.744	0.5	76868931
