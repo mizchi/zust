@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796232646629,
+  "lastUpdate": 1796233723237,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -99056,6 +99056,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.932,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee93b46ddb44d8f2bb7d95df57e76d518bc15620",
+          "message": "Prelude: fs::read_dir / DirEntry, dir functions, decode_utf16, ExitStatus without Command (#651)\n\n* Prelude: fs::read_dir / DirEntry, dir functions, decode_utf16, ExitStatus without Command\n\n- `std::process::ExitStatus` / `Output` named in a program with no Command:\n  the gating asked `need` for words that are no prelude item's names; it\n  reads the source's text now.\n- `fs::read_dir`, `ReadDir`, `DirEntry` (path, file_name, file_type,\n  metadata, Debug); `fs::create_dir`, `create_dir_all`, `remove_dir`,\n  `remove_dir_all`; `env::temp_dir()`; `process::id()`.\n- `char::decode_utf16` / `std::char::decode_utf16`, `DecodeUtf16`,\n  `DecodeUtf16Error`.\n\nPart of #250.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* remove_dir_all: descriptor-relative, no-follow; remove_dir refuses NUL\n\nfs::remove_dir_all opened the path with opendir before any no-follow\ncheck, and descended into children by paths read earlier. It now opens\neach directory with openat(parent, name, O_DIRECTORY | O_NOFOLLOW) by the\nentry's own name bytes, reads it through fdopendir, and unlinks with\nunlinkat: a name that is or has become a symlink or a file is unlinked,\nnot descended into, and a symlink given as the path is removed itself, as\nstd does. fs::remove_dir refuses a path with a NUL, as create_dir does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Reject regular files as recursive directory removal roots\n\n* remove_dir_all: the root apart from its entries; CVE-2022-21658 as a race test\n\n- The root's trailing separators are dropped before its lstat and no-follow open (with \"link/\", Linux follows the\n  link even under O_NOFOLLOW: std deletes what it names, then fails). A symlink root is removed itself; any other\n  root that the no-follow directory open refuses (a file) is an error with nothing removed. Only entries below the\n  root are unlinked when they are not directories.\n- fs::rename (rename(2)).\n- tests/security/cve_2022_21658_remove_dir_all: from `unsupported` to `safe`, a thread swapping the tree's\n  directories for symlinks to one outside it during the walk, and a `link/` root.\n- tests/acg/fs_remove_dir_all: a file as the root; `unsafe extern` (edition 2024).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Preserve symlink targets when directory paths end in a separator\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T17:43:23Z",
+          "tree_id": "66b8bb8ac94eccb687529c635762a12d56f5927d",
+          "url": "https://github.com/mizchi/zust/commit/ee93b46ddb44d8f2bb7d95df57e76d518bc15620"
+        },
+        "date": 1796233722018,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 95.763,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.774,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.516,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 35.393,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 25.66,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.788,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 806.8,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 404.847,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.768,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 58.077,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 156.825,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 59.344,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 634.779,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3975.086,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 31.389,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 75.312,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 30.65,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 45.95,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 48.731,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 136.793,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 39.198,
             "unit": "ms"
           }
         ]
