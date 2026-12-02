@@ -15,6 +15,14 @@ fn main() {
     println!("{}", fs::copy(&a, &b).unwrap());
     println!("{}", fs::copy(&p, &q).unwrap());
     println!("{:o} {:o}", fs::metadata(&b).unwrap().permissions().mode() & 0o7777, fs::metadata(&q).unwrap().permissions().mode() & 0o7777);
+    fs::set_permissions(&q, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::copy(&p, &q).unwrap(), 6);
+    assert_eq!(fs::metadata(&q).unwrap().permissions().mode() & 0o7777, 0o600);
+    let bad = format!("{}\0suffix", q.to_str().unwrap());
+    assert!(fs::copy(&a, &bad).is_err());
+    assert!(fs::copy(&bad, &q).is_err());
+    assert_eq!(fs::read_to_string(&q).unwrap(), "secret");
+    assert!(fs::copy(&d, d.join("subdir")).is_err());
     println!("{}", fs::copy(d.join("missing"), d.join("x")).is_err());
     fs::remove_dir_all(&d).unwrap();
 }

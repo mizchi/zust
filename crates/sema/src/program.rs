@@ -3159,7 +3159,7 @@ impl Program {
                 v.extend(sm.impl_trait_args.iter().cloned());
                 let mut header = TySyn::Tuple(v);
                 normalize_impl_collection_args(p, &mut header);
-                (header, sm.impl_generics.iter().map(|g| g.0.clone()).collect::<Vec<String>>())
+                (header, impl_unification_generics(sm))
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
             (sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty()) || syn_unify(&x, &gx, &y, &gy, &mut vec![])
@@ -3175,17 +3175,18 @@ impl Program {
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
         let mut blanket_bounds: FxMap<String, Vec<Vec<String>>> = Default::default();
         let mut ref_box_impls: Vec<(String, usize, Ty)> = vec![];
-        // (unbounded blanket impls (trait, line), and every impl of the program's (trait, line))
-        let mut unbounded_blankets: Vec<(String, usize)> = vec![];
-        let mut other_impls: Vec<(String, usize)> = vec![];
+        // Unbounded blankets record whether they cover unsized types. Other
+        // impls record whether their self type is unsized.
+        let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
+        let mut other_impls: Vec<(String, usize, bool)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
-            // (an impl for a type, not another blanket one: whose where clauses the summary may not keep)
-            // (not one for an unsized type, `impl<T> Tr for [T]` / `.. for str` / `.. for dyn A`: the blanket's T is Sized)
-            if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) && !matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_))) {
-                other_impls.push((tr.clone(), it.line));
+            // A concrete implementation can overlap an unbounded blanket.
+            if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
+                let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)));
+                other_impls.push((tr.clone(), it.line, unsized_self));
             }
             // (comparison impls with a right-hand type and impls for arrays / slices are not counted: `==` picks the fn)
             // (an impl for a trait object, `impl<A, R> Tr for dyn Fn(A) -> R`: by the object's trait's name; one with no
@@ -3368,12 +3369,17 @@ impl Program {
                 // (one for a reference to a Box, `impl Tr for &Box<str>`, is a reference's, which a blanket impl of
                 // `T` can also cover only when the reference meets its bounds)
                 if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
-                    // (its self type when it has no parameters, `impl Tr for Box<Pat>`: a type the blankets' bounds are
-                    //  asked of)
-                    // (one with parameters, `impl<Z: Zeroize> Zeroize for Box<[Z]>`, with each of them any type: a bound
-                    //  no impl can meet for some Box<[_]> is unmet for all)
-                    let gn: Vec<String> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
-                    let st = sm.impl_self_ty.as_ref().map(|t| subst_tysyn(t, &gn, &vec![TySyn::Infer; gn.len()]));
+                    // A generic Box<T> may cover a downstream local type.
+                    // A slice inside Box cannot make it local to that crate.
+                    let st = sm.impl_self_ty.as_ref().and_then(|t| {
+                        if sm.impl_generics.is_empty() {
+                            return Some(t.clone());
+                        }
+                        let TySyn::App(_, args) = t else { return None };
+                        let [TySyn::Slice(_)] = args.as_slice() else { return None };
+                        let generics: Vec<_> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
+                        Some(subst_tysyn(t, &generics, &vec![TySyn::Infer; generics.len()]))
+                    });
                     box_impls.push((tr.clone(), it.line as usize, st));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
@@ -3414,7 +3420,7 @@ impl Program {
             if sm.impl_generics.iter().any(|g| g.0 == *sn) && matches!(sm.impl_self_ty, Some(TySyn::Named(_))) {
                 // (`impl<T> Tr for T` with no bound and no where clause: every other impl of Tr overlaps it, E0119)
                 if ii < user && sm.impl_generics.iter().any(|g| g.0 == *sn && g.1.is_empty()) && sm.where_types.is_empty() && sm.impl_trait_args.is_empty() {
-                    unbounded_blankets.push((tr.clone(), it.line));
+                    unbounded_blankets.push((tr.clone(), it.line, sm.adt_unsized.contains(sn)));
                 }
                 let o = blanket_overlaps(&p, tr, ii);
                 if (ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true))) && o {
@@ -3506,8 +3512,8 @@ impl Program {
         }
 
         // (an unbounded blanket impl and any other impl of its trait in the program)
-        for (tr, bl) in &unbounded_blankets {
-            if let Some(line) = other_impls.iter().filter(|(t, l)| t == tr && l != bl).map(|(_, l)| *l).min() {
+        for (tr, bl, accepts_unsized) in &unbounded_blankets {
+            if let Some(line) = other_impls.iter().filter(|(t, l, unsized_self)| t == tr && l != bl && (*accepts_unsized || !unsized_self)).map(|(_, l, _)| *l).min() {
                 let at = line.max(*bl);
                 return Err(format!("{at}:1: conflicting implementations of trait `{tr}` (E0119)"));
             }
@@ -3969,7 +3975,7 @@ impl Program {
                     }
                 }
                 // (with `impl<T> A for T {}`, a type that implements B: `S.foo()` is A's and B's)
-                let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _)| u == *tr)).count() as u32;
+                let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _, _)| u == *tr)).count() as u32;
                 let ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
                 if !ts.is_empty() {
                     amb.insert(n.to_string(), ts);
@@ -3978,7 +3984,7 @@ impl Program {
             p.ambiguous_methods = amb;
         }
         p.multi_trait_methods = multi;
-        p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _)| tr).collect();
+        p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         Ok(p)
     }
 
@@ -11338,6 +11344,13 @@ fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
     }
 }
 
+/// The syntactic unifier marks parameters exempt from the implicit Sized bound.
+fn impl_unification_generics(summary: &Summary) -> Vec<String> {
+    summary.impl_generics.iter().map(|(name, _)| {
+        if summary.adt_unsized.contains(name) { format!("?{name}") } else { name.clone() }
+    }).collect()
+}
+
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
 fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
@@ -11346,7 +11359,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
     let key = |sm: &Summary| {
         let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Named(sn.to_string()))];
         v.extend(sm.impl_trait_args.iter().cloned());
-        let gs: Vec<String> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
+        let gs = impl_unification_generics(sm);
         let mut header = TySyn::Tuple(v);
         normalize_impl_collection_args(p, &mut header);
         (header, gs)
@@ -11405,7 +11418,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     }
     let user = user.min(sums.len());
     let applies = |s: &Summary, st: &TySyn| {
-        let gs: Vec<String> = s.impl_generics.iter().map(|g| g.0.clone()).collect();
+        let gs = impl_unification_generics(s);
         let mut sub = vec![];
         syn_unify(st, &gs, c, &[], &mut sub)
             && (d >= 3

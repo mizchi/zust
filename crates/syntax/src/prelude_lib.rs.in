@@ -7680,22 +7680,34 @@ pub fn __exr_fs_read<P>(path: P) -> Result<Vec<u8>, IoError> {
     r
 }
 
-// `fs::copy(from, to)`: from's bytes into to (created or truncated), and from's permission bits, as std's (an
-// executable stays one, a private file private); the number of bytes copied
+unsafe extern "C" {
+    #[link_name = "fchmod"]
+    fn __exr_fchmod(fd: i32, mode: u32) -> i32;
+}
+
+// Copy a regular file's contents and permissions to the destination.
 pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
-    let fc = __exr_c_path::<()>(from.__as_bytes());
-    let mut st = [0u64; 32];
-    if unsafe { __exr_stat(fc.as_ptr(), st.as_mut_ptr() as *mut u8) } != 0 {
-        return Err(IoError::last_os_error());
+    let source = File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(IoError { code: -8, os: false, cx: 0 });
     }
-    // (x86-64 Linux's struct stat: st_mode is the low half of its fourth word)
-    let mode = (st[3] as u32) & 0o7777;
-    let tc = __exr_c_path::<()>(to.__as_bytes());
-    let b = __exr_fs_read(from)?;
-    __exr_fs_write(to, b.as_slice())?;
-    if unsafe { __exr_chmod(tc.as_ptr(), mode) } != 0 {
-        return Err(IoError::last_os_error());
+    let b = __exr_read_fd_all::<()>(source.__f_fd)?;
+    let mode = metadata.__mode() & 0o7777;
+    // O_WRONLY | O_CREAT | O_TRUNC. A new file starts with the source mode.
+    let mut dest = __exr_file_open::<()>(to.__as_bytes(), 0x241, mode as i32)?;
+    if dest.metadata()?.is_file() {
+        loop {
+            if unsafe { __exr_fchmod(dest.__f_fd, mode) } == 0 {
+                break;
+            }
+            let error = IoError::last_os_error();
+            if error.code != 4 {
+                return Err(error);
+            }
+        }
     }
+    Write::write_all(&mut dest, b.as_slice())?;
     Ok(b.len() as u64)
 }
 
