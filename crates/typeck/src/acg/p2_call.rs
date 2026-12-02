@@ -269,6 +269,29 @@ impl Cx<'_> {
     /// Method id is inherent and every method of its name is in an impl for another instance of sid's type than sid,
     /// which has no `deref` to look further in
     #[cold]
+    /// Whether method id is of a trait's impl for an instance of sid's type that sid is not (`impl Tr for
+    /// Arc<dyn X>` and an `Arc<P>`), none of the impls of the name fitting sid either, and sid's type derefs: the
+    /// probe goes on to the target
+    fn trait_impl_of_other_instance(&self, id: u32, sid: u32) -> bool {
+        let sg = &self.prog.sigs[id as usize];
+        let Some(Ty::Struct(ss)) = sg.self_ty else { return false };
+        if sg.impl_trait.is_none() || !sg.has_self || ss == sid || self.prog.structs[sid as usize].base.is_none() {
+            return false;
+        }
+        let t = Ty::Struct(sid);
+        if self.prog.has_param(t) || has_hole(self.prog, t) || self.prog.method(sid, "deref").is_none() {
+            return false;
+        }
+        // (an impl that fits by its self type but whose bounds do not hold of this instance, `impl<P: PrefilterI +
+        // ?Sized> PrefilterI for Arc<P>` on an `Arc<dyn Strategy>` (regex-automata's `self.imp.strat.memory_usage()`):
+        // not this receiver's either)
+        let fits = |c: u32| {
+            let sg = &self.prog.sigs[c as usize];
+            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)])) && self.prog.impl_bounds_hold(c, t)
+        };
+        !fits(id) && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
+    }
+
     fn other_instances_only(&self, id: u32, sid: u32) -> bool {
         let t = Ty::Struct(sid);
         let sg = &self.prog.sigs[id as usize];
@@ -712,6 +735,13 @@ impl Cx<'_> {
         let indexed = loop {
             match root {
                 Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
+                // (and a struct's own Index / IndexMut, `items[K].update()` of `impl IndexMut<K> for Items`)
+                Expr::Index(base, key, _)
+                    if !matches!(&**key, Expr::Range(..))
+                        && matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_none() && self.prog.method(sid, "index_mut").is_some()) =>
+                {
+                    break true
+                }
                 Expr::Field(base, ..) | Expr::Index(base, ..) => root = strip_paren(base),
                 Expr::Unary(op, base, _) if op == "*" => root = strip_paren(base),
                 _ => break false,
@@ -2392,6 +2422,10 @@ impl Cx<'_> {
                 let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
                 bounds.is_none_or(|bs| blanket_impls_hold(self.prog, Ty::Struct(sid), bs, &mut vec![], &mut vec![]))
             });
+            // (a trait's method implemented for another instance of a type that derefs, `impl Automaton for
+            // Arc<dyn AcAutomaton>` on an `Arc<Patterns>`: none of this receiver's, as rustc's probe; it goes on to what
+            // the type derefs to (aho-corasick's `self.patterns.match_kind()`))
+            let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid));
             if let Some(id) = found {
                 // (inherent overloads, in impls for other instances of the type: the one for this receiver's, before its
                 // receiver is borrowed (or not) as that method takes self)
@@ -3208,7 +3242,15 @@ impl Cx<'_> {
                 (tr.rsplit("::").next() == Some("Borrow")).then(|| rest.strip_suffix('>').map(str::to_string)).flatten()
             })
         });
-        if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() {
+        // (or any of the fn's parameters bounded by Borrow, written as a path (`P: core::borrow::Borrow<Properties>`),
+        // which puts the trait's method in scope for its values: `for p in props { p.borrow() }` of `I:
+        // IntoIterator<Item = P>` (regex-syntax's `Properties::union`))
+        let any_bound = || {
+            self.prog.sigs.get(self.root as usize).is_some_and(|sg| {
+                sg.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Borrow"))))
+            })
+        };
+        if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() && !any_bound() {
             return None;
         }
         let t = name.and_then(|n| self.lookup(n)).map(|x| x.1).or_else(|| self.peek(recv))?;
@@ -6227,6 +6269,14 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
+            // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
+            // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
+            if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
+                if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) {
+                    t = want;
+                }
+            }
             // `set.get(&t)` (要素が `&T` の HashSet / HashMap: std の Borrow 相当): `&T` を `&&T` にする
             if let (Ty::Ref(_, Ty::Ref(wm, wx)), Ty::Ref(tm, tx), Some(val)) = (want, t, v) {
                 if **wx == *tx && !tx.is_fat() && !self.prog.has_param(want) && (!*wm || tm) {
@@ -6329,7 +6379,11 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_drop_in_place" && vals.len() == 1 {
             // (`*mut` only: `drop_in_place(p)` of a `*const` is E0308)
             if let Ty::Ptr(true, t) = vals[0].1 {
-                if t.is_dst_struct() && tf_ok(*t, self) {
+                // (and of a pointer to a trait object, a slice or a str, an Rc's or an Arc's value: the pair, too)
+                if (t.is_dst_struct() || matches!(*t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) && tf_ok(*t, self) {
+                    if !self.needs_drop(*t) {
+                        return Ok((None, Ty::Unit));
+                    }
                     let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return err(span, "internal: no drop glue") };
                     let iid = {
                         let mut ins = self.insts.lock().unwrap();

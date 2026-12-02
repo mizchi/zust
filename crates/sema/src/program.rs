@@ -3880,6 +3880,10 @@ impl Program {
         match t {
             Ty::Box(_) => true,
             Ty::Array(e, n) => n > 0 && self.needs_drop(*e),
+            // (what a pointer to an unsized value points to, `drop_in_place::<dyn Tr>` of an Rc's or Arc's value: a
+            // trait object's vtable tells at run time; a slice's elements as theirs)
+            Ty::Dyn(_) => true,
+            Ty::Slice(e) => self.needs_drop(*e),
             // (ManuallyDrop / MaybeUninit never drop what they hold)
             Ty::Struct(sid) if matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "ManuallyDrop" | "MaybeUninit")
                 && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
@@ -3954,9 +3958,10 @@ impl Program {
             (Ty::Ref(true, i), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash") => Some(self.implements(*i, tr)),
             // (`&mut I` is an iterator when I is)
             (Ty::Ref(true, i), "Iterator") => Some(self.implements(*i, "Iterator")),
-            // (`&dyn Fn(..)` / `&mut dyn FnMut(..)` call as the trait object does)
-            (Ty::Ref(_, Ty::Dyn(_)), _) if parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce") => Some(self.implements(match t {
-                Ty::Ref(_, i) => *i,
+            // (`&dyn Fn(..)` / `&mut dyn FnMut(..)` / `Box<dyn Fn(..) + Send>` call as the trait object does, std's impls
+            // for references and `impl<Args, F: Fn<Args> + ?Sized> Fn<Args> for Box<F>`)
+            (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)), _) if parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce") => Some(self.implements(match t {
+                Ty::Ref(_, i) | Ty::Box(i) => *i,
                 _ => t,
             }, tr)),
             // (Rc / Arc compare, format and hash as their contents)
@@ -8155,11 +8160,23 @@ impl Program {
         let sg = &self.sigs[i as usize];
         let Some(st) = sg.self_ty else { return true };
         let mut sol = vec![None; sg.generics.len().max(1)];
-        self.match_ty(st, t, &mut sol)
-            && sg.generics.iter().zip(&sol).all(|(g, a)| match a {
-                Some(a) if !self.has_param(*a) => g.1.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
-                _ => true,
-            })
+        if !self.match_ty(st, t, &mut sol) {
+            return false;
+        }
+        // (a bound naming the impl's other parameters, `F: Fn() -> T`: asked again with what they matched, `Fn() ->
+        // Cache` of a `Box<dyn Fn() -> Cache>` (regex-automata's Pool))
+        let inst = || -> Option<(Vec<&str>, Vec<Ty>)> {
+            let args: Vec<Ty> = sol.iter().take(sg.generics.len()).map(|a| a.filter(|&a| !self.has_param(a))).collect::<Option<_>>()?;
+            Some((sg.generics.iter().map(|g| g.0.as_str()).collect(), args))
+        };
+        sg.generics.iter().zip(&sol).all(|(g, a)| match a {
+            Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
+                relaxed_bound(b)
+                    || self.implements(*a, b)
+                    || inst().and_then(|(gn, args)| crate::traits::instantiate_bound(self, b, &gn, &args)).is_some_and(|ib| ib != *b && self.implements(*a, &ib))
+            }),
+            _ => true,
+        })
     }
 
     /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for
@@ -8860,15 +8877,6 @@ impl Program {
             }
             found
         }
-    }
-
-    /// t is std's `Rc` / `Arc` of a trait object (`Rc<dyn Send>`), whose unsizing zustc does not do
-    pub fn std_rc_of_dyn(&self, t: Ty) -> bool {
-        let Ty::Struct(sid) = t else { return false };
-        let base = self.base_of(sid) as usize;
-        matches!(self.structs[base].name.as_str(), "Rc" | "Arc")
-            && matches!(self.structs[sid as usize].args.first(), Some(Ty::Dyn(_)))
-            && self.struct_item.get(base).is_some_and(|&ii| ii >= self.prelude_from)
     }
 
     /// t is a type whose impls of the program's implements does not see: a Box, an array or a slice, or one with a

@@ -755,7 +755,8 @@ impl Cx<'_> {
             {
                 let Some(Ty::Struct(sid)) = self.peek_or_static(b).map(|t| self.strip_refs(t)) else { unreachable!() };
                 // (a read by value is index's, as rustc: the two impls may give different elements (index_read))
-                let read = std::mem::take(&mut self.index_read) == e as *const Expr as usize && self.prog.method(sid, "index").is_some();
+                // (and a place only read or borrowed shared, `items[k].get()` with `get(&self)`: Index's too)
+                let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.method(sid, "index").is_some();
                 let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(mcall(Expr::Paren(b.clone()), m, vec![(**k).clone()]));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
@@ -1301,6 +1302,49 @@ impl Cx<'_> {
             if !matches!(inner, Ty::Dyn(_)) {
                 let fat = self.to_dyn(v, *inner, tr.as_str(), SP)?;
                 return Ok((Some(fat), want));
+            }
+        }
+        // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
+        // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
+        // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
+            && ws != gs
+            // (only to an unsized argument: most structs expected are not these)
+            && matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
+        {
+            let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
+            if wb == gb && self.prog.is_prelude_rc(wb) {
+                let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
+                match (wa, ga) {
+                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g && self.dyn_coerces(g, w) => return Ok((Some(v), want)),
+                    (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
+                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
+                        return Ok((Some(fat), want));
+                    }
+                    (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
+                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let fat = self.make_fat(p, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (`*mut T` / `*const T` → `*const dyn Trait`, and `*mut [T; N]` → `*mut [T]`: the same pair as a reference's)
+        if let (Some(want @ Ty::Ptr(m2, wi)), Some(v), Ty::Ptr(m1, gi)) = (expected, v, t) {
+            if m1 || !m2 {
+                match (*wi, *gi) {
+                    (Ty::Dyn(tr), inner) if !inner.is_unsized() => {
+                        let fat = self.to_dyn(v, inner, tr.as_str(), SP)?;
+                        return Ok((Some(fat), want));
+                    }
+                    (Ty::Slice(we), Ty::Array(ge, n)) if we == ge => {
+                        let fat = self.make_fat(v, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    _ => {}
+                }
             }
         }
         // (`&ManuallyDrop<dyn Tr>` → `&dyn Tr`, unsized already: its deref, not an unsizing (syn's `NoDrop<dyn

@@ -1012,9 +1012,21 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
                 // (`by_move` is also set when every capture is by value: the `move` keyword is not known here)
                 let clo = cd.is_some_and(|cd| sd.fields.iter().any(|f| matches!(f.1, Ty::Ptr(..))) || cd.moved.iter().any(|&m| m))
                     || is_view(prog, sid);
+                // (a field's trait object in a struct with no lifetime parameters, `Box<dyn PrefilterI>` / `Arc<dyn Tr>`:
+                // `'static`, as no other lifetime can be named there, which holds no reference (regex-automata's
+                // Prefilter, returned beside a borrow of a local it was made from))
+                let no_lts = prog.adt_regions.get(&prog.base_of(sid)).is_none_or(|r| r.lts.is_empty());
+                let static_dyn = |t: Ty| {
+                    no_lts
+                        && match t {
+                            Ty::Box(Ty::Dyn(_)) => true,
+                            Ty::Struct(x) => prog.is_prelude_rc(prog.base_of(x)) && matches!(prog.structs[x as usize].args.first(), Some(Ty::Dyn(_))),
+                            _ => false,
+                        }
+                };
                 let r = clo
                     || sd.symbolic
-                    || sd.fields.iter().any(|f| go(prog, f.1, seen, memo))
+                    || sd.fields.iter().any(|f| !static_dyn(f.1) && go(prog, f.1, seen, memo))
                     || sd.variants.iter().any(|v| v.fields.iter().any(|f| go(prog, f.1, seen, memo)))
                     || sd.args.iter().any(|&a| go(prog, a, seen, memo));
                 seen.pop();
@@ -2459,6 +2471,12 @@ impl Bk {
                 continue;
             }
             if !lo.mutable && !wants_mut {
+                continue;
+            }
+            // (a loan through a shared reference's deref past the place accessed, `self.nfa.patterns()` with `nfa: &'a
+            // Nfa` beside `self.add(p)` (regex-automata's determinize): nothing done to the reference's place
+            // invalidates it, rustc's ignore_borrow. Its region still bounds what it flows into)
+            if !lo.mutable && prefix(&p.proj, &lo.place.proj) && lo.place.proj[p.proj.len()..].contains(&Proj::Shr) {
                 continue;
             }
             let conflict = match a {

@@ -348,6 +348,11 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
+                    // as_deref: only for a program that names Rc / Arc with those)
+                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"From") => Some("__rc_from"),
+                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"AsRef") => Some("__rc_asref"),
+                    ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
                     // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
                     ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
                     // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
@@ -389,6 +394,8 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    // (a Fn bound's `->` closes nothing: `impl<T, F: Fn() -> T> Deref for G<T, F>`)
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -425,6 +432,7 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -464,6 +472,7 @@ fn impls_cmp_trait(src: &str) -> bool {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -2502,8 +2511,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
-    // `==` on a type recursive through Box goes through a glue function (expanding it in place never stops)
-    if (need.contains("Box") || sc.has("&'")) && sc.has("PartialEq") {
+    // `==` on a type recursive through Box (or an Rc / Arc, which compare by their values) goes through a glue
+    // function (expanding it in place never stops)
+    if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
     }
     if need.contains("BTreeMap") && sc.has(".range(") {
@@ -2788,6 +2798,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (a generic fn's `I: IntoIterator` with `iter.into_iter()`: fastrand's `choice`, #313. The trait's name is no
     // name the prelude defines, so it is looked for in the text)
+    // (a fn of an `I: IntoIterator` that only a `for` loop iterates still has the collections' `into_iter` called:
+    // the Item a Vec gives solves `Item = P`, and a slice's `iter()` passed to it is the slice's Iter (regex-syntax's
+    // `Properties::union(v.iter())`))
+    if sc.has("IntoIterator") {
+        need.insert("into_iter");
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")
@@ -2843,6 +2859,22 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
+    // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
+    // beside a `String::from` takes none of them)
+    if (need.contains("Rc") || need.contains("Arc"))
+        && (need.contains("from") || need.contains("into") || need.contains("From"))
+        && ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p))
+    {
+        op_impls.push("From");
+        need.insert("__rc_from");
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p))) {
+        op_impls.push("AsRef");
+        need.insert("__rc_asref");
+    }
+    if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
+        need.insert("__rc_as_deref");
+    }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
         need.extend(["__cstring_from", "from"]);
@@ -2865,7 +2897,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__into_iter_mark", "Iterator", "next", "iter"]);
     }
     // (recursive types go through Box / Vec, so those add the glue; codegen expands other comparisons inline)
-    if ["Box", "Vec", "vec", "String"].iter().any(|n| need.contains(n)) {
+    if ["Box", "Vec", "vec", "String", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_cmp");
     }
     if cmp_impl {
