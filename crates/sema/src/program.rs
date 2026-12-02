@@ -12209,6 +12209,7 @@ impl Program {
                 ("env", "var_os") => Some("__exr_env_var_os"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
+                ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
                 ("Path", "new") => Some("__exr_path_new"),
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
@@ -12277,6 +12278,9 @@ impl Program {
                 }
                 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`: the prelude's `__exr_char_*`
                 if ty == "char" {
+                    if m == "decode_utf16" {
+                        return self.index.get("__core_decode_utf16").copied();
+                    }
                     let m = match m {
                         "from_u32" => "from_u32_checked",
                         "from" => "from_u8",

@@ -699,7 +699,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "ControlFlow"
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
-                        | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory"
+                        | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
                         | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
                         // (std::num's NonZero types: their impls only with them)
                         w if w.starts_with("NonZero") => Some(w),
@@ -727,7 +727,7 @@ const SHADOWABLE: &[&str] = &[
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "Condvar", "ControlFlow", "Repeat",
-    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd",
+    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
@@ -2199,16 +2199,32 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_utf8_lossy") {
         need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
     }
-    if need.contains("process") {
-        if need.contains("ExitStatus") {
+    // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
+    // source's text tells)
+    if sc.has("process") {
+        if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
         }
-        if need.contains("Output") {
+        if sc.has("Output") {
             need.extend(["__ProcOutput", "__ExitStatus"]);
         }
     }
+    // (`fs::read_dir`'s iterator of DirEntry, which a `for` loop takes, and an entry's path / type / metadata;
+    // `fs::remove_dir_all` reads the directory with it)
+    if sc.has("read_dir") || sc.has("remove_dir_all") || sc.has("DirEntry") || sc.has("ReadDir") {
+        need.extend(["read_dir", "ReadDir", "DirEntry", "Iterator", "next", "PathBuf", "FileType", "Metadata", "symlink_metadata", "__exr_fs_remove_file"]);
+    }
+    if sc.has("decode_utf16") {
+        need.extend(["decode_utf16", "DecodeUtf16", "DecodeUtf16Error", "Iterator", "next", "into_iter", "IntoIter", "IntoIterator", "iter", "copied", "Copied", "Display", "Debug", "Error", "Result", "Option"]);
+    }
+    if sc.has("process::id") {
+        need.insert("__exr_process_id");
+    }
+    if sc.has("create_dir_all") {
+        need.extend(["metadata", "create_dir", "Metadata"]);
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link"]
+    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "DirEntry", "ReadDir"]
         .iter()
         .any(|n| sc.has(n))
     {
