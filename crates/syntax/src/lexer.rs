@@ -1414,9 +1414,14 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
 
     #[test]
     fn atomic_globs_respect_namespaces_and_associated_items() {
-        let src = "use {std::sync::atomic}; fn main() { atomic::spin_loop_hint(); }";
-        let out = super::rename_module_collisions_in(src, &[]).unwrap();
-        assert!(out.contains("fn main() { std::sync::atomic::spin_loop_hint(); }"), "{out}");
+        for src in [
+            "use {std::sync::atomic}; fn main() { atomic::spin_loop_hint(); }",
+            "use std /* module */ ::sync::atomic; fn main() { atomic::spin_loop_hint(); }",
+            "use/* imports */ std::sync::atomic; fn main() { atomic::spin_loop_hint(); }",
+        ] {
+            let out = super::rename_module_collisions_in(src, &[]).unwrap();
+            assert!(out.contains("fn main() { std::sync::atomic::spin_loop_hint(); }"), "{out}");
+        }
 
         let src = "mod own { pub fn atomic() {} } use own::atomic; use std::sync::*; fn main() { atomic::spin_loop_hint(); atomic(); }";
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
@@ -4891,6 +4896,11 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 /// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`), or brings one whose name another std fn
 /// has too (`use core::slice::from_ref;`): the name it brings in is that path
 fn renames_std(src: &str) -> bool {
+    // Atomic names can arrive through aliases, grouped uses, or paths with
+    // comments between segments. Leave their import resolution to the token pass.
+    if src.contains("sync") && (src.contains("spin_loop_hint") || src.contains("atomic")) && src.contains("use") {
+        return true;
+    }
     // (the source can be large and most have none: `contains` first (it is much faster than `match_indices` over a
     // large text), then the lines that have a `use`. The keyword is followed by any whitespace, a line's end too:
     // `use\n    core::fmt::Result;` / `use\tstd::..`)
@@ -4915,19 +4925,13 @@ fn renames_std(src: &str) -> bool {
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
-            let stmt = &r[..r.find(';').unwrap_or(r.len())];
-            let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-            // A root use tree can contain several independent paths.
-            if r.starts_with('{') && words().any(|w| matches!(w, "std" | "core")) && words().any(|w| w == "sync")
-                && (stmt.contains('*') || words().any(|w| w == "atomic") || src.contains("spin_loop_hint"))
-            {
-                return true;
-            }
             if !(r.starts_with("Option::") || r.starts_with("Result::")
                 || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::"))))
             {
                 continue;
             }
+            let stmt = &r[..r.find(';').unwrap_or(r.len())];
+            let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
             if stmt.match_indices(" as ").any(|(j, _)| stmt[j + 4..].trim_start().starts_with(|c: char| c.is_alphabetic())) {
                 return true;
             }
@@ -4940,9 +4944,7 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
                 return true;
             }
-            if words().any(|w| matches!(w, "process" | "atomic"))
-                || words().any(|w| w == "sync") && (stmt.contains('*') || src.contains("spin_loop_hint"))
-            {
+            if words().any(|w| w == "process") {
                 return true;
             }
         }
