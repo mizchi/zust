@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796236768786,
+  "lastUpdate": 1796238340376,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -99374,6 +99374,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 79.52,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b54fcc21596009c2b0e17c252f1a355cbd9862f2",
+          "message": "serde_core checks clean: HRTB closures, V::Value inference, crate-prefixed trait paths (#259) (#654)\n\n* serde_core checks clean: HRTB bounds of closures, V::Value of a method generic, crate-prefixed trait paths (#259)\n\n- Insts::request: a closure's instance does not re-ask its enclosing fn's\n  higher-ranked bounds (`.map(Wrapping)` in `impl<'de, T> Deserialize<'de>`)\n- ast_infer: a bound method on a placeholder solves the method's own\n  generics from its arguments, so `Result<V::Value, _>` resolves through\n  the impl instead of defaulting to `()` (`Range<()>`)\n- strip_mods_p: a crate-prefixed trait name (`serde_core__de__Expected`)\n  is not a module, so `Expected::fmt(self, f)` on `dyn Expected` keeps\n  its vtable route\n- `{}`/`{:?}` of `dyn Tr` call the user's `impl Display/Debug for dyn Tr`\n- prelude: `Cow::clone` keeping the variant (inherent: Clone is gated)\n- tests: zago fixture serde-shapes, acg dyn_display_impl / cow_clone\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Match dynamic formatters to the full receiver type\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T18:57:32Z",
+          "tree_id": "3e669768707b5b1d7b1a697dd5d855a5069ba99f",
+          "url": "https://github.com/mizchi/zust/commit/b54fcc21596009c2b0e17c252f1a355cbd9862f2"
+        },
+        "date": 1796238339570,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 138.848,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.673,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.675,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.166,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 25.77,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.78,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 807.319,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 601.698,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.685,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 67.072,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 193.603,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 59.441,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 632.456,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3974.11,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.431,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 87.03,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 41.493,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.542,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.343,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 143.753,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.239,
             "unit": "ms"
           }
         ]
