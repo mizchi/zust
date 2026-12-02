@@ -8635,8 +8635,20 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
     let covariant = wrapped.replace("y: W<'b>", "y: W<'static>");
     let errors = check_ed(&format!("{covariant}{tied}\nfn main() {{}}"), 2021);
     assert!(errors.is_empty(), "{errors:?}");
+    let unrelated = covariant.replace("W<'a>(&'a u8)", "W<'a>(&'a u8, std::cell::Cell<u8>)");
+    let errors = check_ed(&format!("{unrelated}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "an unrelated invariant field does not change the lifetime's variance: {errors:?}");
     let invariant = covariant.replace("W<'a>(&'a u8)", "W<'a>(std::cell::Cell<&'a u8>)");
     let errors = check_ed(&format!("{invariant}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let mixed = covariant.replace("W<'a>(&'a u8)", "W<'a, 'b>(&'a u8, std::cell::Cell<&'b u8>)")
+        .replace("y: W<'static>", "y: W<'static, 'static>");
+    let first = tied.replace("y: W<'b>", "y: W<'b, 'static>");
+    let errors = check_ed(&format!("{mixed}{first}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let second = tied.replace("y: W<'b>", "y: W<'static, 'b>");
+    let errors = check_ed(&format!("{mixed}{second}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
 
     let linked = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &'a u8");

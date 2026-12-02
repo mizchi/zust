@@ -19,42 +19,14 @@
 use super::{Cx, Loc, Sp};
 use crate::fxhash::FxMap as HashMap;
 use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
-use crate::program::Program;
+use crate::program::{adt_region_count as lts_of, adt_shape as adt, Program, RegionCodes as Codes, VarianceCache};
+pub use crate::program::Var;
 use crate::types::{is_bound_code, RSigSyn, Ty, R_BOUND, R_BOUND_N, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
 
 /// Region variables of a value, aligned with the region slots of its type
 pub type RT = Vec<u32>;
 /// `'static`
 pub const STATIC: u32 = 0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Var {
-    Co,
-    Contra,
-    Inv,
-    Bi,
-}
-
-impl Var {
-    /// The variance of a position inside a position of variance self
-    fn then(self, inner: Var) -> Var {
-        match (self, inner) {
-            (Var::Bi, _) | (_, Var::Bi) => Var::Bi,
-            (Var::Inv, _) | (_, Var::Inv) => Var::Inv,
-            (Var::Contra, Var::Contra) => Var::Co,
-            (Var::Contra, _) | (_, Var::Contra) => Var::Contra,
-            _ => Var::Co,
-        }
-    }
-    /// Two uses of one parameter
-    fn join(self, o: Var) -> Var {
-        match (self, o) {
-            (Var::Bi, x) | (x, Var::Bi) => x,
-            (a, b) if a == b => a,
-            _ => Var::Inv,
-        }
-    }
-}
 
 /// The region check of one function. What it tracks is in `st`, made when the check first writes it: a function the
 /// check leaves out (most of them: the gate, generic instances, the prelude) makes and drops none of it
@@ -207,13 +179,7 @@ pub struct RgSt {
     /// The function's own lifetime parameters (in `RSigSyn::lts` order)
     pub lts: Vec<u32>,
     pub lt_names: Vec<String>,
-    /// Variance of a struct / enum definition: its lifetime parameters, then its type parameters
-    pub variance: HashMap<u32, std::sync::Arc<[Var]>>,
-    /// The definitions whose variance is being computed; whether a provisional one was read; the ones computed, in
-    /// order (see variance)
-    pub var_open: Vec<u32>,
-    pub var_cycle: bool,
-    pub var_log: Vec<u32>,
+    variance: VarianceCache,
     /// Borrows of what the function owns (a local, not through a reference): (region, the place's text, where)
     pub loans: Vec<(u32, String, Sp)>,
     /// Instantiating a type written in a body (`let` annotation, cast): a trait object's default lifetime is inferred
@@ -525,25 +491,8 @@ fn dyn_tail(prog: &Program, t: Ty, depth: u32) -> bool {
     }
 }
 
-fn lts_of(prog: &Program, base: u32) -> usize {
-    match prog.adt_regions.get(&base) {
-        Some(r) => r.lts.len(),
-        // (a type parameter's placeholder: one region, the parameter's (what its values may borrow))
-        None => prog.is_placeholder(base) as usize,
-    }
-}
-
 fn is_closure(prog: &Program, sid: u32) -> bool {
     prog.closure_of_struct.contains_key(&prog.base_of(sid))
-}
-
-/// A struct's definition, its base (an instance's generic one) and whether it is a tuple, with one lock of the
-/// table (an instance of a tuple is named `(A, B)`, the generic one `#tupleN`)
-#[inline]
-fn adt(prog: &Program, sid: u32) -> (&crate::program::StructDef, u32, bool) {
-    let sd = &prog.structs[sid as usize];
-    let tuple = sd.name.starts_with('(') || sd.name.starts_with("#tuple");
-    (sd, sd.base.unwrap_or(sid), tuple)
 }
 
 /// rg_closure_ann_bound: of each parameter the closure annotates with one of the function's lifetimes or 'static,
@@ -1396,56 +1345,6 @@ fn place_text(e: &Expr) -> Option<String> {
     }
 }
 
-/// Reads region codes along a type (see `instantiate`)
-struct Codes<'a> {
-    codes: Option<&'a [u8]>,
-    pos: usize,
-    ok: bool,
-    /// The region of the reference directly around the type being read (a trait object's default lifetime)
-    parent: Option<u32>,
-}
-
-impl Codes<'_> {
-    fn next(&mut self) -> u8 {
-        match self.codes {
-            None => R_ELIDED,
-            Some(c) => match c.get(self.pos) {
-                Some(&x) => {
-                    self.pos += 1;
-                    x
-                }
-                None => {
-                    self.ok = false;
-                    R_UNKNOWN
-                }
-            },
-        }
-    }
-    /// After a trait object's lifetime: the lifetimes its trait's arguments name
-    fn dyn_args(&mut self) -> &[u8] {
-        let Some(c) = self.codes else { return &[] };
-        if c.get(self.pos) != Some(&R_DYN_ARGS) {
-            return &[];
-        }
-        let n = c.get(self.pos + 1).copied().unwrap_or(0) as usize;
-        let from = (self.pos + 2).min(c.len());
-        let to = (from + n).min(c.len());
-        self.pos = to;
-        &c[from..to]
-    }
-    /// A path type's marker for lifetimes not written (`Vec<T>`)
-    fn elided_adt(&mut self) -> bool {
-        match self.codes {
-            None => true,
-            Some(c) if c.get(self.pos) == Some(&R_ELIDED_ADT) => {
-                self.pos += 1;
-                true
-            }
-            Some(_) => false,
-        }
-    }
-}
-
 impl RgSt {
     pub fn var(&mut self) -> u32 {
         self.n += 1;
@@ -1574,160 +1473,12 @@ impl RgSt {
         Some(())
     }
 
-    /// The variance of the lifetime and type parameters of a definition (computed once)
     pub fn variance(&mut self, prog: &Program, base: u32) -> std::sync::Arc<[Var]> {
-        if let Some(v) = self.variance.get(&base) {
-            // (a type whose variance is being computed: what is known of it so far)
-            if self.var_open.contains(&base) {
-                self.var_cycle = true;
-            }
-            return v.clone();
-        }
-        let sd = &prog.structs[base as usize];
-        let nl = lts_of(prog, base);
-        let ng = sd.generics.len();
-        // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
-        // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
-        // (rg_hr_proj_ann), in which a projection is invariant)
-        if sd.placeholder.is_some() {
-            let inv = !self.ph.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
-            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
-            self.variance.insert(base, v.clone());
-            return v;
-        }
-        // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
-        // invariant)
-        if let Some(covariant) = prog.prelude_adt_covariant(base) {
-            let v: std::sync::Arc<[Var]> = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng].into();
-            self.variance.insert(base, v.clone());
-            return v;
-        }
-        // (a recursive type: computed again from what the last round found, until it no longer changes. The
-        // variances of the types computed meanwhile from a provisional one are computed again too. Each round can
-        // only move a variance up (bivariant, co/contra, invariant), so this ends)
-        let ar = prog.adt_regions.get(&base).cloned();
-        let fields: Vec<Ty> = sd.fields.iter().map(|f| f.1).chain(sd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
-        let mut cur = vec![Var::Bi; nl + ng];
-        self.var_open.push(base);
-        let outer_cycle = std::mem::take(&mut self.var_cycle);
-        for _ in 0..16 {
-            self.variance.insert(base, cur.clone().into());
-            let log0 = self.var_log.len();
-            self.var_cycle = false;
-            let mut acc = vec![Var::Bi; nl + ng];
-            for (i, &ft) in fields.iter().enumerate() {
-                let codes = ar.as_ref().map(|r| r.fields.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
-                let mut c = Codes { codes, pos: 0, ok: true, parent: None };
-                self.var_walk(prog, ft, &mut c, Var::Co, nl, &mut acc, 0);
-            }
-            let again = self.var_cycle && acc != cur;
-            cur = acc;
-            if !again {
-                break;
-            }
-            for b in self.var_log.drain(log0..) {
-                self.variance.remove(&b);
-            }
-        }
-        self.var_open.pop();
-        // (a cycle through a type still open further out: that one is computed again, and this one with it)
-        self.var_cycle |= outer_cycle;
-        // (a parameter not used is an error of its own (E0392); as rustc, bivariant)
-        let cur: std::sync::Arc<[Var]> = cur.into();
-        self.variance.insert(base, cur.clone());
-        self.var_log.push(base);
-        cur
+        self.variance.variance(prog, base, &self.ph)
     }
 
-    /// The variance of each of a signature's lifetimes (the codes below n) in t, one of its types whose region slots
-    /// are codes (ng: its type parameters). None when t has what the walk does not follow (a closure's type)
     pub(crate) fn code_variances(&mut self, prog: &Program, t: Ty, codes: &[u8], n: usize, ng: usize) -> Option<Vec<Var>> {
-        let mut acc = vec![Var::Bi; n + ng];
-        let mut c = Codes { codes: Some(codes), pos: 0, ok: true, parent: None };
-        self.var_walk(prog, t, &mut c, Var::Co, n, &mut acc, 0);
-        acc.truncate(n);
-        c.ok.then_some(acc)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn var_walk(&mut self, prog: &Program, t: Ty, c: &mut Codes, v: Var, nl: usize, acc: &mut Vec<Var>, depth: u32) {
-        if depth > 24 {
-            return;
-        }
-        let lt = |acc: &mut Vec<Var>, code: u8, v: Var| {
-            if (code as usize) < nl {
-                acc[code as usize] = acc[code as usize].join(v);
-            }
-        };
-        match t {
-            Ty::Ref(m, i) => {
-                let code = c.next();
-                lt(acc, code, v);
-                self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1);
-            }
-            Ty::Ptr(m, i) => self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1),
-            Ty::Box(i) => {
-                c.elided_adt();
-                self.var_walk(prog, *i, c, v, nl, acc, depth + 1)
-            }
-            Ty::Array(i, _) | Ty::Slice(i) => self.var_walk(prog, *i, c, v, nl, acc, depth + 1),
-            Ty::Struct(sid) => {
-                let (sd, base, tuple) = adt(prog, sid);
-                if prog.closure_of_struct.contains_key(&base) {
-                    c.ok = false;
-                    return;
-                }
-                let n2 = lts_of(prog, base);
-                let nv = self.variance(prog, base);
-                if !tuple {
-                    // (the marker of lifetimes not written is read whether or not the type has any)
-                    let elided = c.elided_adt();
-                    if n2 == 0 || elided {
-                    } else {
-                        for k in 0..n2 {
-                            let code = c.next();
-                            lt(acc, code, v.then(nv[k]));
-                        }
-                    }
-                }
-                for (j, &a) in sd.args.iter().enumerate() {
-                    let w = if tuple { Var::Co } else { nv.get(n2 + j).copied().unwrap_or(Var::Inv) };
-                    self.var_walk(prog, a, c, v.then(w), nl, acc, depth + 1);
-                }
-            }
-            Ty::Param(g) => {
-                let k = nl + g as usize;
-                if k < acc.len() {
-                    acc[k] = acc[k].join(v);
-                }
-            }
-            // (contravariant in its parameters' regions and types, covariant in its result's)
-            Ty::Fn(ft) => {
-                if c.next() == R_FN {
-                    for &p in &ft.params {
-                        self.var_walk(prog, p, c, v.then(Var::Contra), nl, acc, depth + 1);
-                    }
-                    self.var_walk(prog, ft.ret, c, v, nl, acc, depth + 1);
-                } else {
-                    // (a type alias: the regions in it are not followed (no codes: each reads as elided), its type
-                    // parameters are, after the definition's lifetimes)
-                    let mut none = Codes { codes: None, pos: 0, ok: true, parent: None };
-                    for &p in &ft.params {
-                        self.var_walk(prog, p, &mut none, v.then(Var::Contra), nl, acc, depth + 1);
-                    }
-                    self.var_walk(prog, ft.ret, &mut none, v, nl, acc, depth + 1);
-                }
-            }
-            // (invariant in the lifetimes its trait's arguments name)
-            Ty::Dyn(_) => {
-                let code = c.next();
-                lt(acc, code, v);
-                for &code in c.dyn_args() {
-                    lt(acc, code, Var::Inv);
-                }
-            }
-            _ => {}
-        }
+        self.variance.code_variances(prog, t, codes, n, ng, &self.ph)
     }
 
     /// The tree of a type written with region codes: a signature's parameter (generic: its type parameters' trees are

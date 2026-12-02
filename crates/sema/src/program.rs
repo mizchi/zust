@@ -3680,7 +3680,7 @@ impl Program {
                 if let Some(e) = early_mismatch(ds, ms, m) {
                     return Err(format!("{}:1: {e}", items[ii as usize].line));
                 }
-                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii)) {
+                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii), user as u32) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii as usize].line));
                 }
             }
@@ -3726,7 +3726,7 @@ impl Program {
                         };
                         // (at the receiver, or the part sig_incompatible names)
                         let at = (ds.has_self && ms.has_self && kind(&p, ds.params[0]) != kind(&p, ms.params[0])).then(|| "p0".to_string());
-                        if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions))) {
+                        if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions), user as u32)) {
                             return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
@@ -10712,8 +10712,8 @@ impl Program {
     }
 
     /// The variance of the prelude's ADT parameters. Its modeled interior-mutability types are invariant.
-    pub fn prelude_adt_covariant(&self, base: u32) -> Option<bool> {
-        self.struct_item.get(base as usize).filter(|&&i| i >= self.prelude_from)?;
+    fn prelude_adt_covariant(&self, base: u32, prelude_from: u32) -> Option<bool> {
+        self.struct_item.get(base as usize).filter(|&&i| i >= prelude_from)?;
         Some(!matches!(self.structs[base as usize].name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard"))
     }
 
@@ -11715,48 +11715,280 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
     ((r.outer as usize..r.lts.len()).map(|i| idx.contains(&i)).collect(), rel)
 }
 
-// Recognize the plainly covariant field shapes used by ordinary wrappers.
-// Other fields require an invariant comparison in this signature fallback.
-fn method_adt_covariant(p: &Program, base: u32) -> bool {
-    fn field(t: Ty) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Var {
+    Co,
+    Contra,
+    Inv,
+    Bi,
+}
+
+impl Var {
+    /// The variance of a position inside a position of variance self
+    pub fn then(self, inner: Var) -> Var {
+        match (self, inner) {
+            (Var::Bi, _) | (_, Var::Bi) => Var::Bi,
+            (Var::Inv, _) | (_, Var::Inv) => Var::Inv,
+            (Var::Contra, Var::Contra) => Var::Co,
+            (Var::Contra, _) | (_, Var::Contra) => Var::Contra,
+            _ => Var::Co,
+        }
+    }
+    /// Two uses of one parameter
+    pub fn join(self, o: Var) -> Var {
+        match (self, o) {
+            (Var::Bi, x) | (x, Var::Bi) => x,
+            (a, b) if a == b => a,
+            _ => Var::Inv,
+        }
+    }
+}
+
+/// Reads region codes along a type (see the type and signature summaries)
+pub struct RegionCodes<'a> {
+    pub codes: Option<&'a [u8]>,
+    pub pos: usize,
+    pub ok: bool,
+    /// The region of the reference directly around the type being read (a trait object's default lifetime)
+    pub parent: Option<u32>,
+}
+
+impl RegionCodes<'_> {
+    pub fn next(&mut self) -> u8 {
+        match self.codes {
+            None => R_ELIDED,
+            Some(c) => match c.get(self.pos) {
+                Some(&x) => {
+                    self.pos += 1;
+                    x
+                }
+                None => {
+                    self.ok = false;
+                    R_UNKNOWN
+                }
+            },
+        }
+    }
+    /// After a trait object's lifetime: the lifetimes its trait's arguments name
+    pub fn dyn_args(&mut self) -> &[u8] {
+        let Some(c) = self.codes else { return &[] };
+        if c.get(self.pos) != Some(&R_DYN_ARGS) {
+            return &[];
+        }
+        let n = c.get(self.pos + 1).copied().unwrap_or(0) as usize;
+        let from = (self.pos + 2).min(c.len());
+        let to = (from + n).min(c.len());
+        self.pos = to;
+        &c[from..to]
+    }
+    /// A path type's marker for lifetimes not written (`Vec<T>`)
+    pub fn elided_adt(&mut self) -> bool {
+        match self.codes {
+            None => true,
+            Some(c) if c.get(self.pos) == Some(&R_ELIDED_ADT) => {
+                self.pos += 1;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+pub fn adt_region_count(prog: &Program, base: u32) -> usize {
+    match prog.adt_regions.get(&base) {
+        Some(r) => r.lts.len(),
+        // (a type parameter's placeholder: one region, the parameter's (what its values may borrow))
+        None => prog.is_placeholder(base) as usize,
+    }
+}
+
+/// A struct's definition, its base (an instance's generic one) and whether it is a tuple, with one lock of the
+/// table (an instance of a tuple is named `(A, B)`, the generic one `#tupleN`)
+#[inline]
+pub fn adt_shape(prog: &Program, sid: u32) -> (&StructDef, u32, bool) {
+    let sd = &prog.structs[sid as usize];
+    let tuple = sd.name.starts_with('(') || sd.name.starts_with("#tuple");
+    (sd, sd.base.unwrap_or(sid), tuple)
+}
+
+/// Variance of ADTs, computed lazily from each definition's fields.
+#[derive(Default)]
+pub struct VarianceCache {
+    prelude_from: Option<u32>,
+    variance: FxMap<u32, std::sync::Arc<[Var]>>,
+    var_open: Vec<u32>,
+    var_cycle: bool,
+    var_log: Vec<u32>,
+}
+
+impl VarianceCache {
+    // During Program::build the driver has not yet recorded the prelude boundary.
+    fn before_driver_setup(prelude_from: u32) -> Self {
+        Self { prelude_from: Some(prelude_from), ..Self::default() }
+    }
+
+    /// The variance of the lifetime and type parameters of a definition (computed once)
+    pub fn variance(&mut self, prog: &Program, base: u32, placeholders: &[(u32, u32)]) -> std::sync::Arc<[Var]> {
+        if let Some(v) = self.variance.get(&base) {
+            // (a type whose variance is being computed: what is known of it so far)
+            if self.var_open.contains(&base) {
+                self.var_cycle = true;
+            }
+            return v.clone();
+        }
+        let sd = &prog.structs[base as usize];
+        let nl = adt_region_count(prog, base);
+        let ng = sd.generics.len();
+        // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
+        // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
+        // (rg_hr_proj_ann), in which a projection is invariant)
+        if sd.placeholder.is_some() {
+            let inv = !placeholders.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
+            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
+            self.variance.insert(base, v.clone());
+            return v;
+        }
+        // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
+        // invariant)
+        if let Some(covariant) = prog.prelude_adt_covariant(base, self.prelude_from.unwrap_or(prog.prelude_from)) {
+            let v: std::sync::Arc<[Var]> = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng].into();
+            self.variance.insert(base, v.clone());
+            return v;
+        }
+        // (a recursive type: computed again from what the last round found, until it no longer changes. The
+        // variances of the types computed meanwhile from a provisional one are computed again too. Each round can
+        // only move a variance up (bivariant, co/contra, invariant), so this ends)
+        let ar = prog.adt_regions.get(&base).cloned();
+        let fields: Vec<Ty> = sd.fields.iter().map(|f| f.1).chain(sd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
+        let mut cur = vec![Var::Bi; nl + ng];
+        self.var_open.push(base);
+        let outer_cycle = std::mem::take(&mut self.var_cycle);
+        for _ in 0..16 {
+            self.variance.insert(base, cur.clone().into());
+            let log0 = self.var_log.len();
+            self.var_cycle = false;
+            let mut acc = vec![Var::Bi; nl + ng];
+            for (i, &ft) in fields.iter().enumerate() {
+                let codes = ar.as_ref().map(|r| r.fields.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
+                let mut c = RegionCodes { codes, pos: 0, ok: true, parent: None };
+                self.var_walk(prog, ft, &mut c, Var::Co, nl, &mut acc, 0, placeholders);
+            }
+            let again = self.var_cycle && acc != cur;
+            cur = acc;
+            if !again {
+                break;
+            }
+            for b in self.var_log.drain(log0..) {
+                self.variance.remove(&b);
+            }
+        }
+        self.var_open.pop();
+        // (a cycle through a type still open further out: that one is computed again, and this one with it)
+        self.var_cycle |= outer_cycle;
+        // (a parameter not used is an error of its own (E0392); as rustc, bivariant)
+        let cur: std::sync::Arc<[Var]> = cur.into();
+        self.variance.insert(base, cur.clone());
+        self.var_log.push(base);
+        cur
+    }
+
+    /// The variance of each of a signature's lifetimes (the codes below n) in t, one of its types whose region slots
+    /// are codes (ng: its type parameters). None when t has what the walk does not follow (a closure's type)
+    pub fn code_variances(&mut self, prog: &Program, t: Ty, codes: &[u8], n: usize, ng: usize, placeholders: &[(u32, u32)]) -> Option<Vec<Var>> {
+        let mut acc = vec![Var::Bi; n + ng];
+        let mut c = RegionCodes { codes: Some(codes), pos: 0, ok: true, parent: None };
+        self.var_walk(prog, t, &mut c, Var::Co, n, &mut acc, 0, placeholders);
+        acc.truncate(n);
+        c.ok.then_some(acc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn var_walk(&mut self, prog: &Program, t: Ty, c: &mut RegionCodes, v: Var, nl: usize, acc: &mut Vec<Var>, depth: u32, placeholders: &[(u32, u32)]) {
+        if depth > 24 {
+            return;
+        }
+        let lt = |acc: &mut Vec<Var>, code: u8, v: Var| {
+            if (code as usize) < nl {
+                acc[code as usize] = acc[code as usize].join(v);
+            }
+        };
         match t {
-            Ty::Ref(false, inner) | Ty::Ptr(false, inner) | Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) => field(*inner),
-            Ty::Ref(true, inner) | Ty::Ptr(true, inner) => !matches!(inner, Ty::Ref(..) | Ty::Ptr(..) | Ty::Struct(_) | Ty::Param(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Box(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Assoc(_)),
-            Ty::Struct(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Assoc(_) => false,
-            _ => true,
+            Ty::Ref(m, i) => {
+                let code = c.next();
+                lt(acc, code, v);
+                self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1, placeholders);
+            }
+            Ty::Ptr(m, i) => self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1, placeholders),
+            Ty::Box(i) => {
+                c.elided_adt();
+                self.var_walk(prog, *i, c, v, nl, acc, depth + 1, placeholders)
+            }
+            Ty::Array(i, _) | Ty::Slice(i) => self.var_walk(prog, *i, c, v, nl, acc, depth + 1, placeholders),
+            Ty::Struct(sid) => {
+                let (sd, base, tuple) = adt_shape(prog, sid);
+                if prog.closure_of_struct.contains_key(&base) {
+                    c.ok = false;
+                    return;
+                }
+                let n2 = adt_region_count(prog, base);
+                let nv = self.variance(prog, base, placeholders);
+                if !tuple {
+                    // (the marker of lifetimes not written is read whether or not the type has any)
+                    let elided = c.elided_adt();
+                    if n2 == 0 || elided {
+                    } else {
+                        for k in 0..n2 {
+                            let code = c.next();
+                            lt(acc, code, v.then(nv[k]));
+                        }
+                    }
+                }
+                for (j, &a) in sd.args.iter().enumerate() {
+                    let w = if tuple { Var::Co } else { nv.get(n2 + j).copied().unwrap_or(Var::Inv) };
+                    self.var_walk(prog, a, c, v.then(w), nl, acc, depth + 1, placeholders);
+                }
+            }
+            Ty::Param(g) => {
+                let k = nl + g as usize;
+                if k < acc.len() {
+                    acc[k] = acc[k].join(v);
+                }
+            }
+            // (contravariant in its parameters' regions and types, covariant in its result's)
+            Ty::Fn(ft) => {
+                if c.next() == R_FN {
+                    for &p in &ft.params {
+                        self.var_walk(prog, p, c, v.then(Var::Contra), nl, acc, depth + 1, placeholders);
+                    }
+                    self.var_walk(prog, ft.ret, c, v, nl, acc, depth + 1, placeholders);
+                } else {
+                    // (a type alias: the regions in it are not followed (no codes: each reads as elided), its type
+                    // parameters are, after the definition's lifetimes)
+                    let mut none = RegionCodes { codes: None, pos: 0, ok: true, parent: None };
+                    for &p in &ft.params {
+                        self.var_walk(prog, p, &mut none, v.then(Var::Contra), nl, acc, depth + 1, placeholders);
+                    }
+                    self.var_walk(prog, ft.ret, &mut none, v, nl, acc, depth + 1, placeholders);
+                }
+            }
+            // (invariant in the lifetimes its trait's arguments name)
+            Ty::Dyn(_) => {
+                let code = c.next();
+                lt(acc, code, v);
+                for &code in c.dyn_args() {
+                    lt(acc, code, Var::Inv);
+                }
+            }
+            _ => {}
         }
-    }
-    let info = &p.structs[base as usize];
-    if let Some(covariant) = p.prelude_adt_covariant(base) { return covariant; }
-    info.fields.iter().all(|f| field(f.1)) && info.variants.iter().all(|v| v.fields.iter().all(|f| field(f.1)))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MethodVariance {
-    Covariant,
-    Contravariant,
-    Invariant,
-}
-
-impl MethodVariance {
-    fn reversed(self) -> Self {
-        match self {
-            Self::Covariant => Self::Contravariant,
-            Self::Contravariant => Self::Covariant,
-            Self::Invariant => Self::Invariant,
-        }
-    }
-
-    fn under(self, covariant: bool) -> Self {
-        if covariant { self } else { Self::Invariant }
     }
 }
 
 // Visit corresponding reference and ADT slots in signature-summary order.
 // A type whose slot layout is unavailable ends the walk for this parameter.
 fn visit_method_regions(
-    p: &Program, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), variance: MethodVariance, depth: u32,
-    visit: &mut impl FnMut(u8, u8, MethodVariance),
+    p: &Program, variances: &mut VarianceCache, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), variance: Var, depth: u32,
+    visit: &mut impl FnMut(u8, u8, Var),
 ) -> Option<()> {
     fn next(slots: &mut &[u8]) -> Option<u8> {
         let (&code, rest) = slots.split_first()?;
@@ -11780,29 +12012,29 @@ fn visit_method_regions(
             } else if !is_bound_code(dc) && !is_bound_code(mc) {
                 return None;
             }
-            visit_method_regions(p, (*di, *mi), slots, variance.under(!dm && !mm), depth + 1, visit)?;
+            visit_method_regions(p, variances, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, visit)?;
         }
         (Ty::Ptr(dm, di), Ty::Ptr(mm, mi)) => {
-            visit_method_regions(p, (*di, *mi), slots, variance.under(!dm && !mm), depth + 1, visit)?;
+            visit_method_regions(p, variances, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, visit)?;
         }
         (Ty::Array(di, _), Ty::Array(mi, _)) | (Ty::Slice(di), Ty::Slice(mi)) => {
-            visit_method_regions(p, (*di, *mi), slots, variance, depth + 1, visit)?;
+            visit_method_regions(p, variances, (*di, *mi), slots, variance, depth + 1, visit)?;
         }
         (Ty::Box(di), Ty::Box(mi)) => {
             if next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT { return None; }
-            visit_method_regions(p, (*di, *mi), slots, variance, depth + 1, visit)?;
+            visit_method_regions(p, variances, (*di, *mi), slots, variance, depth + 1, visit)?;
         }
         (Ty::Struct(ds), Ty::Struct(ms)) if !d.is_dst_struct() && !m.is_dst_struct() && p.base_of(ds) == p.base_of(ms) => {
             let da = &p.structs[ds as usize].args;
             let ma = &p.structs[ms as usize].args;
             if p.is_tuple(ds) {
                 for (&df, &mf) in da.iter().zip(ma) {
-                    visit_method_regions(p, (df, mf), slots, variance, depth + 1, visit)?;
+                    visit_method_regions(p, variances, (df, mf), slots, variance, depth + 1, visit)?;
                 }
             } else {
                 let base = p.base_of(ds);
-                let count = p.adt_regions.get(&base).map_or(0, |r| r.lts.len());
-                let variance = variance.under(method_adt_covariant(p, base));
+                let count = adt_region_count(p, base);
+                let parameters = variances.variance(p, base, &[]);
                 let take = |slots: &mut &[u8]| {
                     if slots.first() == Some(&R_ELIDED_ADT) {
                         next(slots)?;
@@ -11816,11 +12048,12 @@ fn visit_method_regions(
                         None
                     }
                 };
-                for (dc, mc) in take(&mut slots.0)?.into_iter().zip(take(&mut slots.1)?) {
-                    visit(dc, mc, variance);
+                for (i, (dc, mc)) in take(&mut slots.0)?.into_iter().zip(take(&mut slots.1)?).enumerate() {
+                    visit(dc, mc, variance.then(parameters[i]));
                 }
-                for (&df, &mf) in da.iter().zip(ma) {
-                    visit_method_regions(p, (df, mf), slots, variance, depth + 1, visit)?;
+                for (i, (&df, &mf)) in da.iter().zip(ma).enumerate() {
+                    let variance = variance.then(parameters.get(count + i).copied().unwrap_or(Var::Inv));
+                    visit_method_regions(p, variances, (df, mf), slots, variance, depth + 1, visit)?;
                 }
             }
         }
@@ -11828,9 +12061,9 @@ fn visit_method_regions(
         (Ty::Fn(df), Ty::Fn(mf)) if df.params.len() == mf.params.len() => {
             if next(&mut slots.0)? != R_FN || next(&mut slots.1)? != R_FN { return None; }
             for (&dp, &mp) in df.params.iter().zip(&mf.params) {
-                visit_method_regions(p, (dp, mp), slots, variance.reversed(), depth + 1, visit)?;
+                visit_method_regions(p, variances, (dp, mp), slots, variance.then(Var::Contra), depth + 1, visit)?;
             }
-            visit_method_regions(p, (df.ret, mf.ret), slots, variance, depth + 1, visit)?;
+            visit_method_regions(p, variances, (df.ret, mf.ret), slots, variance, depth + 1, visit)?;
         }
         (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
         _ if d == m => {}
@@ -11843,7 +12076,7 @@ fn visit_method_regions(
 /// trait's, where both are concrete (no type parameter, `Self` or projection) and neither the trait nor the methods
 /// have parameters of their own. The part rustc points at, for name_line: `f` the signature, `p{i}` the `i`th
 /// parameter's type, `r` the result's
-fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: Option<&RImplSyn>) -> Option<String> {
+fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: Option<&RImplSyn>, prelude_from: u32) -> Option<String> {
     if ds.has_self != ms.has_self || ds.params.len() != ms.params.len() {
         return None;
     }
@@ -11936,16 +12169,17 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         assumptions.extend(h.outlives.iter().filter_map(|&(long, short)| Some((header_region(long)?, header_region(short)?))));
         let decl_region = |code| region(ds, dr, code, ds.params.len(), 0, &decl_static, true);
         assumptions.extend(dr.outlives.iter().filter_map(|&(long, short)| Some((decl_region(long)?, decl_region(short)?))));
+        let mut variances = VarianceCache::before_driver_setup(prelude_from);
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
             let input = i < ds.params.len();
             let mut refs = Vec::new();
-            visit_method_regions(p, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), MethodVariance::Covariant, 0, &mut |d, m, variance| refs.push((d, m, variance)));
+            visit_method_regions(p, &mut variances, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, &mut |d, m, variance| refs.push((d, m, variance)));
             for (depth, (d, m, variance)) in refs.into_iter().enumerate() {
                 if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
-                    let variance = if input { variance } else { variance.reversed() };
-                    if variance != MethodVariance::Contravariant { requirements.push((d, m, i)); }
-                    if variance != MethodVariance::Covariant { requirements.push((m, d, i)); }
+                    let variance = if input { variance } else { variance.then(Var::Contra) };
+                    if matches!(variance, Var::Co | Var::Inv) { requirements.push((d, m, i)); }
+                    if matches!(variance, Var::Contra | Var::Inv) { requirements.push((m, d, i)); }
                 }
             }
         }
