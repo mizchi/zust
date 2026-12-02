@@ -8765,6 +8765,18 @@ fn part111_bindings_to_impl_trait_and_late_bound_method_arguments() {
 }
 
 #[test]
+fn part111_review_object_bindings_of_other_traits_and_qualified_where_clauses() {
+    // (CodeRabbit on #628, each as rustc 1.97: an impl of another trait for an object gives that trait's A, not the
+    // object's binding; a where clause on a projection that is an object checks its bindings (E0271); a where clause
+    // `<A as Iterator>::Item: Copy` of a fn or an impl is as `A::Item: Copy`; and the other arguments of a bound with an
+    // associated type bound keep their text, `(u8,)` and `3`)
+    errors_at("trait Obj { type A; }\ntrait Other { type A; }\nimpl Other for dyn Obj<A = u8> { type A = u16; }\nfn f<T: Other<A = u16> + ?Sized>() {}\nfn main() { f::<dyn Obj<A = u8>>(); }\n", &[], "another trait's impl for the object");
+    errors_at("trait Is { type T; }\nimpl<U> Is for U { type T = U; }\ntrait Obj { type U: Is<T = Self::V>; type V; }\ntrait Carrier { type A: ?Sized; }\nstruct C;\nimpl Carrier for C { type A = dyn Obj<U = i32, V = i64>; }\nfn need<T: Carrier>() where T::A: Obj {}\nfn main() { need::<C>(); }\n", &[(8, "(E0271)")], "a projection that is an object");
+    errors_at("pub fn assert_copy<T: Copy>() {}\nstruct S<A>(A);\nimpl<A: Iterator> S<A> where <A as Iterator>::Item: Copy {\n    fn _a() { assert_copy::<A::Item>(); }\n}\nfn f<A: Iterator>() where <A as Iterator>::Item: Copy { assert_copy::<A::Item>(); }\nfn main() {}\n", &[], "qualified where clauses");
+    errors_at("trait Tr<X> { type Item; }\nimpl Tr<(u8,)> for u32 { type Item = u8; }\nfn g<T: Tr<(u8,), Item: Copy>>() {}\ntrait Tc<const N: usize> { type Item; }\nimpl Tc<3> for u32 { type Item = u8; }\nfn h<T: Tc<3, Item: Copy>>() {}\nfn main() { g::<u32>(); h::<u32>(); }\n", &[], "other arguments as written");
+}
+
+#[test]
 fn part111_shorthand_of_a_bound_with_bindings() {
     // (`T::G` in a signature with `T: for<'r> X<'r, G = u8>`: the binding does not say which 'r the trait's argument
     // is, E0212 as without it; a binder that the trait's arguments do not name is no error, each as rustc 1.97)
