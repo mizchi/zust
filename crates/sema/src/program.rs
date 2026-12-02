@@ -882,6 +882,8 @@ pub struct Program {
     pub trait_decls: FxSet<String>,
     /// The `bare_trait_objects` lint is denied: a trait object without `dyn` (bare_dyn) is an error
     pub deny_bare_trait: bool,
+    /// A trait's name behind a pointer is its trait object in any edition (build_with_edition's bare_any)
+    pub bare_any_edition: bool,
     /// Types whose `Copy` impl names 'static in its self type (`impl Copy for Foo<'static>`): a copy of one requires
     /// what it borrows to be 'static
     pub static_copy: FxSet<u32>,
@@ -1821,17 +1823,19 @@ impl Program {
     /// need_main: false means a library (no main needed)
     /// `user`: how many of the items are the program's (the rest are the prelude's)
     pub fn build_with(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize) -> R<Program> {
-        Program::build_with_edition(items, sums, need_main, user, 2021, false)
+        Program::build_with_edition(items, sums, need_main, user, 2021, false, false)
     }
 
     /// build_with in an edition: the types of the signatures and the fields are resolved in it (a trait's name behind
     /// a pointer is its trait object before 2021, bare_dyn)
     /// (deny_bare: the `bare_trait_objects` lint is denied, so such an object is an error)
+    /// (bare_any: a trait's name behind a pointer is its trait object in any edition: a workspace's crates, checked as
+    /// one program in one edition, are each in its own, which zago does not give; a 2015 crate's `&error::Error`)
     /// (sums: the build rewrites a few of them for itself (`impl Alias`, closures of one name) and puts them back
     /// before it returns, so the caller's are as they were; only those are copied)
-    pub fn build_with_edition(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, deny_bare: bool) -> R<Program> {
+    pub fn build_with_edition(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, deny_bare: bool, bare_any: bool) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, deny_bare);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, deny_bare, bare_any);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -1840,7 +1844,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, deny_bare: bool) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, deny_bare: bool, bare_any: bool) -> R<Program> {
         let sums: &[Summary] = &*sums_mut;
         // (the crate's `main`, summed up as an ordinary function because it cannot be the entry (ast_summary): an error
         //  when it would be, so not under `--test`. First, as it was when the summary reported it)
@@ -1912,6 +1916,7 @@ impl Program {
             deny_must_use: false,
             edition,
             deny_bare_trait: deny_bare,
+            bare_any_edition: bare_any,
             path_lts: false,
             deny_unused_alloc: false,
             deny_unused_mut: false,
@@ -9897,7 +9902,7 @@ impl Program {
     /// A trait's name written as a type behind a pointer before the 2021 edition (`Box<X>`, `&A<T>`): its trait object,
     /// as `dyn X` / `dyn A<T>`. None for any other type
     fn bare_dyn(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> Option<R<Ty>> {
-        if self.edition >= 2021 {
+        if self.edition >= 2021 && !self.bare_any_edition {
             return None;
         }
         let (n, args): (&String, &[TySyn]) = match t {

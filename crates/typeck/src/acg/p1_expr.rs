@@ -6119,6 +6119,22 @@ impl Cx<'_> {
                 return self.expr(e, expected);
             }
         }
+        // (`str::to_string(s)` / `str::len(s)`: a method of `str` by the primitive's path, `<str>::m(s)`, when the
+        // program has no `str` of its own (autocfg's `.map(str::to_string)`))
+        if let (Expr::Path(None, p), Some(first)) = (&**func, cargs.first()) {
+            if let [ty, m] = &p.segs[..] {
+                // (not `core::str`'s functions, `str::from_utf8_unchecked(bytes)`: the first argument is a `&str`)
+                let recv_str = matches!(self.peek(first), Some(Ty::Ref(_, Ty::Str)));
+                if ty.name == "str" && ty.args.is_empty() && !p.global && recv_str && self.callee(func).is_none() {
+                    let q = crate::parse::Ty::Path(None, Path { global: false, segs: vec![ty.clone()], pos: p.pos });
+                    let mp = Path { global: false, segs: vec![m.clone()], pos: p.pos };
+                    if let Some(e) = self.builtin_ufcs(&q, &mp, first, &cargs[1..]) {
+                        let e = self.keep_expr(e);
+                        return self.expr(e, expected);
+                    }
+                }
+            }
+        }
         if let (Expr::Path(None, p), Some(first)) = (&**func, cargs.first()) {
             if let Some(e) = self.derived_ufcs(func, p, first, &cargs[1..]) {
                 let e = self.keep_expr(e);

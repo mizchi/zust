@@ -931,3 +931,41 @@ fn no_std_lib_with_std_panics_with_messages() {
     assert!(err.contains("panicked at a/lib.rs:11:5:\nattempt to add with overflow"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A dependency written for edition 2015, `fn cause(&self) -> Option<&error::Error>` (autocfg, vcpkg): a trait's name
+/// behind a pointer is its trait object. The workspace's crates are checked as one program, which has no edition of
+/// each crate's, so a bare trait object is one in any of them (#254)
+#[test]
+fn bare_trait_objects_in_a_dependency() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_bare_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |p: &str, t: &str| std::fs::write(dir.join(p), t).unwrap();
+    put("dep.rs", "mod error;\npub use error::Error;\npub fn f() -> Result<(), Error> { Err(error::from_str(\"bad\")) }\n");
+    put(
+        "error.rs",
+        "use std::error;\nuse std::fmt;\n#[derive(Debug)]\npub struct Error { kind: &'static str }\nimpl error::Error for Error {\n    fn description(&self) -> &str { \"dep error\" }\n    fn cause(&self) -> Option<&error::Error> { None }\n}\nimpl fmt::Display for Error {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(self.kind) }\n}\npub fn from_str(s: &'static str) -> Error { Error { kind: s } }\n",
+    );
+    put("main.rs", "fn main() {\n    match dep::f() {\n        Ok(()) => println!(\"ok\"),\n        Err(e) => println!(\"{}\", e),\n    }\n}\n");
+    let spec = |name: &str, lib: bool, deps: &[&str]| zustc::session::CrateSpec {
+        name: name.to_string(),
+        root: dir.join(format!("{name}.rs")),
+        display: format!("{name}.rs"),
+        lib,
+        deps: deps.iter().map(|d| d.to_string()).collect(),
+        aliases: vec![],
+        features: vec![],
+        exe: (!lib).then(|| name.to_string()),
+        cfgs: vec![],
+        env: vec![],
+        proc_macro: None,
+        test: false,
+    };
+    let out = dir.join("t");
+    let mut s = zustc::session::Session::new(zustc::session::Options::default());
+    s.build_workspace(&[spec("dep", true, &[]), spec("main", false, &["dep"])], &out).unwrap();
+    let (stdout, stderr, code) = run(&out.join("main"), &dir, 0);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "bad\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

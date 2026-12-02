@@ -4843,3 +4843,23 @@ fn main() { println!("{}", <__m128i as Tr>::k()); }
     let d = s.check(src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+#[test]
+fn a_type_named_like_the_preludes_imported_from_an_inline_module() {
+    // (`Error`, a name the prelude has too: the program's own, through `use foo::Error`, no false E0432)
+    let src = r#"mod foo {
+    #[derive(Debug)]
+    pub struct Error {
+        pub k: u8,
+    }
+}
+pub use foo::Error;
+fn main() {
+    let e = Error { k: 1 };
+    println!("{:?}", e);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}

@@ -2455,14 +2455,14 @@ impl Session {
         unsafe_impls(&src, &items[..user_src])?;
         let need_main = self.ctx.lib.is_none() && !lib_attr;
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.opts.edition, deny_bare));
+        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.opts.edition, deny_bare, self.ctx.features.is_some()));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
         };
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_with_edition(&items, &mut sums, need_main, user, self.opts.edition, deny_bare).map_err(|e| name_line(&e, &src, &items))?,
+            None => Program::build_with_edition(&items, &mut sums, need_main, user, self.opts.edition, deny_bare, self.ctx.features.is_some()).map_err(|e| name_line(&e, &src, &items))?,
         };
         if let (Some(k), Some(f)) = (&mut self.prog_keep, prog_fp) {
             if k.last == f && k.prog.as_ref().is_none_or(|(fp, _)| *fp != f) {
@@ -6634,7 +6634,7 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
 /// or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, deny_bare: bool) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, deny_bare: bool, bare_any: bool) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -6642,6 +6642,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&user);
     h.add(&edition);
     h.add(&deny_bare);
+    h.add(&bare_any);
     let mut first: FxMap<usize, u32> = FxMap::default();
     for (i, it) in items.iter().enumerate() {
         let (k, of) = match it.kind {
@@ -9853,6 +9854,9 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
             // (`use m::f..`: the second segment, for a module of the program's)
             if let Some(r2) = rest[first.len()..].strip_prefix("::") {
                 let second: String = r2.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                // (`split` is the prepared text, where a user's type named like the prelude's is `__u_Error`; src, the
+                // text the module's body is read from, has its own name)
+                let second = second.strip_prefix("__u_").map(str::to_string).unwrap_or(second);
                 if !second.is_empty() && second != "self" && second != "super" {
                     seconds.push((line, first.clone(), second));
                 } else if let Some(list) = r2.trim_start().strip_prefix('{').and_then(|l| l.split_once('}')).map(|(l, _)| l).filter(|l| !l.contains('{')) {
@@ -9861,6 +9865,7 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
                         // (`r#foo` names `foo`)
                         let p = part.trim_start();
                         let n: String = p.strip_prefix("r#").unwrap_or(p).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                        let n = n.strip_prefix("__u_").map(str::to_string).unwrap_or(n);
                         if !n.is_empty() && n != "self" && n != "super" && !part.contains("::") {
                             seconds.push((line, first.clone(), n));
                         }
