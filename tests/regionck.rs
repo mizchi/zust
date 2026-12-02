@@ -8784,3 +8784,16 @@ fn part111_shorthand_of_a_bound_with_bindings() {
     errors_at("trait X<'a> {\n    type G;\n}\nfn b<T: for<'r> X<'r, G = &'r u8>>(g: T::G) {}\nfn main() {}\n", &[(4, "(E0212)")], "binding with the binder's lifetime");
     errors_at("trait X<'a> {\n    type G;\n}\nfn c<'a, T: for<'r> X<'a, G = u8>>(g: T::G) -> u8 { g }\nfn main() {}\n", &[], "binder not in the arguments");
 }
+
+#[test]
+fn part112_implied_bounds_of_a_projection_result() {
+    // (`fn extend_inner<'a, 'b>(x: &'a str) -> <&'b &'a () as ToArg<&'b str>>::Arg`: the result's projection's self type
+    // implies 'a: 'b in the body, and a caller must prove it, called directly, through a fn pointer annotation or a cast
+    // with holes (implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs); one whose own
+    // bounds give it is no error, each as rustc 1.97)
+    let p = "trait ToArg<T> {\n    type Arg;\n}\nimpl<T, U> ToArg<T> for U {\n    type Arg = T;\n}\nfn extend_inner<'a, 'b>(x: &'a str) -> <&'b &'a () as ToArg<&'b str>>::Arg { x }\n";
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "direct call");
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    let f: fn(&'a str) -> &'b str = extend_inner;\n    f(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "fn pointer");
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "cast with holes");
+    errors_at(&format!("{p}fn ok<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn ok2<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[], "bounds that give it");
+}

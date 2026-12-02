@@ -2919,6 +2919,15 @@ impl Program {
                     is_unsafe: ss.is_unsafe,
                     regions: p.alias_spliced(&ss).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
                         let mut r = r;
+                        // (a result that is a projection: the slots of its part that is the result's type, the value
+                        // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))
+                        if !r.ret_proj.is_empty() && r.slots.last().is_some_and(|l| l.as_slice() == [crate::types::R_UNKNOWN]) {
+                            if let Some(codes) = p.proj_ret_codes(&ss.ret, ret, &r.ret_proj, &gnames) {
+                                if let Some(l) = r.slots.last_mut() {
+                                    *l = codes;
+                                }
+                            }
+                        }
                         // (what bounds on types imply of their parts, where no path the part is in is a type alias
                         // (`Erased<'a>: 'static` with `type Erased<'a> = ();` says nothing of 'a))
                         if !r.derived.is_empty() || !r.derived_ty.is_empty() {
@@ -7681,6 +7690,28 @@ impl Program {
     /// codes with the alias's spliced in where the summary has the one mark of a path written without lifetimes
     /// (R_ELIDED_ADT). A signature with no regions (`fn want_g(f: G)`) gets codes then, elided ones but for the
     /// alias's. None where no alias of them is written, or where a type the walk does not follow comes first
+    /// RSigSyn::ret_proj: the slots of the part of a projection result (its self type, or one of its trait's type
+    /// arguments) whose type is the result's, when exactly one is
+    fn proj_ret_codes(&self, syn: &TySyn, ret: Ty, parts: &[Vec<u8>], names: &[&str]) -> Option<Vec<u8>> {
+        let TySyn::Assoc(base, _) = syn else { return None };
+        let syns: Vec<&TySyn> = match &**base {
+            TySyn::Tuple(xs) if xs.len() == parts.len() => xs.iter().collect(),
+            b if parts.len() == 1 => vec![b],
+            _ => return None,
+        };
+        let mut found = None;
+        for (s, codes) in syns.iter().zip(parts) {
+            if codes.contains(&crate::types::R_UNKNOWN) || self.resolve_g(s, names).ok() != Some(ret) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(codes.clone());
+        }
+        found
+    }
+
     pub fn alias_spliced(&self, ss: &SigSyn) -> Option<RSigSyn> {
         if self.alias_rcodes.is_empty() {
             return None;
