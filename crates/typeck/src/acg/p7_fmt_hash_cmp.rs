@@ -271,11 +271,22 @@ impl Cx<'_> {
     }
 
     /// The program's own impl of Display / Debug for the trait object (`impl Display for dyn Expected + '_`): its fmt
-    fn dyn_impl_fmt(&self, s: &str, debug: bool) -> Option<u32> {
+    fn dyn_impl_fmt(&self, s: &str, debug: bool) -> Option<(u32, bool)> {
         let want = if debug { "Debug" } else { "Display" };
         let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
         let name = obj.rsplit("::").next().unwrap_or(obj);
-        self.prog.index.get(&format!("__dyn_{name}::<{want}>::fmt")).copied()
+        let key = format!("__dyn_{name}::<{want}>::fmt");
+        let ids = self.prog.overloads.get(&key).into_iter().flatten().chain(self.prog.index.get(&key));
+        for &id in ids {
+            let sig = &self.prog.sigs[id as usize];
+            let Some(&Ty::Ref(false, Ty::Dyn(receiver))) = sig.params.first() else { continue };
+            if receiver.as_str() != s || sig.is_generic() { continue; }
+            let regions = sig.regions.as_deref();
+            if regions.is_some_and(|r| !r.outlives.is_empty() || !r.ty_outlives.is_empty()) { continue; }
+            let need_static = regions.and_then(|r| r.self_slots.first()) == Some(&crate::types::R_STATIC);
+            return Some((id, need_static));
+        }
+        None
     }
 
     /// Whether it can be written as a value (whether it implements Display for `{}`, Debug for `{:?}`)
@@ -708,7 +719,17 @@ impl Cx<'_> {
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
                             continue;
                         }
-                        if let Some(id) = self.dyn_impl_fmt(s, *debug) {
+                        if let Some((id, need_static)) = self.dyn_impl_fmt(s, *debug) {
+                            if need_static {
+                                if self.inline_depth == 0 { self.rg_late_on(); }
+                                let region = self.rg_on().then(|| self.rt_expr(all[*arg])).flatten()
+                                    .and_then(|(_, tree)| tree.last().copied());
+                                if let Some(region) = region {
+                                    self.rg.edge(region, super::regionck::STATIC, asp);
+                                } else if !self.rg.rerun {
+                                    return err(asp, "the formatter requires a `'static` trait object");
+                                }
+                            }
                             self.call_dyn_impl_fmt(id, dv, f)?;
                             continue;
                         }
@@ -910,7 +931,10 @@ impl Cx<'_> {
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
             }
             Ty::Dyn(s) if self.dyn_impl_fmt(s, debug).is_some() => {
-                let id = self.dyn_impl_fmt(s, debug).unwrap_or_default();
+                let (id, need_static) = self.dyn_impl_fmt(s, debug).unwrap();
+                if need_static {
+                    return err(SP, "the formatter requires a `'static` trait object");
+                }
                 self.call_dyn_impl_fmt(id, x, f)?;
             }
             Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
