@@ -691,7 +691,11 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, 
             // (a false cfg the cfg pass left: in a macro call's arguments, beside the cfg the macro adds. tokio's
             //  `cfg_not_sync! { #[cfg(any(feature = "rt", ..))] pub(crate) mod notify; }`)
             let pred = a.strip_prefix("cfg").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.trim_end().strip_suffix(']')).and_then(|r| r.trim_end().strip_suffix(')'));
-            if pred.is_some_and(|p| p.trim() == "test" || crate::cfg::cfg_check(p).is_ok() && !crate::cfg::cfg_holds(p, cfg)) {
+            if pred.is_some_and(|p| {
+                let p = crate::cfg::blank_comments(p);
+                let p = p.trim();
+                p == "test" || crate::cfg::cfg_check(p).is_ok() && !crate::cfg::cfg_holds(p, cfg)
+            }) {
                 cfg_test = true;
             }
             if let Some(r) = a.strip_prefix("path") {
@@ -932,7 +936,7 @@ mod circular_tests {
     /// of its own in front (tokio's `cfg_not_sync! { #[cfg(any(feature = "rt", ..))] pub(crate) mod notify; }`)
     #[test]
     fn false_cfg_in_macro_args_is_not_read() {
-        let main = "macro_rules! wrap { ($($i:item)*) => { $( #[cfg(not(nothing_set))] $i )* } }\nwrap! {\n    #[cfg(any(nothing_set, all(unix, also_not)))]\n    mod fancy;\n    mod plain;\n}\nfn main() {}\n";
+        let main = "macro_rules! wrap { ($($i:item)*) => { $( #[cfg(not(nothing_set))] $i )* } }\nwrap! {\n    #[cfg(any(nothing_set, all(unix, also_not)))]\n    mod fancy;\n    #[cfg(/* not in a normal build */ test)]\n    mod missing;\n    mod plain;\n}\nfn main() {}\n";
         let dir = tmp_crate("cfg_macro_args", &[("main.rs", main), ("plain.rs", "pub fn plain_fn() {}\n"), ("fancy.rs", "pub fn fancy_fn() {}\n")]);
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         assert!(src.contains("plain_fn"), "{src}");

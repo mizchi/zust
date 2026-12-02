@@ -3,6 +3,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 type RF<T> = future::Ready<std::io::Result<T>>;
 fn mk() -> RF<u8> { future::ready(Ok(3)) }
+async fn awaited_ready() -> u8 {
+    let future = std::future::ready(3u8);
+    let value: u8 = future.await;
+    value + std::future::ready(5u8).await
+}
 fn main() {
     let mut f = mk();
     let mut cx = Context::from_waker(Waker::noop());

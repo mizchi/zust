@@ -5496,7 +5496,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     let mut renamed_map: LMap<(usize, Vec<u8>), Vec<u8>> = LMap::default();
     for d in &defs {
-        if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone())) && (in_crate(d.1) || colliding(&d.0)) {
+        if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone()))
+            && (in_crate(d.1) || colliding(&d.0)
+                // Preserve the distinction between a program's fs::copy and the prelude helper.
+                || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
+        {
             let nn = new_name(d.1, &d.0);
             renamed_map.insert((d.1, d.0.clone()), nn.clone());
             renamed.push((d.1, d.0.clone(), nn));

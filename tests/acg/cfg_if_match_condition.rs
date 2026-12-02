@@ -28,4 +28,12 @@ fn f(a: u8, b: u8) -> u8 {
 
 fn main() {
     println!("{} {} {}", f(1, 1), f(0, 1), f(2, 2));
+    #[cfg(any())]
+    if true { let _: [u8; 0] = [#[cfg(any())] 1]; }
+    &&side_effect();
+}
+
+fn side_effect() -> bool {
+    println!("keep");
+    true
 }

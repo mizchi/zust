@@ -7257,7 +7257,7 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -8 {
+        return if code <= -5 && code >= -9 {
             "InvalidInput"
         } else if code == -1 {
             "InvalidData"
@@ -7460,6 +7460,8 @@ impl IoError {
             "append and truncate cannot both be enabled"
         } else if self.code == -8 {
             "file name contained an unexpected NUL byte"
+        } else if self.code == -9 {
+            "the source path is neither a regular file nor a symlink to a regular file"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -7499,8 +7501,8 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, self.__custom().dbg.as_str());
             __exr_fmt_str::<()>(f, " }");
         } else {
-            // (OpenOptions' errors, -5 .. -7, are std's io::Error::new ones: `Custom { kind, error }`)
-            let c = self.code <= -5 && self.code >= -7;
+            // (OpenOptions' and copy's custom errors use `Custom { kind, error }`.)
+            let c = self.code <= -5 && self.code >= -7 || self.code == -9;
             __exr_fmt_str::<()>(f, if c { "Custom { kind: " } else { "Error { kind: " });
             __exr_fmt_str::<()>(f, __exr_io_kind::<()>(self.code, false));
             __exr_fmt_str::<()>(f, if c { ", error: " } else { ", message: " });
@@ -7690,7 +7692,7 @@ pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
     let mut source = File::open(from)?;
     let metadata = source.metadata()?;
     if !metadata.is_file() {
-        return Err(IoError { code: -8, os: false, cx: 0 });
+        return Err(IoError { code: -9, os: false, cx: 0 });
     }
     let mode = metadata.__mode() & 0o7777;
     // O_WRONLY | O_CREAT | O_TRUNC. A new file starts with the source mode.

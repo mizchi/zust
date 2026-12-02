@@ -1050,6 +1050,14 @@ impl Cx<'_> {
         Ok(r)
     }
 
+    /// An independently typed expression can coerce even inside a trait method's argument.
+    fn expr_with_fixed_type(&mut self, e: &Expr, ty: Ty) -> R<V> {
+        let trait_pick = std::mem::take(&mut self.trait_pick);
+        let result = self.expr(e, Some(ty));
+        self.trait_pick = trait_pick;
+        result
+    }
+
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
@@ -1751,6 +1759,22 @@ impl Cx<'_> {
                 }
                 Ok(self.read(p))
             }
+            Expr::Unary(op, future, span) if op == "await" => {
+                let want = match (self.peek(future), expected) {
+                    (Some(Ty::Struct(sid)), Some(output)) if self.prog.is_std_ready(sid) => {
+                        self.prog.instantiate(self.prog.base_of(sid), vec![output]).ok().map(Ty::Struct)
+                    }
+                    _ => expected,
+                };
+                let (value, ty) = self.expr(future, want)?;
+                if let (Some(value), Ty::Struct(sid)) = (value, ty) {
+                    if self.prog.is_std_ready(sid) {
+                        let method = self.prog.method(sid, "into_inner").ok_or_else(|| "Ready::into_inner was not selected".to_string())?;
+                        return self.call_fn_vals(method, &[(value, ty)], span.at);
+                    }
+                }
+                Ok((value, ty))
+            }
             Expr::Unary(..) => self.unary(e, expected),
             // (`&*s` / `&**r` with s: String or Vec<T> (through Deref): `s.as_str()` / `&s[..]`)
             // (also `&**s` with s: `Rc<String>`, whose `*s` has no type of its own recorded: the Rc's content)
@@ -1846,7 +1870,7 @@ impl Cx<'_> {
                 // old x. The value goes to a temporary first, an aggregate copied out of where it is)
                 if place_has_block(left) {
                     if let Some(t) = self.peek(left) {
-                        let (v, rt) = self.expr(right, Some(t))?;
+                        let (v, rt) = self.expr_with_fixed_type(right, t)?;
                         if rt == Ty::Never {
                             return Ok((None, Ty::Never));
                         }
@@ -1880,7 +1904,7 @@ impl Cx<'_> {
                 let lhs_evs = if self.b.live_block() == blk0 && blk0.is_some() { self.bk.evs.split_off(ev0) } else { vec![] };
                 let t = p.ty();
                 self.bk_frame();
-                let r = self.expr(right, Some(t));
+                let r = self.expr_with_fixed_type(right, t);
                 // (a place of a `&mut` assigned where a reference is: reborrowed, as at a `let` (`x = y;` is `x = &mut
                 // *y`; `*y = 1` while x lives is E0506))
                 if let (true, Ty::Ref(..)) = (r.is_ok(), t) {

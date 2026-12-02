@@ -70,6 +70,12 @@ where
     }
 }
 
+// The two trait arguments agree only if the shared parameter is str, but T requires Sized.
+struct W<T: ?Sized>(*const T);
+trait Linked<A: ?Sized> {}
+impl<T> Linked<str> for W<T> {}
+impl<U: ?Sized> Linked<U> for W<U> {}
+
 fn main() {
     let mut a = S(7);
     a &= S(3);

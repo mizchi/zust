@@ -34,6 +34,14 @@ impl From<&Path> for PathLen {
     }
 }
 
+struct IgnoreAssignment;
+
+impl From<()> for IgnoreAssignment {
+    fn from(_: ()) -> Self {
+        Self
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let dir = std::env::temp_dir().join(format!("zust_path_ops_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -47,6 +55,10 @@ fn main() -> std::io::Result<()> {
     b.push(String::from("b") + ".txt");
     let n = fs::copy(&a, &b)?;
     println!("copied {}", n);
+    let directory_error = fs::copy(&dir, &b).unwrap_err();
+    let nul_error = fs::copy("bad\0name", &b).unwrap_err();
+    println!("{:?} {}", directory_error.kind(), directory_error);
+    println!("{:?} {}", nul_error.kind(), nul_error);
     let r = BufReader::new(File::open(&b)?);
     for line in r.lines() {
         println!("line {:?}", line?);
@@ -64,6 +76,10 @@ fn main() -> std::io::Result<()> {
     literal.push("b");
     assert_eq!(literal.as_os_str(), Path::new("a").join("b").as_os_str());
     assert_eq!(<PathLen as From<&Path>>::from(&literal).0, 3);
+    let mut assigned: &Path = Path::new("old");
+    assert_eq!(assigned.as_os_str(), "old");
+    let _ = IgnoreAssignment::from(assigned = &literal);
+    assert_eq!(assigned.as_os_str(), literal.as_os_str());
     println!("{}", q.ends_with("b.txt/c/d"));
     let stem = b.file_stem().unwrap().to_string_lossy();
     println!("{}", stem);

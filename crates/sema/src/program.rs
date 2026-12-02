@@ -9625,6 +9625,13 @@ impl Program {
         }
     }
 
+    /// Whether this is the prelude's eager std::future::Ready wrapper.
+    pub fn is_std_ready(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.structs[base as usize].name == "__FutReady"
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
@@ -9683,10 +9690,8 @@ impl Program {
                 None => {
                     let sd = &self.structs[sid as usize];
                     let base = &self.structs[self.base_of(sid) as usize];
-                    // (not a struct of the program's of the name; while the structs are laid out, prelude_from is not
-                    //  known yet)
-                    let own = self.prelude_from != u32::MAX && self.struct_item.get(self.base_of(sid) as usize).is_none_or(|&i| i < self.prelude_from);
-                    if sd.base.is_none() || own {
+                    let std_collection = self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.std_items_from);
+                    if sd.base.is_none() || !std_collection {
                         return None;
                     }
                     let iter = match base.name.as_str() {
@@ -11465,23 +11470,27 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
 /// The self types of two impls can be the same type: a and b unify, with the names in ga / gb (the impls' parameters)
 /// as variables (bound in `sub`, keyed by side)
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
+    fn param<'a>(t: &'a TySyn, gs: &[String]) -> Option<&'a str> {
+        match t {
+            TySyn::Named(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
+            _ => None,
+        }
+    }
+    fn unsized_type(t: &TySyn) -> bool {
+        matches!(t, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_))
+            || matches!(t, TySyn::Named(m) if matches!(m.rsplit("::").next().unwrap_or(m), "Path" | "OsStr" | "CStr"))
+    }
     fn go(a: &TySyn, sa: bool, b: &TySyn, sb: bool, g: [&[String]; 2], sub: &mut Vec<((bool, String), (bool, TySyn))>, d: u32) -> bool {
         if d > 32 {
             return true;
         }
-        let var = |t: &TySyn, s: bool| match t {
-            TySyn::Named(n) if g[s as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n.clone()),
-            _ => None,
-        };
+        let var = |t: &TySyn, s: bool| param(t, g[s as usize]).map(str::to_owned);
         if let Some(n) = var(a, sa) {
             let sized = !g[sa as usize].iter().any(|x| x.strip_prefix('?') == Some(n.as_str()));
             // (and std's unsized types, `impl<T> AsMut<T>` beside `impl AsMut<::std::path::Path>`: `Path`, `OsStr`,
             // `CStr`, by their last segment)
-            let std_unsized = |t: &TySyn| {
-                matches!(t, TySyn::Named(m) if matches!(m.rsplit("::").next().unwrap_or(m), "Path" | "OsStr" | "CStr"))
-            };
             // (not the other impl's own parameter of the name, `impl<Path> Pick<Path> for S`)
-            if sized && (matches!(b, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)) || (var(b, sb).is_none() && std_unsized(b))) {
+            if sized && unsized_type(b) && param(b, g[sb as usize]).is_none() {
                 return false;
             }
             if let Some((_, (s2, t2))) = sub.iter().find(|x| x.0 == (sa, n.clone())).cloned() {
@@ -11548,7 +11557,21 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             _ => false,
         }
     }
-    go(a, false, b, true, [ga, gb], sub, 0)
+    let gs = [ga, gb];
+    go(a, false, b, true, gs, sub, 0)
+        && sub.iter().all(|((side, name), (target_side, target))| {
+            if !gs[*side as usize].contains(name) {
+                return true;
+            }
+            // A Sized parameter can have been linked to a ?Sized one before the latter was bound to a concrete type.
+            let (mut side, mut ty) = (*target_side, target);
+            for _ in 0..=sub.len() {
+                let Some(n) = param(ty, gs[side as usize]) else { return !unsized_type(ty) };
+                let Some((_, (next_side, next_ty))) = sub.iter().find(|((s, v), _)| *s == side && v == n) else { return true };
+                (side, ty) = (*next_side, next_ty);
+            }
+            true
+        })
 }
 
 /// The prefix of a type parameter's mark in a `dyn` type's text (`__zp{i}_{name}`), and of a struct's (`__zs{id}`):
@@ -12321,7 +12344,7 @@ impl Program {
                 ("fs", "read_link") => Some("__exr_fs_read_link"),
                 ("fs", "read") => Some("__exr_fs_read"),
                 ("fs", "write") => Some("__exr_fs_write"),
-                ("fs", "copy") => Some("__exr_fs_copy"),
+                ("fs", "copy") if (n == 3 && name(0) == "std") || !self.index.contains_key("fs::copy") => Some("__exr_fs_copy"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),

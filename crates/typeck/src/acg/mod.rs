@@ -4049,6 +4049,10 @@ impl Cx<'_> {
                 Ty::Ref(_, i) => Some(*i),
                 _ => None,
             },
+            Expr::Unary(op, x, _) if op == "await" => match self.peek(x)? {
+                Ty::Struct(sid) if self.prog.is_std_ready(sid) => self.prog.structs[sid as usize].args.first().copied(),
+                t => Some(t),
+            },
             Expr::Unary(_, x, _) => match self.peek(x)? {
                 Ty::Ref(_, i) if i.is_int() || i.is_float() || *i == Ty::Bool => Some(*i),
                 t => Some(t),

@@ -2721,6 +2721,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("future") || need.contains("r#future") {
         if ["ready", "Ready", "r#ready", "r#Ready"].iter().any(|name| need.contains(name)) {
             need.extend(["__FutReady", "__exr_future_ready", "Future"]);
+            if sc.has("await") {
+                need.insert("into_inner");
+            }
         }
         if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
             need.extend(["__FutPending", "__exr_future_pending", "Future"]);

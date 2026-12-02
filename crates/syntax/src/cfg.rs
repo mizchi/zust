@@ -235,7 +235,7 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
             // After the complete statement, a token such as && may start a
             // separate expression instead.
             if b == b"{" && matches!(t(j), b"if" | b"while") && cond_goes_on(s, toks, m + 1)
-                && std::str::from_utf8(&s[toks[j].1..toks[m].2]).is_ok_and(|prefix| crate::parse::parse_expr(prefix).is_err())
+                && std::str::from_utf8(&s[toks[j].1..toks[m].2]).is_ok_and(|prefix| !crate::parse::valid_expr_fragment(prefix))
             {
                 k = m + 1;
                 continue;

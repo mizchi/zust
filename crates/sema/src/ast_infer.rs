@@ -2183,6 +2183,17 @@ impl Inf<'_> {
                 let v = self.expr(x);
                 if op == "*" {
                     self.deref_var(v)
+                } else if op == "await" {
+                    let r = self.find(v);
+                    match self.shape[r as usize] {
+                        Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) => {
+                            self.adt_vars_of(start, len).first().copied().unwrap_or(v)
+                        }
+                        Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
+                            self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t))
+                        }
+                        _ => v,
+                    }
                 } else {
                     // `-&x` / `!&b`: 数値・bool への参照は中身の型 (impl Neg for &i32)
                     let r = self.find(v);
