@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796225037938,
+  "lastUpdate": 1796225042491,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -190209,6 +190209,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/885ca34d0471cfffc452dcc0f7f7b027c9f7e347"
         },
         "date": 1796223999971,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.185,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "693f9ccab85a9dd8f5f2d39c11b5c632fc8618ac",
+          "message": "Merge pull request #648 from mizchi/fix/ascii-case-str\n\nSupport in-place ASCII case conversion on str and String",
+          "timestamp": "2026-12-03T00:16:05+09:00",
+          "tree_id": "a6da1dc34345310094e4144cd7f1e86db4d6b2d6",
+          "url": "https://github.com/mizchi/zust/commit/693f9ccab85a9dd8f5f2d39c11b5c632fc8618ac"
+        },
+        "date": 1796225041857,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
