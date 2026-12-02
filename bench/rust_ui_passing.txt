@@ -1519,6 +1519,7 @@ check-pass	closures/issue-102089-multiple-opaque-cast.rs
 compile-fail	closures/issue-10398.rs
 run-pass	closures/issue-10682.rs
 compile-fail	closures/issue-109188.rs
+compile-fail	closures/issue-113087.rs
 compile-fail	closures/issue-11873.rs
 run-pass	closures/issue-1460.rs
 run-pass	closures/issue-22864-1.rs
