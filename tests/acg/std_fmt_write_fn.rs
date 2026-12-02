@@ -16,6 +16,17 @@ fn put(w: &mut Upper, args: fmt::Arguments<'_>) -> fmt::Result {
     fmt::write(w, args)
 }
 
+mod local {
+    mod fmt {
+        pub fn write() -> u8 {
+            17
+        }
+    }
+    pub fn write_value() -> u8 {
+        fmt::write()
+    }
+}
+
 fn main() {
     let mut s = String::new();
     std::fmt::write(&mut s, format_args!("{}-{}", 1, "two")).unwrap();
@@ -26,4 +37,7 @@ fn main() {
     let mut x = 0u32;
     unsafe { std::ptr::write(&mut x, 7) };
     println!("{}", x);
+    let mut s = String::new();
+    std::fmt ::write(&mut s, format_args!("spaced")).unwrap();
+    println!("{} {}", s, local::write_value());
 }

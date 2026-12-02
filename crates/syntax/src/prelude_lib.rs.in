@@ -6752,7 +6752,7 @@ impl __FWr for String {
     }
 }
 
-// `std::fmt::write(out, args)` (prep::std_renames names it `__fwr`, apart from `ptr::write`)
+// `std::fmt::write(out, args)`, resolved separately from `ptr::write`.
 pub fn __fwr<W: __FWr + ?Sized>(out: &mut W, args: Arguments<'_>) -> Result<(), __FmtError> {
     out.write_str(args.__args_s.as_str())
 }
@@ -9694,10 +9694,7 @@ impl Stdout {
         Ok(())
     }
     pub fn flush(&mut self) -> Result<(), IoError> {
-        unsafe {
-            __exr_fflush(core::ptr::null_mut());
-        }
-        Ok(())
+        __exr_out_flush::<()>()
     }
 }
 
@@ -9715,52 +9712,55 @@ impl StdoutLock {
         Ok(())
     }
     pub fn flush(&mut self) -> Result<(), IoError> {
-        unsafe {
-            __exr_fflush(core::ptr::null_mut());
-        }
-        Ok(())
+        __exr_out_flush::<()>()
     }
 }
 
 // std::io::Write of stdout and its lock: the bytes go through stdio's buffer, as print!'s do (in order with them)
-fn __exr_out_bytes<G>(buf: &[u8]) {
+fn __exr_out_bytes<G>(buf: &[u8]) -> Result<usize, IoError> {
     let h = unsafe { __EXR_THREAD_HOOK };
     if let Some(f) = h {
         f(2);
     }
-    for &b in buf {
-        unsafe {
-            __exr_putchar(b as i32);
+    let mut written = 0;
+    let result = loop {
+        if written == buf.len() {
+            break Ok(written);
         }
-    }
+        if unsafe { __exr_putchar(buf[written] as i32) } < 0 {
+            break if written == 0 { Err(IoError::last_os_error()) } else { Ok(written) };
+        }
+        written += 1;
+    };
     if let Some(f) = h {
         f(3);
+    }
+    result
+}
+
+fn __exr_out_flush<G>() -> Result<(), IoError> {
+    if unsafe { __exr_fflush(core::ptr::null_mut()) } == 0 {
+        Ok(())
+    } else {
+        Err(IoError::last_os_error())
     }
 }
 
 impl Write for Stdout {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        __exr_out_bytes::<()>(buf);
-        Ok(buf.len())
+        __exr_out_bytes::<()>(buf)
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        unsafe {
-            __exr_fflush(core::ptr::null_mut());
-        }
-        Ok(())
+        __exr_out_flush::<()>()
     }
 }
 
 impl Write for StdoutLock {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        __exr_out_bytes::<()>(buf);
-        Ok(buf.len())
+        __exr_out_bytes::<()>(buf)
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        unsafe {
-            __exr_fflush(core::ptr::null_mut());
-        }
-        Ok(())
+        __exr_out_flush::<()>()
     }
 }
 

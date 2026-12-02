@@ -2738,6 +2738,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("IsTerminal") {
         need.extend(["IsTerminal", "is_terminal"]);
     }
+    if sc.has("fmt") && sc.has("write") && user_src.match_indices("write").any(|(i, _)| {
+        user_src[..i].trim_end().strip_suffix("::").is_some_and(|prefix| {
+            prefix.trim_end().strip_suffix("fmt").is_some_and(|p| !p.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        })
+    }) {
+        need.insert("__fwr");
+    }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
         need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
