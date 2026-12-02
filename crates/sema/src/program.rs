@@ -12007,9 +12007,9 @@ fn visit_method_regions(
     match (d, m) {
         (Ty::Ref(dm, di), Ty::Ref(mm, mi)) => {
             let (dc, mc) = (next(&mut slots.0)?, next(&mut slots.1)?);
-            if dc < R_ELIDED_ADT && mc < R_ELIDED_ADT {
+            if dc < R_ELIDED_ADT && mc < R_ELIDED_ADT || is_bound_code(dc) || is_bound_code(mc) {
                 visit(dc, mc, variance);
-            } else if !is_bound_code(dc) && !is_bound_code(mc) {
+            } else {
                 return None;
             }
             visit_method_regions(p, variances, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, visit)?;
@@ -12101,6 +12101,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
     let universal = |r| !matches!(r, MethodRegion::Named { declaration: false, .. } | MethodRegion::ElidedInput { declaration: false, .. });
     let mut requirements = Vec::new();
     let mut assumptions = Vec::new();
+    let mut binder_layouts_agree = true;
     if let Some((h, dr)) = header && let Some(mr) = ms.regions.as_deref()
         && dr.slots.iter().any(|slots| slots.contains(&R_DYN_ARGS))
     {
@@ -12176,6 +12177,13 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
             let mut refs = Vec::new();
             visit_method_regions(p, &mut variances, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, &mut |d, m, variance| refs.push((d, m, variance)));
             for (depth, (d, m, variance)) in refs.into_iter().enumerate() {
+                if is_bound_code(d) || is_bound_code(m) {
+                    // A function pointer's local lifetimes cannot be related by
+                    // the method's outlives constraints. Keep the ordinary type
+                    // comparison where the binder layouts differ.
+                    binder_layouts_agree &= d == m;
+                    continue;
+                }
                 if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
                     let variance = if input { variance } else { variance.then(Var::Contra) };
                     if matches!(variance, Var::Co | Var::Inv) { requirements.push((d, m, i)); }
@@ -12194,7 +12202,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         // the arguments of the implemented trait, in the header's order.
         if [&an, &bn].into_iter().all(|name| name.contains("dyn ") && name.contains('\'')) {
             let comparable = ds.comparable_method_regions() && ms.comparable_method_regions();
-            if (comparable || header.is_some())
+            if binder_layouts_agree && (comparable || header.is_some())
                 && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
                 && at.len() == bt.len()
                 // The method region graph cannot represent lifetimes bound

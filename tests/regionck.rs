@@ -8624,6 +8624,13 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
         assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
     }
 
+    let higher_ranked = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>, y: for<'b> fn(&'b u8, &'a u8)); }\nstruct S;\nimpl<'x> Tr<'x> for S { fn f<'c>(&self, _x: &dyn Obj<'x, 'c>, _y: for<'d> fn(&'d u8, &'c u8)) {} }\nfn main() {}";
+    let errors = check_ed(higher_ranked, 2021);
+    assert!(errors.is_empty(), "renaming both binders preserves the signature: {errors:?}");
+    let swapped = higher_ranked.replace("fn(&'d u8, &'c u8)", "fn(&'c u8, &'d u8)");
+    let errors = check_ed(&swapped, 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
     let wrapped = format!("struct W<'a>(&'a u8);\n{}", header.replace("y: &'b u8", "y: W<'b>"));
     let independent = implementation.replace("y: &'a u8", "y: W<'a>");
     let errors = check_ed(&format!("{wrapped}{independent}\nfn main() {{}}"), 2021);
