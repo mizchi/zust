@@ -93,7 +93,29 @@ fn generic_field() -> u8 {
     let record = Record::<Choice> { selected };
     record.selected as u8
 }
+mod impl_generics {
+    enum Choice { Selected = 5 }
+    use Choice::Selected as selected;
+    struct Wrap<T>(T);
+    trait Output { type Item; }
+    impl<selected> Output for Wrap<selected> {
+        type Item = Option<selected>;
+    }
+    impl<selected> Wrap<selected> {
+        fn value(self, other: Option<selected>) -> Option<selected> {
+            let pair: (Option<selected>, i32) = (other, selected as i32);
+            assert_eq!(pair.1, 5);
+            pair.0
+        }
+    }
+    pub fn check() -> i32 {
+        let value: <Wrap<i32> as Output>::Item = Wrap(11).value(Some(13));
+        value.unwrap()
+    }
+}
+
 fn main() {
+    println!("{}", impl_generics::check());
     println!("{}", generic_field());
     println!("{}", callable::check());
     println!("{}", local_owner());

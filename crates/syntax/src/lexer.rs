@@ -3010,6 +3010,28 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             }
             i
         };
+        let mark_type = |type_ctx: &mut [bool], base: usize, from: usize, to: usize| {
+            // (the brackets open around j, with their ends: an array's `;` ends its type)
+            let mut open: Vec<(bool, usize)> = vec![];
+            let mut j = from;
+            while j < to {
+                while open.last().is_some_and(|&(_, c)| j > c) {
+                    open.pop();
+                }
+                if is_sym(j, b'{') && close[j] != usize::MAX {
+                    j = close[j] + 1;
+                    continue;
+                }
+                if (is_sym(j, b'[') || is_sym(j, b'(')) && close[j] != usize::MAX {
+                    open.push((is_sym(j, b'['), close[j]));
+                } else if is_sym(j, b';') && open.last().is_some_and(|&(sq, _)| sq) {
+                    j = open.pop().map_or(j, |(_, c)| c) + 1;
+                    continue;
+                }
+                type_ctx[j - base] = true;
+                j += 1;
+            }
+        };
         // (an item's generic parameters, in the whole item: `impl<C> X<C> { .. }`, `struct S<C>(C);`)
         // (from each `<`: an item's when `impl` or `struct S` / `enum E` / .. is before it)
         for &g in lts.iter().filter(|_| !renamed_names.is_empty() || has_generic_aliases) {
@@ -3026,10 +3048,29 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             if !names.is_empty() {
                 let e = body_start(ge + 1);
                 let until = if e < toks.len() && is_sym(e, b'{') && close[e] != usize::MAX { close[e] } else { e.min(toks.len() - 1) };
+                let mut member_types = if has_generic_aliases && is_sym(e, b'{') { vec![false; until - e] } else { Vec::new() };
+                if !member_types.is_empty() {
+                    let mut q = e + 1;
+                    while q < until {
+                        if is_id(q, b"type") && q + 1 < until && toks[q + 1].0 == 0 {
+                            let mut end = q + 2;
+                            while end < until && !is_sym(end, b';') {
+                                if matches!(tok(end), b"(" | b"[" | b"{") && close[end] != usize::MAX { end = close[end]; }
+                                end += 1;
+                            }
+                            mark_type(&mut member_types, e, q + 2, end);
+                            q = end;
+                        } else if matches!(tok(q), b"(" | b"[" | b"{") && close[q] != usize::MAX {
+                            q = close[q];
+                        }
+                        q += 1;
+                    }
+                }
                 for q in g + 1..until {
                     if local_at(q) && let Some(&(decl, ns)) = names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
                         let fields = k >= 2 && matches!(tok(k - 2), b"struct" | b"enum" | b"union" | b"type");
-                        local_tok[q] = generic_mask(q, decl, ns, fields || q < e);
+                        let member_type = q >= e && member_types.get(q - e).copied().unwrap_or(false);
+                        local_tok[q] = generic_mask(q, decl, ns, fields || q < e || member_type);
                     }
                 }
             }
@@ -3204,7 +3245,8 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     }
                 }
             }
-            if !bound.is_empty() {
+            let inherited_types = has_generic_aliases && local_tok[k + 2..be].contains(&NS_TYPE);
+            if !bound.is_empty() || inherited_types {
                 let is_bound = |q: usize| bound.iter().any(|&(nm, from, until)| nm == tok(q) && q >= from && q <= until);
                 // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
                 //  not the parameter)
@@ -3219,32 +3261,32 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 // }`. Keyed on the `let`, not on every `:`: `S { x: N }` is the value. A const expression in them, a
                 // `{ .. }` block or an array's length after its `;` (`f::<{ let n = 3; n }>()`, `[u8; { n }]`), is an
                 // expression, with its locals: not marked)
-                let mut type_ctx = vec![false; if body { be - b + 1 } else { 0 }];
-                let mark = |type_ctx: &mut Vec<bool>, from: usize, to: usize| {
-                    // (the brackets open around j, with their ends: an array's `;` ends its type)
-                    let mut open: Vec<(bool, usize)> = vec![];
-                    let mut j = from;
-                    while j < to {
-                        while open.last().is_some_and(|&(_, c)| j > c) {
-                            open.pop();
+                let mut type_ctx = vec![false; be - k + 1];
+                if inherited_types {
+                    // Parameter patterns are value contexts. Only scan from their type annotation.
+                    let mut from = None;
+                    let mut angle = 0i32;
+                    let mut q = p + 1;
+                    while q < pe {
+                        if matches!(tok(q), b"(" | b"[" | b"{") && close[q] != usize::MAX {
+                            q = close[q];
+                        } else if from.is_some() && is_sym(q, b'<') {
+                            angle += 1;
+                        } else if from.is_some() && is_sym(q, b'>') && !is_sym(q - 1, b'-') {
+                            angle -= 1;
+                        } else if angle == 0 && is_sym(q, b',') {
+                            if let Some(first) = from.take() { mark_type(&mut type_ctx, k, first, q); }
+                        } else if from.is_none() && is_sym(q, b':') && !is_sym(q - 1, b':') && !is_sym(q + 1, b':') {
+                            from = Some(q + 1);
                         }
-                        if is_sym(j, b'{') && close[j] != usize::MAX {
-                            j = close[j] + 1;
-                            continue;
-                        }
-                        if (is_sym(j, b'[') || is_sym(j, b'(')) && close[j] != usize::MAX {
-                            open.push((is_sym(j, b'['), close[j]));
-                        } else if is_sym(j, b';') && open.last().is_some_and(|&(sq, _)| sq) {
-                            j = open.pop().map_or(j, |(_, c)| c) + 1;
-                            continue;
-                        }
-                        type_ctx[j - b] = true;
-                        j += 1;
+                        q += 1;
                     }
-                };
+                    if let Some(first) = from { mark_type(&mut type_ctx, k, first, pe); }
+                    mark_type(&mut type_ctx, k, pe + 1, b.min(be));
+                }
                 // (and the items in the body, `fn inner(x: N)`, `struct W(N);`, `impl`, `use`, ..: they never see the
                 // fn's locals, so none of its bindings holds in them; their own fns are read on their own)
-                let mut in_item = vec![false; type_ctx.len()];
+                let mut in_item = vec![false; be - b.min(be) + 1];
                 let item_at = |q: usize| -> Option<bool> {
                     // (Some(true): the item ends at its `;` only (its `{ .. }` is a value in it); Some(false): at a `;` or
                     // its `{ .. }` body)
@@ -3316,7 +3358,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                 }
                                 j += 1;
                             }
-                            mark(&mut type_ctx, c0 + 1, j.min(be));
+                            mark_type(&mut type_ctx, k, c0 + 1, j.min(be));
                         }
                     } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
                         let mut angle = 1i32;
@@ -3334,7 +3376,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             }
                             j += 1;
                         }
-                        mark(&mut type_ctx, q + 1, j.min(be));
+                        mark_type(&mut type_ctx, k, q + 1, j.min(be));
                     } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
                         // (a closure's parameters' types, each from its pattern's `:` to the next `,` outside brackets and
                         // `<..>`, and its result type, `-> T` to its body's `{`: `|x: &N, y: (N, u8)|`, `|x| -> Option<N>`)
@@ -3357,7 +3399,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                 angle -= 1;
                             } else if is_sym(j, b',') && angle <= 0 {
                                 if let Some(f) = from.take() {
-                                    mark(&mut type_ctx, f, j);
+                                    mark_type(&mut type_ctx, k, f, j);
                                 }
                                 angle = 0;
                             } else if from.is_none() && is_sym(j, b':') && !is_sym(j + 1, b':') && !is_sym(j - 1, b':') {
@@ -3366,7 +3408,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             j += 1;
                         }
                         if let Some(f) = from {
-                            mark(&mut type_ctx, f, c.min(be));
+                            mark_type(&mut type_ctx, k, f, c.min(be));
                         }
                         if c + 2 < be && is_sym(c + 1, b'-') && is_sym(c + 2, b'>') {
                             let (mut e, mut angle) = (c + 3, 0i32);
@@ -3382,19 +3424,23 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                                 }
                                 e += 1;
                             }
-                            mark(&mut type_ctx, c + 3, e.min(be));
+                            mark_type(&mut type_ctx, k, c + 3, e.min(be));
                         }
                     }
                     q += 1;
                 }
-                let in_type_ctx = |q: usize| q > b && q - b < type_ctx.len() && type_ctx[q - b];
+                let in_type_ctx = |q: usize| type_ctx[q - k];
                 let in_item = |q: usize| q > b && q - b < in_item.len() && in_item[q - b];
                 for q in k + 2..be {
                     if in_item(q) {
                         continue;
                     }
-                    if !local_at(q) || !is_bound(q) { continue; }
+                    if !local_at(q) { continue; }
                     let typed = type_only(q) || in_type_ctx(q);
+                    if typed && inherited_types && local_tok[q] == NS_TYPE {
+                        local_tok[q] = NS_ANY;
+                    }
+                    if !is_bound(q) { continue; }
                     if let Some(&(decl, ns)) = generic_names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
                         local_tok[q] = generic_mask(q, decl, ns, typed || q < b);
                     } else if !typed && !(is_sym(q + 1, b':') && is_sym(q + 2, b':')) {
