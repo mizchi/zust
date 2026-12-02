@@ -3154,6 +3154,9 @@ impl Program {
         // their headers unify, `impl<B: U> SB<B> for B` and `impl<B: U> SB<B> for &B` do not, B is no &B)
         let mut blanket_items: FxMap<String, Vec<usize>> = Default::default();
         let heads_unify = |p: &Program, a: usize, b: usize| {
+            if sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty() {
+                return true;
+            }
             let key = |sm: &Summary| {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
@@ -3162,7 +3165,7 @@ impl Program {
                 (header, impl_unification_generics(sm))
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
-            (sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty()) || syn_unify(&x, &gx, &y, &gy, &mut vec![])
+            syn_unify(&x, &gx, &y, &gy, &mut vec![])
         };
         let mut blanket_overlaps = |p: &Program, tr: &String, ii: usize| {
             let l = blanket_items.entry(tr.clone()).or_default();
@@ -12292,9 +12295,11 @@ impl Program {
                 return Some(i);
             }
         }
-        let std_path_alias = n == 4 && name(0) == "std" && matches!((name(1), name(2)), ("path", "Path") | ("ffi", "OsStr"))
-            || n >= 2 && self.std_text_alias(name(n - 2))
-                && self.aliases.get(name(n - 2)).is_none_or(|(_, ty)| matches!(ty, TySyn::Str));
+        let std_path_alias = n >= 2
+            && matches!((name(n - 2), name(n - 1)), ("Path" | "OsStr", "new") | ("OsStr", "from_encoded_bytes_unchecked"))
+            && (n == 4 && name(0) == "std" && matches!((name(1), name(2)), ("path", "Path") | ("ffi", "OsStr"))
+                || !self.struct_index.contains_key(name(n - 2))
+                    && self.aliases.get(name(n - 2)).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)));
         // `std::collections::HashMap::new` and the like are `HashMap::new`
         if n >= 3 && !std_path_alias && matches!(name(0), "core" | "std" | "alloc") {
             let ty = name(n - 2);
