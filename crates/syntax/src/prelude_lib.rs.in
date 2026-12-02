@@ -9619,16 +9619,20 @@ pub fn __core_stdout() -> Stdout {
 
 // (the threads' hook, set by the first thread spawned (__exr_thread_hook; a program with no threads has none, and
 // does what it did before there were threads): 0 a panic's "thread '..' panicked", 2 / 3 take / let go the lock of
-// stdout (so that another thread's output does not cut into a print, as std's stdout lock), 4 the end of a panic)
+// stdout, 4 the end of a panic, and 5 / 6 take / let go the lock of stderr)
 static mut __EXR_THREAD_HOOK: Option<fn(u32) -> bool> = None;
 
-// The stdout lock, reentrant as std's: a StdoutLock's thread prints through it. The owner is the thread's context, 1 for
-// the main thread (also before any spawn: a StdoutLock taken then keeps stdout through a spawn in its life)
-static mut __EXR_OUT_LOCK: u32 = 0;
-static mut __EXR_OUT_OWNER: usize = 0;
-static mut __EXR_OUT_DEPTH: u32 = 0;
+// Each output stream is independently reentrant, including a lock taken before the first thread is spawned.
+struct __ExrOutputLock {
+    word: u32,
+    owner: usize,
+    depth: u32,
+}
 
-fn __exr_out_me() -> usize {
+static mut __EXR_OUT_LOCK: __ExrOutputLock = __ExrOutputLock { word: 0, owner: 0, depth: 0 };
+static mut __EXR_ERR_LOCK: __ExrOutputLock = __ExrOutputLock { word: 0, owner: 0, depth: 0 };
+
+fn __exr_output_owner() -> usize {
     unsafe {
         if __exr_atomic_load(&mut __EXR_TLS_READY as *mut u32) == 0 {
             return 1;
@@ -9638,34 +9642,60 @@ fn __exr_out_me() -> usize {
     }
 }
 
-fn __exr_out_take() {
-    let me = __exr_out_me();
+fn __exr_output_take(lock: *mut __ExrOutputLock) {
+    let me = __exr_output_owner();
     unsafe {
-        let owner = &mut __EXR_OUT_OWNER as *mut usize;
+        let owner = &mut (*lock).owner as *mut usize;
         if __exr_atomic_load(owner) == me {
-            __EXR_OUT_DEPTH += 1;
+            (*lock).depth += 1;
         } else {
-            __exr_lock(&mut __EXR_OUT_LOCK as *mut u32);
+            __exr_lock(&mut (*lock).word as *mut u32);
             __exr_atomic_store(owner, me);
-            __EXR_OUT_DEPTH = 1;
+            (*lock).depth = 1;
         }
     }
 }
 
-// (only by the thread that holds it: another one's release changes nothing)
-fn __exr_out_give() {
-    let me = __exr_out_me();
+fn __exr_output_give(lock: *mut __ExrOutputLock) {
+    let me = __exr_output_owner();
     unsafe {
-        let owner = &mut __EXR_OUT_OWNER as *mut usize;
-        if __exr_atomic_load(owner) != me || __EXR_OUT_DEPTH == 0 {
+        let owner = &mut (*lock).owner as *mut usize;
+        if __exr_atomic_load(owner) != me || (*lock).depth == 0 {
             return;
         }
-        __EXR_OUT_DEPTH -= 1;
-        if __EXR_OUT_DEPTH == 0 {
+        (*lock).depth -= 1;
+        if (*lock).depth == 0 {
             __exr_atomic_store(owner, 0);
-            __exr_unlock(&mut __EXR_OUT_LOCK as *mut u32);
+            __exr_unlock(&mut (*lock).word as *mut u32);
         }
     }
+}
+
+fn __exr_output_release_owned(lock: *mut __ExrOutputLock, thread: usize) {
+    unsafe {
+        let owner = &mut (*lock).owner as *mut usize;
+        if __exr_atomic_load(owner) == thread {
+            (*lock).depth = 0;
+            __exr_atomic_store(owner, 0);
+            __exr_unlock(&mut (*lock).word as *mut u32);
+        }
+    }
+}
+
+fn __exr_out_take() {
+    __exr_output_take(unsafe { &mut __EXR_OUT_LOCK as *mut __ExrOutputLock });
+}
+
+fn __exr_out_give() {
+    __exr_output_give(unsafe { &mut __EXR_OUT_LOCK as *mut __ExrOutputLock });
+}
+
+fn __exr_err_take() {
+    __exr_output_take(unsafe { &mut __EXR_ERR_LOCK as *mut __ExrOutputLock });
+}
+
+fn __exr_err_give() {
+    __exr_output_give(unsafe { &mut __EXR_ERR_LOCK as *mut __ExrOutputLock });
 }
 
 fn __exr_out_str<G>(s: &str) {
@@ -9778,6 +9808,7 @@ pub fn __core_stderr() -> Stderr {
 }
 
 fn __exr_err_bytes<G>(buf: &[u8]) -> Result<usize, IoError> {
+    let _guard = __core_stderr().lock();
     loop {
         let n = unsafe { __exr_write(2, buf.as_ptr(), buf.len()) };
         if n >= 0 {
@@ -9791,6 +9822,7 @@ fn __exr_err_bytes<G>(buf: &[u8]) -> Result<usize, IoError> {
 }
 
 fn __exr_err_all<G>(buf: &[u8]) -> Result<(), IoError> {
+    let _guard = __core_stderr().lock();
     let mut at = 0;
     while at < buf.len() {
         let n = __exr_err_bytes::<()>(&buf[at..])?;
@@ -9804,13 +9836,22 @@ fn __exr_err_all<G>(buf: &[u8]) -> Result<(), IoError> {
 
 impl Stderr {
     pub fn lock(&self) -> StderrLock {
-        StderrLock { _x: 0 }
+        __exr_err_take();
+        StderrLock { _x: 1 }
     }
     pub fn write_str(&mut self, s: &str) -> Result<(), IoError> {
         __exr_err_all::<()>(s.as_bytes())
     }
     pub fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
+    }
+}
+
+impl Drop for StderrLock {
+    fn drop(&mut self) {
+        if self._x == 1 {
+            __exr_err_give();
+        }
     }
 }
 
@@ -9827,11 +9868,17 @@ impl Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         __exr_err_bytes::<()>(buf)
     }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        __exr_err_all::<()>(buf)
+    }
 }
 
 impl Write for StderrLock {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         __exr_err_bytes::<()>(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        __exr_err_all::<()>(buf)
     }
 }
 
@@ -10381,9 +10428,12 @@ pub fn __core_process_abort() -> ! {
 }
 
 fn __exr_eprint<G>(s: &String) {
+    let hook = unsafe { __EXR_THREAD_HOOK };
+    if let Some(f) = hook { f(5); }
     unsafe {
         __exr_write(2, s.vec.ptr as *const u8, s.vec.len);
     }
+    if let Some(f) = hook { f(6); }
 }
 
 unsafe extern "C" {
@@ -12151,7 +12201,7 @@ pub fn __exr_tls_made<T>(k: &__TlsKey) {
 static mut __EXR_PANICKED: u32 = 0;
 
 // __EXR_THREAD_HOOK (set by the first spawn). 0: "thread '<unnamed>' panicked" in a spawned thread ('main' in the
-// main one); 2 / 3: the lock of stdout; 4: std's note on RUST_BACKTRACE, with the first panic only, then a spawned
+// main one); 2 / 3: the lock of stdout; 5 / 6: the lock of stderr; 4: std's note on RUST_BACKTRACE, then a spawned
 // thread's panic marks its packet, runs its thread_local! drops and ends the thread (pthread_exit, which does not
 // return); the main thread's goes on to exit(101)
 fn __exr_thread_hook(q: u32) -> bool {
@@ -12163,6 +12213,14 @@ fn __exr_thread_hook(q: u32) -> bool {
         }
         if q == 3 {
             __exr_out_give();
+            return true;
+        }
+        if q == 5 {
+            __exr_err_take();
+            return true;
+        }
+        if q == 6 {
+            __exr_err_give();
             return true;
         }
         if q == 0 {
@@ -12190,12 +12248,9 @@ fn __exr_thread_hook(q: u32) -> bool {
             __exr_err_str::<()>("fatal runtime error: thread local panicked on drop, aborting\n");
             __exr_abort();
         }
-        // (a StdoutLock it holds is let go, as std's guard would be on unwinding)
-        if __exr_atomic_load(&mut __EXR_OUT_OWNER as *mut usize) == c as usize {
-            __EXR_OUT_DEPTH = 0;
-            __exr_atomic_store(&mut __EXR_OUT_OWNER as *mut usize, 0);
-            __exr_unlock(&mut __EXR_OUT_LOCK as *mut u32);
-        }
+        // Release any output guards the panicking thread owned.
+        __exr_output_release_owned(&mut __EXR_OUT_LOCK as *mut __ExrOutputLock, c as usize);
+        __exr_output_release_owned(&mut __EXR_ERR_LOCK as *mut __ExrOutputLock, c as usize);
         // (the Onces this thread was running: poisoned, and their waiters woken)
         while let Some(o) = (*c).onces.pop() {
             __exr_atomic_store(o, 4);
