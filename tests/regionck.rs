@@ -8539,6 +8539,18 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
 }
 
 #[test]
+fn method_signatures_compare_anonymous_dyn_arguments() {
+    let header = "trait T<'a> {} struct S;\n";
+    let source = |decl, imp| format!("{header}trait M {{ fn f(&self, x: &dyn T<{decl}>); }}\nimpl M for S {{ fn f(&self, x: &dyn T<{imp}>) {{}} }}\nfn main() {{}}");
+    errors_at(&source("'_", "'static"), &[(3, "item signature doesn't match")], "an anonymous trait argument is independent");
+    errors_at(&source("'static", "'_"), &[], "an anonymous impl trait argument may instantiate to static");
+    errors_at(&source("'_", "'_"), &[], "both signatures may elide the same trait argument");
+
+    let pair = "trait P<'a, 'b> {} struct S;\ntrait M { fn f(&self, x: &dyn P<'_, '_>); }\nimpl M for S { fn f<'a>(&self, x: &dyn P<'a, 'a>) {} }\nfn main() {}";
+    errors_at(pair, &[(3, "item signature doesn't match")], "two anonymous trait arguments supply distinct regions");
+}
+
+#[test]
 fn nested_boxes_preserve_elided_dyn_lifetimes() {
     let head = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\n";
     errors_at(&format!("{head}fn f<'a>() -> Box<dyn T<'a>> {{ let inner: Box<dyn T> = Box::new(S); inner }}\nfn main() {{}}"), &[], "a Box constructor preserves inference of its object arguments");

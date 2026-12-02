@@ -7249,8 +7249,25 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
     // (the trait's type parameters as the impl's header gives them: `To` of `fn get_relation(&self) -> To` is the
     // header's `&ProofReader` in `impl HaveRelationship<&ProofReader> for Article`)
     let hdr = header_targs(prog, ms, mr);
-    // (nothing written on either side, nor in the header: every region is elided the same way)
-    if dr.is_none() && mr.is_none() && hdr.is_none() {
+    // Named trait arguments are marked in the region codes. Anonymous and
+    // static arguments can be present solely in the type name.
+    fn written_dyn_region(prog: &Program, ty: Ty, depth: u8) -> bool {
+        if depth > 24 { return false; }
+        match ty {
+            Ty::Dyn(name) => name.contains('\''),
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner)
+            | Ty::Slice(inner) | Ty::Array(inner, _) => written_dyn_region(prog, *inner, depth + 1),
+            Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&arg| written_dyn_region(prog, arg, depth + 1)),
+            _ => false,
+        }
+    }
+    let different_object_regions = |decl: Ty, imp: Ty| {
+        decl != imp && written_dyn_region(prog, decl, 0) && written_dyn_region(prog, imp, 0)
+    };
+    if dr.is_none() && mr.is_none() && hdr.is_none()
+        && !ds.params.iter().zip(&ms.params).any(|(&d, &m)| different_object_regions(d, m))
+        && !different_object_regions(ds.ret, ms.ret)
+    {
         return false;
     }
     if !ds.comparable_method_regions() || !ms.comparable_method_regions() {
@@ -7285,14 +7302,21 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
     // The object region is in its tree. Its trait arguments remain in the type
     // name and are invariant, so add their equalities to the same region graph.
     let dyn_args = |rg: &mut RgSt, i, dt, mt, d_el, m_el| {
-        if ![codes(dr, i), codes(mr, i)].into_iter().flatten().any(|c| c.contains(&R_DYN_ARGS)) {
+        let named = [codes(dr, i), codes(mr, i)].into_iter().flatten().any(|c| c.contains(&R_DYN_ARGS));
+        if !named && !different_object_regions(dt, mt) {
             return Vec::new();
         }
+        let input = i < ds.params.len();
         let dt = dyn_arg_tokens(&prog.tn(dt));
         let mt = dyn_arg_tokens(&prog.tn(mt));
-        let lifetime = |name: &str, r: Option<&RSigSyn>, lts: &[u32], elided| {
+        let lifetime = |rg: &mut RgSt, name: &str, r: Option<&RSigSyn>, lts: &[u32], elided, universal| {
             match name {
                 "'static" => Some(STATIC),
+                "'_" if input => {
+                    let region = rg.var();
+                    if universal { rg.univ.push((region, "'_".to_string())); }
+                    Some(region)
+                }
                 "'_" => elided,
                 _ => r?.lts.iter().position(|l| l == name).and_then(|i| lts.get(i).copied()),
             }
@@ -7305,7 +7329,7 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         let mut pairs = Vec::new();
         for ((d, di), (m, mi)) in dt.iter().zip(&mt) {
             if !di || !mi || !d.starts_with('\'') || !m.starts_with('\'') { continue; }
-            if let (Some(d), Some(m)) = (lifetime(d, dr, &dl, d_el), lifetime(m, mr, &ml, m_el)) {
+            if let (Some(d), Some(m)) = (lifetime(rg, d, dr, &dl, d_el, true), lifetime(rg, m, mr, &ml, m_el, false)) {
                 rg.constrain(d, m, Var::Inv, sp);
                 pairs.push((d, m));
             }
