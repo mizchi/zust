@@ -23,6 +23,7 @@ fn main() {
     local_items();
     value_and_module_imports::run();
     same_named_associated_item::run();
+    chained_standard_imports::run();
 }
 
 fn imported() {
@@ -82,5 +83,21 @@ mod same_named_associated_item {
     pub fn run() {
         assert_eq!(S::run(), 19);
         assert_eq!(S::spin_loop_hint(), 23);
+    }
+}
+
+mod chained_standard_imports {
+    use std::sync;
+    use sync::atomic;
+    use atomic::spin_loop_hint as hint;
+
+    pub fn run() {
+        hint();
+        atomic::spin_loop_hint();
+        {
+            use core::sync as threaded;
+            use threaded::atomic::*;
+            spin_loop_hint();
+        }
     }
 }

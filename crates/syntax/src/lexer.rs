@@ -4824,6 +4824,9 @@ fn renames_std(src: &str) -> bool {
     if !["use ", "use\n", "use\t", "use\r", "use\x0c"].iter().any(|kw| src.contains(kw)) {
         return false;
     }
+    if src.contains("spin_loop_hint") && src.contains("sync") {
+        return true;
+    }
     let b = src.as_bytes();
     let mut off = 0;
     for line in src.split('\n') {
@@ -5305,6 +5308,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         }
     }
     let mut explicit_atomic_imports = Vec::new();
+    let mut sync_uses = Vec::new();
+    let uses_spin_hint = src.contains("spin_loop_hint");
     let mut k = 0;
     while k < toks.len() {
         if !is_id(k, b"use") {
@@ -5324,6 +5329,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let block = block_of[k];
         let lead = use_lead(k);
         for (i, (path, local)) in items.into_iter().enumerate() {
+            if uses_spin_hint && !matches!(local.as_slice(), b"*" | b"_") && path.len() >= 2 {
+                sync_uses.push((k, path.clone(), local.clone()));
+            }
             if matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
                 explicit_atomic_imports.push((k, path.clone(), local.clone(), selfs.contains(&i)));
             }
@@ -5614,10 +5622,53 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
     let final_globs = globs.clone();
     let use_names = names_with!(&final_globs, &no_imports);
+    // Follow module imports through other imports of std/core sync and atomic.
+    let module_block = |sc: usize| if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
+    let resolve_sync = |at: usize, path: &[Vec<u8>], leading: bool, names: &Names<'_>, aliases: &LMap<(usize, Vec<u8>), Vec<Vec<u8>>>| -> Option<Vec<Vec<u8>>> {
+        let (first, tail) = path.split_first()?;
+        if matches!(first.as_slice(), b"std" | b"core") {
+            return tail.first().is_some_and(|p| p == b"sync").then(|| path.to_vec());
+        }
+        if leading { return None; }
+        let sc = scope_of(at);
+        for cut in (1..path.len()).rev() {
+            if let Some(m) = resolve_path(sc, &path[..cut], at, names, false) {
+                let mut full = aliases.get(&(module_block(m), path[cut].clone()))?.clone();
+                full.extend_from_slice(&path[cut + 1..]);
+                return Some(full);
+            }
+        }
+        let own = module_block(sc);
+        let mut block = block_of[at];
+        loop {
+            if let Some(full) = aliases.get(&(block, first.clone())) {
+                let mut full = full.clone();
+                full.extend_from_slice(tail);
+                return Some(full);
+            }
+            if block == own || block == usize::MAX { break; }
+            block = block_of[block];
+        }
+        None
+    };
+    let mut sync_aliases = LMap::default();
+    loop {
+        let before = sync_aliases.len();
+        for (at, path, local) in &sync_uses {
+            let key = (block_of[*at], local.clone());
+            if sync_aliases.contains_key(&key) { continue; }
+            let Some(full) = resolve_sync(*at, path, use_lead(*at), &use_names, &sync_aliases) else { continue; };
+            if full.len() == 2 || full.len() == 3 && full[2] == b"atomic" {
+                sync_aliases.insert(key, full);
+            }
+        }
+        if sync_aliases.len() == before { break; }
+    }
     // Resolve the explicit imports before adding the fallback names from std globs.
     let mut atomic_import_ns = LMap::default();
     for (at, path, local, self_item) in explicit_atomic_imports {
         let sc = scope_of(at);
+        let path = resolve_sync(at, &path, use_lead(at), &use_names, &sync_aliases).unwrap_or(path);
         let Some((name, parent)) = path.split_last() else { continue; };
         let lead = use_lead(at);
         let ns = if self_item || resolve_path(sc, &path, at, &use_names, lead).is_some() {
@@ -5649,6 +5700,13 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let mut items = vec![];
         let mut selfs = vec![];
         use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
+        if !sync_aliases.is_empty() {
+            for (path, _) in &mut items {
+                if let Some(full) = resolve_sync(k, path, use_lead(k), &use_names, &sync_aliases) {
+                    *path = full;
+                }
+            }
+        }
         // Qualify the atomic hint and its module when a std glob brings that name into this scope.
         // An item or an explicit import in the same scope takes precedence over the glob.
         let glob_items: Vec<_> = items.iter().filter_map(|(path, local)| {
@@ -6016,6 +6074,15 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         while jj < j {
             jj += 3;
             segs.push(tok(jj).to_vec());
+        }
+        if segs.last().is_some_and(|n| n == b"spin_loop_hint")
+            && !sync_aliases.is_empty()
+            && let Some(full) = resolve_sync(k, &segs, leading, &names, &sync_aliases)
+            && full.len() == 4 && full[2] == b"atomic" && full != segs
+        {
+            repl.push((k, j, full.join(&b"::"[..])));
+            k = j + 1;
+            continue;
         }
         let sc = scope_of(k);
         let block_type = !leading && !block_types.is_empty() && block_types.get(tok(k)).is_some_and(|defs| {
