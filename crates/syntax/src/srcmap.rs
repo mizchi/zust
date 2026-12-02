@@ -686,15 +686,12 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, 
         }
         if j >= 1 && is_sym(j - 1, b'#') {
             let attr = &src[toks[j].1..toks[b - 1].2];
-            if attr.contains("cfg") && attr.contains("test") {
-                cfg_test = true;
-            }
             // (`#[path = "bool.rs"]`: the file to read, relative to this file's directory)
             let a = attr.trim_start_matches('[').trim();
             // (a false cfg the cfg pass left: in a macro call's arguments, beside the cfg the macro adds. tokio's
             //  `cfg_not_sync! { #[cfg(any(feature = "rt", ..))] pub(crate) mod notify; }`)
             let pred = a.strip_prefix("cfg").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.trim_end().strip_suffix(']')).and_then(|r| r.trim_end().strip_suffix(')'));
-            if pred.is_some_and(|p| !crate::cfg::cfg_holds(p, cfg)) {
+            if pred.is_some_and(|p| p.trim() == "test" || crate::cfg::cfg_check(p).is_ok() && !crate::cfg::cfg_holds(p, cfg)) {
                 cfg_test = true;
             }
             if let Some(r) = a.strip_prefix("path") {
@@ -940,6 +937,15 @@ mod circular_tests {
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         assert!(src.contains("plain_fn"), "{src}");
         assert!(!src.contains("fancy_fn"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_metavariable_keeps_module_until_expansion() {
+        let main = "mod inner { macro_rules! declare { ($p:meta) => { #[cfg($p)] mod child; }; } declare!(all()); } fn main() {}";
+        let dir = tmp_crate("cfg_macro_meta", &[("main.rs", main), ("inner/child.rs", "pub fn expanded_child() {}")]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        assert!(src.contains("expanded_child"), "{src}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
