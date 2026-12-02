@@ -534,6 +534,7 @@ impl<'p> Cx<'p> {
             env_rigid: false,
             ret_call: None,
             dst_hint: None,
+            unsize_to: None,
             adt_targs: None,
             peek_ret: None,
             frefs: HashMap::default(),
@@ -1461,6 +1462,11 @@ pub struct Cx<'p> {
     pub ret_call: Option<usize>,
     /// call_fn の入口で取る: この呼び出しの戻り値を書く先
     pub dst_hint: Option<Value>,
+    /// The unsized type a path call's value is coerced to (`Box::new(iter::empty())` where a `Box<dyn Iterator<Item =
+    /// u8>>` is expected, or `Box::new(NoDrop::new(iter::empty()))` where `Box<NoDrop<dyn IterTrait<'a, T>>>` is (syn's
+    /// punctuated.rs)): its trait object's bindings solve the callee's type parameters the arguments do not. Taken at
+    /// call_fn's entry
+    pub unsize_to: Option<Ty>,
     /// `Ok::<_, ()>(x)`: the turbofish's type arguments (None for `_`), for the next adt_value
     pub adt_targs: Option<Vec<Option<Ty>>>,
     /// The type inference's type of a generic method call nothing expects a type of (callee, type): resolve_call's

@@ -2284,7 +2284,15 @@ impl Cx<'_> {
                 Some(GArg::Ty(t)) if p.segs[n - 2].args.len() == 1 => Some(self.parse_ty(t)?),
                 _ => inner,
             };
-            let (v, t) = self.expr(&cargs[0], inner)?;
+            // (a call whose value is coerced to an unsized type: what it is coerced to solves its type parameters)
+            if let (None, Some(Ty::Box(u)), Expr::Call(..)) = (inner, expected, crate::acg::strip_paren(&cargs[0])) {
+                if u.is_unsized() {
+                    self.unsize_to = Some(*u);
+                }
+            }
+            let r = self.expr(&cargs[0], inner);
+            self.unsize_to = None;
+            let (v, t) = r?;
             if t == Ty::Never {
                 return Ok(Some((None, Ty::Never)));
             }

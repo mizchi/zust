@@ -5852,6 +5852,7 @@ impl Cx<'_> {
         }
         // (戻り値を書く先: 引数の中の呼び出しには渡さない)
         let hint = self.dst_hint.take();
+        let unsize_to = self.unsize_to.take();
         let id0 = id;
         let id = self.pick_overload(id, recv.map(|r| r.1), args, expected);
         // (E0133 was checked on the fn found before the overload was chosen: an `unsafe fn` chosen in its place, by
@@ -6420,7 +6421,18 @@ impl Cx<'_> {
                 }
                 _ => None,
             };
+            // (a type parameter the call's result is coerced to an unsized type at: `NoDrop::new(iter::empty())` where
+            // a `NoDrop<dyn IterTrait<'a, T>>` is wanted gives the argument for T that object to be coerced to)
+            if let (Some(u), Ty::Param(g), Expr::Call(..)) = (unsize_to, pt, strip_paren(a)) {
+                if sol.get(g as usize).is_some_and(|s| s.is_none()) {
+                    let mut us = vec![None; sol.len()];
+                    if self.prog.match_ty(sig0.ret, u, &mut us) {
+                        self.unsize_to = us[g as usize].filter(|t| matches!(t, Ty::Dyn(_)));
+                    }
+                }
+            }
             let r = self.expr(a, exp);
+            self.unsize_to = None;
             self.fn_value_bound = None;
             if apart {
                 let srcs = self.bk_frame_end_quiet();
@@ -6859,6 +6871,13 @@ impl Cx<'_> {
         let sol_rg = if self.rg_on() { Some(sol0.clone()) } else { None };
         let explicit = turbofish.is_some_and(|t| t.iter().any(|a| matches!(a, GArg::Ty(_))));
         let prev = crate::traits::EXPLICIT_ARGS.with(|e| e.replace(explicit));
+        // (its type parameters the arguments left: from the trait object the result is coerced to, by an impl whose
+        // associated type is what the object binds (`iter::empty()` as a `dyn Iterator<Item = &'a T>`: `impl<T>
+        // Iterator for Empty<T> { type Item = T; }` gives `T = &'a T`))
+        let mut sol0 = sol0;
+        if let (Some(Ty::Dyn(d)), true) = (unsize_to, sol0.iter().any(|s| s.is_none())) {
+            self.sol_from_dyn_bindings(d, sig0.ret, &mut sol0);
+        }
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;

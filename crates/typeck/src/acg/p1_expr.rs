@@ -4668,6 +4668,61 @@ impl Cx<'_> {
         out
     }
 
+    /// The bindings of a trait object, its own (`dyn Tr<Out = u32>`) and those its trait's supertraits write with the
+    /// object's arguments (`trait IterTrait<'a, T>: Iterator<Item = &'a T>` gives `dyn IterTrait<'a, u8>` `Item = &'a u8`)
+    pub(crate) fn dyn_all_bindings(&mut self, tr_full: &str) -> Vec<(String, Ty)> {
+        let mut binds = self.dyn_bindings(tr_full);
+        let obj = crate::types::dyn_autos(tr_full).0;
+        let head = obj.split('<').next().unwrap_or(&obj).trim().to_string();
+        let trn = head.rsplit("::").next().unwrap_or(&head).to_string();
+        let Some((tps, sups)) = self.prog.trait_super_binds.get(&head).or_else(|| self.prog.trait_super_binds.get(&trn)).cloned() else { return binds };
+        let inner = obj.split_once('<').map(|x| x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).unwrap_or("");
+        let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
+        for s in &sups {
+            let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
+                Some(i) => oargs.get(i).copied(),
+                None => Some(tok),
+            }).collect();
+            if let Some(text) = text {
+                for b in self.dyn_bindings(&text.join(" ")) {
+                    if !binds.iter().any(|x| x.0 == b.0) {
+                        binds.push(b);
+                    }
+                }
+            }
+        }
+        binds
+    }
+
+    /// A generic callee's type parameters its result `ret` fixes once it is coerced to the object `dyn d`: by an impl
+    /// for ret's type whose associated type is what the object binds (`Empty<T>` as a `dyn Iterator<Item = u8>`)
+    pub(crate) fn sol_from_dyn_bindings(&mut self, d: &str, ret: Ty, sol: &mut Vec<Option<Ty>>) {
+        let binds = self.dyn_all_bindings(d);
+        for (name, x) in binds {
+            if self.prog.has_param(x) || has_hole(self.prog, x) {
+                continue;
+            }
+            let found = self.prog.assocs.iter().filter(|a| a.name == name && a.ngat == 0 && !matches!(a.self_ty, Ty::Param(_))).find_map(|a| {
+                let mut isol = vec![None; a.ngen];
+                if !self.prog.match_ty(a.value, x, &mut isol) {
+                    return None;
+                }
+                let st = self.prog.partial_subst(a.self_ty, &isol);
+                if self.prog.has_param(st) {
+                    return None;
+                }
+                let mut s2 = sol.clone();
+                self.prog.match_ty(ret, st, &mut s2).then_some(s2)
+            });
+            if let Some(s2) = found {
+                *sol = s2;
+                if sol.iter().all(|s| s.is_some()) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// A call of `&dyn Fn(A) -> B` (vtable entry 0 is the closure body)
     pub(crate) fn dyn_fn_call(&mut self, fat: Value, s: &str, args: &[&Expr], span: Sp) -> R<V> {
         let (ps, r) = self.dyn_fn_sig(s).or_else(|e| err(span, e))?;

@@ -3641,6 +3641,24 @@ impl<T> Iterator for __IterEmpty<T> {
     fn next(&mut self) -> Option<T> {
         None
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+}
+// (std's Empty is double-ended, exact-size and Clone for any T: syn's punctuated.rs boxes one as a `dyn IterTrait`)
+impl<T> __IterEmpty<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        None
+    }
+    pub fn clone(&self) -> __IterEmpty<T> {
+        __IterEmpty { _p: PhantomData }
+    }
+}
+// (std's: no bound on T)
+impl<T> ExactSizeIterator for __IterEmpty<T> {
+    fn len(&self) -> usize {
+        0
+    }
 }
 pub type Empty<T> = __IterEmpty<T>;
 pub fn __core_empty<T>() -> __IterEmpty<T> {
@@ -4466,6 +4484,10 @@ impl<T> Iter<T> {
         } else {
             None
         }
+    }
+    // (std's slice::Iter is Clone for any T: `I: Clone` of syn's punctuated.rs `IterTrait` blanket impl)
+    pub fn clone(&self) -> Iter<T> {
+        Iter { ptr: self.ptr, len: self.len, i: self.i }
     }
 }
 

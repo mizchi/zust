@@ -4193,6 +4193,16 @@ impl Program {
                 Some(true)
             }
             (Ty::Ref(true, i), "ExactSizeIterator") => Some(self.implements(*i, tr)),
+            // (and std's DoubleEndedIterator of those whose `next_back` the prelude gives as their own method (iter::Empty,
+            // which syn's punctuated.rs boxes as a `dyn IterTrait` through a blanket impl bounded by it))
+            (Ty::Struct(sid), "DoubleEndedIterator")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "next").is_some()
+                    && self.method(sid, "next_back").is_some() =>
+            {
+                Some(true)
+            }
             // (`&T: Deref`, `&mut T: DerefMut`; std's Deref of its strings, collections, smart pointers and guards,
             // which the prelude gives inherent methods instead of an impl (`String: Deref<Target = str>`, `Vec<T>:
             // DerefMut`, `Rc<T>: Deref` but not DerefMut). A supertrait's goal, `unsafe impl StableDeref for String`)
