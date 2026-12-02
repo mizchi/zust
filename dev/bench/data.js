@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796236762820,
+  "lastUpdate": 1796236768786,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -231264,6 +231264,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ee93b46ddb44d8f2bb7d95df57e76d518bc15620"
         },
         "date": 1796233734009,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2038,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 109,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b68da5bbef6f9fe76230763159acb2c0aff98429",
+          "message": "Merge pull request #653 from mizchi/fix/readdir-propagate-io-errors\n\nPropagate directory enumeration errors",
+          "timestamp": "2026-12-03T03:22:09+09:00",
+          "tree_id": "e2f26e821e7a3daa8cefd1b3de371e181a6e28ab",
+          "url": "https://github.com/mizchi/zust/commit/b68da5bbef6f9fe76230763159acb2c0aff98429"
+        },
+        "date": 1796236767421,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
