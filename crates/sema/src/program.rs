@@ -91,6 +91,31 @@ impl FnSig {
     pub fn is_generic(&self) -> bool {
         !self.generics.is_empty()
     }
+
+    /// Whether the method's regions can be compared with the corresponding trait signature.
+    pub fn comparable_method_regions(&self) -> bool {
+        self.regions.as_deref().is_none_or(|r| {
+            let region = |c: u8| {
+                matches!(c, R_STATIC | R_ELIDED | R_ELIDED_ADT | R_DYN_DEFAULT)
+                    || (c >= r.outer && (c as usize) < r.lts.len())
+            };
+            r.outlives.is_empty() && r.ty_outlives.is_empty() && r.slots.iter().all(|codes| {
+                let mut codes = codes.as_slice();
+                while let Some((&code, rest)) = codes.split_first() {
+                    if code == R_DYN_ARGS {
+                        let Some((&len, args)) = rest.split_first() else { return false; };
+                        let Some((args, next)) = args.split_at_checked(len as usize) else { return false; };
+                        if !args.iter().copied().all(region) { return false; }
+                        codes = next;
+                    } else {
+                        if !region(code) { return false; }
+                        codes = rest;
+                    }
+                }
+                true
+            })
+        })
+    }
 }
 
 /// The environment for resolving type names in a fn body (`Self` and the type parameters)
@@ -11653,76 +11678,26 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
     if !own(&ds.generics) || !own(&ms.generics) || tr.contains('<') {
         return None;
     }
-    let concrete = |t: Ty| !p.has_param(t) && !p.tn(t).contains("Self");
-    // Number method-bound lifetime names by first occurrence across the signature.
-    // One signature-wide order preserves relationships between different parameters.
-    let canonical = |sig: &FnSig| {
-        let mut order = Vec::new();
-        let mut ordinary = Vec::new();
-        let regions = sig.regions.as_deref();
-        // Ordinary references, including the receiver, also bind relationships
-        // that must survive the renaming of trait-object arguments.
-        if let Some(r) = regions {
-            for codes in &r.slots {
-                let mut slots = Vec::new();
-                let mut i = 0;
-                while let Some(&code) = codes.get(i) {
-                    if code == crate::types::R_DYN_ARGS {
-                        i += 2 + codes.get(i + 1).copied().unwrap_or(0) as usize;
-                        continue;
-                    }
-                    i += 1;
-                    let slot = if code == crate::types::R_STATIC {
-                        Some(usize::MAX)
-                    } else if code >= r.outer && let Some(name) = r.lts.get(code as usize) {
-                        Some(order.iter().position(|l| l == name).unwrap_or_else(|| {
-                            order.push(name.clone());
-                            order.len() - 1
-                        }))
-                    } else { None };
-                    slots.push(slot);
-                }
-                ordinary.push(slots);
-            }
-        }
-        let types = sig.params.iter().chain([&sig.ret]).map(|&ty| {
-            let r = regions?;
-            let name = p.tn(ty);
-            if !name.contains("dyn ") || !name.contains('\'') { return None; }
-            let tokens = crate::parse::tokenize(&name).ok()?;
-            Some(tokens.into_iter().map(|t| {
-                if t.kind == crate::parse::TokKind::Lifetime && r.lts[r.outer as usize..].contains(&t.text) {
-                    let at = order.iter().position(|l| l == &t.text).unwrap_or_else(|| {
-                        order.push(t.text.clone());
-                        order.len() - 1
-                    });
-                    return format!("#{at}");
-                }
-                t.text
-            }).collect::<Vec<_>>())
-        }).collect::<Vec<_>>();
-        (types, ordinary)
-    };
     let k0 = usize::from(ds.has_self);
-    let types = |i| (ds.params.get(i).copied().unwrap_or(ds.ret), ms.params.get(i).copied().unwrap_or(ms.ret));
-    let normalize = (k0..=ds.params.len()).map(types).any(|(a, b)| {
-        a != b && [a, b].into_iter().all(|ty| {
-            let name = p.tn(ty);
-            name.contains("dyn ") && name.contains('\'')
-        })
-    });
-    let normalized = normalize.then(|| (canonical(ds), canonical(ms)));
     let differ = |i| {
-        let (a, b) = types(i);
-        if let Some(((decl, decl_regions), (imp, imp_regions))) = &normalized {
-            let changed = decl[i].as_ref().zip(imp[i].as_ref()).is_some_and(|(a, b)| a != b)
-                || decl_regions.get(i).zip(imp_regions.get(i)).is_some_and(|(x, y)| {
-                    x.len() == y.len() && x.iter().zip(y).any(|(&a, &b)| a.zip(b).is_some_and(|(a, b)| a != b))
-                });
-            if changed { return concrete(a) && concrete(b); }
-            if decl[i].is_some() && imp[i].is_some() { return false; }
+        let a = ds.params.get(i).copied().unwrap_or(ds.ret);
+        let b = ms.params.get(i).copied().unwrap_or(ms.ret);
+        if a == b || p.has_param(a) || p.has_param(b) { return false; }
+        let (an, bn) = (p.tn(a), p.tn(b));
+        // Trait-object arguments retain the spelling of their lifetimes in Ty.
+        // Check their type structure here and compare the regions with the
+        // ordinary reference regions in the method signature checker.
+        if [&an, &bn].into_iter().all(|name| name.contains("dyn ") && name.contains('\''))
+            && ds.comparable_method_regions() && ms.comparable_method_regions()
+            && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
+            && at.len() == bt.len()
+            && at.iter().zip(&bt).all(|(a, b)| {
+                a.text == b.text || a.kind == crate::parse::TokKind::Lifetime && b.kind == crate::parse::TokKind::Lifetime
+            })
+        {
+            return false;
         }
-        a != b && concrete(a) && concrete(b)
+        !an.contains("Self") && !bn.contains("Self")
     };
     if let Some(i) = (k0..ds.params.len()).find(|&i| differ(i)) {
         return Some(format!("p{i}"));

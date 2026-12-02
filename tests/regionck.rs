@@ -8549,15 +8549,28 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
 
     let method = "trait T<'a> {} trait M { fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'b>); } struct S;\n";
     errors_at(&format!("{method}impl M for S {{ fn f<'b, 'a>(&self, x: &dyn T<'a>, y: &dyn T<'b>) {{}} }}\nfn main() {{}}"), &[], "a reordered method binder preserves its lifetime relationships");
-    errors_at(&format!("{method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'a>) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a shared method lifetime differs from two independent ones");
+    errors_at(&format!("{method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'a>) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "a shared method lifetime differs from two independent ones");
 
     let mixed_method = "trait T<'a> {} trait M { fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &'b u8); } struct S;\n";
     errors_at(&format!("{mixed_method}impl M for S {{ fn f<'q, 'p>(&self, x: &dyn T<'p>, y: &'q u8) {{}} }}\nfn main() {{}}"), &[], "reordered lifetimes keep their relationships with ordinary references");
-    errors_at(&format!("{mixed_method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a trait object cannot acquire a relationship with an independent parameter");
+    errors_at(&format!("{mixed_method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "a trait object cannot acquire a relationship with an independent parameter");
 
     let static_method = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>, y: &'a u8); } struct S;\n";
     errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[], "renaming both object and ordinary references preserves their relationship");
-    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'static u8) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a fixed static parameter is distinct from a method lifetime");
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'static u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "a fixed static parameter is distinct from a method lifetime");
+
+
+    let elided = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>, y: &u8); } struct S;\n";
+    errors_at(&format!("{elided}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "an elided parameter is independent of the trait argument");
+    errors_at(&format!("{elided}impl M for S {{ fn f<'a>(&self, x: &dyn T<'a>, y: &'a u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "identical trait-argument spelling does not erase the relationship");
+    errors_at(&format!("{elided}impl M for S {{ fn f<'b, 'c>(&self, x: &dyn T<'b>, y: &'c u8) {{}} }}\nfn main() {{}}"), &[], "an independent elided parameter can be written explicitly");
+    errors_at(&format!("{elided}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'static u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "an elided input cannot be narrowed to static");
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &u8) {{}} }}\nfn main() {{}}"), &[], "the impl may generalize an ordinary input");
+
+    let result = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>) -> &u8; } struct S;\n";
+    errors_at(&format!("{result}impl M for S {{ fn f<'b, 'c>(&'c self, x: &dyn T<'b>) -> &'c u8 {{ &0 }} }}\nfn main() {{}}"), &[], "the receiver may name the region shared with the result");
+    errors_at(&format!("{result}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>) -> &'b u8 {{ &0 }} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "an elided result takes its region from the receiver");
+    errors_at(&format!("{result}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>) -> &'static u8 {{ &0 }} }}\nfn main() {{}}"), &[], "the impl may return a static reference");
 
     let many = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{many}fn f<'b>(s: &S, y: &dyn T<'b>, z: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[], "distinct sources may carry the same named lifetime");

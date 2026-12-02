@@ -7253,12 +7253,7 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
     if dr.is_none() && mr.is_none() && hdr.is_none() {
         return false;
     }
-    let plain = |r: Option<&RSigSyn>| {
-        r.is_none_or(|r| {
-            r.outlives.is_empty() && r.ty_outlives.is_empty() && r.slots.iter().flatten().all(|&c| c == R_STATIC || c == R_ELIDED || c == R_ELIDED_ADT || (c >= r.outer && (c as usize) < r.lts.len()))
-        })
-    };
-    if !plain(dr) || !plain(mr) {
+    if !ds.comparable_method_regions() || !ms.comparable_method_regions() {
         return false;
     }
     fn codes(r: Option<&RSigSyn>, i: usize) -> Option<&[u8]> {
@@ -7287,6 +7282,36 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
     }).collect();
     let ml: Vec<u32> = mr.map(|r| r.lts.as_slice()).unwrap_or(&[]).iter().map(|_| rg.var()).collect();
     let sp = super::SP;
+    // The object region is in its tree. Its trait arguments remain in the type
+    // name and are invariant, so add their equalities to the same region graph.
+    let dyn_args = |rg: &mut RgSt, i, dt, mt, d_el, m_el| {
+        if ![codes(dr, i), codes(mr, i)].into_iter().flatten().any(|c| c.contains(&R_DYN_ARGS)) {
+            return Vec::new();
+        }
+        let dt = dyn_arg_tokens(&prog.tn(dt));
+        let mt = dyn_arg_tokens(&prog.tn(mt));
+        let lifetime = |name: &str, r: Option<&RSigSyn>, lts: &[u32], elided| {
+            match name {
+                "'static" => Some(STATIC),
+                "'_" => elided,
+                _ => r?.lts.iter().position(|l| l == name).and_then(|i| lts.get(i).copied()),
+            }
+        };
+        if dt.len() != mt.len() || !dt.iter().zip(&mt).all(|((d, di), (m, mi))| {
+            d == m || di == mi && d.starts_with('\'') && m.starts_with('\'')
+        }) {
+            return Vec::new();
+        }
+        let mut pairs = Vec::new();
+        for ((d, di), (m, mi)) in dt.iter().zip(&mt) {
+            if !di || !mi || !d.starts_with('\'') || !m.starts_with('\'') { continue; }
+            if let (Some(d), Some(m)) = (lifetime(d, dr, &dl, d_el), lifetime(m, mr, &ml, m_el)) {
+                rg.constrain(d, m, Var::Inv, sp);
+                pairs.push((d, m));
+            }
+        }
+        pairs
+    };
     let (mut d_in, mut m_in): (Vec<u32>, Vec<u32>) = (vec![], vec![]);
     let (mut d_self, mut m_self) = (None, None);
     for i in 0..ds.params.len() {
@@ -7311,6 +7336,10 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         m_in.extend(mtr.iter().copied());
         rg.implied(prog, dt, &dtr, 0);
         rg.relate(prog, mt, &dtr, &mtr, sp);
+        for (d, m) in dyn_args(&mut rg, i, dt, mt, None, None) {
+            d_in.push(d);
+            m_in.push(m);
+        }
     }
     // (the results' elided regions: of `&self`, else of the one region of the parameters)
     let one = |v: &mut Vec<u32>| {
@@ -7334,6 +7363,7 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         return false;
     }
     rg.relate(prog, ms.ret, &mret, &dret, sp);
+    dyn_args(&mut rg, n, ds.ret, ms.ret, d_el, m_el);
     rg.check().is_some()
 }
 
