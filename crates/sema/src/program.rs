@@ -12292,8 +12292,11 @@ impl Program {
                 return Some(i);
             }
         }
+        let std_path_alias = n == 4 && name(0) == "std" && matches!((name(1), name(2)), ("path", "Path") | ("ffi", "OsStr"))
+            || n >= 2 && self.std_text_alias(name(n - 2))
+                && self.aliases.get(name(n - 2)).is_none_or(|(_, ty)| matches!(ty, TySyn::Str));
         // `std::collections::HashMap::new` and the like are `HashMap::new`
-        if n >= 3 && matches!(name(0), "core" | "std" | "alloc") {
+        if n >= 3 && !std_path_alias && matches!(name(0), "core" | "std" | "alloc") {
             let ty = name(n - 2);
             // (`std::cell::Ref::map`: below, as `Ref::map`; `std::vec::Vec::from_raw_parts` as well, when the prelude's
             // helper stands for it)
@@ -12320,9 +12323,10 @@ impl Program {
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
-                ("Path", "new") | ("OsStr", "new") => Some("__exr_path_new"),
+                ("Path" | "OsStr", "new") if std_path_alias => Some("__exr_path_new"),
                 // (an OsStr is a str: its encoded bytes are the text's own)
-                ("OsStr" | "str", "from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
+                ("OsStr", "from_encoded_bytes_unchecked") if std_path_alias => Some("__exr_os_from_bytes"),
+                ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
                 ("env", "args_os") => Some("__exr_env_args"),

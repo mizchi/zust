@@ -52,6 +52,9 @@ fn main() -> std::io::Result<()> {
     let p: &Path = &b;
     println!("{}", takes_path(&b) == takes_path(p));
     let q: PathBuf = p.join(Path::new("c")).join(&PathBuf::from("d"));
+    let mut literal = PathBuf::from("a");
+    literal.push("b");
+    assert_eq!(literal.as_os_str(), Path::new("a").join("b").as_os_str());
     println!("{}", q.ends_with("b.txt/c/d"));
     let stem = b.file_stem().unwrap().to_string_lossy();
     println!("{}", stem);
@@ -69,6 +72,10 @@ fn main() -> std::io::Result<()> {
         println!("[{}]", part);
     }
     println!("{:?}", "x,y,".split_terminator(',').rev().collect::<Vec<_>>());
+    let mut mixed = ",x".split_terminator(',');
+    assert_eq!(mixed.next_back(), Some("x"));
+    assert_eq!(mixed.next(), Some(""));
+    assert_eq!(mixed.next(), None);
     let libs = vec![String::from("ssl")];
     let mut order: Vec<String> = Vec::new();
     for lib in &libs {

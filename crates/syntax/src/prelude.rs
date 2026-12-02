@@ -1491,19 +1491,26 @@ fn box_from_path(src: &str) -> bool {
 }
 
 fn has_fmt_write(source: &str) -> bool {
-    if !crate::lexer::may_have_fmt_write(source) { return false; }
+    crate::lexer::may_have_module_function(source, "fmt", "write") && has_module_function(source, b"fmt", b"write")
+}
+
+fn has_fs_copy(source: &str) -> bool {
+    crate::lexer::may_have_module_function(source, "fs", "copy") && has_module_function(source, b"fs", b"copy")
+}
+
+fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
     (0..tokens.len()).any(|i| {
-        if text(i) != b"fmt" || text(i + 1) != b":" || text(i + 2) != b":" {
+        if text(i) != module || text(i + 1) != b":" || text(i + 2) != b":" {
             return false;
         }
         if text(i + 3) == b"{" {
             return (i + 4..tokens.len()).take_while(|&j| text(j) != b"}")
-                .any(|j| text(j) == b"write" && matches!(text(j - 1), b"{" | b","));
+                .any(|j| text(j) == function && matches!(text(j - 1), b"{" | b","));
         }
-        text(i + 3) == b"write"
+        text(i + 3) == function
     })
 }
 
@@ -2436,8 +2443,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &split_may_use_char_set) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
-    // (`s.split_ascii_whitespace().collect()`: Split's next)
-    if need.contains("split_ascii_whitespace") {
+    // These methods produce Split and can use its Iterator impl directly.
+    if need.contains("split_ascii_whitespace") || need.contains("split_terminator") {
         need.extend(["Iterator", "next"]);
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
@@ -2666,9 +2673,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
-        if sc.has("copy(") {
-            need.insert("__exr_fs_copy");
-        }
+    }
+    if sc.has("fs") && sc.has("copy") && sc.any("fs_copy", &has_fs_copy) {
+        need.insert("__exr_fs_copy");
     }
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
@@ -3593,5 +3600,18 @@ mod fmt_write_tests {
             let items = crate::lexer::split(source).unwrap();
             assert!(super::select(source, &items).contains("fn __fwr"), "{source}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_fs_copy_without_a_literal_call() {
+    for source in [
+        r#"fn f() { std::fs::copy ("a", "b"); }"#,
+        "fn f() { let _ = std::fs /* comment */ ::copy::<&str, &str>; }",
+        "use std::fs::{File, /* comment */ copy as copy_file};",
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");
     }
 }

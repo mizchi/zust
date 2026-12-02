@@ -17866,7 +17866,8 @@ impl Iterator for Split {
         if self.done {
             return None;
         }
-        if (self.mode == 2 || self.mode == 3) && self.i >= self.len {
+        // A reverse split leaves a leading empty field in the range.
+        if self.i >= self.len && (self.mode == 2 || self.mode == 3 && !self.bk) {
             return None;
         }
         // (フィールドをローカルに写して回す: ループの中で self を読み書きしない)

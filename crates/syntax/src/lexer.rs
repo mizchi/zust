@@ -5101,16 +5101,16 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 
 /// fix: 名前を変えて桁がずれた所 (行, 新しいテキストでの桁, その行でそこから後ろのずれの合計)。
 /// 元の桁 = 桁 - ずれ (その行で桁が col 以上の最後の項)
-/// A cheap filter before resolving or tokenizing a possible `fmt::write` path.
-pub(crate) fn may_have_fmt_write(src: &str) -> bool {
-    src.match_indices("fmt").any(|(at, fmt)| {
-        let rest = src[at + fmt.len()..].trim_ascii_start();
+/// A cheap filter before resolving or tokenizing a possible module function.
+pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) -> bool {
+    src.match_indices(module).any(|(at, name)| {
+        let rest = src[at + name.len()..].trim_ascii_start();
         let Some(tail) = rest.strip_prefix("::") else {
             return rest.starts_with('/') || rest.strip_prefix(':')
                 .is_some_and(|tail| tail.trim_ascii_start().starts_with([':', '/']));
         };
         let tail = tail.trim_ascii_start();
-        tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with("write")
+        tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with(function)
     })
 }
 
@@ -5159,7 +5159,7 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
-            if words().any(|w| w == "fmt") && may_have_fmt_write(src) {
+            if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
                 return true;
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
