@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796252880507,
+  "lastUpdate": 1796252885208,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -143800,6 +143800,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.773,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "185ca74a289ae0158bb903cfdb9f4a54e3bf35f4",
+          "message": "Merge pull request #674 from mizchi/claude/focused-einstein-oeko82\n\nPath ops, #657 false E0119, and first fixes for serde / syn / tokio",
+          "timestamp": "2026-12-03T07:59:47+09:00",
+          "tree_id": "62a55496fd7d6f16585bb4aa87c0a8fe3cb11231",
+          "url": "https://github.com/mizchi/zust/commit/185ca74a289ae0158bb903cfdb9f4a54e3bf35f4"
+        },
+        "date": 1796252884552,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.797,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.472,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.705,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 32.636,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.496,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.46,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.776,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 362.624,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 190.484,
             "unit": "MiB"
           }
         ]
