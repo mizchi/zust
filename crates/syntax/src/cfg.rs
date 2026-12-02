@@ -231,6 +231,12 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
                 k = m + 1;
                 continue;
             }
+            // (a block in an `if` / `while` condition, `#[cfg(x)] if match a { .. } && b { .. }` (syn's fixup.rs): the
+            //  condition goes on after it, at an operator no statement starts with)
+            if b == b"{" && matches!(t(j), b"if" | b"while") && cond_goes_on(s, toks, m + 1) {
+                k = m + 1;
+                continue;
+            }
             if b == b"{" && !semi_item {
                 // (Things that end with a block. A following `,` is removed too: variants, match arms)
                 return if t(m + 1) == b"," { m + 1 } else { m };
@@ -241,6 +247,21 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
         k += 1;
     }
     toks.len() - 1
+}
+
+/// toks[k] goes on an expression before it, and starts no statement: `&&`, `||`, a comparison, `.`, `?` or `as`
+fn cond_goes_on(s: &[u8], toks: &[Tok], k: usize) -> bool {
+    let Some(&(kind, a, b)) = toks.get(k) else { return false };
+    let w = &s[a..b];
+    if kind != 1 {
+        return w == b"as";
+    }
+    match w {
+        b"." | b"?" | b"<" | b">" => true,
+        b"&" | b"|" | b"=" => joint(s, toks, k, w[0]),
+        b"!" => joint(s, toks, k, b'='),
+        _ => false,
+    }
 }
 
 /// Whether toks[k] is a symbol and the token after it is the symbol `next`, starting where toks[k] ends (`::`, `=>`,

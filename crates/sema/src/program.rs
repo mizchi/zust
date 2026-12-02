@@ -3150,6 +3150,24 @@ impl Program {
         // (the traits of `impl<T> Tr for &T` / `&mut T` (whether mut), and of `impl<T> Tr for T`)
         let mut ref_blankets: HashSet<(String, bool)> = Default::default();
         let mut bare_blankets: HashSet<String> = Default::default();
+        // (the bare and reference blanket impls of each trait, by item: two with trait arguments overlap only when
+        // their headers unify, `impl<B: U> SB<B> for B` and `impl<B: U> SB<B> for &B` do not, B is no &B)
+        let mut blanket_items: FxMap<String, Vec<usize>> = Default::default();
+        let heads_unify = |a: usize, b: usize| {
+            let key = |sm: &Summary| {
+                let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
+                v.extend(sm.impl_trait_args.iter().cloned());
+                (TySyn::Tuple(v), sm.impl_generics.iter().map(|g| g.0.clone()).collect::<Vec<String>>())
+            };
+            let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
+            (sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty()) || syn_unify(&x, &gx, &y, &gy, &mut vec![])
+        };
+        let mut blanket_overlaps = |tr: &String, ii: usize| {
+            let l = blanket_items.entry(tr.clone()).or_default();
+            let r = l.is_empty() || l.iter().any(|&k| heads_unify(k, ii));
+            l.push(ii);
+            r
+        };
         // (impls for Box: (trait, line), checked against blanket impls of the same trait after the loop)
         let mut box_impls: Vec<(String, usize, Option<TySyn>)> = vec![];
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
@@ -3163,7 +3181,8 @@ impl Program {
                 continue;
             };
             // (an impl for a type, not another blanket one: whose where clauses the summary may not keep)
-            if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
+            // (not one for an unsized type, `impl<T> Tr for [T]` / `.. for str` / `.. for dyn A`: the blanket's T is Sized)
+            if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) && !matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_))) {
                 other_impls.push((tr.clone(), it.line));
             }
             // (comparison impls with a right-hand type and impls for arrays / slices are not counted: `==` picks the fn)
@@ -3349,7 +3368,10 @@ impl Program {
                 if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
                     // (its self type when it has no parameters, `impl Tr for Box<Pat>`: a type the blankets' bounds are
                     //  asked of)
-                    let st = sm.impl_self_ty.clone().filter(|_| sm.impl_generics.is_empty());
+                    // (one with parameters, `impl<Z: Zeroize> Zeroize for Box<[Z]>`, with each of them any type: a bound
+                    //  no impl can meet for some Box<[_]> is unmet for all)
+                    let gn: Vec<String> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
+                    let st = sm.impl_self_ty.as_ref().map(|t| subst_tysyn(t, &gn, &vec![TySyn::Infer; gn.len()]));
                     box_impls.push((tr.clone(), it.line as usize, st));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
@@ -3378,7 +3400,8 @@ impl Program {
             if ref_of_param {
                 // (`impl<T> Foo for T` covers `&U` too; `&T` and `&mut T` are two types)
                 let m = matches!(&sm.impl_self_ty, Some(TySyn::Ref(true, _)));
-                if bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m)) {
+                let o = blanket_overlaps(tr, ii);
+                if (bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&{}_` (E0119)", it.line, if m { "mut " } else { "" }));
                 }
                 p.blanket_selfs.insert(sn.clone());
@@ -3391,7 +3414,8 @@ impl Program {
                 if ii < user && sm.impl_generics.iter().any(|g| g.0 == *sn && g.1.is_empty()) && sm.where_types.is_empty() && sm.impl_trait_args.is_empty() {
                     unbounded_blankets.push((tr.clone(), it.line));
                 }
-                if ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true)) {
+                let o = blanket_overlaps(tr, ii);
+                if (ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&_` (E0119)", it.line));
                 }
                 bare_blankets.insert(tr.clone());
@@ -9614,7 +9638,8 @@ impl Program {
         let slice_iter = |m: bool, e: Ty| {
             let (s, f) = if m { ("IterMut", "__exr_slice_iter_mut") } else { ("Iter", "__exr_slice_iter") };
             let &b = self.struct_index.get(s)?;
-            self.index.contains_key(f).then(|| self.instantiate(b, vec![e]).ok().map(Ty::Struct)).flatten()
+            // (or before the fns are read: a struct's field, `<&'a [Content<'de>] as IntoIterator>::IntoIter` (serde))
+            (self.prelude_from == u32::MAX || self.index.contains_key(f)).then(|| self.instantiate(b, vec![e]).ok().map(Ty::Struct)).flatten()
         };
         let it = match t {
             // (an iterator is its own, and `&mut I` of one: its Item was looked for already, by the Iterator impl)
@@ -9644,7 +9669,34 @@ impl Program {
                 };
                 ret_of(*sid, own, t)?
             }
-            Ty::Struct(sid) => ret_of(sid, "into_iter", t)?,
+            // (or, before the methods are there, a prelude collection's own iterator by name: a struct's field of type
+            // `<Vec<Content> as IntoIterator>::IntoIter` (serde) is laid out before any method is read)
+            Ty::Struct(sid) => match ret_of(sid, "into_iter", t) {
+                Some(it) => it,
+                None => {
+                    let sd = &self.structs[sid as usize];
+                    let base = &self.structs[self.base_of(sid) as usize];
+                    // (not a struct of the program's of the name; while the structs are laid out, prelude_from is not
+                    //  known yet)
+                    let own = self.prelude_from != u32::MAX && self.struct_item.get(self.base_of(sid) as usize).is_none_or(|&i| i < self.prelude_from);
+                    if sd.base.is_none() || own {
+                        return None;
+                    }
+                    let iter = match base.name.as_str() {
+                        "Vec" => "IntoIter",
+                        "VecDeque" => "DqIntoIter",
+                        "HashMap" => "HmIntoIter",
+                        "HashSet" => "SetIntoIter",
+                        "BTreeMap" => "BtIntoIter",
+                        _ => return None,
+                    };
+                    let &b = self.struct_index.get(iter)?;
+                    if self.structs[b as usize].generics.len() != sd.args.len() {
+                        return None;
+                    }
+                    Ty::Struct(self.instantiate(b, sd.args.clone()).ok()?)
+                }
+            },
             _ => return None,
         };
         if name == "IntoIter" {
