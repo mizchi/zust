@@ -11784,17 +11784,12 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
     enum MethodRegion {
         Static,
         Header(usize),
-        Named(usize),
-        ElidedInput(usize, usize),
+        Named { declaration: bool, index: usize },
+        ElidedInput { declaration: bool, parameter: usize, slot: usize },
     }
-    let mut method_regions = Vec::new();
-    let mut pair_method_region = |i, j| {
-        if let Some(&(di, mi)) = method_regions.iter().find(|&&(di, mi)| di == i || mi == j) {
-            return di == i && mi == j;
-        }
-        method_regions.push((i, j));
-        true
-    };
+    let universal = |r| !matches!(r, MethodRegion::Named { declaration: false, .. } | MethodRegion::ElidedInput { declaration: false, .. });
+    let mut requirements = Vec::new();
+    let mut assumptions = Vec::new();
     if let Some((h, dr)) = header && let Some(mr) = ms.regions.as_deref()
         && dr.slots.iter().any(|slots| slots.contains(&R_DYN_ARGS))
     {
@@ -11848,13 +11843,21 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                 if i >= R_STATIC as usize { return None; }
                 if header_outlives(i, R_STATIC as usize) { Some(MethodRegion::Static) } else { Some(MethodRegion::Header(i)) }
             } else if code == R_ELIDED && parameter < sig.params.len() {
-                Some(MethodRegion::ElidedInput(parameter, depth))
+                Some(MethodRegion::ElidedInput { declaration, parameter, slot: depth })
             } else if code >= r.outer && (code as usize) < r.lts.len() {
-                Some(MethodRegion::Named(code as usize))
+                Some(MethodRegion::Named { declaration, index: code as usize })
             } else {
                 None
             }
         };
+        let header_region = |code| match code {
+            R_STATIC => Some(MethodRegion::Static),
+            code if (code as usize) < h.lts.len() => Some(MethodRegion::Header(code as usize)),
+            _ => None,
+        };
+        assumptions.extend(h.outlives.iter().filter_map(|&(long, short)| Some((header_region(long)?, header_region(short)?))));
+        let decl_region = |code| region(ds, dr, code, ds.params.len(), 0, &decl_static, true);
+        assumptions.extend(dr.outlives.iter().filter_map(|&(long, short)| Some((decl_region(long)?, decl_region(short)?))));
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
             let input = i < ds.params.len();
@@ -11862,28 +11865,15 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
             visit_method_refs(p, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), true, 0, &mut |d, m, covariant| refs.push((d, m, covariant)));
             for (depth, (d, m, covariant)) in refs.into_iter().enumerate() {
                 if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
-                    let valid = match (d, m) {
-                        (MethodRegion::Static, MethodRegion::Static) => true,
-                        (MethodRegion::Static, _) => input && covariant,
-                        (_, MethodRegion::Static) => !input && covariant,
-                        (MethodRegion::Header(d), MethodRegion::Header(m)) => {
-                            let (long, short) = if input { (d, m) } else { (m, d) };
-                            header_outlives(long, short) && (covariant || header_outlives(short, long))
-                        }
-                        (MethodRegion::Header(_), _) => input && covariant && pair_method_region(d, m),
-                        (_, MethodRegion::Header(_)) => false,
-                        _ => pair_method_region(d, m),
-                    };
-                    if !valid {
-                        return Some(if input { format!("p{i}") } else { "r".into() });
-                    }
+                    if input || !covariant { requirements.push((d, m, i)); }
+                    if !input || !covariant { requirements.push((m, d, i)); }
                 }
             }
         }
     }
-    let mut differ = |i| {
-        let a = ds.params.get(i).copied().unwrap_or(ds.ret);
-        let b = ms.params.get(i).copied().unwrap_or(ms.ret);
+    let mut differ = |parameter| {
+        let a = ds.params.get(parameter).copied().unwrap_or(ds.ret);
+        let b = ms.params.get(parameter).copied().unwrap_or(ms.ret);
         if a == b && header.is_none() || a != b && (p.has_param(a) || p.has_param(b)) { return false; }
         let (an, bn) = (p.tn(a), p.tn(b));
         // Trait-object arguments retain their region spelling. The region
@@ -11899,6 +11889,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                 && !at.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
                 && !bt.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
             {
+                let before = requirements.len();
                 let same = at.iter().zip(&bt).all(|(a, b)| {
                     if a.kind != crate::parse::TokKind::Lifetime || b.kind != crate::parse::TokKind::Lifetime {
                         return a.text == b.text;
@@ -11915,9 +11906,14 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                     let Some(j) = ms.regions.as_deref().and_then(|r| {
                         r.lts.iter().enumerate().skip(r.outer as usize).find_map(|(j, name)| (*name == b.text).then_some(j))
                     }) else { return false; };
-                    pair_method_region(MethodRegion::Named(i), MethodRegion::Named(j))
+                    let d = MethodRegion::Named { declaration: true, index: i };
+                    let m = MethodRegion::Named { declaration: false, index: j };
+                    requirements.extend([(d, m, parameter), (m, d, parameter)]);
+                    true
                 });
-                return !same && !an.contains("Self") && !bn.contains("Self");
+                let concrete = !an.contains("Self") && !bn.contains("Self");
+                if !same || !concrete { requirements.truncate(before); }
+                return !same && concrete;
             }
         }
         a != b && !an.contains("Self") && !bn.contains("Self")
@@ -11927,7 +11923,36 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
     }
     // (the result: not when the declaration's is `-> impl Trait` (kept as `()`, a placeholder) or the declaration is an
     // `async fn` (kept as its output): the impl may return any type of those bounds, a future for an `async fn`)
-    (ds.ret != Ty::Unit && differ(ds.params.len()) && !p.implements(ms.ret, "Future")).then(|| "r".into())
+    if ds.ret != Ty::Unit && differ(ds.params.len()) && !p.implements(ms.ret, "Future") { return Some("r".into()); }
+
+    // An impl can choose each method lifetime independently. Every lower bound
+    // on that choice must fit beneath every upper bound from the declaration.
+    let outlives = |long, short| {
+        if long == MethodRegion::Static || long == short { return true; }
+        let mut reachable = vec![long];
+        let mut i = 0;
+        while let Some(&current) = reachable.get(i) {
+            for &(a, b) in &assumptions {
+                if a != current { continue; }
+                if b == short { return true; }
+                if !reachable.contains(&b) { reachable.push(b); }
+            }
+            i += 1;
+        }
+        false
+    };
+    for &(long, short, position) in &requirements {
+        if !universal(short) { continue; }
+        let compatible = if universal(long) {
+            outlives(long, short)
+        } else {
+            requirements.iter().all(|&(bound, inferred, _)| inferred != long || !universal(bound) || outlives(bound, short))
+        };
+        if !compatible {
+            return Some(if position < ds.params.len() { format!("p{position}") } else { "r".into() });
+        }
+    }
+    None
 }
 
 /// An impl's method against the trait's declaration: E0195 when they have a different number of early-bound

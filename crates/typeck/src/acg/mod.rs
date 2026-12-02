@@ -2187,11 +2187,15 @@ impl Cx<'_> {
         // The solver indexes the last segment of the resolved (possibly flattened) trait path.
         let trait_name = segments.last()?;
         let local = self.dyn_coercion_source_local(source);
+        let call = matches!(source, Expr::Call(..) | Expr::MethodCall(..));
         let projected = if local.is_none() && self.rg_on() {
             match source {
                 Expr::Ref(mutable, referent) => self.rt_place(referent).map(|(ty, regions, _)| (Ty::Ref(*mutable, intern(ty)), regions, 0)),
                 Expr::Field(..) | Expr::Index(..) => self.rt_place(source).map(|(ty, regions, _)| {
                     (ty, regions, usize::from(matches!(ty, Ty::Ref(..))))
+                }),
+                _ if call => self.rg.calls.get(&(source as *const Expr as usize)).map(|(ty, regions)| {
+                    (*ty, regions.clone(), usize::from(matches!(*ty, Ty::Ref(..))))
                 }),
                 _ => None,
             }
@@ -2263,7 +2267,7 @@ impl Cx<'_> {
         let mut bind = |code| {
             let actual = match fixed_region(code) {
                 Some(actual) => actual,
-                None if head.self_slots.contains(&code) => return None,
+                None if head.self_slots.contains(&code) && !(call && source_slots.is_some()) => return None,
                 None => written_regions.iter().find_map(|&(c, name)| (c == code).then_some(name)).unwrap_or("'_"),
             };
             let group = if actual == "'_" {
@@ -2317,6 +2321,16 @@ impl Cx<'_> {
         };
         let mut bounds = head.outlives.iter().map(|&(long, short)| Some((bound_region(long)?, bound_region(short)?)))
             .collect::<Option<Vec<_>>>()?;
+        if call && let Some(source) = source_slots {
+            // A call's inferred regions may have no name in this signature. The
+            // trait arguments must still equal the corresponding concrete slots.
+            for (&code, &actual) in head.self_slots.iter().zip(source) {
+                if code > crate::types::R_STATIC { continue; }
+                let Some(selected) = bound_region(code) else { continue; };
+                let actual = DynBoundRegion::Known(actual);
+                bounds.extend([(selected, actual), (actual, selected)]);
+            }
+        }
         for &(parameter, code) in &head.ty_outlives {
             let Some(&(_, slot)) = selected.iter().find(|&&(inferred, _)| inferred == code) else { continue; };
             let regions = regionck::impl_bound_type_regions(self.prog, clause.self_ty?, head, &substitutions, parameter, source_regions)?;

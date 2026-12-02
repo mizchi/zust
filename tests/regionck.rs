@@ -8554,6 +8554,16 @@ fn trait_object_coercions_keep_concrete_reborrow_regions() {
 }
 
 #[test]
+fn trait_object_coercions_keep_concrete_call_result_regions() {
+    let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\nfn get<'o, 'a>(s: &'o S<'a>) -> &'o S<'a> { s }\n";
+    let good = format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = get(s); x }}\nfn main() {{}}");
+    errors_at(&good, &[], "a call result retains its inferred concrete region");
+    let bad = good.replace("fn f<'o, 'a>", "fn f<'o, 'a, 'b>").replace("-> &'o dyn T<'a>", "-> &'o dyn T<'b>");
+    let errors = check(&bad);
+    assert!(errors.iter().any(|(line, message)| *line == 3 && message.contains("lifetime may not live long enough")), "{errors:?}");
+}
+
+#[test]
 fn trait_objects_in_legacy_methods_use_impl_header_regions() {
     let src = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'q, 'p> Tr<'p, 'q> for S { fn f(&self, _: &Obj<'p>) {} }\nfn main() {}";
     let errors = check_ed(src, 2018);
@@ -8601,6 +8611,10 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
         let errors = check_ed(&format!("{header}{bad}\nfn main() {{}}"), 2021);
         assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
     }
+
+    let linked = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &'a u8");
+    let errors = check_ed(&format!("{linked}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "an impl may accept an independent ordinary input: {errors:?}");
 
     let elided = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &u8");
     let errors = check_ed(&format!("{elided}{implementation}\nfn main() {{}}"), 2021);
