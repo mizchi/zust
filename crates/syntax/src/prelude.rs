@@ -394,6 +394,8 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    // (a Fn bound's `->` closes nothing: `impl<T, F: Fn() -> T> Deref for G<T, F>`)
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -430,6 +432,7 @@ fn user_impl_traits(src: &str) -> Vec<&str> {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
@@ -469,6 +472,7 @@ fn impls_cmp_trait(src: &str) -> bool {
             while j < b.len() {
                 match b[j] {
                     b'<' => depth += 1,
+                    b'>' if j > 0 && b[j - 1] == b'-' => {}
                     b'>' => {
                         depth -= 1;
                         if depth == 0 {
