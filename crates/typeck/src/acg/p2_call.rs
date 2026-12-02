@@ -1476,6 +1476,23 @@ impl Cx<'_> {
                     method,
                     "reverse" | "swap" | "fill" | "rotate_left" | "rotate_right" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "split_at_mut"
                 );
+                if method == "char_indices" && self.bk_on() {
+                    // Rebuilding the call below changes the AST identity. Attach the original
+                    // source loan to this call before constructing its implicit reference.
+                    let mut source = strip_paren(recv);
+                    while let Expr::Index(base, index, _) = source {
+                        if !matches!(&**index, Expr::Range(..)) { break; }
+                        source = strip_paren(base);
+                    }
+                    if let Expr::MethodCall(owner, name, _, args, _) = source
+                        && name == "as_str" && args.is_empty()
+                        && self.peek(owner).is_some_and(|t| matches!(self.strip_refs(t), Ty::Struct(id) if self.prog.structs[id as usize].name == "String"))
+                    { source = strip_paren(owner); }
+                    self.bk_builtin_recv(e, source, false, true);
+                    if let Some(ty @ Ty::Struct(id)) = self.peek(source) && self.prog.structs[id as usize].name == "String" {
+                        self.bk_char_indices_temp(e, source, ty);
+                    }
+                }
                 let nr = paren(Expr::Ref(mutating, Box::new(recv.clone())));
                 let ne = Expr::MethodCall(Box::new(nr), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 // (型推論が元の呼び出しに記録した型を、作り直したノードにも写す: `s[..4].try_into()`)

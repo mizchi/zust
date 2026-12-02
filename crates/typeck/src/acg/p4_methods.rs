@@ -338,8 +338,16 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name || name == "escape_debug" {
+                if str_method != name || matches!(name.as_str(), "char_indices" | "escape_debug") {
                     self.bk_builtin_recv(mc, r, false, true);
+                }
+                // A CharIndices keeps the loan of the String, including an explicitly borrowed temporary.
+                if name == "char_indices" && self.bk_on() {
+                    let source = match strip_paren(r) {
+                        Expr::Ref(_, source) => &**source,
+                        _ => r,
+                    };
+                    self.bk_char_indices_temp(mc, source, rt);
                 }
                 let e: Expr = Expr::MethodCall(
                     Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
@@ -757,7 +765,17 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
-        let (v, mut t) = self.expr(&*mc_recv, None)?;
+        let (v, mut t) = if mc_name == "char_indices" && self.bk_on() {
+            // Keep loans created by the string view on which char_indices is called.
+            let mark = self.bk.direct.len();
+            super::borrowck::direct_temps(self.prog, mc_recv, &mut self.bk.direct);
+            super::borrowck::direct_ref(self.prog, mc_recv, &mut self.bk.direct);
+            let result = self.expr(mc_recv, None);
+            self.bk.direct.truncate(mark);
+            result?
+        } else {
+            self.expr(mc_recv, None)?
+        };
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
@@ -2032,8 +2050,19 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
+    pub(crate) fn bk_char_indices_temp(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
+        if is_place_expr(source) || self.peek(source) != Some(ty) { return; }
+        let key = source as *const Expr as usize;
+        self.bk.direct.push(key);
+        self.bk_temp_borrow(source, false, ty);
+        self.bk.direct.pop();
+        if let Some(&loan) = self.bk.loan_of.get(&key) {
+            self.bk.loan_of.insert(mc as *const Expr as usize, loan);
+        }
+    }
+
     /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
-    fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+    pub(crate) fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
         if !self.bk_on() {
             return;
         }
