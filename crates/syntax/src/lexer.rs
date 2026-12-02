@@ -3989,7 +3989,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| !names.contains(n.as_slice())) { continue; }
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        if !dup && !(owner_names.is_none() && redo == 0 && lifted_anons.contains(b)) {
+        if owner_names.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
@@ -4031,8 +4031,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
         // end of its block, are the local's and keep the name. Its initializer still sees the item)
         let item_pattern = |k: usize| pattern_items.iter().any(|&(name, block)| name == tok(k)
             && renames.iter().any(|r| r.0 == block && r.0 < k && k < r.1 && r.2 == name));
-        let anon_names: Vec<&[u8]> = renames.iter().filter(|r| lifted_anons.contains(&r.0)).map(|r| r.2.as_slice()).collect();
-        let anon_bindings = if anon_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &anon_names, None, &item_pattern) };
+        let scoped_names: Vec<&[u8]> = renames.iter().filter(|r| owner_names.is_some() || lifted_anons.contains(&r.0))
+            .map(|r| r.2.as_slice()).collect();
+        let scoped_bindings = if scoped_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &scoped_names, None, &item_pattern) };
         let mut local_toks = vec![false; toks.len()];
         for k in 0..toks.len() {
             if !(toks[k].0 == 0 && tok(k) == b"let") {
@@ -4240,8 +4241,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
         // (a local's tokens keep the name, but for a type's use, `let _: n = n {};`: a `let` shadows no type. Not
         // `n <`, which is a comparison of the local, `if n < 3`, unless an annotation's, `x: n<u8>`)
         at.retain(|&(k, ri)| {
-            if lifted_anons.contains(&renames[ri].0) {
-                return match anon_bindings[k] {
+            if owner_names.is_some() || lifted_anons.contains(&renames[ri].0) {
+                return match scoped_bindings[k] {
                     NS_ANY => false,
                     NS_TYPE => rename_ns[ri] != HOIST_NS_TYPE,
                     NS_VALUE => rename_ns[ri] != HOIST_NS_VALUE,
@@ -5017,6 +5018,10 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
 }
 
 pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    rename_module_collisions_pass(src, crates, fix, true)
+}
+
+fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool) -> Option<String> {
     let has_mod = src.contains("mod");
     let variant_aliases = src.contains("enum") && src.contains("use") && src.match_indices("use").any(|(i, _)| {
         let b = src.as_bytes();
@@ -5838,10 +5843,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             let local_names: LSet<&[u8]> = enum_variants.keys()
                 .filter(|(block, _)| *block != usize::MAX && *block != module_brace(scope_of(*block + 1)))
                 .map(|(_, name)| name.as_slice()).collect();
-            if !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
+            if rename_local_owners && !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
                 && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names))
             {
-                return rename_module_collisions_fix(&renamed, crates, fix).or(Some(renamed));
+                return rename_module_collisions_pass(&renamed, crates, fix, false).or(Some(renamed));
             }
             // Explicit imports in a block take precedence over names brought in by a glob.
             pending_variants.sort_by_key(|(_, _, _, _, variant, _)| variant.as_slice() == b"*");
