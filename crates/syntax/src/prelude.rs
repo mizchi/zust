@@ -1669,6 +1669,26 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether the program names an Rc / Arc of a str or a slice: `Rc<str>`, `Arc<[u8]>`, as the byte index finds them
+/// written plainly, or spelled with a turbofish or spaces (`Arc::<str>::from`, `Arc <str>`), looked for only where the
+/// source has such a spelling at all
+fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
+    if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
+        return true;
+    }
+    if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
+        return false;
+    }
+    src.match_indices("Rc").any(|(i, _)| {
+        let r = src[i + 2..].trim_start();
+        let r = r.strip_prefix("::").map_or(r, str::trim_start);
+        r.strip_prefix('<').is_some_and(|r| {
+            let r = r.trim_start();
+            r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    })
+}
+
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
 fn box_of_slice_or_str(src: &str) -> bool {
     src.match_indices("Box").any(|(i, _)| {
@@ -2867,14 +2887,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // beside a `String::from` takes none of them)
     if (need.contains("Rc") || need.contains("Arc"))
         && (need.contains("from") || need.contains("into") || need.contains("From"))
-        && ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p))
+        && rc_of_unsized(&mut sc, user_src)
     {
         op_impls.push("From");
         need.insert("__rc_from");
     }
-    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p))) {
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_of_unsized(&mut sc, user_src)) {
         op_impls.push("AsRef");
-        need.insert("__rc_asref");
+        // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
+        need.extend(["__rc_asref", "as_ref"]);
     }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");

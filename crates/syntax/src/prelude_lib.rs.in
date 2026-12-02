@@ -10276,9 +10276,10 @@ impl<T> Arc<T> {
     // (as std's: this Arc's count is given up either way, and of two threads that each give up one of the last two,
     // one gets the value)
     pub fn into_inner(this: Arc<T>) -> Option<T> {
-        let last = __exr_atomic_xadd(this.__strong(), 18446744073709551615) == 1;
-        let p = this.p;
+        // (the counts' address first: once this count is given up, another owner may free the box)
         let h = this.__bx();
+        let last = __exr_atomic_xadd(unsafe { &mut (*h).strong as *mut usize }, 18446744073709551615) == 1;
+        let p = this.p;
         __core_forget(this);
         if !last {
             return None;
@@ -10289,7 +10290,10 @@ impl<T> Arc<T> {
         }
         Some(v)
     }
-    // (the value's address; the count stays, for from_raw to take back) (#265)
+}
+
+impl<T: ?Sized> Arc<T> {
+    // (the value's address, a pair for an unsized one; the count stays, for from_raw to take back) (#265)
     pub fn into_raw(this: Arc<T>) -> *const T {
         let v = this.p as *const T;
         __core_forget(this);
@@ -10298,9 +10302,6 @@ impl<T> Arc<T> {
     pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
         Arc { p: ptr as *mut T }
     }
-}
-
-impl<T: ?Sized> Arc<T> {
     fn __bx(&self) -> *mut __RcHead {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         unsafe { (self.p as *mut u8).sub(__rc_off(core::mem::align_of_val(&*self.p))) as *mut __RcHead }
@@ -10363,7 +10364,12 @@ impl<T: ?Sized> Drop for Arc<T> {
 fn __rc_new_box(n: usize, align: usize) -> *mut u8 {
     let off = __rc_off(align);
     unsafe {
-        let b = __exr_malloc(off + n);
+        // (malloc's blocks are aligned to 16: aligned_alloc past that, so the value lands at its alignment)
+        let b = if align <= 16 { __exr_malloc(off + n) } else { __exr_aligned_alloc(align, (off + n + align - 1) & !(align - 1)) };
+        // (a failed allocation stops the program, as std's handle_alloc_error)
+        if b.is_null() {
+            __exr_abort();
+        }
         (b as *mut __RcHead).write(__RcHead { strong: 1, weak: 0 });
         b.add(off)
     }

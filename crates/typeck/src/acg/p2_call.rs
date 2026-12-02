@@ -6272,8 +6272,17 @@ impl Cx<'_> {
             // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
             // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
             // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
+            // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
+            // take the pair for an Rc, whose counts it would read)
+            let lookup = || {
+                let n = self.prog.names[id as usize].as_str();
+                let (ty, m) = n.split_once("::").unwrap_or(("", n));
+                matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+                    && matches!(m, "get" | "get_mut" | "contains_key" | "contains" | "remove" | "get_key_value" | "take")
+                    && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
+            };
             if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
-                if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) {
+                if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) && lookup() {
                     t = want;
                 }
             }

@@ -2119,7 +2119,13 @@ impl Cx<'_> {
                 matches!(self.prog.sigs[d as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
                     || self.prog.has_param(self.prog.sigs[d as usize].ret)
             }) {
-                let m2 = if m && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+                // (a `&mut` range of a type with no DerefMut (an Rc / Arc's shared value): rustc's E0596)
+                if m && self.prog.method(sid, "deref_mut").is_none() {
+                    let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    let what = if matches!(n.as_str(), "Rc" | "Arc") { format!("data in an `{n}`") } else { format!("data in dereference of `{}`", self.prog.tn(Ty::Struct(sid))) };
+                    return err(expr_start(base), format!("cannot borrow {what} as mutable (E0596)"));
+                }
+                let m2 = if m { "deref_mut" } else { "deref" };
                 let d = self.keep_expr(mcall(paren(base), m2, vec![]));
                 if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_)))) {
                     return self.slice_range(d, rg, m);

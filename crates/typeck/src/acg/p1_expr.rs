@@ -824,7 +824,13 @@ impl Cx<'_> {
     /// `b[k]` with b a Vec, a slice or an array (under references) and k of a struct of the program's that b's type has
     /// an `index` for: the program's Index impl, not the builtin indexing
     pub(crate) fn user_index_ty(&self, b: &Expr, k: &Expr) -> bool {
-        let Some(Ty::Struct(ks)) = self.peek(k) else { return false };
+        // (by a reference to one too, `impl Index<&Key> for Vec<u32>`)
+        let Some(kt) = self.peek(k) else { return false };
+        let ks = match kt {
+            Ty::Struct(ks) => ks,
+            Ty::Ref(_, Ty::Struct(ks)) => *ks,
+            _ => return false,
+        };
         let ks0 = self.prog.base_of(ks);
         if !self.prog.struct_item.get(ks0 as usize).is_some_and(|&i| i < self.prog.prelude_from) {
             return false;
@@ -838,7 +844,7 @@ impl Cx<'_> {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
             _ => false,
         };
-        seq && base.is_some_and(|t| self.prog.index_method(t, Ty::Struct(ks), "index").is_some())
+        seq && base.is_some_and(|t| self.prog.index_method(t, kt, "index").is_some())
     }
 
     /// The base of a field access: finds the struct's address with auto-deref
