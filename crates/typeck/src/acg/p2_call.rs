@@ -341,6 +341,16 @@ impl Cx<'_> {
             t => t,
         };
         let Ty::Struct(sid) = st else { return Ok(None) };
+        let comparison_trait = |name: &str| {
+            name.split('<').next().and_then(|base| base.trim().rsplit("::").next()) == Some(tr)
+        };
+        if let Some(explicit) = self.explicit_traits.get(&(e as *const Expr as usize)) {
+            if !comparison_trait(explicit) { return Ok(None); }
+        } else if let Some(id) = self.prog.method(sid, method)
+            && !self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(comparison_trait)
+        {
+            return Ok(None);
+        }
         // (of `&x`, x's own type: the inference unified the argument with the plain impl's `&S`)
         // (and of a local, its binding's: `other.partial_cmp(self)` in `impl PartialOrd<BytesMut> for Vec<u8>`)
         // (and through `*`: `self.partial_cmp(*other)` / `(&**other)` of `other: &&T`)
@@ -390,14 +400,19 @@ impl Cx<'_> {
             sol.into_iter().collect::<Option<Vec<Ty>>>().map(|targs| (n.clone(), targs))
         });
         let Some((name, targs)) = pick else { return Ok(None) };
+        let custom_ne = if method == "ne" {
+            name.strip_suffix("::eq").and_then(|impl_name| {
+                self.prog.index.get(&format!("{impl_name}::ne")).map(|&id| self.prog.names[id as usize].clone())
+            })
+        } else { None };
         // (the receiver borrowed, as the method's autoref does: a value is not moved)
         let r = if matches!(rt0, Ty::Ref(..)) { &**recv } else { self.keep_expr(Expr::Ref(false, recv.clone())) };
         let (la, _) = self.expr(r, None)?;
         let Some(la) = la else { return Ok(Some((None, Ty::Never))) };
         let (av, _) = self.expr(&margs[0], Some(Ty::Ref(false, rhs)))?;
         let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
-        let (v, t) = self.call_named(&name, targs, &[(la, Ty::Ref(false, intern(st))), (av, Ty::Ref(false, rhs))], SP)?;
-        if method == "ne" {
+        let (v, t) = self.call_named(custom_ne.as_deref().unwrap_or(&name), targs, &[(la, Ty::Ref(false, intern(st))), (av, Ty::Ref(false, rhs))], SP)?;
+        if method == "ne" && custom_ne.is_none() {
             let Some(v) = v else { return Ok(Some((None, t))) };
             return Ok(Some((Some(self.b.ins().bxor_imm_u(v, 1)), Ty::Bool)));
         }

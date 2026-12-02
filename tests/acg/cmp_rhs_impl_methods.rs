@@ -64,6 +64,29 @@ impl PartialOrd<BM> for Vec<u8> {
     }
 }
 
+struct Inherent;
+struct CustomNe;
+struct Other;
+
+impl Inherent {
+    fn eq(&self, _: &Other) -> u8 {
+        19
+    }
+}
+impl PartialEq<Other> for Inherent {
+    fn eq(&self, _: &Other) -> bool {
+        true
+    }
+}
+impl PartialEq<Other> for CustomNe {
+    fn eq(&self, _: &Other) -> bool {
+        false
+    }
+    fn ne(&self, _: &Other) -> bool {
+        false
+    }
+}
+
 fn main() {
     let b = BM { v: vec![1, 2] };
     let v = vec![1u8];
@@ -76,4 +99,5 @@ fn main() {
     println!("{:?} {}", b.partial_cmp(s), b.partial_cmp(&b) == Some(cmp::Ordering::Equal));
     // (b is still usable: the method's receiver is borrowed)
     println!("{}", b.len());
+    println!("{} {}", Inherent.eq(&Other), CustomNe.ne(&Other));
 }

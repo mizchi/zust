@@ -4,3 +4,4 @@ Some(Less) Some(Equal)
 true false
 Some(Less) true
 2
+19 false
