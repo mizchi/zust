@@ -32,6 +32,7 @@ fn main() {
     globbed_standard_alias::run();
     split_namespaces::run();
     local_std_root::run();
+    enum_variant_shadow::run();
 }
 
 fn imported() {
@@ -250,5 +251,30 @@ mod local_std_root {
 
     pub fn run() {
         assert_eq!(spin_loop_hint(), 7);
+    }
+}
+
+mod enum_variant_shadow {
+    use std::sync::atomic::*;
+
+    enum E {
+        spin_loop_hint(u32),
+    }
+
+    fn variant_payload(e: E) -> u32 {
+        let E::spin_loop_hint(value) = e;
+        value
+    }
+
+    pub fn run() {
+        spin_loop_hint();
+        {
+            use E::*;
+            assert_eq!(variant_payload(spin_loop_hint(33)), 33);
+        }
+        {
+            use E::spin_loop_hint;
+            assert_eq!(variant_payload(spin_loop_hint(47)), 47);
+        }
     }
 }
