@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796177615357,
+  "lastUpdate": 1796180099436,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -95717,6 +95717,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 60.887,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d1399137361f212afee146670015f68af8ab011b",
+          "message": "T0: regex-automata 58 -> 43 errors (Index by own types, glob variants over imports, shorthand after a block, ...); str::escape_debug's grapheme extenders (#613)\n\n* A trait's default method of a reference to a slice whose impl is for that reference (Read for &[u8])\n\n`r.read_exact(&mut b)` in `fn first<R: Read>(mut r: R)` with `R = &[u8]`: \"no method `read_exact` on type `[u8]`\".\nThe trait's default is now called with Self the reference (taking `&mut r`), and in its body `self.read(..)`\nwith `self: &mut &[u8]` reaches `impl Read for &[u8]`'s read (#256).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata gets past its lexing: a pruned item's doc comments; thread_local!'s initializer without its comments\n\n- A dependency's item pruned from its interface takes its outer doc comments: one left before the end of a module\n  documented nothing (E0585 at regex-syntax's `symbolic_name_normalize_bytes`, in regex-automata's build).\n- `thread_local!`'s expansion is one line, so a `// ..` comment in the initializer's block took the rest of it\n  (regex-automata's THREAD_ID: \"this file contains an unclosed delimiter\"). The initializer is now its tokens.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: Result<Option<T>, E>::transpose and back, RangeInclusive::start / end, Enumerate::next_back\n\nThe methods regex-automata calls that the prelude lacked (#256). `start()` / `end()` and Enumerate's next_back are\ngated impls, selected only for a program that calls them (`.start()`, `.next_back()`), as the names are common.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: the program's Index impls by its own index types for a boxed slice, and a slice or str Output's methods\n\n- `haystack[span].iter()` with `impl Index<Span> for [u8] { type Output = [u8]; }`: inference gives the impl's\n  Output (by the impl whose Self is the base's, [u8] or str), and the method is called on `&haystack[span]`.\n- `self.which[pid]` with `which: Box<[bool]>` and `impl<T> Index<PatternID> for [T]`: through the Box, index for\n  a read, `(&mut *b).index_mut(pid)` for a write.\n- `v[pid]` of a Vec with only `impl Index<Pid> for Vec<T>` beside `impl IndexMut<Pid> for [T]` is Index's: an\n  IndexMut counts only where its Self is of the base's kind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: a struct pattern names the variant a fn's `use E::*` brings in over a type the module imports\n\n`match *self { PatternID { ref err, what } => .. }` in a fn with `use self::DeserializeErrorKind::*;`, where the\nmodule imports `PatternID` the type: the pattern is the scrutinee's enum's variant of that name, in inference and\nthe lowering (\"mismatched types: expected `DeserializeErrorKind`, found `PatternID`\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: a field's shorthand in a pattern after the arm before's block keeps the field\n\n`thompson::State::BinaryUnion { .. } => { .. } thompson::State::Capture { next, .. } => ..` beside the module's\n`fn next`, which a crate's prefix renames: the pattern after a `}` is a pattern too, so `next` becomes\n`next: regex_automata__util__determinize__next` as elsewhere, not a field of that name (\"no field\n`regex_automata__util__determinize__next`\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: a fn's `use self::E::*;` in modules whose enums share their name and a variant's\n\ndense and onepass each declare `enum BuildErrorKind` with a `TooManyStates` (a unit variant in one, a struct\nvariant in the other), and each module's fns `use self::BuildErrorKind::*;`. Whether a name is a shared variant\nnow looks at the enum the module declares, not only at the enum's name, so the block's variants are qualified\nas its module's (\"variable `TooManyStates` is not bound in all patterns (E0408)\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: a type's associated const of its own type is that type in inference\n\n`&self.states[StateID::ZERO]` with `impl<T> Index<StateID> for Vec<T>`: the key `StateID::ZERO` is a StateID, not\na usize the builtin index unifies it with (\"mismatched types: expected `usize`, found `StateID`\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata: `usize::try_from(core::isize::MAX)`: a primitive's MAX / MIN / BITS through std's root has its type\n\nThe `x.try_into()` the call is lowered to holds a copy of the argument, which the type inference has no record\nof: its type is read from the path, which now also takes `core::isize::MAX` (\"no method `try_into` on type\n`isize`\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* str::escape_debug: a grapheme extender is escaped only as the first char, as std's\n\nstd's `str::escape_debug` escapes the first char as `char::escape_debug` does, and the others without escaping a\ngrapheme extender: `\"a\\u{301}b\".escape_debug()` is `áb`, `\"\\u{301}x\"`'s `\\u{301}x`. The table of debug escapes\nbuilt from the toolchain gets a second bit (a str's later char, read from `format!(\"a{c}\").escape_debug()`), and\nEscapeDebug takes the first bit for its first char only. The expected output of str_escape_debug was the old one;\nit is rustc's now (tests/ast_codegen's acg_like_rustc failed on it on main).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Resolve index impls by receiver and key and honor exact iterator lengths\n\n* Use the evaluated place for reference default methods\n\n* Select IndexMut when borrowing indexed mutable method receivers\n\n* Select default methods by the implemented reference type and bounds\n\n* Propagate method receiver mutability through nested index projections\n\n* Associate outer documentation with dependency items at token boundaries\n\n* Propagate mutable indexed receiver borrows through explicit dereferences\n\n* IndexMut for a mutable method through a boxed indexed output\n\n`items[K].update()` with a `Box<Counter>` output and `Counter::update(&mut self)` took `index`: the receiver's\nmutability was asked of the Box only, not of what the receiver walk dereferences it to. The probe now goes\nthrough Boxes, so the place is IndexMut's, as rustc's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T02:47:12Z",
+          "tree_id": "55353790c9642680816132db6325d3002131788c",
+          "url": "https://github.com/mizchi/zust/commit/d1399137361f212afee146670015f68af8ab011b"
+        },
+        "date": 1796180098635,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 171.008,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.166,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 26.006,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 73.643,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 25.312,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 149.783,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 806.248,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 755.761,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.107,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 92.861,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 337.33,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 59.59,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 637.928,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3976.321,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.607,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 123.758,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.228,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.698,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 96.985,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 234.419,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 78.861,
             "unit": "ms"
           }
         ]
