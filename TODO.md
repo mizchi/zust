@@ -17,13 +17,13 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-02 07:47 UTC on `5c19532`: 97 of 273 crates build (37.9% of their downloads); 615 errors in 136 packages.
+Survey of 2026-12-02 08:55 UTC on `0a166e8`: 99 of 273 crates build (38.4% of their downloads); 588 errors in 134 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.8% | 3 |
 | 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.5% | 7 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.0% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.9% | 0 |
 | 4 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 2.6% | 2 |
 | 5 | conflicting implementations of trait `…` for `…` | none yet | 2.2% | 3 |
 | 6 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 2.1% | 1 |
@@ -41,7 +41,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 9.7% | 29 | prelude: type `Weak` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.8% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.5% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.0% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.9% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#257](https://github.com/mizchi/zust/issues/257) | 2.1% | 1 | parser: syntax zustc does not parse |
 | T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.3% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#297](https://github.com/mizchi/zust/issues/297) | 0.9% | 1 | duplicate associated items of two impls |
