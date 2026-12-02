@@ -8642,6 +8642,8 @@ fn trait_object_method_regions_include_implied_input_bounds() {
     let adt = src.replace("&'a &'b u8", "W<'a, 'b>").replace("&'a &'a u8", "W<'a, 'a>");
     let adt = format!("struct W<'a, 'b: 'a>(&'a u8, &'b u8);\n{adt}");
     errors_at(&adt, &[], "an input type's declared outlives bound applies at the call");
+    let nested = adt.replace("struct W<'a, 'b: 'a>(&'a u8, &'b u8);", "struct W<'a, 'b>(&'a &'b u8);");
+    errors_at(&nested, &[], "an input type's fields also imply outlives bounds");
     let pointer = src.replace("&'a &'b u8", "fn(&'a &'b u8)").replace("&'a &'a u8", "fn(&'a &'a u8)");
     errors_at(&pointer, &[(4, "incompatible type")], "a function pointer input's own reference bounds do not constrain the method");
 }

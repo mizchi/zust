@@ -12000,10 +12000,46 @@ impl MethodRegionSlots {
     }
 }
 
+struct MethodRegionWalk<'p> {
+    program: &'p Program,
+    variances: VarianceCache,
+    adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
+}
+
+impl MethodRegionWalk<'_> {
+    fn adt_bounds(&mut self, base: u32, depth: u32) -> &[(u8, u8)] {
+        let p = self.program;
+        let Some(adt) = p.adt_regions.get(&base) else { return &[] };
+        if !self.adt_outlives.contains_key(&base) {
+            // An ADT's fields can refer back to it. They may still expose
+            // additional bounds on a different path through the definition.
+            self.adt_outlives.insert(base, adt.outlives.clone());
+            let definition = &p.structs[base as usize];
+            let fields = definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields));
+            let mut implied = Vec::new();
+            for ((_, field, _), written) in fields.zip(&adt.fields) {
+                let mut regions = MethodRegionSlots::default();
+                let written = written.as_slice();
+                visit_method_regions(self, (*field, *field), &mut (written, written), Var::Co, depth + 1, (None, false), &mut regions);
+                let code = |slot| match slot {
+                    None => Some(R_STATIC),
+                    Some(slot) => {
+                        let (code, _, _) = *regions.paired.get(slot)?;
+                        (code == R_STATIC || (code as usize) < adt.lts.len()).then_some(code)
+                    }
+                };
+                implied.extend(regions.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+            }
+            self.adt_outlives.get_mut(&base).unwrap().extend(implied);
+        }
+        &self.adt_outlives[&base]
+    }
+}
+
 // Visit corresponding reference and ADT slots in signature-summary order.
 // A type whose slot layout is unavailable ends the walk for this parameter.
 fn visit_method_regions(
-    p: &Program, variances: &mut VarianceCache, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), variance: Var, depth: u32,
+    walk: &mut MethodRegionWalk<'_>, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), variance: Var, depth: u32,
     scope: (Option<usize>, bool), regions: &mut MethodRegionSlots,
 ) -> Option<()> {
     fn next(slots: &mut &[u8]) -> Option<u8> {
@@ -12019,6 +12055,7 @@ fn visit_method_regions(
         Some(())
     }
     if depth > 24 { return None; }
+    let p = walk.program;
     let (d, m) = types;
     let (outer, in_fn) = scope;
     match (d, m) {
@@ -12029,29 +12066,29 @@ fn visit_method_regions(
             }
             let index = regions.push(dc, mc, variance, outer);
             let outer = if in_fn { outer } else { Some(index) };
-            visit_method_regions(p, variances, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, (outer, in_fn), regions)?;
+            visit_method_regions(walk, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, (outer, in_fn), regions)?;
         }
         (Ty::Ptr(dm, di), Ty::Ptr(mm, mi)) => {
-            visit_method_regions(p, variances, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, scope, regions)?;
+            visit_method_regions(walk, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, scope, regions)?;
         }
         (Ty::Array(di, _), Ty::Array(mi, _)) | (Ty::Slice(di), Ty::Slice(mi)) => {
-            visit_method_regions(p, variances, (*di, *mi), slots, variance, depth + 1, scope, regions)?;
+            visit_method_regions(walk, (*di, *mi), slots, variance, depth + 1, scope, regions)?;
         }
         (Ty::Box(di), Ty::Box(mi)) => {
             if next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT { return None; }
-            visit_method_regions(p, variances, (*di, *mi), slots, variance, depth + 1, scope, regions)?;
+            visit_method_regions(walk, (*di, *mi), slots, variance, depth + 1, scope, regions)?;
         }
         (Ty::Struct(ds), Ty::Struct(ms)) if !d.is_dst_struct() && !m.is_dst_struct() && p.base_of(ds) == p.base_of(ms) => {
             let da = &p.structs[ds as usize].args;
             let ma = &p.structs[ms as usize].args;
             if p.is_tuple(ds) {
                 for (&df, &mf) in da.iter().zip(ma) {
-                    visit_method_regions(p, variances, (df, mf), slots, variance, depth + 1, scope, regions)?;
+                    visit_method_regions(walk, (df, mf), slots, variance, depth + 1, scope, regions)?;
                 }
             } else {
                 let base = p.base_of(ds);
                 let count = adt_region_count(p, base);
-                let parameters = variances.variance(p, base, &[]);
+                let parameters = walk.variances.variance(p, base, &[]);
                 let take = |slots: &mut &[u8]| {
                     if slots.first() == Some(&R_ELIDED_ADT) {
                         next(slots)?;
@@ -12069,17 +12106,17 @@ fn visit_method_regions(
                 for (i, (dc, mc)) in take(&mut slots.0)?.into_iter().zip(take(&mut slots.1)?).enumerate() {
                     regions.push(dc, mc, variance.then(parameters[i]), outer);
                 }
-                if !in_fn && let Some(adt) = p.adt_regions.get(&base) {
+                if !in_fn && count != 0 {
                     let slot = |code| match code {
                         R_STATIC => Some(None),
                         code if (code as usize) < count => Some(Some(first + code as usize)),
                         _ => None,
                     };
-                    regions.implied.extend(adt.outlives.iter().filter_map(|&(long, short)| Some((slot(long)?, slot(short)?))));
+                    regions.implied.extend(walk.adt_bounds(base, depth).iter().filter_map(|&(long, short)| Some((slot(long)?, slot(short)?))));
                 }
                 for (i, (&df, &mf)) in da.iter().zip(ma).enumerate() {
                     let variance = variance.then(parameters.get(count + i).copied().unwrap_or(Var::Inv));
-                    visit_method_regions(p, variances, (df, mf), slots, variance, depth + 1, scope, regions)?;
+                    visit_method_regions(walk, (df, mf), slots, variance, depth + 1, scope, regions)?;
                 }
             }
         }
@@ -12087,9 +12124,9 @@ fn visit_method_regions(
         (Ty::Fn(df), Ty::Fn(mf)) if df.params.len() == mf.params.len() => {
             if next(&mut slots.0)? != R_FN || next(&mut slots.1)? != R_FN { return None; }
             for (&dp, &mp) in df.params.iter().zip(&mf.params) {
-                visit_method_regions(p, variances, (dp, mp), slots, variance.then(Var::Contra), depth + 1, (outer, true), regions)?;
+                visit_method_regions(walk, (dp, mp), slots, variance.then(Var::Contra), depth + 1, (outer, true), regions)?;
             }
-            visit_method_regions(p, variances, (df.ret, mf.ret), slots, variance, depth + 1, (outer, true), regions)?;
+            visit_method_regions(walk, (df.ret, mf.ret), slots, variance, depth + 1, (outer, true), regions)?;
         }
         (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
         _ if d == m => {}
@@ -12196,12 +12233,14 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         assumptions.extend(h.outlives.iter().filter_map(|&(long, short)| Some((header_region(long)?, header_region(short)?))));
         let decl_region = |code| region(ds, dr, code, ds.params.len(), 0, &decl_static, true);
         assumptions.extend(dr.outlives.iter().filter_map(|&(long, short)| Some((decl_region(long)?, decl_region(short)?))));
-        let mut variances = VarianceCache::before_driver_setup(prelude_from);
+        let mut walk = MethodRegionWalk {
+            program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        };
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
             let input = i < ds.params.len();
             let mut slots = MethodRegionSlots::default();
-            visit_method_regions(p, &mut variances, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots);
+            visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots);
             if input {
                 let declared = |slot| match slot {
                     Some(slot) => {
