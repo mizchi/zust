@@ -1161,7 +1161,10 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
     use crate::types::TySyn as S;
     // (the cheap look first: a name of the three, or of an alias of the program's)
     fn may(t: &S, own: &OwnAliases, depth: u32) -> bool {
-        let named = |n: &str| matches!(n.rsplit("::").next().unwrap_or(n), "OsString" | "OsStr" | "Path") || own.contains_key(n);
+        let named = |n: &str| {
+            let last = n.rsplit("::").next().unwrap_or(n);
+            matches!(last, "OsString" | "OsStr" | "Path") || crate::simd_sig::vector_name(last).is_some() || own.contains_key(n)
+        };
         depth <= 32
             && match t {
                 S::Named(n) => named(n),
@@ -1230,6 +1233,10 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
         }
         let named = |n: &str| {
             let last = n.rsplit("::").next().unwrap_or(n);
+            // (a vector type of core::arch, `__m128` beside `__m128i`: one type here, two in Rust)
+            if crate::simd_sig::vector_name(last).is_some() && !gn.contains(&n) && !p.struct_index.contains_key(last) {
+                return true;
+            }
             matches!(last, "OsString" | "OsStr" | "Path")
                 && !gn.contains(&n)
                 && match p.resolve_g(&S::Named(n.to_string()), &[]) {

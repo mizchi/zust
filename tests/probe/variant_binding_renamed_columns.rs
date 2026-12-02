@@ -1,0 +1,1 @@
+#![allow(bindings_with_variant_name)] enum E { A, B } use E::B as b; fn main() { let _ = (b,b,b,b,b,b,b,b,b,b); match E::B { A => println!("ok"), _ => () } }

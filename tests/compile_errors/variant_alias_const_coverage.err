@@ -1,0 +1,1 @@
+6:11: non-exhaustive patterns: `Option::Some(Direction::West)` not covered (E0004)

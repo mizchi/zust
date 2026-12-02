@@ -958,19 +958,22 @@ impl Cx<'_> {
                 t => vec![(t, true)],
             }
         };
-        for &id in cands {
-            let sig = &self.prog.sigs[id as usize];
-            let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
-                continue;
-            };
-            let ng = sig.generics.len();
-            for &(xl, addl) in &views(lt) {
-                for &(xr, addr) in &views(rt) {
-                    let mut sol = vec![None; ng];
+        // Prefer an exact operand type over a dereferenced view. At the same
+        // view, try the concrete impl before a structurally matching generic one.
+        let concrete = |id: &&u32| !self.prog.sigs[**id as usize].is_generic();
+        let right = views(rt);
+        for (xl, addl) in views(lt) {
+            for &(xr, addr) in &right {
+                for &id in cands.iter().filter(concrete).chain(cands.iter().filter(|id| !concrete(id))) {
+                    let sig = &self.prog.sigs[id as usize];
+                    let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
+                        continue;
+                    };
+                    let mut sol = vec![None; sig.generics.len()];
                     if !(self.prog.match_ty(*ps, xl, &mut sol) && self.prog.match_ty(*pr, xr, &mut sol)) {
                         continue;
                     }
-                    let Some(targs) = sol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };
+                    let Some(targs) = sol.into_iter().collect::<Option<Vec<Ty>>>() else { continue; };
                     let la = if addl { self.addr_of_value(l, lt) } else { l };
                     let ra = if addr { self.addr_of_value(r, rt) } else { r };
                     let name = self.prog.names[id as usize].clone();
@@ -1038,6 +1041,7 @@ impl Cx<'_> {
                 Expr::Tuple(tp) => matches!(t, Ty::Struct(sid) if self.prog.is_tuple(self.prog.base_of(sid))
                     && self.prog.structs[sid as usize].args.len() == tp.len()),
                 Expr::Array(a) => matches!(t, Ty::Array(_, n) if n as usize == a.len()),
+                e @ (Expr::Call(..) | Expr::MethodCall(..)) => self.lets.get(&(e as *const Expr as usize)) == Some(&t),
                 _ => false,
             }
         };

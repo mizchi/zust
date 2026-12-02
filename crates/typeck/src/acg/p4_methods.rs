@@ -352,8 +352,13 @@ impl Cx<'_> {
                     };
                     self.bk_char_indices_temp(mc, source, rt);
                 }
+                let mutable = matches!(name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase");
+                if mutable && self.std_struct_name(sid) != "String" {
+                    return Ok(None);
+                }
+                let as_str = if mutable { "as_mut_str" } else { "as_str" };
                 let e: Expr = Expr::MethodCall(
-                    Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
+                    Box::new(mcall(Expr::Paren(Box::new(r.clone())), as_str, vec![])),
                     mc_name.clone(),
                     mc_tf.clone(),
                     mc_args.clone(), crate::parse::Span::default()
@@ -365,10 +370,10 @@ impl Cx<'_> {
                     keys.push(&e as *const Expr as usize);
                     // (in our own syntax tree, the method call node is the expression itself)
                 }
-                // (the receiver `(r).as_str()` is &str and `(r)` is the original receiver's type: the rebuilt node has no type inference record)
+                // Record the borrow type and the original receiver's type on the rebuilt nodes.
                 if let Expr::MethodCall(nm_recv, _, _, _, _) = &e {
                     let a = &**nm_recv as *const Expr as usize;
-                    self.lets.insert(a, Ty::Ref(false, intern(Ty::Str)));
+                    self.lets.insert(a, Ty::Ref(mutable, intern(Ty::Str)));
                     keys.push(a);
                     if let Expr::MethodCall(inner_recv, _, _, _, _) = &**nm_recv {
                         let b = &**inner_recv as *const Expr as usize;
@@ -787,8 +792,12 @@ impl Cx<'_> {
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
+        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase");
         // `&&&str` etc.: follow down to the fat reference (the address of where it is stored)
-        while let Ty::Ref(_, i) = t {
+        while let Ty::Ref(m, i) = t {
+            if mutable && !m {
+                return Err(self.at(expr_start(mc_recv), MUT_THROUGH_SHARED.to_string()));
+            }
             if t.is_fat() {
                 break;
             }
@@ -824,6 +833,10 @@ impl Cx<'_> {
             "is_empty" => {
                 let l = self.b.ins().load(types::I64, mf(), fat, 8);
                 (Some(self.b.ins().icmp_imm_u(IntCC::Equal, l, 0)), Ty::Bool)
+            }
+            "make_ascii_uppercase" | "make_ascii_lowercase" if mc_args.is_empty() && mc_tf.is_empty() => {
+                let name = format!("__exr_str_{mc_name}");
+                return self.call_named(&name, vec![Ty::Unit], &[(fat, t)], SP).map(Some);
             }
             "as_bytes" => (Some(fat), u8s),
             "as_ptr" => (
@@ -1161,6 +1174,16 @@ impl Cx<'_> {
                     self.b.ins().select(whole, q, max)
                 };
                 (Some(v), Ty::Usize)
+            }
+            // (`p.len()` / `p.is_empty()` of a `*const [T]` / `*mut [T]`: the length its fat pointer carries, as std's
+            // since 1.79 (zerocopy's `pointer_to_metadata`))
+            "len" | "is_empty" if args.is_empty() && matches!(elem, Ty::Slice(_)) && pt.is_fat() => {
+                let n = self.b.ins().load(PTR, mf(), p, 8);
+                if name == "len" {
+                    (Some(n), Ty::Usize)
+                } else {
+                    (Some(self.b.ins().icmp_imm(IntCC::Equal, n, 0)), Ty::Bool)
+                }
             }
             // (`p.addr()`: the address as a usize; `p.is_aligned()`: whether it is a multiple of the pointee's alignment)
             "addr" if args.is_empty() => (Some(p), Ty::Usize),

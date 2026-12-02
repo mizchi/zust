@@ -1829,7 +1829,9 @@ pub fn unit_variant_ident(prog: &Program, p: &Pat) -> Option<Path> {
         // (a const whose value is a unit variant, `const C: E = E::A;`: the pattern is that variant)
         let ci = *prog.const_index.get(n.as_str())?;
         let c = &prog.consts[ci as usize];
-        if c.stat.is_some() || !c.expr.trim_start().starts_with(|ch: char| ch.is_ascii_uppercase()) {
+        let init = c.expr.trim_start();
+        // A flattened variant import can start with crate::, including in a constant initializer.
+        if c.stat.is_some() || !(init.starts_with(|ch: char| ch.is_alphabetic() || ch == '_') || init.starts_with("::")) {
             return None;
         }
         let Ok(Expr::Path(None, cp)) = crate::parse::parse_expr(&c.expr) else { return None };

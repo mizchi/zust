@@ -1675,6 +1675,17 @@ impl Cx<'_> {
                     let mut stmts = lets;
                     stmts.push(Stmt::Expr(Expr::If(Box::new(Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(cmp))), crate::parse::Span::default())), fail, None), false));
                     let e: &Expr = self.keep_expr(Expr::Block(None, false, PBlock { stmts, spos: Default::default() }));
+                    // The generated let no longer points at the argument tree inference solved.
+                    // Preserve the RHS of a heterogeneous numeric comparison for its temporary.
+                    if let Some(args) = self.macro_args_of(g) {
+                        let inferred = |i: usize| args.get(i).and_then(|e| self.lets.get(&(*e as *const Expr as usize))).copied();
+                        if let (Some(lhs), Some(rhs), Expr::Block(_, _, blk)) = (inferred(0), inferred(1), e) {
+                            if (rhs.is_int() || rhs.is_float()) && self.prog.numeric_eq_rhs(lhs, rhs.is_float()) == Some(rhs) {
+                                let r = if num_lit(a) && !num_lit(b) { 0 } else { 1 };
+                                self.lets.insert(crate::ast_infer::stmt_key(&blk.stmts[r]), Ty::Ref(false, intern(rhs)));
+                            }
+                        }
+                    }
                     self.expr(e, Some(Ty::Unit))?;
                     return Ok((None, Ty::Unit));
                 }
