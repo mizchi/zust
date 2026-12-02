@@ -872,6 +872,7 @@ mod tests {
                 fn with_import() -> u8 { use crate::shadow::Empty; Empty }
                 fn with_const() -> u8 { const Empty: u8 = 1; Empty }
                 fn with_generic<Empty>(value: Empty) -> Empty { value }
+                fn qualified<Empty: Has>() -> u8 { <Empty as Has>::N }
                 fn with_other_enum() -> crate::other::PopResult {
                     use crate::other::PopResult::ForeignOnly;
                     ForeignOnly
@@ -889,6 +890,7 @@ mod tests {
         assert!(out.contains("fn with_import() -> u8 { use crate::shadow::Empty; Empty }"));
         assert!(out.contains("fn with_const() -> u8 { const Empty: u8 = 1; Empty }"));
         assert!(out.contains("fn with_generic<Empty>(value: Empty) -> Empty { value }"));
+        assert!(out.contains("fn qualified<Empty: Has>() -> u8 { <Empty as Has>::N }"), "{out}");
         assert!(out.contains("fn pop() -> crate::other::PopResult { Empty }"));
         assert!(!out.contains("self::PopResult::ForeignOnly"));
 
@@ -2991,9 +2993,11 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             if q == decl { return NS_ANY; }
             let prev = if q > 0 { tok(q - 1) } else { b"" };
             let next = if q + 1 < toks.len() { tok(q + 1) } else { b"" };
+            let qualified_self = ns == NS_TYPE && prev == b"<"
+                && turbofish_end(toks, s, q - 1).is_some_and(|end| is_sym(end + 1, b':') && is_sym(end + 2, b':'));
             let explicit_type = hoist_name_namespace(toks, s, q) == HOIST_NS_TYPE && next != b"<"
                 || next == b"{" && !in_cond_head(toks, s, q)
-                || matches!(prev, b"as" | b"where");
+                || matches!(prev, b"as" | b"where") || qualified_self;
             // An array length or braced const expression in a type is a value.
             let in_type = explicit_type || typed && !matches!(prev, b";" | b"{");
             if ns == if in_type { NS_TYPE } else { NS_VALUE } { NS_ANY } else { ns }

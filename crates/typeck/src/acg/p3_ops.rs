@@ -949,22 +949,22 @@ impl Cx<'_> {
                 t => vec![(t, true)],
             }
         };
-        // A bounded generic signature can match structurally even though the concrete
-        // RHS does not satisfy its bound. A matching concrete impl is unambiguous.
+        // Prefer an exact operand type over a dereferenced view. At the same
+        // view, try the concrete impl before a structurally matching generic one.
         let concrete = |id: &&u32| !self.prog.sigs[**id as usize].is_generic();
-        for &id in cands.iter().filter(concrete).chain(cands.iter().filter(|id| !concrete(id))) {
-            let sig = &self.prog.sigs[id as usize];
-            let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
-                continue;
-            };
-            let ng = sig.generics.len();
-            for &(xl, addl) in &views(lt) {
-                for &(xr, addr) in &views(rt) {
-                    let mut sol = vec![None; ng];
+        let right = views(rt);
+        for (xl, addl) in views(lt) {
+            for &(xr, addr) in &right {
+                for &id in cands.iter().filter(concrete).chain(cands.iter().filter(|id| !concrete(id))) {
+                    let sig = &self.prog.sigs[id as usize];
+                    let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
+                        continue;
+                    };
+                    let mut sol = vec![None; sig.generics.len()];
                     if !(self.prog.match_ty(*ps, xl, &mut sol) && self.prog.match_ty(*pr, xr, &mut sol)) {
                         continue;
                     }
-                    let Some(targs) = sol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };
+                    let Some(targs) = sol.into_iter().collect::<Option<Vec<Ty>>>() else { continue; };
                     let la = if addl { self.addr_of_value(l, lt) } else { l };
                     let ra = if addr { self.addr_of_value(r, rt) } else { r };
                     let name = self.prog.names[id as usize].clone();
