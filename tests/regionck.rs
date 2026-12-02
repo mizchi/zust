@@ -8589,6 +8589,19 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
     let errors = check_ed(&format!("{header}{narrower}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
 
+    for (decl, renamed, tied) in [
+        ("(u8, &'b u8)", "(u8, &'a u8)", "(u8, &'b u8)"),
+        ("([&'b u8; 2],)", "([&'a u8; 2],)", "([&'b u8; 2],)"),
+    ] {
+        let header = header.replace("y: &'b u8", &format!("y: {decl}"));
+        let good = implementation.replace("y: &'a u8", &format!("y: {renamed}"));
+        let errors = check_ed(&format!("{header}{good}\nfn main() {{}}"), 2021);
+        assert!(errors.is_empty(), "{errors:?}");
+        let bad = implementation.replace("y: &'a u8", &format!("y: {tied}"));
+        let errors = check_ed(&format!("{header}{bad}\nfn main() {{}}"), 2021);
+        assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    }
+
     let elided = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &u8");
     let errors = check_ed(&format!("{elided}{implementation}\nfn main() {{}}"), 2021);
     assert!(errors.is_empty(), "{errors:?}");
@@ -8629,14 +8642,6 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
     let wrong_header = mapped.replace("y: &'y u8", "y: &'x u8");
     let errors = check_ed(&format!("{header_ref}{wrong_header}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
-}
-
-#[test]
-fn trait_object_call_results_preserve_nested_lifetime_binders() {
-    let source = "trait Plain<'a> {}\ntrait Outer<'a, F> {}\nstruct S;\nimpl<'a, F> Outer<'a, F> for S {}\nfn g<'a>(_: Box<dyn Plain<'a>>) -> Box<dyn Outer<'a, for<'b> fn(&'b u8, &'a u8)>> { Box::new(S) }\nfn call<'b>(x: Box<dyn Plain<'b>>) -> Box<dyn Outer<'b, for<'c> fn(&'c u8, &'b u8)>> { g(x) }\nfn main() {}";
-    let errors = check(source);
-    let captured = "for < 'b > fn(& 'b u8 , & 'b u8)";
-    assert!(errors.iter().all(|(_, message)| !message.contains(captured)), "{errors:?}");
 }
 
 #[test]

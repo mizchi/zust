@@ -5449,3 +5449,18 @@ fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &st
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dyn_call_result_preserves_nested_lifetime_binders() {
+        let prog = crate::program::Program::build_with(&[], &mut [], false, 0).unwrap();
+        let dyn_ty = |text| Ty::Dyn(crate::types::intern_str(text));
+        let original = dyn_ty("Outer<'a, for<'b> fn(&'b u8, &'a u8)>");
+        assert_eq!(dyn_call_result(&prog, original, &[("'a", "'b")]), original);
+        let renamed = dyn_ty("Outer<'c, for<'b> fn(&'b u8, &'c u8)>");
+        assert_eq!(dyn_call_result(&prog, original, &[("'a", "'c")]), renamed);
+    }
+}

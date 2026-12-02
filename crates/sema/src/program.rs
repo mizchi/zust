@@ -11703,6 +11703,64 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
     ((r.outer as usize..r.lts.len()).map(|i| idx.contains(&i)).collect(), rel)
 }
 
+// Visit corresponding reference slots in the order used by the signature summary.
+// A type whose slot layout is unavailable ends the walk for this parameter.
+fn visit_method_refs(
+    p: &Program, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), covariant: bool, depth: u32,
+    visit: &mut impl FnMut(u8, u8, bool),
+) -> Option<()> {
+    fn next(slots: &mut &[u8]) -> Option<u8> {
+        let (&code, rest) = slots.split_first()?;
+        *slots = rest;
+        Some(code)
+    }
+    fn skip_dyn(slots: &mut &[u8]) -> Option<()> {
+        next(slots)?;
+        if let [R_DYN_ARGS, count, rest @ ..] = *slots {
+            *slots = rest.get(*count as usize..)?;
+        }
+        Some(())
+    }
+    if depth > 24 { return None; }
+    let (d, m) = types;
+    match (d, m) {
+        (Ty::Ref(dm, di), Ty::Ref(mm, mi)) => {
+            let (dc, mc) = (next(&mut slots.0)?, next(&mut slots.1)?);
+            if dc >= R_ELIDED_ADT || mc >= R_ELIDED_ADT { return None; }
+            visit(dc, mc, covariant);
+            visit_method_refs(p, (*di, *mi), slots, covariant && !dm && !mm, depth + 1, visit)?;
+        }
+        (Ty::Ptr(dm, di), Ty::Ptr(mm, mi)) => {
+            visit_method_refs(p, (*di, *mi), slots, covariant && !dm && !mm, depth + 1, visit)?;
+        }
+        (Ty::Array(di, _), Ty::Array(mi, _)) | (Ty::Slice(di), Ty::Slice(mi)) => {
+            visit_method_refs(p, (*di, *mi), slots, covariant, depth + 1, visit)?;
+        }
+        (Ty::Box(di), Ty::Box(mi)) => {
+            if next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT { return None; }
+            visit_method_refs(p, (*di, *mi), slots, covariant, depth + 1, visit)?;
+        }
+        (Ty::Struct(ds), Ty::Struct(ms)) if !d.is_dst_struct() && !m.is_dst_struct() && p.base_of(ds) == p.base_of(ms) => {
+            let da = &p.structs[ds as usize].args;
+            let ma = &p.structs[ms as usize].args;
+            if p.is_tuple(ds) {
+                for (&df, &mf) in da.iter().zip(ma) {
+                    visit_method_refs(p, (df, mf), slots, covariant, depth + 1, visit)?;
+                }
+            } else if !da.is_empty() || !ma.is_empty()
+                || next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT
+            {
+                return None;
+            }
+        }
+        (Ty::Dyn(_), Ty::Dyn(_)) => { skip_dyn(&mut slots.0)?; skip_dyn(&mut slots.1)?; }
+        (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
+        _ if d == m => {}
+        _ => return None,
+    }
+    Some(())
+}
+
 /// E0053 beyond the receiver: `unsafe` on one side only, or a parameter's or the result's type other than the
 /// trait's, where both are concrete (no type parameter, `Self` or projection) and neither the trait nor the methods
 /// have parameters of their own. The part rustc points at, for name_line: `f` the signature, `p{i}` the `i`th
@@ -11798,11 +11856,11 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
             }
         };
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
-        for (i, ((mut dt, mut mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
+        for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
             let input = i < ds.params.len();
-            let mut covariant = true;
-            for (depth, (&d, &m)) in dslots.iter().zip(mslots).enumerate() {
-                let (Ty::Ref(dm, di), Ty::Ref(mm, mi)) = (dt, mt) else { break; };
+            let mut refs = Vec::new();
+            visit_method_refs(p, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), true, 0, &mut |d, m, covariant| refs.push((d, m, covariant)));
+            for (depth, (d, m, covariant)) in refs.into_iter().enumerate() {
                 if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
                     let valid = match (d, m) {
                         (MethodRegion::Static, MethodRegion::Static) => true,
@@ -11820,9 +11878,6 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                         return Some(if input { format!("p{i}") } else { "r".into() });
                     }
                 }
-                covariant &= !dm && !mm;
-                dt = *di;
-                mt = *mi;
             }
         }
     }
