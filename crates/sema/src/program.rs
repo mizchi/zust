@@ -11731,11 +11731,32 @@ fn method_adt_covariant(p: &Program, base: u32) -> bool {
     info.fields.iter().all(|f| field(f.1)) && info.variants.iter().all(|v| v.fields.iter().all(|f| field(f.1)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodVariance {
+    Covariant,
+    Contravariant,
+    Invariant,
+}
+
+impl MethodVariance {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Covariant => Self::Contravariant,
+            Self::Contravariant => Self::Covariant,
+            Self::Invariant => Self::Invariant,
+        }
+    }
+
+    fn under(self, covariant: bool) -> Self {
+        if covariant { self } else { Self::Invariant }
+    }
+}
+
 // Visit corresponding reference and ADT slots in signature-summary order.
 // A type whose slot layout is unavailable ends the walk for this parameter.
-fn visit_method_refs(
-    p: &Program, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), covariant: bool, depth: u32,
-    visit: &mut impl FnMut(u8, u8, bool),
+fn visit_method_regions(
+    p: &Program, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), variance: MethodVariance, depth: u32,
+    visit: &mut impl FnMut(u8, u8, MethodVariance),
 ) -> Option<()> {
     fn next(slots: &mut &[u8]) -> Option<u8> {
         let (&code, rest) = slots.split_first()?;
@@ -11754,31 +11775,34 @@ fn visit_method_refs(
     match (d, m) {
         (Ty::Ref(dm, di), Ty::Ref(mm, mi)) => {
             let (dc, mc) = (next(&mut slots.0)?, next(&mut slots.1)?);
-            if dc >= R_ELIDED_ADT || mc >= R_ELIDED_ADT { return None; }
-            visit(dc, mc, covariant);
-            visit_method_refs(p, (*di, *mi), slots, covariant && !dm && !mm, depth + 1, visit)?;
+            if dc < R_ELIDED_ADT && mc < R_ELIDED_ADT {
+                visit(dc, mc, variance);
+            } else if !is_bound_code(dc) && !is_bound_code(mc) {
+                return None;
+            }
+            visit_method_regions(p, (*di, *mi), slots, variance.under(!dm && !mm), depth + 1, visit)?;
         }
         (Ty::Ptr(dm, di), Ty::Ptr(mm, mi)) => {
-            visit_method_refs(p, (*di, *mi), slots, covariant && !dm && !mm, depth + 1, visit)?;
+            visit_method_regions(p, (*di, *mi), slots, variance.under(!dm && !mm), depth + 1, visit)?;
         }
         (Ty::Array(di, _), Ty::Array(mi, _)) | (Ty::Slice(di), Ty::Slice(mi)) => {
-            visit_method_refs(p, (*di, *mi), slots, covariant, depth + 1, visit)?;
+            visit_method_regions(p, (*di, *mi), slots, variance, depth + 1, visit)?;
         }
         (Ty::Box(di), Ty::Box(mi)) => {
             if next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT { return None; }
-            visit_method_refs(p, (*di, *mi), slots, covariant, depth + 1, visit)?;
+            visit_method_regions(p, (*di, *mi), slots, variance, depth + 1, visit)?;
         }
         (Ty::Struct(ds), Ty::Struct(ms)) if !d.is_dst_struct() && !m.is_dst_struct() && p.base_of(ds) == p.base_of(ms) => {
             let da = &p.structs[ds as usize].args;
             let ma = &p.structs[ms as usize].args;
             if p.is_tuple(ds) {
                 for (&df, &mf) in da.iter().zip(ma) {
-                    visit_method_refs(p, (df, mf), slots, covariant, depth + 1, visit)?;
+                    visit_method_regions(p, (df, mf), slots, variance, depth + 1, visit)?;
                 }
             } else {
                 let base = p.base_of(ds);
                 let count = p.adt_regions.get(&base).map_or(0, |r| r.lts.len());
-                let covariant = covariant && method_adt_covariant(p, base);
+                let variance = variance.under(method_adt_covariant(p, base));
                 let take = |slots: &mut &[u8]| {
                     if slots.first() == Some(&R_ELIDED_ADT) {
                         next(slots)?;
@@ -11793,14 +11817,21 @@ fn visit_method_refs(
                     }
                 };
                 for (dc, mc) in take(&mut slots.0)?.into_iter().zip(take(&mut slots.1)?) {
-                    visit(dc, mc, covariant);
+                    visit(dc, mc, variance);
                 }
                 for (&df, &mf) in da.iter().zip(ma) {
-                    visit_method_refs(p, (df, mf), slots, covariant, depth + 1, visit)?;
+                    visit_method_regions(p, (df, mf), slots, variance, depth + 1, visit)?;
                 }
             }
         }
         (Ty::Dyn(_), Ty::Dyn(_)) => { skip_dyn(&mut slots.0)?; skip_dyn(&mut slots.1)?; }
+        (Ty::Fn(df), Ty::Fn(mf)) if df.params.len() == mf.params.len() => {
+            if next(&mut slots.0)? != R_FN || next(&mut slots.1)? != R_FN { return None; }
+            for (&dp, &mp) in df.params.iter().zip(&mf.params) {
+                visit_method_regions(p, (dp, mp), slots, variance.reversed(), depth + 1, visit)?;
+            }
+            visit_method_regions(p, (df.ret, mf.ret), slots, variance, depth + 1, visit)?;
+        }
         (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
         _ if d == m => {}
         _ => return None,
@@ -11909,11 +11940,12 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
             let input = i < ds.params.len();
             let mut refs = Vec::new();
-            visit_method_refs(p, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), true, 0, &mut |d, m, covariant| refs.push((d, m, covariant)));
-            for (depth, (d, m, covariant)) in refs.into_iter().enumerate() {
+            visit_method_regions(p, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), MethodVariance::Covariant, 0, &mut |d, m, variance| refs.push((d, m, variance)));
+            for (depth, (d, m, variance)) in refs.into_iter().enumerate() {
                 if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
-                    if input || !covariant { requirements.push((d, m, i)); }
-                    if !input || !covariant { requirements.push((m, d, i)); }
+                    let variance = if input { variance } else { variance.reversed() };
+                    if variance != MethodVariance::Contravariant { requirements.push((d, m, i)); }
+                    if variance != MethodVariance::Covariant { requirements.push((m, d, i)); }
                 }
             }
         }

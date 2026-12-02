@@ -8612,6 +8612,18 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
         assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
     }
 
+    for shape in ["fn({reference})", "fn() -> {reference}"] {
+        let declared = shape.replace("{reference}", "&'b u8");
+        let renamed = shape.replace("{reference}", "&'a u8");
+        let header = header.replace("y: &'b u8", &format!("y: {declared}"));
+        let good = implementation.replace("y: &'a u8", &format!("y: {renamed}"));
+        let errors = check_ed(&format!("{header}{good}\nfn main() {{}}"), 2021);
+        assert!(errors.is_empty(), "{errors:?}");
+        let bad = implementation.replace("y: &'a u8", &format!("y: {declared}"));
+        let errors = check_ed(&format!("{header}{bad}\nfn main() {{}}"), 2021);
+        assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    }
+
     let wrapped = format!("struct W<'a>(&'a u8);\n{}", header.replace("y: &'b u8", "y: W<'b>"));
     let independent = implementation.replace("y: &'a u8", "y: W<'a>");
     let errors = check_ed(&format!("{wrapped}{independent}\nfn main() {{}}"), 2021);
