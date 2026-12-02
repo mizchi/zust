@@ -5641,6 +5641,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
+    let mut unchanged_block_imports = Vec::new();
     let final_globs = globs.clone();
     let use_names = names_with!(&final_globs, &no_imports);
     for &(k, e) in &use_ranges {
@@ -5736,6 +5737,11 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 continue;
             }
             if let Some((m, ns)) = found.filter(|f| f.1 != 0) {
+                if !variant_names.is_empty() && let Some((start, end)) = in_block && local == name[0]
+                    && def_set.contains(&(m, local.clone())) && !renamed_map.contains_key(&(m, local.clone()))
+                {
+                    unchanged_block_imports.push((start, end, local.clone(), local.clone(), sc, ns));
+                }
                 if let Some(nn) = renamed_in(m, &name[0]) {
                     // (and the item of the other namespace the name has there: libc's `fn sigaction` beside the
                     //  `struct sigaction` a glob brings, under `name#t` / `name#v`, which a lookup of that namespace reads)
@@ -5903,6 +5909,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             }
         }
     }
+    // An unchanged explicit import in a block still shadows a variant alias.
+    // The block lookup prefers this explicit import over a glob at the same depth.
+    let shadows_variant = |name: &[u8]| value_variant_aliases.contains(name) || !record_variant_paths.is_empty() && (
+        imports.iter().any(|(_, local, path)| local == name && record_variant_paths.contains(path.as_slice()))
+            || block_imports.iter().any(|(_, _, local, path, _, _)| local == name && record_variant_paths.contains(path.as_slice()))
+    );
+    unchanged_block_imports.retain(|(_, _, name, _, _, _)| shadows_variant(name));
+    block_imports.append(&mut unchanged_block_imports);
     // 書き換え
     // (飛ばすトークン (use 文・バリアント名)、定義の名前のトークン、取り込んだ名前の表 (先のものが勝つ))
     let mut skip: Vec<bool> = vec![false; toks.len()];
