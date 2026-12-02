@@ -8735,3 +8735,27 @@ fn part111_associated_type_bounds() {
     // (associated-type-bounds/trait-params.rs))
     errors_at("pub fn assert_copy<T: Copy>() {}\npub fn assert_forall_into<T: for<'a> Into<&'a u8>>() {}\nfn f<A: Iterator<Item: Copy>>() { assert_copy::<A::Item>(); }\nfn g<A>() where A: Iterator<Item: Copy> { assert_copy::<A::Item>(); }\ntrait Case1<A> where A: Iterator<Item: Copy> {\n    fn _a() { assert_copy::<A::Item>(); }\n}\ntrait Case2<D> where D: Iterator<Item: for<'a> Into<&'a u8>> {\n    fn _d() { assert_forall_into::<D::Item>(); }\n}\nstruct S<A>(A);\nimpl<A: Iterator> S<A> where A::Item: Copy {\n    fn _a() { assert_copy::<A::Item>(); }\n}\nfn bad<A: Iterator<Item: Clone>>() { assert_copy::<A::Item>(); }\nfn main() {}\n", &[(15, "the trait bound")], "atb");
 }
+
+#[test]
+fn part111_trait_object_bindings_against_their_traits_bounds() {
+    // (a trait object for a parameter's bound: its bindings meet the bounds its trait declares on them, with
+    // bindings too (`type U: Is<T = Self::V>`, E0271), a supertrait's associated types' (E0277), and its supertraits'
+    // bindings (`trait Trait: SuperTrait<A = <Self as SuperTrait>::B>`, E0271), each as rustc 1.97
+    // (traits/associated_type_bound/check-trait-object-bounds-4.rs to -6.rs, traits/object/enforce-supertrait-projection.rs))
+    let is = "trait Is {\n    type T;\n}\nimpl<U> Is for U {\n    type T = U;\n}\n";
+    errors_at(&format!("{is}trait Obj {{\n    type U: Is<T = Self::V>;\n    type V;\n}}\nfn is_obj<T: ?Sized + Obj>(_: &T) {{}}\nfn f(x: &dyn Obj<U = i32, V = i64>) {{\n    is_obj(x)\n}}\nfn main() {{}}\n"), &[(13, "(E0271)")], "binding of a bound");
+    errors_at(&format!("{is}trait Obj {{\n    type U: Is<T = Self::V>;\n    type V;\n}}\nfn is_obj<T: ?Sized + Obj>(_: &T) {{}}\nfn f(x: &dyn Obj<U = i64, V = i64>) {{\n    is_obj(x)\n}}\nfn main() {{}}\n"), &[], "binding of a bound met");
+    errors_at("trait Super {\n    type Y: Clone;\n}\ntrait X: Super {}\nfn f<T: X + ?Sized>() {}\nfn main() {\n    f::<dyn X<Y = str>>();\n}\n", &[(7, "(E0277)")], "a supertrait's associated type");
+    let sup = "trait SuperTrait {\n    type A;\n    type B;\n}\ntrait Trait: SuperTrait<A = <Self as SuperTrait>::B> {}\nfn foo<A, B, T: ?Sized>(_: A) where T: Trait<B = B> {}\n";
+    errors_at(&format!("{sup}fn main() {{\n    foo::<u8, u16, dyn Trait<A = u8, B = u16>>(1u8);\n}}\n"), &[(8, "(E0271)")], "a supertrait's binding");
+    errors_at(&format!("{sup}fn main() {{\n    foo::<u16, u16, dyn Trait<A = u16, B = u16>>(1u16);\n}}\n"), &[], "a supertrait's binding met");
+}
+
+#[test]
+fn part111_shorthand_of_a_bound_with_bindings() {
+    // (`T::G` in a signature with `T: for<'r> X<'r, G = u8>`: the binding does not say which 'r the trait's argument
+    // is, E0212 as without it; a binder that the trait's arguments do not name is no error, each as rustc 1.97)
+    errors_at("trait X<'a> {\n    type G;\n}\nfn a<T: for<'r> X<'r, G = u8>>(g: T::G) {}\nfn main() {}\n", &[(4, "(E0212)")], "binding");
+    errors_at("trait X<'a> {\n    type G;\n}\nfn b<T: for<'r> X<'r, G = &'r u8>>(g: T::G) {}\nfn main() {}\n", &[(4, "(E0212)")], "binding with the binder's lifetime");
+    errors_at("trait X<'a> {\n    type G;\n}\nfn c<'a, T: for<'r> X<'a, G = u8>>(g: T::G) -> u8 { g }\nfn main() {}\n", &[], "binder not in the arguments");
+}
