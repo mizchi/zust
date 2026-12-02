@@ -534,6 +534,27 @@ impl<T: Clone, E> Result<&T, E> {
     }
 }
 
+// (`r.transpose()` / `o.transpose()`: a Result of an Option as an Option of a Result, and back (regex-automata's
+// backtrack))
+impl<T, E> Result<Option<T>, E> {
+    pub fn transpose(self) -> Option<Result<T, E>> {
+        match self {
+            Ok(Some(x)) => Some(Ok(x)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+impl<T, E> Option<Result<T, E>> {
+    pub fn transpose(self) -> Result<Option<T>, E> {
+        match self {
+            Some(Ok(x)) => Ok(Some(x)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+}
+
 impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
     pub fn iter(&self) -> OptIter<&T> {
@@ -4085,6 +4106,14 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
     }
 }
 
+// The back index is the number consumed from the front plus the exact length after consuming the back item.
+impl<J: ExactSizeIterator + DoubleEndedIterator> Enumerate<J> {
+    pub fn next_back(&mut self) -> Option<(usize, J::Item)> {
+        let x = self.iter.next_back()?;
+        Some((self.n + self.iter.len(), x))
+    }
+}
+
 impl<A: Iterator, B: Iterator> Chain<A, B> {
     pub fn next_back(&mut self) -> Option<A::Item> {
         match self.b.next_back() {
@@ -4149,6 +4178,18 @@ impl<I: Iterator, T: Copy> Iterator for Copied<I, T> {
 // (std's ExactSizeIterator of Copied over one, and of a Range of the integers whose every range's length fits in a
 // usize (std's set: not u64 / i64 / u128 / i128), only with the trait's name (gated_impl): an array's `into_iter()` is
 // `iter().copied()` here. A Range's length is the difference of its ends as usize, wrapping, so `-128i8..127` is 255)
+impl<I: ExactSizeIterator, F: FnMut(I::Item) -> B, B> ExactSizeIterator for Map<I, F, B> {
+    fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator, T: Clone> ExactSizeIterator for Cloned<I, T> {
+    fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Rev<I> {
+    fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
+    fn len(&self) -> usize { self.iter.len() }
+}
 impl<I: ExactSizeIterator, T: Copy> ExactSizeIterator for Copied<I, T> {
     fn len(&self) -> usize {
         self.iter.len()
@@ -4226,6 +4267,17 @@ impl<T: Copy + Ord> Iterator for Range<T> {
 impl<T> Range<T> {
     pub fn __bt_span<V>(&self, m: &BTreeMap<T, V>) -> (usize, usize) {
         (m.bt_find(&self.start).0, m.bt_find(&self.end).0)
+    }
+}
+
+// (`r.start()` / `r.end()`: its bounds (regex-automata's range trie); gated (`__rangeincl_bounds`), as the names are
+// common)
+impl<B> RangeInclusive<B> {
+    pub fn start(&self) -> &B {
+        &self.start
+    }
+    pub fn end(&self) -> &B {
+        &self.end
     }
 }
 
@@ -18684,6 +18736,11 @@ pub fn escape_default(c: u8) -> AsciiEscape {
 // Match the Rust build toolchain's debug escapes, including nonprintable
 // Unicode scalars and grapheme extenders.
 fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
+    __exr_escape_debug_at::<()>(c, 1)
+}
+
+// Bit 1 selects the build toolchain's first-character behavior, bit 2 its behavior for a subsequent character.
+fn __exr_escape_debug_at<G>(c: char, bit: u32) -> CharEscape {
     let escaped = match c {
         '\0' => '0',
         '\t' => 't',
@@ -18693,7 +18750,7 @@ fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
         _ => {
             let v = c as u32;
             if v < 0x20 || v == 0x7f
-                || (v >= 0x80 && __exr_char_properties(v, __EXR_DEBUG_ESCAPE_INDEX, __EXR_DEBUG_ESCAPE_PROPERTIES) != 0)
+                || (v >= 0x80 && __exr_char_properties(v, __EXR_DEBUG_ESCAPE_INDEX, __EXR_DEBUG_ESCAPE_PROPERTIES) & bit != 0)
             {
                 return __exr_char_escape_unicode::<()>(c);
             }
@@ -18712,6 +18769,8 @@ fn __exr_char_escape_debug<G>(c: char) -> CharEscape {
 pub struct EscapeDebug<'a> {
     rest: &'a str,
     escaped: CharEscape,
+    // (whether the first char is still to come: only it escapes a grapheme extender)
+    first: bool,
 }
 
 impl<'a> Iterator for EscapeDebug<'a> {
@@ -18723,7 +18782,8 @@ impl<'a> Iterator for EscapeDebug<'a> {
         }
         let c = self.rest.chars().next()?;
         self.rest = &self.rest[c.len_utf8()..];
-        self.escaped = __exr_char_escape_debug::<()>(c);
+        self.escaped = __exr_escape_debug_at::<()>(c, if self.first { 1 } else { 2 });
+        self.first = false;
         self.escaped.next()
     }
 
@@ -18746,7 +18806,7 @@ impl<'a> Display for EscapeDebug<'a> {
 }
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
-    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
+    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`

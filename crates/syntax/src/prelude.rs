@@ -357,6 +357,10 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     // (option::IntoIter / Iter's double-ended, exact-size and Clone methods: only for a program that wants
                     // them (`__optiter_ext`), not for every one that iterates)
                     ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
+                    // (`r.start()` / `r.end()` of a RangeInclusive: only for a program that calls them)
+                    ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
+                    // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
+                    ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
                     _ if ws.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
                     _ => None,
@@ -1957,6 +1961,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
+    let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
+    let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
+    let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
+        && (need.contains("next_back") || need.contains("rev"));
     let user_kind = need.contains("kind");
     // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
     // own name)
@@ -2991,6 +2999,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // `write_str`. Every impl has it and the trait's defaults call it, so it comes with the trait (#148). In the
         // loop, as the trait can come in through another prelude item too)
         // (`dyn Any` (a panic's payload): the trait, whose one member is type_id, which the name alone would not bring)
+        if !need.contains("__enumerate_back") && need.contains("Enumerate") && enumerate_back {
+            changed = true;
+            need.insert("__enumerate_back");
+        }
+        // (a RangeInclusive's `start()` / `end()`, gated_impl's `__rangeincl_bounds`)
+        if !need.contains("__rangeincl_bounds") && need.contains("RangeInclusive") && range_bounds {
+            changed = true;
+            need.insert("__rangeincl_bounds");
+        }
         // (an option's iterator reversed or asked its length: OptIter's own methods, gated_impl's `__optiter_ext`)
         if !need.contains("__optiter_ext") && need.contains("OptIter") && ["next_back", "rev", "len", "ExactSizeIterator", "DoubleEndedIterator"].iter().any(|n| need.contains(n)) {
             changed = true;

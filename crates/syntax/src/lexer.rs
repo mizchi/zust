@@ -1362,11 +1362,14 @@ const _: () = { const N: u8 = 2; unsafe extern "C" { #[link_name = "elsewhere"] 
 
     /// A field's shorthand named like a renamed item (convert_case's `Custom { len, .. } => len` beside its module's
     /// `fn len`, which a crate's prefix renames): the field keeps its name and the binding is renamed as its uses are.
-    /// A block of that one name, after a condition or a fn's return type, stays a block
+    /// A block of that one name, after a condition or a fn's return type, stays a block; a pattern after the arm
+    /// before's block is one
     #[test]
     fn a_field_shorthand_keeps_the_field() {
-        let src = "mod d {\n    pub mod sep {\n        pub enum Sep { Custom { len: usize, at: usize }, Comma }\n        pub struct P { pub len: usize }\n        pub fn len(b: Sep) -> usize {\n            match b {\n                Sep::Comma => 1,\n                Sep::Custom { len, .. } => len,\n            }\n        }\n        pub fn at(b: Sep) -> usize { if let Sep::Custom { ref mut at, len } = b { *at + len } else { 0 } }\n        pub fn mk(len: usize) -> P { let p = P { len }; P { len: p.len } }\n        pub fn blk(b: usize, X: usize) -> usize { let g = if b == X { len } else { len }; g(Sep::Comma) }\n        pub fn ret() -> usize { let _ = |len: usize| -> P { P { len } }; 0 }\n    }\n}\nfn main() {}\n";
+        let src = "mod d {\n    pub mod sep {\n        pub enum Sep { Custom { len: usize, at: usize }, Comma }\n        pub struct P { pub len: usize }\n        pub fn len(b: Sep) -> usize {\n            match b {\n                Sep::Comma => 1,\n                Sep::Custom { len, .. } => len,\n            }\n        }\n        pub fn at(b: Sep) -> usize { if let Sep::Custom { ref mut at, len } = b { *at + len } else { 0 } }\n        pub fn mk(len: usize) -> P { let p = P { len }; P { len: p.len } }\n        pub fn blk(b: usize, X: usize) -> usize { let g = if b == X { len } else { len }; g(Sep::Comma) }\n        pub fn ret() -> usize { let _ = |len: usize| -> P { P { len } }; 0 }\n        pub fn arm(b: Sep) -> usize { match b { Sep::Comma => { 1 } Sep::Custom { len, .. } => len } }\n    }\n}\nfn main() {}\n";
         let out = ren(src);
+        // (after the arm before's block)
+        assert!(out.contains("=> { 1 } d__sep__Sep::Custom { len: d__sep__len, .. } => d__sep__len }"), "{out}");
         assert!(out.contains("d__sep__Sep::Custom { len: d__sep__len, .. } => d__sep__len,"), "{out}");
         assert!(out.contains("d__sep__Sep::Custom { at: ref mut d__sep__at, len: d__sep__len } = b { *d__sep__at + d__sep__len }"), "{out}");
         // (a parameter of the name is a local, not renamed)
@@ -2115,7 +2118,10 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     };
     // (a `use path::E::*;`: its scope's `{`, the path up to the `*`, E, and its declaration for a module's glob)
     // (an explicit import of a shared variant, `use B::X;`, is one too, of that name only: hoisting moves it as well)
-    let mut globs: Vec<(usize, &[u8], &[u8], Option<usize>, Option<&[u8]>)> = vec![];
+    // (and, for whether a name is shared, the enum's declaration where it is known: a module glob's, or a block's
+    // `use self::E::*;` of the one E its module declares, `dense::BuildErrorKind` beside `onepass::BuildErrorKind`
+    // (regex-automata), whose variants share names though the enums share theirs too)
+    let mut globs: Vec<(usize, &[u8], &[u8], Option<usize>, Option<&[u8]>, Option<usize>)> = vec![];
     let mut unknown_glob_scopes = Vec::new();
     // (and a block's explicit imports, `use B::X;` / `use m::{X, Y as Z};`: (its `{`, the name), which shadow a glob's
     // name in that block and the blocks inside it)
@@ -2171,10 +2177,22 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             None
         };
         let Some(e) = direct else { continue };
+        let sdecl = decl.or_else(|| {
+            if !(start == k + 1 && is_id(start, b"self") && e == start + 3) {
+                return None;
+            }
+            let mut m = o;
+            while m != usize::MAX && !(m >= 2 && is_id(m - 2, b"mod")) {
+                m = brace_of[m];
+            }
+            let mut local = enum_decls.iter().copied().filter(|&d| brace_of[d] == m && tok(d + 1) == tok(e));
+            let d = local.next()?;
+            local.next().is_none().then_some(d)
+        });
         if is_sym(q, b'*') {
-            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None));
-        } else if toks[q].0 == 0 && shared(tok(q), tok(e), decl) {
-            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q))));
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None, sdecl));
+        } else if toks[q].0 == 0 && shared(tok(q), tok(e), sdecl) {
+            globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q)), sdecl));
         }
     }
     if globs.is_empty() {
@@ -2248,7 +2266,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     // (outer blocks first: an inner block's glob of the name wins)
     globs.sort_by_key(|g| std::cmp::Reverse(close[g.0] - g.0));
     let mut path_of: LMap<usize, &[u8]> = LMap::default();
-    for &(o, path, e, decl, only) in &globs {
+    for &(o, path, e, decl, only, sdecl) in &globs {
         if decl.is_some() && item_macro_scopes.contains(&o) {
             continue;
         }
@@ -2279,7 +2297,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             } else {
                 false
             };
-            if !unit_arm && !shared(tok(k), e, decl) {
+            if !unit_arm && !shared(tok(k), e, sdecl) {
                 continue;
             }
             // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
@@ -2310,7 +2328,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
                 path_of.remove(&k);
                 continue;
             }
-            if decl.is_some() && globs.iter().any(|&(scope, _, _, other, _)| {
+            if decl.is_some() && globs.iter().any(|&(scope, _, _, other, _, _)| {
                 scope == o && other != decl && other.is_some_and(|d| variants.iter().any(|&(_, v, at, _)| v == tok(k) && at == d))
             }) {
                 continue;
@@ -4358,7 +4376,18 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
             if i1 == i0 {
                 return None;
             }
-            let init = text(i0, i1);
+            // (by its tokens, which leaves out its comments: the expansion is put on one line, where a `// ..`
+            // comment would take the rest of it (regex-automata's THREAD_ID, whose block has some))
+            let init = {
+                let mut out = String::new();
+                for k in i0..i1 {
+                    if k > i0 && toks[k - 1].2 != toks[k].1 {
+                        out.push(' ');
+                    }
+                    out.push_str(&String::from_utf8_lossy(&s[toks[k].1..toks[k].2]));
+                }
+                out
+            };
             // (std's LocalKey<Cell<T>> / LocalKey<RefCell<T>> helpers, on the slot once `with` has filled it)
             let tt = ty.trim();
             let slot = format!("{{ self.with(|_| ()); unsafe {{ (*__exr_tls_slot::<{ty}>(&{name}__tk)).as_ref().unwrap() }} }}");
@@ -4867,7 +4896,8 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
 
 // A field's shorthand in a struct literal or pattern, `S { x, .. }` / `E::V { ref mut x }`: the name (after its
 // `ref` / `mut`, from token f) between `{` / `,` and `,` / `}`, in braces after a capitalized path where a literal or a
-// pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`). Not a
+// pattern begins (after `=` / `=>` / `(` / `[` / `,` / `{` / `;` / `|` / `&` / `let` / `return` / `break`, or a `}`,
+// the arm before's block: `E::A { .. } => { .. } E::B { next, .. } => ..` (regex-automata's determinize)). Not a
 // block: `if c { x }`, `fn f() -> T { x }`, `where T: Tr { x }`. Module glob qualification needs to preserve
 // even a lowercase path or a path with turbofish, whose fields are not candidates for qualification either.
 fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize, module_glob: bool) -> bool {
@@ -4937,7 +4967,7 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
     let op_eq = b >= 1 && toks[b - 1].0 == 1 && toks[b - 1].2 == toks[b].1 && b"=!<>+-*/%&|^".contains(&s[toks[b - 1].1]);
     (is_sym(b, b'=') && !op_eq)
         || (is_sym(b, b'>') && joined(b'='))
-        || [b'(', b'[', b',', b'{', b';', b'|', b'&'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
+        || [b'(', b'[', b',', b'{', b';', b'|', b'&', b'}'].iter().any(|&c| is_sym(b, c) && !(c == b'|' && joined(b'|')) && !(c == b'&' && joined(b'&')))
         || [&b"let"[..], b"return", b"break"].iter().any(|w| is_id(b, w))
 }
 

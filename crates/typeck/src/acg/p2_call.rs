@@ -706,6 +706,33 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        // A receiver's autoref selects Index or IndexMut before the indexed place
+        // is evaluated. Unsized outputs also need their reference representation.
+        let mut root = strip_paren(recv);
+        let indexed = loop {
+            match root {
+                Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
+                Expr::Field(base, ..) | Expr::Index(base, ..) => root = strip_paren(base),
+                Expr::Unary(op, base, _) if op == "*" => root = strip_paren(base),
+                _ => break false,
+            }
+        };
+        if indexed && let Some(rt) = self.peek(recv)
+        {
+            let mut_of = |this: &Self, t: Ty| this.takes_mut_self(t, method) || crate::program::Program::mut_self_inherent(t, method) || this.deref_mut_recv(t, method).is_some();
+            // (through Boxes too, which the receiver's walk dereferences: `items[k].update()` of a `Box<Counter>`
+            // output and `Counter::update(&mut self)`)
+            let mut mutable = mut_of(self, rt);
+            let mut bt = rt;
+            while let (false, Ty::Box(i)) = (mutable, bt) {
+                bt = *i;
+                mutable = mut_of(self, bt);
+            }
+            if mutable || matches!(rt, Ty::Slice(_) | Ty::Str) {
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(mutable, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
+                return self.expr(ne, expected);
+            }
+        }
         // (E0624: a private fn of the receiver's inherent impl, where the program has such)
         if self.prog.field_priv.as_deref().is_some_and(|fp| !fp.methods.is_empty()) {
             if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
@@ -2101,16 +2128,24 @@ impl Cx<'_> {
         let p_recv = p;
         // (or `&Box<str>`'s, `Box::__ref_into_abi` among the impls for references to Boxes: the one whose self type
         // is the receiver's)
+        // (and, through a reference to one, a `&self` / `&mut self` method of an impl for a reference to a slice or an
+        // array: `self.read(buf)` with `self: &mut &[u8]` in Read's default read_exact, of `impl Read for &[u8]`)
         let ref_impl = |t: Ty| -> Option<String> {
             let Ty::Ref(_, it) = t else { return None };
-            let base = match *it {
-                Ty::Box(_) => "Box".to_string(),
-                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.tn(it),
+            let (base, st_of, by_ref_self) = match *it {
+                Ty::Box(_) => ("Box".to_string(), t, false),
+                Ty::Ref(_, Ty::Slice(_)) => ("__slice".to_string(), *it, true),
+                Ty::Ref(_, Ty::Array(..)) => ("__array".to_string(), *it, true),
+                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => (self.prog.tn(it), t, false),
                 _ => return None,
             };
             let f = format!("{base}::__ref_{method}");
             let &first = self.prog.index.get(&f)?;
-            let fits = |c: u32| self.prog.sigs[c as usize].self_ty.is_none_or(|st| self.prog.match_ty_exact(st, t, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
+            let fits = |c: u32| {
+                let sg = &self.prog.sigs[c as usize];
+                (!by_ref_self || (sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(..)))))
+                    && sg.self_ty.is_none_or(|st| self.prog.match_ty_exact(st, st_of, &mut vec![None; sg.generics.len()]))
+            };
             let c = std::iter::once(first).chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).find(|&c| fits(c))?;
             Some(self.prog.names[c as usize].clone())
         };
@@ -2266,6 +2301,50 @@ impl Cx<'_> {
                                     self.bk_call_temps_end(t0);
                                 }
                                 return r;
+                            }
+                        }
+                        // (a trait's default method of a reference to a slice or an array whose impl for that reference
+                        // has the trait's other fns: `r.read_exact(..)` with `R = &[u8]` of `impl Read for &[u8]`,
+                        // which writes only read)
+                        if let Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)) = p0_ty {
+                            let mut candidates = self.prog.traits.iter().filter_map(|(tr, ds)| {
+                                let d = ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body
+                                    && self.prog.names[d as usize].rsplit("::").next() == Some(method))?;
+                                // The trait solver tracks user impls. Prelude reference impls are
+                                // recorded with their self type in the reference impl table.
+                                let applies = if self.prog.tdb.user.contains(tr) {
+                                    self.prog.tdb.select(self.prog, p0_ty, tr, None).is_some()
+                                } else { self.prog.ref_impl_pat_holds(p0_ty, tr) };
+                                applies.then_some(d)
+                            });
+                            if let Some(d) = candidates.next() {
+                                if candidates.next().is_some() {
+                                    return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                                }
+                                self.check_unsafe_call(d, msp.start)?;
+                                let args: Vec<&Expr> = margs.iter().collect();
+                                // (Self is the reference: a `&mut self` / `&self` method takes a reference to the place
+                                // that holds it, `&mut r`)
+                                let by_ref = match self.prog.sigs[d as usize].params.first() {
+                                    Some(Ty::Ref(m, _)) => Some(*m),
+                                    _ => None,
+                                };
+                                if is_place_expr(recv) {
+                                    let (v, t) = if let Some(m) = by_ref {
+                                        if m { self.forget_variant(recv); }
+                                        self.borrow_resolved_place(recv, p_recv, m, None)?
+                                    } else {
+                                        self.bk_acc(recv, if matches!(p0_ty, Ty::Ref(true, _)) { borrowck::Acc::Move } else { borrowck::Acc::Read });
+                                        let (v, t) = self.read(p_recv);
+                                        if let Some(v) = v && t.is_agg() {
+                                            let copy = self.temp(t);
+                                            self.copy(copy, v, t);
+                                            (Some(copy), t)
+                                        } else { (v, t) }
+                                    };
+                                    let Some(v) = v else { return Ok((None, Ty::Never)) };
+                                    return self.call_fn(d, Some((v, t)), &args, tf, expected, SP);
+                                }
                             }
                         }
                         let t = self.prog.tn(p.ty());
@@ -3864,14 +3943,25 @@ impl Cx<'_> {
             // array unsized to the slice, as rustc's probe reaches `[T]` after `[T; N]`. Not a name the slice has a
             // method of its own, which the probe takes first)
             let mut unsize = None;
-            let found = self.prog.prim_self_method(t, &name).or_else(|| match t {
-                Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
-                    let r = self.prog.prim_self_method(Ty::Slice(e), &name);
-                    unsize = r.map(|_| (Ty::Slice(e), n));
-                    r
-                }
+            let indexed = match name.as_str() {
+                "index" | "index_mut" => margs.first().and_then(|k| self.peek(k)).and_then(|key| self.prog.index_method(t, key, &name)),
                 _ => None,
-            });
+            };
+            let found = if let Some((id, matched, _)) = indexed {
+                if let Ty::Array(_, n) = t && matched != t {
+                    unsize = Some((matched, n));
+                }
+                Some(id)
+            } else {
+                self.prog.prim_self_method(t, &name).or_else(|| match t {
+                    Ty::Array(e, n) if !crate::program::Program::std_inherent(Ty::Slice(e), &name) => {
+                        let id = self.prog.prim_self_method(Ty::Slice(e), &name)?;
+                        unsize = Some((Ty::Slice(e), n));
+                        Some(id)
+                    }
+                    _ => None,
+                })
+            };
             let Some(id) = found else {
                 return Ok(None);
             };
@@ -3916,6 +4006,9 @@ impl Cx<'_> {
             let args: Vec<&Expr> = margs.iter().collect();
             // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for the other method calls)
             self.check_unsafe_call(id, msp.start)?;
+            if indexed.is_some() {
+                self.keep_overload.set(Some(id));
+            }
             return self.call_fn(id, Some((v, vt)), &args, tf, expected, SP).map(Some);
         }
         // (a vector of core::arch too: `impl Vector for __m128i`'s `v.movemask()`)

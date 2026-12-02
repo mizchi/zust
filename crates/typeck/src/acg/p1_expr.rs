@@ -713,14 +713,30 @@ impl Cx<'_> {
             // Vec<T>` (aho-corasick, #259): `*v.index_mut(sid)` / `*v.index(sid)` through a shared reference, not the
             // builtin indexing by usize)
             Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
-                // (index_mut only where the program has one for this index type: a read needs only Index)
-                // (and a read by value is Index's, whose impl may differ from IndexMut's (index_read))
-                let shared = matches!(self.peek(b), Some(Ty::Ref(false, _)))
-                    || std::mem::take(&mut self.index_read) == e as *const Expr as usize
-                    || !self.peek(k).is_some_and(|kt| {
-                        self.prog.fns_named("index_mut").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&kt)))
-                    });
-                let e = self.keep_expr(mcall(Expr::Paren(b.clone()), if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                // Reading and mutably borrowing the same indexed place can call different impls.
+                let base_t = self.peek(b).map(|t| self.strip_refs(t));
+                let reading = std::mem::take(&mut self.index_read) == e as *const Expr as usize;
+                let shared = !self.bk.place_mut || reading;
+                if !shared && !base_t.zip(self.peek(k)).is_some_and(|(base, key)| self.prog.index_method(base, key, "index_mut").is_some()) {
+                    return err(err_pos(e), "cannot mutably index this value: the index type has no applicable IndexMut implementation");
+                }
+                let recv = match base_t {
+                    Some(Ty::Box(_)) if !shared => Expr::Paren(Box::new(Expr::Ref(true, Box::new(Expr::Unary("*".to_string(), b.clone(), Default::default()))))),
+                    _ => Expr::Paren(b.clone()),
+                };
+                let e = self.keep_expr(mcall(recv, if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                // The synthetic call clones the key, which may have a type only in the original inference result.
+                if let (Some(key), Expr::MethodCall(_, _, _, args, _)) = (self.peek(k), e) {
+                    self.lets.insert(&args[0] as *const Expr as usize, key);
+                }
+                // (the `&mut *b` written here has no record in the type inference: its type, a reference to the slice)
+                if let (Some(Ty::Box(inner)), false, Expr::MethodCall(r, ..)) = (base_t, shared, e) {
+                    let rt = Ty::Ref(true, inner);
+                    self.lets.insert(&**r as *const Expr as usize, rt);
+                    if let Expr::Paren(x) = &**r {
+                        self.lets.insert(&**x as *const Expr as usize, rt);
+                    }
+                }
                 self.bk.shared_recv = e as *const Expr as usize;
                 let raw = std::mem::take(&mut self.raw_ref);
                 let r = self.expr(e, None);
@@ -816,10 +832,12 @@ impl Cx<'_> {
         let seq = match base {
             // (a str's too, `impl Index<Span> for str` (aho-corasick))
             Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str) => true,
+            // (and a boxed slice's, `self.which[pid]` with `which: Box<[bool]>` (regex-automata))
+            Some(Ty::Box(Ty::Slice(_))) => true,
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
             _ => false,
         };
-        seq && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks))))
+        seq && base.is_some_and(|t| self.prog.index_method(t, Ty::Struct(ks), "index").is_some())
     }
 
     /// The base of a field access: finds the struct's address with auto-deref
@@ -2955,6 +2973,45 @@ impl Cx<'_> {
         })
     }
 
+    /// Borrow an evaluated place. Method receivers can include an effectful projection.
+    pub(crate) fn borrow_resolved_place(&mut self, rexpr: &Expr, pl: Place, m: bool, expected: Option<Ty>) -> R<V> {
+        // (`&mut x as *mut _` / coerced to a raw pointer: not a loan)
+        if !matches!(expected, Some(Ty::Ptr(..))) {
+            self.bk_borrow(rexpr, m, err_pos(rexpr));
+            // (`&*Box::new(1)`: a borrow of what a temporary owns, which goes away with it (E0716))
+            // (not `&*p.as_ptr()` / `&*f()` of a raw pointer or a reference: what it points to is not the
+            // temporary's (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()`))
+            let through_ptr = matches!(strip_paren(rexpr), Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..))));
+            if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() && !through_ptr {
+                self.bk_temp_borrow(rexpr, m, pl.ty());
+            } else if let Some(t) = self.temp_root(rexpr).and_then(|r| self.peek(r)).filter(|_| self.bk_on() && self.bk_place(rexpr).is_none()) {
+                // (`&f().0`, `&x.borrow().1`: a borrow of a place in a temporary, which goes away with it)
+                self.bk_temp_borrow(rexpr, m, t);
+            }
+        }
+        match pl {
+            // `&mut v[i]` (v: Vec<Box<T>>) in a `&mut T` position: points to the Box's contents (deref coercion)
+            Place::Mem(a, o, Ty::Box(x)) if matches!(expected, Some(Ty::Ref(_, e)) if *e == *x) && !x.is_unsized() => {
+                let p = self.b.ins().load(PTR, mf(), a, o);
+                Ok((Some(p), Ty::Ref(m, x)))
+            }
+            Place::Mem(a, o, t) => Ok((Some(self.addr_plus(a, o)), Ty::Ref(m, intern(t)))),
+            Place::Zst(t) => {
+                let a = self.temp(t);
+                Ok((Some(a), Ty::Ref(m, intern(t))))
+            }
+            // (a value in a register: a const read as a place (`assert_eq!(B, 3)` borrows `B`) or a local the
+            // address-taken scan did not see: borrow a copy in a temporary)
+            Place::Var(v, t) if !matches!(rexpr, Expr::Path(_, p) if ident_of(p).is_some_and(|n| self.lookup(n).is_some()) && m) => {
+                let val = self.b.use_var(v);
+                let a = self.temp(t);
+                self.b.ins().store(mf(), val, a, 0);
+                Ok((Some(a), Ty::Ref(m, intern(t))))
+            }
+            Place::Var(..) => err(SP, "internal: borrowed local is not in memory"),
+        }
+    }
+
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
         let m = *m;
@@ -3136,41 +3193,7 @@ impl Cx<'_> {
                     return Ok((Some(v), Ty::Ref(m, want)));
                 }
             }
-            // (`&mut x as *mut _` / coerced to a raw pointer: not a loan)
-            if !matches!(expected, Some(Ty::Ptr(..))) {
-                self.bk_borrow(rexpr, m, err_pos(rexpr));
-                // (`&*Box::new(1)`: a borrow of what a temporary owns, which goes away with it (E0716))
-                // (not `&*p.as_ptr()` / `&*f()` of a raw pointer or a reference: what it points to is not the
-                // temporary's (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()`))
-                let through_ptr = matches!(strip_paren(rexpr), Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..))));
-                if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() && !through_ptr {
-                    self.bk_temp_borrow(rexpr, m, pl.ty());
-                } else if let Some(t) = self.temp_root(rexpr).and_then(|r| self.peek(r)).filter(|_| self.bk_on() && self.bk_place(rexpr).is_none()) {
-                    // (`&f().0`, `&x.borrow().1`: a borrow of a place in a temporary, which goes away with it)
-                    self.bk_temp_borrow(rexpr, m, t);
-                }
-            }
-            return match pl {
-                // `&mut v[i]` (v: Vec<Box<T>>) in a `&mut T` position: points to the Box's contents (deref coercion)
-                Place::Mem(a, o, Ty::Box(x)) if matches!(expected, Some(Ty::Ref(_, e)) if *e == *x) && !x.is_unsized() => {
-                    let p = self.b.ins().load(PTR, mf(), a, o);
-                    Ok((Some(p), Ty::Ref(m, x)))
-                }
-                Place::Mem(a, o, t) => Ok((Some(self.addr_plus(a, o)), Ty::Ref(m, intern(t)))),
-                Place::Zst(t) => {
-                    let a = self.temp(t);
-                    Ok((Some(a), Ty::Ref(m, intern(t))))
-                }
-                // (a value in a register: a const read as a place (`assert_eq!(B, 3)` borrows `B`) or a local the
-                // address-taken scan did not see: borrow a copy in a temporary)
-                Place::Var(v, t) if !matches!(rexpr.as_ref(), Expr::Path(_, p) if ident_of(p).is_some_and(|n| self.lookup(n).is_some()) && m) => {
-                    let val = self.b.use_var(v);
-                    let a = self.temp(t);
-                    self.b.ins().store(mf(), val, a, 0);
-                    Ok((Some(a), Ty::Ref(m, intern(t))))
-                }
-                Place::Var(..) => err(SP, "internal: borrowed local is not in memory"),
-            };
+            return self.borrow_resolved_place(rexpr, pl, m, expected);
         }
         // A reference to a temporary: put it in a temporary area and take its address
         let inner_exp = match expected {

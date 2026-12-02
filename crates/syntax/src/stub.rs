@@ -184,6 +184,28 @@ pub struct StubItem {
     pub is_use: bool,
 }
 
+/// The first outer doc comment between two code tokens, if present. A comment's
+/// contents can themselves contain text that looks like a doc comment.
+fn doc_start(src: &[u8], mut at: usize, end: usize) -> usize {
+    while at < end {
+        let rest = &src[at..end];
+        if rest.starts_with(b"///") && !rest.starts_with(b"////")
+            || rest.starts_with(b"/**") && !rest.starts_with(b"/***") && !rest.starts_with(b"/**/") { return at; }
+        if rest.starts_with(b"//") {
+            at += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        } else if rest.starts_with(b"/*") {
+            at += 2;
+            let mut depth = 1;
+            while at < end && depth > 0 {
+                if src[at..end].starts_with(b"/*") { depth += 1; at += 2; }
+                else if src[at..end].starts_with(b"*/") { depth -= 1; at += 2; }
+                else { at += 1; }
+            }
+        } else { at += 1; }
+    }
+    end
+}
+
 /// The items of src (a crate's text). Inside `mod m { .. }` too (the mod itself is not made an item)
 pub fn items(src: &str) -> Vec<StubItem> {
     let s = src.as_bytes();
@@ -364,9 +386,10 @@ pub fn items(src: &str) -> Vec<StubItem> {
             names = idents.clone();
         }
         let mut h = crate::key::KeyHasher::new();
-        h.add(&src[toks[k].1..toks[e].2]);
+        let start = doc_start(s, k.checked_sub(1).map_or(0, |prev| toks[prev].2), toks[k].1);
+        h.add(&src[start..toks[e].2]);
         let is_use = (j..e.min(j + 3)).any(|q| id(q, b"use"));
-        out.push(StubItem { names, hash: h.finish(), idents, start: toks[k].1, end: toks[e].2, is_use });
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use });
         k = e + 1;
     }
     out
@@ -381,8 +404,9 @@ pub fn prune(src: &str, its: &[StubItem], keep: &[bool]) -> String {
         if keep.get(k).copied().unwrap_or(true) || it.is_use || it.start < last {
             continue;
         }
-        out.push_str(&src[last..it.start]);
-        for &c in &b[it.start..it.end] {
+        let start = it.start;
+        out.push_str(&src[last..start]);
+        for &c in &b[start..it.end] {
             if c == b'\n' {
                 out.push('\n');
             }
@@ -399,6 +423,29 @@ mod tests {
 
     fn norm(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// A pruned item takes its outer doc comments with it: one left before the end of a module documents nothing
+    /// (E0585, regex-syntax's `symbolic_name_normalize_bytes` as a dependency of regex-automata); the lines stay
+    #[test]
+    fn prune_takes_the_items_doc_comments() {
+        let src = "mod m {\n    pub fn a() {}\n\n    /// Docs of b,\n    /// over two lines.\n    fn b() {}\n}\n";
+        let its = items(src);
+        let keep: Vec<bool> = its.iter().map(|it| !src[it.start..it.end].contains("fn b")).collect();
+        let out = prune(src, &its, &keep);
+        assert!(!out.contains("///"), "{out}");
+        assert!(out.contains("pub fn a() {}"), "{out}");
+        assert_eq!(out.lines().count(), src.lines().count());
+    }
+
+    #[test]
+    fn prune_keeps_doc_like_text_in_retained_tokens_and_comments() {
+        let src = "pub const TEXT: &str = r\"hello\n/// not docs\";\n/* ordinary\n/// not docs */\n/** Docs */\nfn removed() {}\n";
+        let its = items(src);
+        let out = prune(src, &its, &[true, false]);
+        assert!(out.contains("/// not docs\";") && out.contains("/// not docs */"));
+        assert!(!out.contains("Docs") && !out.contains("removed"));
+        assert_eq!(out.lines().count(), src.lines().count());
     }
 
     /// `const unsafe fn` (also `const async fn`, `const extern "C" fn`) is a fn: it ends at its body and is named
