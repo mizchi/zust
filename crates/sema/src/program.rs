@@ -3153,18 +3153,20 @@ impl Program {
         // (the bare and reference blanket impls of each trait, by item: two with trait arguments overlap only when
         // their headers unify, `impl<B: U> SB<B> for B` and `impl<B: U> SB<B> for &B` do not, B is no &B)
         let mut blanket_items: FxMap<String, Vec<usize>> = Default::default();
-        let heads_unify = |a: usize, b: usize| {
+        let heads_unify = |p: &Program, a: usize, b: usize| {
             let key = |sm: &Summary| {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
-                (TySyn::Tuple(v), sm.impl_generics.iter().map(|g| g.0.clone()).collect::<Vec<String>>())
+                let mut header = TySyn::Tuple(v);
+                normalize_impl_collection_args(p, &mut header);
+                (header, sm.impl_generics.iter().map(|g| g.0.clone()).collect::<Vec<String>>())
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
             (sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty()) || syn_unify(&x, &gx, &y, &gy, &mut vec![])
         };
-        let mut blanket_overlaps = |tr: &String, ii: usize| {
+        let mut blanket_overlaps = |p: &Program, tr: &String, ii: usize| {
             let l = blanket_items.entry(tr.clone()).or_default();
-            let r = l.is_empty() || l.iter().any(|&k| heads_unify(k, ii));
+            let r = l.is_empty() || l.iter().any(|&k| heads_unify(p, k, ii));
             l.push(ii);
             r
         };
@@ -3353,7 +3355,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&mut self_tys, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -3400,7 +3402,7 @@ impl Program {
             if ref_of_param {
                 // (`impl<T> Foo for T` covers `&U` too; `&T` and `&mut T` are two types)
                 let m = matches!(&sm.impl_self_ty, Some(TySyn::Ref(true, _)));
-                let o = blanket_overlaps(tr, ii);
+                let o = blanket_overlaps(&p, tr, ii);
                 if (bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&{}_` (E0119)", it.line, if m { "mut " } else { "" }));
                 }
@@ -3414,7 +3416,7 @@ impl Program {
                 if ii < user && sm.impl_generics.iter().any(|g| g.0 == *sn && g.1.is_empty()) && sm.where_types.is_empty() && sm.impl_trait_args.is_empty() {
                     unbounded_blankets.push((tr.clone(), it.line));
                 }
-                let o = blanket_overlaps(tr, ii);
+                let o = blanket_overlaps(&p, tr, ii);
                 if (ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&_` (E0119)", it.line));
                 }
@@ -3486,7 +3488,7 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
-            if impl_overlaps(&mut self_tys, sums, user, ii, sn, tr, dup)
+            if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup)
                 && !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
@@ -6565,11 +6567,7 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
-                // `HashMap<K, V, S>` / `HashSet<K, S>`: ignore the hasher type (BuildHasherDefault<..>), use the default hash
-                let mut args = args.as_slice();
-                if matches!(n.as_str(), "HashMap" | "HashSet") && args.len() == self.structs[id as usize].generics.len() + 1 {
-                    args = &args[..args.len() - 1];
-                }
+                let args = collection_args_without_hasher(n, self.structs[id as usize].generics.len(), args);
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
@@ -11305,16 +11303,53 @@ pub fn char_lit(s: &str) -> Option<char> {
     })
 }
 
+/// The prelude collections use their default hasher regardless of a trailing hasher argument.
+fn collection_args_without_hasher<'a>(name: &str, arity: usize, args: &'a [TySyn]) -> &'a [TySyn] {
+    if matches!(name, "HashMap" | "HashSet") && args.len() == arity + 1 {
+        &args[..arity]
+    } else {
+        args
+    }
+}
+
+/// Compare impl headers with the same collection arguments that method dispatch uses.
+fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
+    match ty {
+        TySyn::App(name, args) => {
+            if matches!(name.as_str(), "HashMap" | "HashSet")
+                && let Some(&base) = p.struct_index.get(name)
+            {
+                let arity = p.structs[base as usize].generics.len();
+                args.truncate(collection_args_without_hasher(name, arity, args).len());
+            }
+            for arg in args {
+                normalize_impl_collection_args(p, arg);
+            }
+        }
+        TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for arg in args {
+                normalize_impl_collection_args(p, arg);
+            }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
+            normalize_impl_collection_args(p, inner);
+        }
+        _ => {}
+    }
+}
+
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
     let list = seen.entry((sn, tr)).or_default();
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
         let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Named(sn.to_string()))];
         v.extend(sm.impl_trait_args.iter().cloned());
         let gs: Vec<String> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
-        (TySyn::Tuple(v), gs)
+        let mut header = TySyn::Tuple(v);
+        normalize_impl_collection_args(p, &mut header);
+        (header, gs)
     };
     let r = dup && {
         let (t, gs) = key(&sums[ii]);
