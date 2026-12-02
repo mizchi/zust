@@ -8560,6 +8560,31 @@ fn trait_objects_in_legacy_methods_use_impl_header_regions() {
     assert!(errors.is_empty(), "{errors:?}");
     let errors = check_ed(&src.replace("_: &Obj<'p>", "_: &Obj<'q>"), 2018);
     assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let swapped = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'a, 'b> Tr<'b, 'a> for S { fn f(&self, _: &Obj<'b>) {} }\nfn main() {}";
+    assert!(check_ed(swapped, 2018).is_empty());
+    let errors = check_ed(&swapped.replace("_: &Obj<'b>", "_: &Obj<'a>"), 2018);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let mixed = "#![allow(bare_trait_objects)]\ntrait Obj<'a, 'b> {}\ntrait Tr<'a> { fn f<'b, 'c>(&self, x: &Obj<'a, 'b>, y: &Obj<'a, 'c>); }\nstruct S;\nimpl<'x> Tr<'x> for S { fn f<'y, 'z>(&self, _: &Obj<'x, 'y>, _: &Obj<'x, 'z>) {} }\nfn main() {}";
+    let errors = check_ed(mixed, 2018);
+    assert!(errors.is_empty(), "{errors:?}");
+    for conflicting in ["'x", "'y"] {
+        let errors = check_ed(&mixed.replace("&Obj<'x, 'z>", &format!("&Obj<'x, {conflicting}>")), 2018);
+        assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+    }
+
+    let unused = "trait Obj<'a> {}\ntrait Tr<'a> { fn f(&self, x: &dyn Obj<'static>); }\nstruct S;\nimpl<'a> Tr<'a> for S { fn f(&self, _: &dyn Obj<'_>) {} }\nfn main() {}";
+    let errors = check_ed(unused, 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn trait_object_call_results_preserve_nested_lifetime_binders() {
+    let source = "trait Plain<'a> {}\ntrait Outer<'a, F> {}\nstruct S;\nimpl<'a, F> Outer<'a, F> for S {}\nfn g<'a>(_: Box<dyn Plain<'a>>) -> Box<dyn Outer<'a, for<'b> fn(&'b u8, &'a u8)>> { Box::new(S) }\nfn call<'b>(x: Box<dyn Plain<'b>>) -> Box<dyn Outer<'b, for<'c> fn(&'c u8, &'b u8)>> { g(x) }\nfn main() {}";
+    let errors = check(source);
+    let captured = "for < 'b > fn(& 'b u8 , & 'b u8)";
+    assert!(errors.iter().all(|(_, message)| !message.contains(captured)), "{errors:?}");
 }
 
 #[test]

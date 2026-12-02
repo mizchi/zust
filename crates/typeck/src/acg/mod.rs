@@ -5402,6 +5402,18 @@ fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &st
     if bindings.is_empty() { return t; }
     match t {
         Ty::Dyn(s) => {
+            // A higher-ranked function signature must keep the caller's lifetime free.
+            if s.contains("for") && let Ok(tokens) = crate::parse::tokenize(s) {
+                for (i, pair) in tokens.windows(2).enumerate() {
+                    if pair[0].text != "for" || pair[1].text != "<" { continue; }
+                    let bound = &tokens[i + 2..];
+                    if bound.iter().take_while(|token| token.text != ">").any(|token| {
+                        bindings.iter().any(|&(formal, actual)| formal != actual && token.text == actual)
+                    }) {
+                        return t;
+                    }
+                }
+            }
             let mut text = String::new();
             let mut start = 0;
             for (_, name) in named_lifetimes(s) {

@@ -11719,19 +11719,20 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         return None;
     }
     let k0 = usize::from(ds.has_self);
-    let differ = |i| {
+    let header = imp_header.filter(|h| !h.trait_lts.is_empty()).zip(ds.regions.as_deref()).filter(|(h, r)| {
+        h.trait_lts.len() == r.outer as usize
+    });
+    let mut method_regions = Vec::new();
+    let mut differ = |i| {
         let a = ds.params.get(i).copied().unwrap_or(ds.ret);
         let b = ms.params.get(i).copied().unwrap_or(ms.ret);
-        if a == b || p.has_param(a) || p.has_param(b) { return false; }
+        if a == b && header.is_none() || a != b && (p.has_param(a) || p.has_param(b)) { return false; }
         let (an, bn) = (p.tn(a), p.tn(b));
         // Trait-object arguments retain their region spelling. The region
         // checker compares method lifetimes. Header lifetimes correspond to
         // the arguments of the implemented trait, in the header's order.
         if [&an, &bn].into_iter().all(|name| name.contains("dyn ") && name.contains('\'')) {
             let comparable = ds.comparable_method_regions() && ms.comparable_method_regions();
-            let header = imp_header.zip(ds.regions.as_deref()).filter(|(h, r)| {
-                r.outer > 0 && h.trait_lts.len() == r.outer as usize
-            });
             if (comparable || header.is_some())
                 && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
                 && at.len() == bt.len()
@@ -11739,24 +11740,35 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                 // inside a trait argument's function pointer.
                 && !at.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
                 && !bt.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
-                && at.iter().zip(&bt).all(|(a, b)| {
+            {
+                let same = at.iter().zip(&bt).all(|(a, b)| {
                     if a.kind != crate::parse::TokKind::Lifetime || b.kind != crate::parse::TokKind::Lifetime {
                         return a.text == b.text;
                     }
-                    if comparable { return true; }
-                    let (h, r) = header.unwrap();
-                    let Some(i) = r.lts[..r.outer as usize].iter().position(|name| *name == a.text) else {
-                        return a.text == b.text;
+                    let Some((h, r)) = header else { return comparable; };
+                    let Some(i) = r.lts.iter().position(|name| *name == a.text) else {
+                        return comparable || a.text == b.text;
                     };
-                    let code = h.trait_lts[i];
-                    if code == R_STATIC { return b.text == "'static"; }
-                    h.lts.get(code as usize).is_some_and(|name| *name == b.text)
-                })
-            {
-                return false;
+                    if let Some(&code) = h.trait_lts.get(i) {
+                        return if code == R_STATIC { b.text == "'static" }
+                            else { h.lts.get(code as usize).is_some_and(|name| *name == b.text) };
+                    }
+                    if comparable { return true; }
+                    let Some(j) = ms.regions.as_deref().and_then(|r| {
+                        r.lts.iter().enumerate().skip(r.outer as usize).find_map(|(j, name)| (*name == b.text).then_some(j))
+                    }) else { return false; };
+                    // The same method-bound region must correspond throughout the signature, and
+                    // independent method regions must remain independent.
+                    if let Some(&(di, mi)) = method_regions.iter().find(|&&(di, mi)| di == i || mi == j) {
+                        return di == i && mi == j;
+                    }
+                    method_regions.push((i, j));
+                    true
+                });
+                return !same && !an.contains("Self") && !bn.contains("Self");
             }
         }
-        !an.contains("Self") && !bn.contains("Self")
+        a != b && !an.contains("Self") && !bn.contains("Self")
     };
     if let Some(i) = (k0..ds.params.len()).find(|&i| differ(i)) {
         return Some(format!("p{i}"));
