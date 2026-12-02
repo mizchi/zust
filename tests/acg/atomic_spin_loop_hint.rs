@@ -36,6 +36,7 @@ fn main() {
     forwarded_value::run();
     std_root_glob::run();
     single_segment_alias::run();
+    standard_crate_alias::run();
 }
 
 fn imported() {
@@ -315,7 +316,8 @@ mod forwarded_value {
 
 mod std_root_glob {
     mod exported {
-        pub use std::*;
+        use std as standard;
+        pub use standard::*;
     }
     use exported::*;
     use sync::atomic;
@@ -332,5 +334,14 @@ mod single_segment_alias {
 
     pub fn run() {
         let _: () = spin_loop_hint();
+    }
+}
+
+mod standard_crate_alias {
+    use std as standard;
+    use standard::sync::atomic;
+
+    pub fn run() {
+        let _: () = atomic::spin_loop_hint();
     }
 }
