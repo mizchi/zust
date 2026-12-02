@@ -20466,10 +20466,24 @@ unsafe extern "C" {
     fn __exr_closedir(dir: *mut u8) -> i32;
 }
 
+unsafe fn __exr_read_dir_entry<G>(dir: *mut u8) -> Result<*const u8, IoError> {
+    // readdir returns null both at the end of the stream and on error.
+    unsafe { *__exr_errno_location() = 0; }
+    let entry = unsafe { __exr_readdir(dir) };
+    if entry.is_null() {
+        let error = IoError::last_os_error();
+        if error.code != 0 {
+            return Err(error);
+        }
+    }
+    Ok(entry)
+}
+
 // `fs::read_dir(p)`: the entries of a directory (opendir(3)), without `.` and `..`
 pub struct ReadDir {
     __rd_dir: *mut u8,
     __rd_root: String,
+    __rd_done: bool,
 }
 
 // (the directory's path and the entry's name; d_type, DT_UNKNOWN (0) when the file system does not say)
@@ -20502,19 +20516,26 @@ pub fn __core_read_dir<P>(path: P) -> Result<ReadDir, IoError> {
     if d.is_null() {
         return Err(IoError::last_os_error());
     }
-    Ok(ReadDir { __rd_dir: d, __rd_root: __exr_name_string::<()>(path.__as_bytes()) })
+    Ok(ReadDir { __rd_dir: d, __rd_root: __exr_name_string::<()>(path.__as_bytes()), __rd_done: false })
 }
 
 impl Iterator for ReadDir {
     type Item = Result<DirEntry, IoError>;
     // (struct dirent of x86-64 Linux: d_type at 18, d_name at 19)
     fn next(&mut self) -> Option<Result<DirEntry, IoError>> {
-        if self.__rd_dir.is_null() {
+        if self.__rd_done {
             return None;
         }
         loop {
-            let e = unsafe { __exr_readdir(self.__rd_dir) };
+            let e = match unsafe { __exr_read_dir_entry::<()>(self.__rd_dir) } {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.__rd_done = true;
+                    return Some(Err(error));
+                }
+            };
             if e.is_null() {
+                self.__rd_done = true;
                 return None;
             }
             let (t, name) = unsafe {
@@ -20701,7 +20722,13 @@ fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>, root: bool) -> Result<(), IoE
     let dfd = unsafe { __exr_dirfd(d) };
     let mut r: Result<(), IoError> = Ok(());
     loop {
-        let e = unsafe { __exr_readdir(d) };
+        let e = match unsafe { __exr_read_dir_entry::<()>(d) } {
+            Ok(entry) => entry,
+            Err(error) => {
+                r = Err(error);
+                break;
+            }
+        };
         if e.is_null() {
             break;
         }
