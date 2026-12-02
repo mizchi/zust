@@ -24,9 +24,9 @@ pub enum SArg {
 /// program's `struct __m128` keeps its fields
 pub fn vector_name(s: &str) -> Option<Ty> {
     Some(match s {
-        "v128" | "__m128" | "__m128i" | "__m128d" => Ty::Vec(128),
-        "__m256" | "__m256i" | "__m256d" => Ty::Vec(256),
-        "__m512" | "__m512i" | "__m512d" => Ty::Vec(512),
+        "v128" | "__m128" | "__m128i" | "__m128d" | "__m128bh" => Ty::Vec(128),
+        "__m256" | "__m256i" | "__m256d" | "__m256bh" => Ty::Vec(256),
+        "__m512" | "__m512i" | "__m512d" | "__m512bh" => Ty::Vec(512),
         _ => return None,
     })
 }

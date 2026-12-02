@@ -2132,7 +2132,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(f);
         }
     }
-    for (path, f) in [("Ref::map", "__exr_ref_map"), ("RefMut::map", "__exr_refmut_map"), ("Ref::clone", "__exr_ref_clone")] {
+    for (path, f) in [
+        ("Ref::map", "__exr_ref_map"),
+        ("RefMut::map", "__exr_refmut_map"),
+        ("Ref::clone", "__exr_ref_clone"),
+        ("Ref::map_split", "__exr_ref_map_split"),
+        ("RefMut::map_split", "__exr_refmut_map_split"),
+    ] {
         if sc.has(path) {
             need.extend([f, "__core_forget", "forget"]);
         }

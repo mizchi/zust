@@ -7776,6 +7776,23 @@ impl Cx<'_> {
     /// `{ let __q: &Q = a; __q.m(b..) }`, a's form (`&Q`, `&mut Q`, `Q`) as it is passed, so a coerces to Q's
     /// reference as rustc's call does (`&Bytes` derefs to `&[u8]`) and the method is Q's (#265)
     pub(crate) fn builtin_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+        // (`<[u8]>::get_unchecked(s, ..mid)` / `<str>::len(s)`: an inherent method of a slice, array or `str` by its
+        // path, which no impl of the program's gives: the method call on the first argument as a `&Q`, as above
+        // (zerocopy's `SplitByteSlice for &[u8]`))
+        // (only a slice, array or `str` written as such: no other `<T>::m` is resolved here)
+        let builtin = match q {
+            crate::parse::Ty::Slice(_) | crate::parse::Ty::Array(..) => true,
+            crate::parse::Ty::Path(None, qp) => matches!(&qp.segs[..], [s] if s.name == "str"),
+            _ => false,
+        };
+        if let ([m], true) = (&p.segs[..], builtin) {
+            let qt = self.parse_ty(q).ok()?;
+            if !matches!(qt, Ty::Slice(_) | Ty::Str | Ty::Array(..)) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+                return None;
+            }
+            let none = crate::parse::Seg { name: String::new(), args: vec![], fn_args: None, text: String::new() };
+            return Some(self.ufcs_block(q, &none, m, p.pos, first, rest));
+        }
         let [.., tr, m] = &p.segs[..] else { return None };
         let std_trait = matches!(
             tr.name.as_str(),
