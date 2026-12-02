@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796170250161,
+  "lastUpdate": 1796170254723,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -221989,6 +221989,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2488590e8381a2b5246cdd8f5b5ebbc3856fbed0"
         },
         "date": 1796169591697,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2022,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.46,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5692,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c161e19307b8f6b422ed05bef557cc51186d0f30",
+          "message": "Merge pull request #622 from mizchi/fix/blanket-str-receiver-317\n\nMatch str at the direct receiver step of unsized blanket impls",
+          "timestamp": "2026-12-02T08:59:52+09:00",
+          "tree_id": "345d281c75430a1a21c71f93bbc7b2de7bef71ae",
+          "url": "https://github.com/mizchi/zust/commit/c161e19307b8f6b422ed05bef557cc51186d0f30"
+        },
+        "date": 1796170254017,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
