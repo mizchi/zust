@@ -5001,6 +5001,30 @@ impl Cx<'_> {
         r.slots[1..n].iter().flatten().all(|&a| fine(a))
     }
 
+    /// Of the fns of id's overload group with id's self type, the one whose parameters the types fit (id when none or
+    /// more than one does)
+    pub(crate) fn overload_fitting(&self, id: u32, tys: &[Ty]) -> u32 {
+        let gname = &self.prog.names[id as usize];
+        let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
+            return id;
+        };
+        let own = &self.prog.sigs[id as usize];
+        let fits = |c: u32| {
+            let cs = &self.prog.sigs[c as usize];
+            cs.self_ty == own.self_ty
+                && cs.params.len() == tys.len()
+                && cs.params.iter().zip(tys).all(|(&p, &t)| self.prog.match_ty(p, t, &mut vec![None; cs.generics.len()]))
+        };
+        if fits(id) {
+            return id;
+        }
+        let mut it = cands.iter().copied().filter(|&c| fits(c));
+        match (it.next(), it.next()) {
+            (Some(c), None) => c,
+            _ => id,
+        }
+    }
+
     /// 同じ名前の trait impl の関数 (`P::from` が `From<&str>` と `From<String>`) から、最初の引数の型で選ぶ
     pub(crate) fn pick_overload(&self, id: u32, recv: Option<Ty>, args: &[&Expr], expected: Option<Ty>) -> u32 {
         if self.keep_overload.get() == Some(id) {
@@ -6189,7 +6213,17 @@ impl Cx<'_> {
             if top_ref || hold || ref_result || apart {
                 self.bk_frame();
             }
+            // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
+            // parameter types, as the earlier arguments solved them, pick it)
+            self.fn_value_bound = match (&fb, strip_paren(a)) {
+                (Some((bps, _)), Expr::Path(None, _)) => {
+                    let ps: Vec<Ty> = bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect();
+                    (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
+                }
+                _ => None,
+            };
             let r = self.expr(a, exp);
+            self.fn_value_bound = None;
             if apart {
                 let srcs = self.bk_frame_end_quiet();
                 self.bk_call_temp_all(&srcs);
@@ -6272,6 +6306,8 @@ impl Cx<'_> {
             // settled later)
             if let (Some((bps, _)), true) = (&fb, self.user_code) {
                 if let Some(f) = self.fn_item(strip_paren(a)) {
+                    let bs: Vec<Ty> = bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect();
+                    let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.overload_fitting(f, &bs) };
                     let fs = &self.prog.sigs[f as usize];
                     if !fs.is_generic() && fs.params.len() == bps.len() {
                         fn shape_differs(p: &crate::program::Program, a: Ty, b: Ty) -> bool {

@@ -2350,7 +2350,12 @@ impl Cx<'_> {
                 Ok(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
                 Err(_) => {
                     // (an expression over other consts: Program evaluates its text)
-                    let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), None)
+                    // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
+                    let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
+                        t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
+                        t => crate::types::TySyn::Named(self.prog.tn(t)),
+                    });
+                    let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
                         .or_else(|er| err(SP, self.item_line_err(er)))?;
                     match self.prog.resolve(&ts) {
                         Ok(Ty::Array(_, n)) => Ok(n),
