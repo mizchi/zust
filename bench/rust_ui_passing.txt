@@ -1201,6 +1201,7 @@ compile-fail	borrowck/regions-bound-missing-bound-in-impl.rs
 compile-fail	borrowck/regions-escape-bound-fn-2.rs
 compile-fail	borrowck/regions-escape-bound-fn.rs
 compile-fail	borrowck/regions-escape-unboxed-closure.rs
+compile-fail	borrowck/return-local-binding-from-desugaring.rs
 compile-fail	borrowck/return-ref-to-temporary.rs
 compile-fail	borrowck/rvalue-borrow-scope-error.rs
 run-pass	borrowck/rvalue-lifetime-match-equivalence-7660.rs
@@ -5171,6 +5172,7 @@ compile-fail	mir/mir-build-2021-closure-capture-ice-110453-2.rs
 run-pass	mir/mir-typeck-normalize-fn-sig.rs
 run-pass	mir/mir_adt_construction.rs
 run-pass	mir/mir_assign_eval_order.rs
+run-pass	mir/mir_autoderef.rs
 run-pass	mir/mir_build_match_comparisons.rs
 run-pass	mir/mir_call_with_associated_type.rs
 run-pass	mir/mir_cast_fn_ret.rs
@@ -7709,6 +7711,7 @@ compile-fail	span/regions-escape-loop-via-variable.rs
 compile-fail	span/regions-escape-loop-via-vec.rs
 compile-fail	span/regions-infer-borrow-scope-within-loop.rs
 compile-fail	span/send-is-not-static-ensures-scoping.rs
+compile-fail	span/send-is-not-static-std-sync-2.rs
 compile-fail	span/slice-borrow.rs
 compile-fail	span/suggestion-non-ascii.rs
 compile-fail	span/suggestion-raw-68962.rs
@@ -8038,6 +8041,7 @@ compile-fail	suggestions/imm-ref-trait-object.rs
 compile-fail	suggestions/impl-on-dyn-trait-with-implicit-static-bound-needing-more-suggestions.rs
 compile-fail	suggestions/impl-on-dyn-trait-with-implicit-static-bound.rs
 compile-fail	suggestions/impl-trait-return-trailing-semicolon.rs
+compile-fail	suggestions/impl-trait-with-missing-bounds.rs
 compile-fail	suggestions/import-trait-for-method-call.rs
 compile-fail	suggestions/import-visible-path-39175.rs
 compile-fail	suggestions/incompatible-types-in-try-expression-59756.rs
@@ -8661,6 +8665,7 @@ compile-fail	traits/object/pretty.rs
 compile-fail	traits/object/safety.rs
 compile-fail	traits/object/suggestion-trait-object-issue-139174.rs
 compile-fail	traits/object/supertrait-lifetime-bound.rs
+run-pass	traits/object/trait-object-lifetime-conversion.rs
 check-pass	traits/object/trait-object-with-nested-generics.rs
 check-pass	traits/object/trait-object-with-send-supertrait.rs
 compile-fail	traits/object/vs-lifetime-2.rs
