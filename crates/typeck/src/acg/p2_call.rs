@@ -6729,7 +6729,7 @@ impl Cx<'_> {
         self.b.switch_to_block(sb);
         self.store_tag(out, oi, some);
         let off = self.prog.structs[oi as usize].variants[some].fields[0].2;
-        self.b.ins().store(mf(), v, out, off as i32);
+        self.write(Place::Mem(out, off as i32, t), Some(v));
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(nb);
         self.store_tag(out, oi, none);

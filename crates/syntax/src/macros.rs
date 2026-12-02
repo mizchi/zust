@@ -2274,7 +2274,7 @@ fn collect_defs(text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut 
 /// Two `macro_rules!` of one name (serde_core's `seq_impl` in de/impls.rs and in ser/impls.rs): textual scope, a call
 /// is the definition last above it. Each definition gets a name of its own (`seq_impl__zm1`) and each call the name of
 /// the definition before it. Not for a `#[macro_export]` one, which a path names anywhere
-fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<String> {
+fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: Option<&str>) -> Option<String> {
     let b = text.as_bytes();
     // (first a look at the bytes: most sources define no name twice, or twice the same (a generated module's copy),
     // and need no tokens for it. A definition's text: to the bracket that closes its body, brackets counted)
@@ -2300,14 +2300,13 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         let mut names: Vec<(&[u8], &[u8])> = vec![];
         let mut twice = false;
         for (k, _) in text.match_indices("macro_rules!") {
-            let mut a = k + "macro_rules!".len();
-            while a < b.len() && b[a].is_ascii_whitespace() {
-                a += 1;
-            }
+            let rest = crate::cfg::trim_trivia(&text[k + "macro_rules!".len()..]);
+            let a = text.len() - rest.len();
             let mut e = a;
             while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
                 e += 1;
             }
+            if &b[a..e] == b"stringify" { twice = true; break; }
             let body = def_text(e);
             match names.iter().find(|(n, _)| *n == &b[a..e]) {
                 Some((_, t)) if *t == body => {}
@@ -2346,14 +2345,45 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
             }
         }
     }
+    // An invocation receives its input as written. A captured definition starts its textual
+    // scope only if the transcriber emits it as code, where its enclosing block is then known.
+    let mut deferred_stringify = Vec::new();
+    if text.contains("stringify") {
+        deferred_stringify.resize(toks.len(), false);
+        let (close, _) = brackets(b, &toks);
+        let mut i = 0;
+        while i + 2 < toks.len() {
+            if toks[i].0 == 0 && tk(i) != b"macro_rules" && sym(i + 1, b'!') && close[i + 2] != usize::MAX
+                && !crate::lexer::is_std_macro(std::str::from_utf8(tk(i)).unwrap_or("")) {
+                let end = close[i + 2];
+                deferred_stringify[i + 2..=end].fill(true);
+                i = end + 1;
+            } else { i += 1; }
+        }
+    }
     // (name -> the tokens of its definitions' names, in order; exported: any of them is `#[macro_export]`)
     let mut defs: HashMap<&[u8], (Vec<usize>, bool)> = HashMap::default();
+    let mut exported_stringify = Vec::new();
     for i in 0..toks.len().saturating_sub(3) {
         if toks[i].0 == 0 && !opaque[i] && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 {
-            let exported = text[..toks[i].1].trim_end().ends_with(']') && {
-                let before = &text[..toks[i].1];
-                before.rfind("#[").is_some_and(|a| before[a..].contains("macro_export"))
-            };
+            if tk(i + 2) == b"stringify" && deferred_stringify[i] {
+                continue;
+            }
+            let mut attr = i;
+            let mut exported = false;
+            while attr > 0 && sym(attr - 1, b']') {
+                let mut depth = 1usize;
+                let mut start = attr - 1;
+                while start > 0 && depth != 0 {
+                    start -= 1;
+                    if sym(start, b']') { depth += 1; }
+                    if sym(start, b'[') { depth -= 1; }
+                }
+                if start == 0 || !sym(start - 1, b'#') { break; }
+                exported |= tk(start + 1) == b"macro_export";
+                attr = start - 1;
+            }
+            if exported && tk(i + 2) == b"stringify" { exported_stringify.push(i + 2); }
             let e = defs.entry(tk(i + 2)).or_default();
             e.0.push(i + 2);
             e.1 |= exported;
@@ -2376,8 +2406,11 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         }
         i += 1;
     }
-    let mut dup: HashMap<&[u8], &Vec<usize>> =
-        defs.iter().filter(|(k, (v, ex))| v.len() > 1 && !ex && !used.contains(k)).map(|(k, (v, _))| (*k, v)).collect();
+    let mut dup: HashMap<&[u8], Vec<usize>> = defs.into_iter().filter_map(|(name, (ds, exported))| {
+        let track = if name == b"stringify" { exported || !used.contains(&name) }
+            else { ds.len() > 1 && !exported && !used.contains(&name) };
+        track.then_some((name, ds))
+    }).collect();
     if dup.is_empty() {
         return None;
     }
@@ -2439,7 +2472,14 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
     };
     // (a name defined twice in one scope (`macro_rules! m` redefined further down) is one binding shadowed in place:
     // it keeps its name, as before. Renamed are the names that different modules / blocks each define)
-    dup.retain(|_, ds| {
+    dup.retain(|name, ds| {
+        if original.is_some() && *name != b"stringify" { return false; }
+        if *name == b"stringify" {
+            // Dependency macros were imported into the root and can be called before their appended definitions.
+            let dep = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
+            ds.retain(|&d| !in_body[d] && toks[d].1 < dep);
+            return !ds.is_empty();
+        }
         let mut scopes: Vec<usize> = ds.iter().map(|&d| encl[d]).collect();
         scopes.sort_unstable();
         scopes.windows(2).all(|w| w[0] != w[1])
@@ -2448,6 +2488,22 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         return None;
     }
     let ends: HashMap<usize, usize> = dup.values().flat_map(|v| v.iter().map(|&d| (d, scope_end(d)))).collect();
+    // A bare stringify emitted by another macro gets the binding at that macro's call site.
+    // Store ranges in original coordinates, before replacement changes any lengths.
+    let first_binding = origins.stringify_bindings.len();
+    if let Some(ds) = dup.get(&b"stringify"[..]) {
+        for (n, &d) in ds.iter().enumerate() {
+            let end = toks.get(ends[&d]).map_or(text.len(), |t| t.1);
+            let mut name = format!("stringify__zm{}", first_binding + n);
+            if exported_stringify.contains(&d) {
+                // Path-based lookup keeps the exported name. Its bare uses still obey textual scope.
+                name = "stringify".to_string();
+            } else {
+                while text.contains(&name) || original.is_some_and(|src| src.contains(&name)) { name.push('_'); }
+            }
+            origins.stringify_bindings.push((origins.edits.len(), toks[d].1, end, name));
+        }
+    }
     // (a call has its brackets after the `!`: `m != 0` is a comparison; not a path's last segment `a::name!`)
     let is_call = |k: usize| sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) && !(k >= 1 && sym(k - 1, b':'));
     // (the block / module a definition is in contains k, up to the definition's scope's end)
@@ -2459,7 +2515,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
     for k in 0..toks.len() {
         if in_body[k] && toks[k].0 == 0 && !opaque[k] && is_call(k) {
             if let Some(ds) = dup.get(tk(k)) {
-                if !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
+                if tk(k) != b"stringify" && !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
                     unknown.push(tk(k));
                 }
             }
@@ -2477,9 +2533,10 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         }
         let Some(ds) = dup.get(tk(k)) else { continue };
         // (a definition's name, or a call `name!`, not a path's last segment `a::name!`)
+        if exported_stringify.contains(&k) { continue; }
         let is_def = ds.contains(&k);
         let is_call = is_call(k);
-        if !is_def && !is_call {
+        if !is_def && (!is_call || tk(k) == b"stringify") {
             continue;
         }
         let n = if is_def {
@@ -2492,7 +2549,11 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins) -> Option<
         let Some(n) = n else { continue };
         out.push_str(&text[last..toks[k].1]);
         let start = out.len();
-        out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
+        if tk(k) == b"stringify" {
+            out.push_str(&origins.stringify_bindings[first_binding + n].3);
+        } else {
+            out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
+        }
         origins.record(start, tk(k).len(), out.len() - start);
         last = toks[k].2;
     }
@@ -2579,10 +2640,7 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     let mut cands: Vec<(usize, usize)> = vec![];
     for (k, _) in src.match_indices("macro_rules") {
         let a = k + "macro_rules".len();
-        let mut e = a;
-        while e < b.len() && b[e].is_ascii_whitespace() {
-            e += 1;
-        }
+        let e = src.len() - crate::cfg::trim_trivia(&src[a..]).len();
         if e > a && e < b.len() && b[e] == b'!' {
             cands.push((k, e));
         }
@@ -2610,7 +2668,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
     let mut origins = ExpansionOrigins::default();
-    let mut text = rename_shadowed_macros(src, &mut origins).unwrap_or_else(|| src.to_string());
+    let mut text = rename_shadowed_macros(src, &mut origins, None).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
     let mut first: HashMap<String, usize> = HashMap::default();
     let env: &[(String, String)] = cfg.map_or(&[], |c| &c.env[..]);
@@ -2670,12 +2728,14 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
+            origins.rename_forwarded(&mut text, src);
             collect_defs(&mut text, &mut macros, None)?;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
         let mut pm_done = !pms.is_empty() && pm_items(&mut text, pms, env, cfg, &mut first, &mut origins)?;
         if pm_done && text.contains("macro_rules") {
+            origins.rename_forwarded(&mut text, src);
             collect_defs(&mut text, &mut macros, None)?;
         }
         let b = text.as_bytes();
@@ -2703,8 +2763,11 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             // (a label or a lifetime is no path segment: `break 'done ::std::stringify!(..)`. The tokens keep only its
             // name; the quote is the byte before it)
             let label = |k: usize| toks[k].1 > 0 && b[toks[k].1 - 1] == b'\'';
+            let bare_stringify = tk(i) == b"stringify" && !colons(i);
+            let key = if bare_stringify { origins.stringify_name(toks[i].1) } else { std::str::from_utf8(tk(i)).unwrap_or("") };
+            let mut rules = macros.get(key);
             if tk(i) == b"stringify"
-                && ((!colons(i) && !macros.contains_key("stringify"))
+                && ((bare_stringify && rules.is_none())
                     || (i >= 3
                         && toks[i - 3].0 == 0
                         && matches!(tk(i - 3), b"std" | b"core")
@@ -2712,7 +2775,6 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             {
                 inert_until = inert_until.max(close[i + 2]);
             }
-            let mut rules = macros.get(std::str::from_utf8(tk(i)).unwrap_or(""));
             // (in `stringify!(..)`: a `macro_rules!` call is kept as written, as rustc does: `stringify!(m!())` is
             // "m!()")
             if i < inert_until {
@@ -2935,7 +2997,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             pms.iter().any(|l| l.macros.iter().any(|(m, _)| t.contains(m.as_str())) || l.via.iter().any(|(_, a, _)| a != "*" && t.contains(a.as_str())))
                 || pm_scope.as_ref().is_some_and(|sc| sc.aliases().any(|a| t.contains(a)))
         };
-        let again = pm_done || reps.iter().any(|r| r.2.contains("macro_rules") || macros.keys().any(|m| r.2.contains(m.as_str())) || names_pm(&r.2));
+        let again = pm_done || reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2));
         let has_cfg = cfg.is_some_and(|c| {
             pm_done || reps.iter().any(|r| r.2.contains("cfg") || (!c.test_harness && crate::cfg::may_have_test_attr(&r.2)))
         });
@@ -2989,10 +3051,45 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
 /// offset in generated text maps to the beginning of the call that supplied that text.
 #[derive(Default)]
 struct ExpansionOrigins {
+    // (edit count when collected, definition start, lexical scope end, unique macro name)
+    stringify_bindings: Vec<(usize, usize, usize, String)>,
     edits: Vec<(usize, usize, usize)>,
 }
 
 impl ExpansionOrigins {
+    fn stringify_name(&self, at: usize) -> &str {
+        if self.stringify_bindings.is_empty() { return "stringify"; }
+        let mut pos = at;
+        let mut through = self.edits.len();
+        let mut chosen: Option<(usize, &str)> = None;
+        for (epoch, start, end, name) in self.stringify_bindings.iter().rev() {
+            let edits = &self.edits[*epoch..through];
+            pos = Self::before_edits(pos, edits);
+            if let Some((previous, _)) = &mut chosen {
+                *previous = Self::before_edits(*previous, edits);
+            }
+            through = *epoch;
+            // Among scopes containing the call, the last definition in textual order wins.
+            // Compare both starts in the same expansion, keeping a generated binding on a tie.
+            if *start <= pos && pos < *end && chosen.is_none_or(|(previous, _)| *start > previous) {
+                chosen = Some((*start, name));
+            }
+        }
+        chosen.map_or("stringify", |(_, name)| name)
+    }
+
+    fn rename_forwarded(&mut self, text: &mut String, src: &str) {
+        // The transcriber can supply the definition's name through a metavariable.
+        if text.contains("stringify") {
+            if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
+            if let Some(renamed) = rename_shadowed_macros(text, self, Some(src)) { *text = renamed; }
+        }
+    }
+
+    fn has_macro(&self, text: &str, macros: &HashMap<String, Vec<Rule>>) -> bool {
+        !self.stringify_bindings.is_empty() && text.contains("stringify") || macros.keys().any(|name| text.contains(name.as_str()))
+    }
+
     fn record(&mut self, start: usize, old_len: usize, new_len: usize) {
         self.edits.push((start, old_len, new_len));
     }
@@ -3001,8 +3098,12 @@ impl ExpansionOrigins {
         crate::cfg::strip_noting_insertions(text, cfg, &mut None, &mut vec![], &mut |at, len| self.record(at, 0, len))
     }
 
-    fn source_offset(&self, mut at: usize) -> usize {
-        for &(start, old_len, new_len) in self.edits.iter().rev() {
+    fn source_offset(&self, at: usize) -> usize {
+        Self::before_edits(at, &self.edits)
+    }
+
+    fn before_edits(mut at: usize, edits: &[(usize, usize, usize)]) -> usize {
+        for &(start, old_len, new_len) in edits.iter().rev() {
             if at >= start + new_len {
                 at = at - new_len + old_len;
             } else if at >= start {
@@ -3055,12 +3156,14 @@ fn too_deep(src: &str, deep: Option<(String, usize)>, limit: usize) -> String {
 /// 前の版の expand (ソース全体を proc_macro2 で読む)。expand と結果が同じかを確かめるため
 #[doc(hidden)]
 pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
+    let joined = join_macro_rules_bang(src);
+    let src = joined.as_deref().unwrap_or(src);
     if !src.contains("macro_rules!") {
         return Ok(None);
     }
     // (macro names two textual scopes define, as expand_cfg renames them)
     let mut origins = ExpansionOrigins::default();
-    let mut text = rename_shadowed_macros(src, &mut origins).unwrap_or_else(|| src.to_string());
+    let mut text = rename_shadowed_macros(src, &mut origins, None).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
     // 1. 定義を集めて消す (関数の本体や `mod m { .. }` の中の定義も)
     {
@@ -3076,7 +3179,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                 if !is_def {
                     // (中に macro_rules の無い括弧は辿らない。`stringify!(..)` などの入力は文字: as expand_cfg's collect_defs)
                     let opaque = i >= 2
-                        && matches!(&toks[i - 2], TokenTree::Ident(x) if x == "stringify" || x == "concat_idents" || x == "log_syntax")
+                        && matches!(&toks[i - 2], TokenTree::Ident(x) if x == "stringify" || x == "concat_idents" || x == "log_syntax" || !crate::lexer::is_std_macro(&x.to_string()))
                         && matches!(&toks[i - 1], TokenTree::Punct(p) if p.as_char() == '!');
                     if let (TokenTree::Group(g), false) = (&toks[i], opaque) {
                         let r = g.span().byte_range();
@@ -3146,9 +3249,13 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let depth_limit = recursion_limit(&text);
     let mut deep: Option<(String, usize)> = None;
     for round in 0..=depth_limit {
+        if round > 0 && text.contains("macro_rules") {
+            origins.rename_forwarded(&mut text, src);
+            collect_defs(&mut text, &mut macros, None)?;
+        }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
-        find_calls(ts, &macros, &text, 0, false, true, &mut reps)?;
+        find_calls(ts, &macros, &origins, &text, 0, false, true, &mut reps)?;
         if reps.is_empty() {
             return Ok(Some(text));
         }
@@ -3160,7 +3267,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             }
         }
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
-        let again = reps.iter().any(|r| r.2.contains("macro_rules") || macros.keys().any(|m| r.2.contains(m.as_str())));
+        let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros));
         for (a, e, rep) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -3200,6 +3307,7 @@ fn std_path_tt(toks: &[TokenTree], i: usize) -> bool {
 fn find_calls(
     ts: TokenStream,
     macros: &HashMap<String, Vec<Rule>>,
+    origins: &ExpansionOrigins,
     text: &str,
     depth: usize,
     brace: bool,
@@ -3214,7 +3322,10 @@ fn find_calls(
             if let (TokenTree::Ident(name), TokenTree::Punct(p), TokenTree::Group(g)) = (&toks[i], &toks[i + 1], &toks[i + 2]) {
                 if p.as_char() == '!' {
                     // (as expand_joined: `::core::assert!` is core's, not a `macro_rules! assert`)
-                    if let Some(rules) = macros.get(&name.to_string()).filter(|_| !std_path_tt(&toks, i)) {
+                    let name_text = name.to_string();
+                    let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
+                    let key = if bare { origins.stringify_name(name.span().byte_range().start) } else { &name_text };
+                    if let Some(rules) = macros.get(key).filter(|_| !std_path_tt(&toks, i)) {
                         let args: Vec<TokenTree> = g.stream().into_iter().collect();
                         let mut done = false;
                         FRAG_FATAL.with(|c| c.set(None));
@@ -3351,7 +3462,7 @@ fn find_calls(
             && punct(i - 1, '!')
             && {
                 let s = i - 2;
-                (!colons(s) && !macros.contains_key("stringify"))
+                (!colons(s) && !macros.contains_key(origins.stringify_name(toks[s].span().byte_range().start)))
                     || (s >= 3
                         && matches!(&toks[s - 3], TokenTree::Ident(x) if x == "std" || x == "core")
                         && !(colons(s - 3)
@@ -3362,7 +3473,7 @@ fn find_calls(
         if let (TokenTree::Group(g), false) = (&toks[i], inert) {
             let r = g.span().byte_range();
             let inner = if r.start <= r.end && r.end <= text.len() { &text[r.start..r.end] } else { "" };
-            if inner.is_empty() || macros.keys().any(|m| inner.contains(m.as_str())) {
+            if inner.is_empty() || origins.has_macro(inner, macros) {
                 let brace = g.delimiter() == proc_macro2::Delimiter::Brace;
                 // (a place of items, as expand_cfg's item_scope reads it: the body of a `mod`, `impl`, `trait` or
                 // `extern` block, going back over its head to the item before it; not a fn's or a struct's body)
@@ -3395,7 +3506,7 @@ fn find_calls(
                     }
                     found
                 };
-                find_calls(g.stream(), macros, text, depth + 1, brace, module, out)?;
+                find_calls(g.stream(), macros, origins, text, depth + 1, brace, module, out)?;
             }
         }
         i += 1;
@@ -4073,6 +4184,67 @@ fn main() { println!("{}", <(u8,) as Field<fn() -> u32, 0, 3>>::get()); }
         assert!(both(call).contains("::std::stringify!(m!())"), "{call}");
         for call in ["re::stringify!(m!())", "re::std::stringify!(m!())", "::re::core::stringify!(m!())"] {
             assert!(!both(call).contains("m!()"), "{call}");
+        }
+    }
+
+    #[test]
+    fn stringify_resolves_at_the_textual_call_site() {
+        let src = r#"
+macro_rules! pass { ($b:block) => { $b }; }
+macro_rules! forward { ($b:block) => { pass!($b) }; }
+
+macro_rules! wrap { () => { stringify!(ident) }; }
+fn f() {
+    let before = wrap!();
+    forward!({
+        macro_rules! stringify { ($($t:tt)*) => { 37 }; }
+        let forwarded = stringify!(token);
+        let emitted = wrap!();
+    });
+    {
+        macro_rules /* gap */ ! /* name */ stringify { ($($x:tt)*) => { 41 }; }
+        let local = wrap!();
+        macro_rules! stringify { ($($x:tt)*) => { 42 }; }
+        let shadow = stringify!(missing!());
+        let qualified = ::core::stringify!(missing!());
+    }
+    let sibling = stringify!(missing!());
+}
+macro_rules! define { ($name:ident, $result:ident) => {
+    macro_rules! $name { () => { 48 }; }
+    let $result = $name!();
+}; }
+fn generated_name() {
+    macro_rules! stringify { () => { 47 }; }
+    let written = stringify!();
+    define!(stringify, named);
+}
+macro_rules! tokens { ($($t:tt)*) => { $($t)* }; }
+fn nested() {
+    tokens!(macro_rules! stringify { () => { 45 }; });
+    {
+        macro_rules! stringify { () => { 46 }; }
+        let narrow = tokens!(stringify!());
+    }
+}"#;
+        for expand in [expand, expand_reference] {
+            let flat: String = expand(src).unwrap().unwrap().chars().filter(|c| !c.is_whitespace()).collect();
+            let flat = flat.replace("({", "").replace("})", "");
+            for expected in ["forwarded=37", "emitted=37", "before=stringify!(ident)", "local=41", "shadow=42",
+                "qualified=::core::stringify!(missing!())", "sibling=stringify!(missing!())", "narrow=46", "written=47", "named=48"] {
+                assert!(flat.contains(expected), "{expected}: {flat}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_exported_stringify_has_both_scopes() {
+        let source = include_str!("../../../tests/probe/stringify_generated_export.rs");
+        for expand in [expand, expand_reference] {
+            let output = expand(source).unwrap().unwrap();
+            assert_eq!(output.matches("\"exported\"").count(), 2, "{output}");
+            assert_eq!(output.matches("\"written\"").count(), 1, "{output}");
+            assert!(output.contains("unexpanded!()"), "{output}");
         }
     }
 

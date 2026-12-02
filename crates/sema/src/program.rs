@@ -5812,6 +5812,7 @@ impl Program {
                     | "concat" | "join" | "first_chunk" | "split_first_chunk" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
             ),
+            Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
             Ty::Str => matches!(
                 zust_syntax::prelude::str_method_name(name),
                 "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes"
@@ -11593,6 +11594,11 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("atomic", "spin_loop_hint")
+                    if n == 2 || (n == 4 && matches!(name(0), "core" | "std") && name(1) == "sync") =>
+                {
+                    Some("__core_spin_loop_hint")
+                }
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)

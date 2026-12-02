@@ -4145,8 +4145,17 @@ impl Inf<'_> {
                 _ => None,
             };
             if let Some(e @ Ty::Struct(es)) = elem {
-                if n == "concat" && self.prog.base_of(es) == self.prog.struct_index.get("Vec").copied().unwrap_or(u32::MAX) {
-                    return self.known(e);
+                let base = self.prog.base_of(es);
+                if let Some(&vec) = self.prog.struct_index.get("Vec") {
+                    if n == "concat" && base == vec {
+                        return self.known(e);
+                    }
+                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                        && let Some(&t) = self.prog.structs[es as usize].args.first()
+                    {
+                        let element = self.known(t);
+                        return self.adt(vec, vec![element]);
+                    }
                 }
             }
             if elem.is_some() || t.is_none() {
@@ -4670,6 +4679,13 @@ impl Inf<'_> {
                 }
                 _ => self.var(),
             };
+        }
+        if avs.is_empty() && matches!(name, "as_ref" | "as_mut")
+            && let Some(Ty::Ptr(m, e)) = self.resolve(rv)
+            && (m || name == "as_ref")
+        {
+            let referent = self.known(Ty::Ref(name == "as_mut", e));
+            return self.option_of(referent);
         }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {

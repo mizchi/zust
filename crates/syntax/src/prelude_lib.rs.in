@@ -19,6 +19,10 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
+// The deprecated atomic spelling has the same behavior.
+pub fn __core_spin_loop_hint() {
+    __core_spin_loop();
+}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
@@ -7595,6 +7599,33 @@ impl<T> Debug for Cow<T> {
         }
         __exr_dbg_end::<()>(f, s.len(), 2, false);
         Ok(())
+    }
+}
+
+// Join byte strings that can borrow their input or own the quoted bytes (shlex).
+fn __exr_join_cow<T: Clone>(parts: &[Cow<T>], separator: &[T]) -> Vec<T> {
+    let mut joined = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        if i != 0 {
+            __exr_join_cow_extend(&mut joined, separator);
+        }
+        let part = match &parts[i] {
+            Cow::Borrowed(s) => *s,
+            Cow::Owned(v) => v.as_slice(),
+        };
+        __exr_join_cow_extend(&mut joined, part);
+        i += 1;
+    }
+    joined
+}
+
+fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
+    dst.reserve(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        dst.push(src[i].clone());
+        i += 1;
     }
 }
 
