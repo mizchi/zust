@@ -207,3 +207,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-01 | [Region (lifetime) checking, part 107: the clone of a reference to a reference, bounds proved by where clauses, opaque results under binders (higher-ranked bounds, 65)](2026-12-01-32-region-check-107.md) |
 | 2026-12-02 | [Region (lifetime) checking, part 108: values through type parameters, returned holders of dropped locals, generic fns with std bounds (higher-ranked bounds, 66)](2026-12-02-01-region-check-108.md) |
 | 2026-12-02 | [Region (lifetime) checking, part 109: borrows tied to their own places, impl outlives at prelude receivers, `Self` in closures (higher-ranked bounds, 67)](2026-12-02-02-region-check-109.md) |
+| 2026-12-02 | [Region (lifetime) checking, part 110: type arguments only bounds name, struct bounds of parameter types (higher-ranked bounds, 68)](2026-12-02-03-region-check-110.md) |
