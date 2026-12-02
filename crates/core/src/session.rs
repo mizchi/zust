@@ -3221,6 +3221,15 @@ impl Session {
                     if assumed.contains(sup) {
                         continue;
                     }
+                    // (a supertrait written with arguments, `trait UInt: From<u8>`: the recorded name has lost them,
+                    // and `u16: From` of any argument is not the goal (the prelude's `From` holds only String's impls))
+                    let with_args = sums.iter().enumerate().take(user.min(items.len())).any(|(ti, ts)| {
+                        ts.trait_decl.as_deref().is_some_and(|d| d == tr || supers.iter().any(|x| x == d))
+                            && blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or("")).split('{').next().unwrap_or("").contains(&format!("{sup}<"))
+                    });
+                    if with_args {
+                        continue;
+                    }
                     // (an impl whose where clause is on another type, `impl<T> IntoWasmAbi for Vec<T> where Box<[T]>:
                     // IntoWasmAbi`: `Vec<T>: WasmDescribe` may hold through that clause (`impl<T> WasmDescribe for Vec<T>
                     // where Box<[T]>: WasmDescribe`, a supertrait of IntoWasmAbi), which holds_rigid does not assume: not
