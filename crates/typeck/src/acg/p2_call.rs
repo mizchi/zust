@@ -4731,7 +4731,10 @@ impl Cx<'_> {
                 // Token> Parse for Option<T>`)
                 Ty::Struct(sid) => {
                     let f = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
-                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0]))
+                    // (and of the trait's arguments the call has, among impls of the trait with others for the same type:
+                    // `impl Contains<&u32> for Net` beside `impl Contains<&Net> for Net` (ipnet))
+                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0]) && !self.impl_targs_differ(i, &args))
+                        .or_else(|| self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0])))
                         .or_else(|| self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0])))
                         // (an inherent method answers it only for the prelude's types, which write std's traits' methods so:
                         // never the program's own, `C::baz(&w)` beside `impl<T> W<T> { fn baz(&self) }` is C's)
