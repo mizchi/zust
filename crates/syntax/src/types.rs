@@ -291,6 +291,8 @@ pub struct SigSyn {
     pub ret: TySyn,
     pub symbol: String,
     pub is_extern: bool,
+    /// A C variadic fn's (parse::VARIADIC): the arguments past the named ones are passed as they are
+    pub variadic: bool,
     pub is_main: bool,
     /// For a fn inside an impl, the name of the self type
     pub impl_of: Option<String>,

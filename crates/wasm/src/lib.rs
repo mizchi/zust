@@ -1537,7 +1537,8 @@ pub fn compile(fb: &FunctionBuilder, zero: &[StackSlot], _opt: bool) -> Result<(
                 if b.fname.len() <= id {
                     b.fname.resize(id + 1, String::new());
                 }
-                b.fname[id] = n.clone();
+                // (\u{2}: a variadic C fn's call, for the x86-64 backends' al)
+                b.fname[id] = n.strip_prefix('\u{2}').unwrap_or(n).to_string();
             }
             Op::SwitchToBlock(bk) => {
                 if b.case.get(bk.0 as usize).is_none_or(|&c| c == u32::MAX) {

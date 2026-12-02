@@ -5673,8 +5673,13 @@ impl Cx<'_> {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
+        // (a C variadic fn's arguments past the named ones, `syscall(SYS_futex, &FD, op, ..)`: passed as they are, after
+        // the named ones)
+        let named = sig0.params.len().saturating_sub(skip);
+        let (args, va_args) = if sig0.variadic && args.len() > named { args.split_at(named) } else { (args, &[][..]) };
         if sig0.params.len() != args.len() + skip {
-            return err(span, format!("expected {} arguments, found {}", sig0.params.len().saturating_sub(skip), args.len()));
+            let at_least = if sig0.variadic { "at least " } else { "" };
+            return err(span, format!("expected {at_least}{} arguments, found {}", named, args.len()));
         }
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
@@ -6730,6 +6735,20 @@ impl Cx<'_> {
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
+        for a in va_args {
+            let sp = value_pos(a);
+            if matches!(strip_paren(a), Expr::Path(..)) && self.fn_item(strip_paren(a)).is_some() {
+                return Err(self.at(sp, "can't pass a function item to a variadic function (E0617)".to_string()));
+            }
+            let (v, t) = self.expr(a, None)?;
+            let Some(v) = v else { return Ok(self.dead()) };
+            // (C's default promotions are rustc's to ask for: a value C would promote is E0617)
+            if matches!(t, Ty::F32 | Ty::Bool | Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16) || t.is_agg() || t.is_fat() {
+                let shown = crate::traits::display_ty(self.prog, t);
+                return Err(self.at(sp, format!("can't pass `{shown}` to variadic function (E0617)")));
+            }
+            self.push_arg(&mut cv, v, t);
+        }
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(target, &sig, cv, sret, span);
@@ -6893,7 +6912,9 @@ impl Cx<'_> {
             None if !sig.ret.is_agg() => clif_ty(sig.ret).into_iter().collect(),
             None => vec![],
         };
-        let f = self.b.import_function(&sym_name('f', target), rets);
+        // (a variadic fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
+        let name = if sig.variadic { format!("\u{2}{}", sym_name('f', target)) } else { sym_name('f', target) };
+        let f = self.b.import_function(&name, rets);
         let call = self.b.ins().call(f, &args);
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));

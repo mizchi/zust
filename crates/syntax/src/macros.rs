@@ -2002,6 +2002,8 @@ pub fn expand(src: &str) -> Result<Option<String>, String> {
 
 /// ソースの中の macro_rules! の定義のテキスト (`macro_rules! m { .. }` を改行で並べたもの)。
 /// ワークスペースで、依存するクレートのマクロを使う側の展開に渡す
+/// (only the `#[macro_export]` ones: a crate's other macros are in no other crate's scope. libc's own `cfg_if!`, which
+/// expands to items, is not the `cfg_if!` that getrandom imports from cfg-if)
 pub fn macro_defs(src: &str) -> String {
     let mut out = String::new();
     if !src.contains("macro_rules!") {
@@ -2016,8 +2018,21 @@ pub fn macro_defs(src: &str) -> String {
     while i + 3 < toks.len() {
         if toks[i].0 == 0 && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 && close[i + 3] != usize::MAX {
             let ge = close[i + 3];
-            out.push_str(&src[toks[i].1..toks[ge].2]);
-            out.push('\n');
+            // (its attributes, `#[macro_export] #[doc(hidden)]`, back from the `macro_rules`)
+            let mut exported = false;
+            let mut at = i;
+            while at >= 3 && sym(at - 1, b']') && close.get(at - 1).is_some() {
+                let Some(o) = (0..at - 1).rev().find(|&o| close[o] == at - 1) else { break };
+                if o == 0 || !sym(o - 1, b'#') {
+                    break;
+                }
+                exported |= o + 1 < at - 1 && tk(o + 1) == b"macro_export";
+                at = o - 1;
+            }
+            if exported {
+                out.push_str(&src[toks[i].1..toks[ge].2]);
+                out.push('\n');
+            }
             i = ge + 1;
             continue;
         }

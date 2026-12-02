@@ -1643,6 +1643,14 @@ fn __exr_slice_split_at_checked<T>(s: &[T], mid: usize) -> Option<(&[T], &[T])> 
     }
 }
 
+fn __exr_slice_split_at_mut_checked<T>(s: &mut [T], mid: usize) -> Option<(&mut [T], &mut [T])> {
+    if mid <= s.len() {
+        Some(__exr_slice_split_at_mut(s, mid))
+    } else {
+        None
+    }
+}
+
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
 fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     if s.len() == 0 {

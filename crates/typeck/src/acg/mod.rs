@@ -4442,7 +4442,9 @@ impl Cx<'_> {
             return f;
         }
         let rets: Vec<Type> = clif_sig(sig).returns.iter().map(|p| p.value_type).collect();
-        let f = self.b.import_function(&sym_name('f', id), rets);
+        // (a variadic C fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
+        let name = if sig.variadic { format!("\u{2}{}", sym_name('f', id)) } else { sym_name('f', id) };
+        let f = self.b.import_function(&name, rets);
         self.frefs.insert(id, f);
         f
     }

@@ -133,6 +133,7 @@ impl Cx<'_> {
             "split_at" => Some(("__exr_slice_split_at", false)),
             "split_at_mut" => Some(("__exr_slice_split_at_mut", true)),
             "split_at_checked" => Some(("__exr_slice_split_at_checked", false)),
+            "split_at_mut_checked" => Some(("__exr_slice_split_at_mut_checked", true)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where

@@ -430,6 +430,9 @@ pub enum Bound {
     Lifetime(String),
 }
 
+/// FnSig::quals' mark of a C variadic fn, `fn printf(f: *const u8, ...)`
+pub const VARIADIC: &str = "...";
+
 /// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
 pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
 
@@ -3601,6 +3604,7 @@ impl Parser {
         let mut recv_ty: Option<Ty> = None;
         let mut params = Vec::new();
         let mut first = true;
+        let mut variadic = false;
         let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
@@ -3646,9 +3650,11 @@ impl Parser {
                 self.i = save;
             }
             first = false;
-            // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the rest is not checked)
+            // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the arguments past the named ones are passed
+            // as they are, FnSig::quals' VARIADIC)
             if self.punct_at(0, "...") {
                 self.i += 3;
+                variadic = true;
                 break;
             }
             let save = self.i;
@@ -3714,6 +3720,9 @@ impl Parser {
         // Sized)`), which the type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own
         // (regionck's nested_opaque_binder_capture). Marked with the trait's and the binding's names, `#ret_binding_impl:Tr:Assoc`)
         let mut quals = quals;
+        if variadic {
+            quals.push(VARIADIC.to_string());
+        }
         if ret.is_some() {
             for k in ret_at + 1..self.i.saturating_sub(1) {
                 let is = |k: usize, kind: TokKind, s: &str| self.toks.get(k).is_some_and(|t| t.kind == kind && t.text == s);
