@@ -31,7 +31,10 @@ struct Args;
 const _: () = { const N: u8 = 7; fn value() -> u8 { N } struct Data { value: u8 } impl Args { fn get(Data { value: x }: Data) -> u8 { x + value() } fn run() -> u8 { Self::get(Data { value: 2 }) } } };
 struct Bounds;
 const _: () = { type Data = u8; impl Bounds { fn get<T>() -> Data where T: Copy, Data: Copy { 7 } } };
+struct GenericNames;
+const _: () = { struct N { x: u8 } impl GenericNames { fn get<const N: u8>() -> N { N { x: N } } } };
 fn main() {
+    println!("generic {}", GenericNames::get::<6>().x);
     println!("bound {}", Bounds::get::<u8>());
     println!("args {} {}", Args::run(), Capture::get());
     let mut h = Holder { list: vec![1u8, 2] };
