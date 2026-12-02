@@ -3630,10 +3630,16 @@ impl Cx<'_> {
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
                     let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
-                    let (ty, fresh_dyn) = if pat_mut(pat) == Some(false) {
+                    let stable_dyn = matches!(ty, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
+                        && match pat_mut(pat) {
+                            Some(false) => true,
+                            Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
+                            None => false,
+                        };
+                    let (ty, fresh_dyn) = if stable_dyn {
                         self.dyn_coercion_lifetimes(init, ty).unwrap_or((ty, false))
                     } else { (ty, false) };
-                    let origin = if pat_mut(pat) == Some(false) && matches!(ty, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_))) {
+                    let origin = if stable_dyn {
                         self.dyn_input(init)
                     } else { None };
                     self.bind(name.clone(), ty, v);
@@ -4761,6 +4767,44 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         }
         _ => written,
     }
+}
+
+/// A mutable binding has a single coercion site when no subsequent expression can change
+/// its value. Treat a possible mutable borrow like a write because it can replace the object.
+fn dyn_local_may_change(statements: &[Stmt], name: &str) -> bool {
+    fn named(e: &Expr, name: &str) -> bool {
+        matches!(strip_paren(e), Expr::Path(None, p) if ident_of(p) == Some(name))
+    }
+    fn ref_mut_binding(p: &Pat, e: &Expr, name: &str) -> bool {
+        crate::ast_closure::binds_ref_mut(p) && named(e, name)
+    }
+    fn writes(e: &Expr, name: &str) -> bool {
+        match e {
+            Expr::Assign(place, _) | Expr::AssignOp(_, place, _, _)
+            | Expr::Ref(true, place) | Expr::RawRef(_, place)
+            | Expr::MethodCall(place, ..) if named(place, name) => return true,
+            Expr::Let(pat, val) if ref_mut_binding(pat, val, name) => return true,
+            Expr::Match(val, arms) if arms.iter().any(|arm| ref_mut_binding(&arm.pat, val, name)) => return true,
+            Expr::Macro(_, tokens, _) => return tokens.split(|c: char| !c.is_alphanumeric() && c != '_').any(|id| id == name),
+            Expr::Block(_, _, block) | Expr::Const(block) | Expr::Loop(_, block) => {
+                return dyn_local_may_change(&block.stmts, name);
+            }
+            Expr::If(_, block, _) | Expr::While(_, _, block) | Expr::For(_, _, _, block)
+                if dyn_local_may_change(&block.stmts, name) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        crate::ast_closure::each_child_pub(e, &mut |child| found = found || writes(child, name));
+        found
+    }
+    statements.iter().any(|stmt| match stmt {
+        Stmt::Let(pat, _, val, otherwise, ..) => {
+            val.as_ref().is_some_and(|e| ref_mut_binding(pat, e, name) || writes(e, name))
+                || otherwise.as_ref().is_some_and(|b| dyn_local_may_change(&b.stmts, name))
+        }
+        Stmt::Expr(e, _) => writes(e, name),
+        Stmt::Item(_) => false,
+    })
 }
 
 /// Pair the represented trait-object types without allocating formatted names for ordinary calls.

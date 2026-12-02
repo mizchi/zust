@@ -21,13 +21,17 @@ pub const TEST_ENTRY: &str = "__zust_test_entry";
 
 /// A pre-2021 bare trait path keeps its lifetime arguments in the region summary.
 /// Once its name resolves to a trait, use the same type and slots as an explicit dyn object.
-fn bare_sig_lifetimes(syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
-    let (name, offset) = match (syn, *ty) {
-        (TySyn::Ref(_, inner), Ty::Ref(_, Ty::Dyn(n))) if matches!(&**inner, TySyn::Named(_)) => (n, 1),
-        (TySyn::Ptr(_, inner), Ty::Ptr(_, Ty::Dyn(n))) if matches!(&**inner, TySyn::Named(_)) => (n, 0),
-        (TySyn::App(b, args), Ty::Box(Ty::Dyn(n))) if b == "Box" && matches!(args.as_slice(), [TySyn::Named(_)]) => (n, 1),
+fn bare_sig_lifetimes(aliases: &FxMap<String, (Vec<String>, TySyn)>, syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+    let (name, inner, offset) = match (syn, *ty) {
+        (TySyn::Ref(_, inner), Ty::Ref(_, Ty::Dyn(n))) => (n, inner.as_ref(), 1),
+        (TySyn::Ptr(_, inner), Ty::Ptr(_, Ty::Dyn(n))) => (n, inner.as_ref(), 0),
+        (TySyn::App(b, args), Ty::Box(Ty::Dyn(n))) if b == "Box" && args.len() == 1 => (n, &args[0], 1),
         _ => return,
     };
+    let TySyn::Named(written) = inner else { return };
+    // An alias already resolves to a complete type. Its written lifetime
+    // arguments belong to the alias and must not be appended to the object.
+    if aliases.contains_key(written) || name.contains(['<', '+', ' ']) { return; }
     let Some(codes) = slots.get(offset..).filter(|c| !c.is_empty()) else { return };
     let names: Option<Vec<&str>> = codes.iter().map(|&c| match c {
         R_STATIC => Some("'static"), R_ELIDED => Some("'_"), _ => lts.get(c as usize).map(String::as_str),
@@ -3048,7 +3052,7 @@ impl Program {
                     let f = p.sigs.last_mut().unwrap();
                     if let Some(r) = f.regions.as_mut().and_then(std::sync::Arc::get_mut) {
                         for ((syn, ty), slots) in ss.params.iter().zip(&mut f.params).chain(std::iter::once((&ss.ret, &mut f.ret))).zip(&mut r.slots) {
-                            bare_sig_lifetimes(syn, ty, slots, &r.lts);
+                            bare_sig_lifetimes(&p.aliases, syn, ty, slots, &r.lts);
                         }
                     }
                 }
