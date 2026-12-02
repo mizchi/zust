@@ -9907,9 +9907,6 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
             // (`use m::f..`: the second segment, for a module of the program's)
             if let Some(r2) = rest[first.len()..].strip_prefix("::") {
                 let second: String = r2.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-                // (`split` is the prepared text, where a user's type named like the prelude's is `__u_Error`; src, the
-                // text the module's body is read from, has its own name)
-                let second = second.strip_prefix("__u_").map(str::to_string).unwrap_or(second);
                 if !second.is_empty() && second != "self" && second != "super" {
                     seconds.push((line, first.clone(), second));
                 } else if let Some(list) = r2.trim_start().strip_prefix('{').and_then(|l| l.split_once('}')).map(|(l, _)| l).filter(|l| !l.contains('{')) {
@@ -9918,7 +9915,6 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
                         // (`r#foo` names `foo`)
                         let p = part.trim_start();
                         let n: String = p.strip_prefix("r#").unwrap_or(p).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-                        let n = n.strip_prefix("__u_").map(str::to_string).unwrap_or(n);
                         if !n.is_empty() && n != "self" && n != "super" && !part.contains("::") {
                             seconds.push((line, first.clone(), n));
                         }
@@ -10006,13 +10002,17 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
         let body = &src[open..end];
         // (defined there, or brought in by a `use` of it, or written by a macro / glob)
         let bb = body.as_bytes();
-        let named = ["mod", "struct", "enum", "trait", "fn", "type", "const", "static", "union", "as", "macro_rules!"].iter().any(|kw| {
-            let p = format!("{kw} {f}");
-            body.match_indices(p.as_str()).any(|(i, _)| (i == 0 || !is_id(bb[i - 1])) && bb.get(i + p.len()).is_none_or(|&c| !is_id(c)))
-        }) || [format!("::{f};"), format!("::{f},"), format!("::{f} "), format!("{{{f}"), format!(" {f},"), format!(" {f}}}")].iter().any(|p| body.contains(p.as_str()))
-            || body.contains('*')
-            || body.contains('$')
-            || body.contains("include!");
+        let named = |name: &str| {
+            ["mod", "struct", "enum", "trait", "fn", "type", "const", "static", "union", "as", "macro_rules!"].iter().any(|kw| {
+                let p = format!("{kw} {name}");
+                body.match_indices(p.as_str()).any(|(i, _)| (i == 0 || !is_id(bb[i - 1])) && bb.get(i + p.len()).is_none_or(|&c| !is_id(c)))
+            }) || [format!("::{name};"), format!("::{name},"), format!("::{name} "), format!("{{{name}"), format!(" {name},"), format!(" {name}}}")].iter().any(|p| body.contains(p.as_str()))
+        };
+        // Prepared text may prefix a name that shadows a prelude item. First
+        // look for the literal name so user identifiers can use that prefix.
+        let original = crate::prelude::unrenamed(&f);
+        let named = named(&f) || original != f && named(original)
+            || body.contains('*') || body.contains('$') || body.contains("include!");
         if !named {
             return Some(format!("{line}:1: unresolved import `{m}::{f}` (E0432)"));
         }
