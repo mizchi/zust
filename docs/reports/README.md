@@ -205,3 +205,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-01 | [Region (lifetime) checking, part 105: a function's placeholders in closures under binders (E0310), trait objects that elide lifetimes, object lifetime defaults of the callee's (higher-ranked bounds, 63)](2026-12-01-30-region-check-105.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 106: `ref mut` bindings of parameter patterns, bounds apart in lifetimes only (E0283) (higher-ranked bounds, 64)](2026-12-01-31-region-check-106.md) |
 | 2026-12-01 | [Region (lifetime) checking, part 107: the clone of a reference to a reference, bounds proved by where clauses, opaque results under binders (higher-ranked bounds, 65)](2026-12-01-32-region-check-107.md) |
+| 2026-12-02 | [Region (lifetime) checking, part 108: values through type parameters, returned holders of dropped locals, generic fns with std bounds (higher-ranked bounds, 66)](2026-12-02-01-region-check-108.md) |
