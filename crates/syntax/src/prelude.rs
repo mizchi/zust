@@ -689,7 +689,7 @@ fn owner(h: usize) -> Option<&'static str> {
                     .find_map(|w| match w {
                         "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
-                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
+                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
                         | "BufWriter" | "BufReader" | "Cursor" | "ChunksMut" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
@@ -2240,6 +2240,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("process::id") {
         need.insert("__exr_process_id");
     }
+    if sc.has("from_encoded_bytes_unchecked") {
+        need.insert("__exr_os_from_bytes");
+    }
     if sc.has("create_dir_all") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
@@ -2547,6 +2550,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
+        ("strip_prefix", "__exr_slice_strip_prefix"),
+        ("strip_suffix", "__exr_slice_strip_suffix"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -2661,6 +2666,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
+        if sc.has("copy(") {
+            need.insert("__exr_fs_copy");
+        }
     }
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);

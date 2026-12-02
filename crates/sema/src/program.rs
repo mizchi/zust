@@ -12210,6 +12210,7 @@ impl Program {
                 ("fs", "read_link") => Some("__exr_fs_read_link"),
                 ("fs", "read") => Some("__exr_fs_read"),
                 ("fs", "write") => Some("__exr_fs_write"),
+                ("fs", "copy") => Some("__exr_fs_copy"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),
@@ -12219,7 +12220,12 @@ impl Program {
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
-                ("Path", "new") => Some("__exr_path_new"),
+                ("Path", "new") | ("OsStr", "new") => Some("__exr_path_new"),
+                // (an OsStr is a str: its encoded bytes are the text's own)
+                ("OsStr" | "str", "from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
+                // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
+                ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
+                ("env", "args_os") => Some("__exr_env_args"),
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),

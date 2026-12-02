@@ -1047,8 +1047,10 @@ impl Cx<'_> {
         // (`impl Deref<Target = [T; N]>` (or a slice, str) with no method m of its own: `t.m()` is `t.deref().m()`,
         // decided before anything is evaluated, so the user's deref runs once; only for the structs Program found such a
         // deref of)
+        // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
         if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)).filter(|t| matches!(t, Ty::Struct(s) if !self.prog.deref_to_seq.is_empty() && self.prog.deref_to_seq.contains(&self.prog.base_of(*s)))) {
-            if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
+            let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
+            if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
                 if let Some(did) = self.prog.method(sid, "deref") {
                     if let Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) = self.prog.sigs[did as usize].ret {
                         // (`deref_mut` for a method that takes `&mut self` (`c.reverse()`), as autoderef takes it)
@@ -5642,7 +5644,13 @@ impl Cx<'_> {
         let ha = std::mem::replace(&mut self.bk.hold_args, act.is_some());
         let aa0 = std::mem::take(&mut self.bk.arg_acts);
         let has_recv = recv.is_some();
+        // (a path call of a generic trait's impl method, `ToolA::from(&buf)`: Cx::trait_pick. The prelude declares
+        // From / TryFrom without their parameter)
+        let tp = recv.is_none()
+            && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|t| matches!(t, "From" | "TryFrom") || self.prog.trait_ngen.get(t).is_some_and(|&n| n > 1));
+        let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);
+        self.trait_pick = tp0;
         if r.is_ok() && self.bk_on() && self.user_code {
             self.bk_closure_stores(id, args, has_recv);
         }

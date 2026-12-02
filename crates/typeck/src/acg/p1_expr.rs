@@ -1403,7 +1403,10 @@ impl Cx<'_> {
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
-                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
+                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+                // (and a PathBuf's to a `&Path` (the prelude's `str`) where that is the one type wanted: `let p: &Path =
+                // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
+                || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));

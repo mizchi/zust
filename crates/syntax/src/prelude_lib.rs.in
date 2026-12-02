@@ -3029,6 +3029,10 @@ impl String {
             vec: self.vec.clone(),
         }
     }
+    /// `ToOwned` of a String (its `Clone`): `lib.to_owned()` with `lib: &String`
+    pub fn to_owned(&self) -> String {
+        self.clone()
+    }
     pub fn eq(&self, other: &String) -> bool {
         self.vec.eq(&other.vec)
     }
@@ -7018,6 +7022,32 @@ pub trait BufRead {
     fn fill_buf(&mut self) -> Result<&[u8], IoError>;
     fn consume(&mut self, amt: usize);
     fn read_line(&mut self, line: &mut String) -> Result<usize, IoError> { __exr_buf_read_line(self, line) }
+    fn lines(self) -> IoLines<Self> where Self: Sized { IoLines { buf: self } }
+}
+
+// std::io::Lines: a BufRead's lines, each without its "\n" / "\r\n"
+pub struct IoLines<B> {
+    buf: B,
+}
+
+impl<B: BufRead> Iterator for IoLines<B> {
+    type Item = Result<String, IoError>;
+    fn next(&mut self) -> Option<Result<String, IoError>> {
+        let mut s = String::new();
+        match self.buf.read_line(&mut s) {
+            Ok(0) => None,
+            Ok(_) => {
+                if s.vec.len > 0 && s.vec[s.vec.len - 1] == 10 {
+                    s.vec.pop();
+                    if s.vec.len > 0 && s.vec[s.vec.len - 1] == 13 {
+                        s.vec.pop();
+                    }
+                }
+                Some(Ok(s))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
 }
 
 impl Read for &[u8] {
@@ -7636,6 +7666,13 @@ pub fn __exr_fs_read<P>(path: P) -> Result<Vec<u8>, IoError> {
         __exr_close(fd);
     }
     r
+}
+
+// `fs::copy(from, to)`: from's bytes into to (created or truncated); the number of bytes copied
+pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
+    let b = __exr_fs_read(from)?;
+    __exr_fs_write(to, b.as_slice())?;
+    Ok(b.len() as u64)
 }
 
 pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
@@ -9043,7 +9080,7 @@ pub trait __PathExt {
     fn display(&self) -> &str;
     fn is_absolute(&self) -> bool;
     fn is_relative(&self) -> bool;
-    fn join(&self, p: &str) -> PathBuf;
+    fn join<P: __AsPathStr>(&self, p: P) -> PathBuf;
     fn file_name(&self) -> Option<&str>;
     fn file_stem(&self) -> Option<&str>;
     fn extension(&self) -> Option<&str>;
@@ -9056,6 +9093,8 @@ pub trait __PathExt {
     fn exists(&self) -> bool;
     fn is_file(&self) -> bool;
     fn is_dir(&self) -> bool;
+    fn read_dir(&self) -> Result<ReadDir, IoError>;
+    fn as_encoded_bytes(&self) -> &[u8];
 }
 
 impl __PathExt for str {
@@ -9068,9 +9107,10 @@ impl __PathExt for str {
     fn is_relative(&self) -> bool {
         !self.starts_with('/')
     }
-    fn join(&self, p: &str) -> PathBuf {
+    // (`p: impl AsRef<Path>`, as std's: a `&str`, a String, a PathBuf or a reference to one)
+    fn join<P: __AsPathStr>(&self, p: P) -> PathBuf {
         let mut b = PathBuf { s: String::from(self) };
-        b.push(p);
+        b.push(p.__as_path_str());
         b
     }
     fn file_name(&self) -> Option<&str> {
@@ -9124,6 +9164,9 @@ impl __PathExt for str {
     fn to_str(&self) -> Option<&str> {
         Some(self)
     }
+    fn as_encoded_bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
     fn as_os_str(&self) -> &str {
         self
     }
@@ -9139,6 +9182,10 @@ impl __PathExt for str {
     fn is_dir(&self) -> bool {
         __exr_path_mode::<()>(self) == 0o040000
     }
+    // (`path.read_dir()`: `fs::read_dir(path)`)
+    fn read_dir(&self) -> Result<ReadDir, IoError> {
+        __core_read_dir(self)
+    }
 }
 
 impl PathBuf {
@@ -9146,7 +9193,8 @@ impl PathBuf {
         PathBuf { s: String::new() }
     }
     // (std と同じく、絶対パスを足すと置き換え)
-    pub fn push(&mut self, p: &str) {
+    pub fn push<P: __AsPathStr>(&mut self, p: P) {
+        let p = p.__as_path_str();
         if p.starts_with('/') {
             self.s = String::from(p);
             return;
@@ -9250,6 +9298,11 @@ impl __AsBytes for PathBuf {
 // `Path::new(s)`: 同じ文字列
 pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
     p.__as_path_str()
+}
+
+// `OsStr::from_encoded_bytes_unchecked(b)`: the bytes as a str (an OsStr is a str here)
+pub unsafe fn __exr_os_from_bytes(b: &[u8]) -> &str {
+    unsafe { core::str::from_utf8_unchecked(b) }
 }
 
 unsafe extern "C" {
@@ -17670,7 +17723,8 @@ pub struct Split {
     len: usize,
     i: usize,
     sep: u8,
-    // 0 = 区切り文字 1 個, 1 = 空白の連続 (split_whitespace; sep 1: split_ascii_whitespace, without U+000B), 2 = 行 (lines)
+    // 0 = 区切り文字 1 個, 1 = 空白の連続 (split_whitespace; sep 1: split_ascii_whitespace, without U+000B), 2 = 行 (lines),
+    // 3 = split_terminator (区切り文字 1 個、末尾の区切りの後の空の部分を出さない)
     mode: u8,
     done: bool,
     // 後ろから読み始めたか (lines の末尾の改行を 1 度だけ落とす)
@@ -17696,9 +17750,9 @@ impl Split {
         if self.done {
             return None;
         }
-        if self.mode == 2 && !self.bk {
+        if (self.mode == 2 || self.mode == 3) && !self.bk {
             self.bk = true;
-            if self.len > self.i && unsafe { *self.p.add(self.len - 1) } == 10 {
+            if self.len > self.i && unsafe { *self.p.add(self.len - 1) } == self.sep {
                 self.len -= 1;
             } else if self.len <= self.i {
                 self.done = true;
@@ -17744,7 +17798,7 @@ impl Iterator for Split {
         if self.done {
             return None;
         }
-        if self.mode == 2 && self.i >= self.len {
+        if (self.mode == 2 || self.mode == 3) && self.i >= self.len {
             return None;
         }
         // (フィールドをローカルに写して回す: ループの中で self を読み書きしない)
@@ -18231,6 +18285,14 @@ fn __exr_str_get_sub<G>(s: &str, a: usize, b: usize) -> Option<&str> {
     Some(__exr_sub::<()>(unsafe { s.as_ptr().add(a) }, b - a))
 }
 
+// (a slice's `strip_prefix` / `strip_suffix`: the rest after / before a matching part, clap_lex's
+// `bytes.strip_prefix(prefix.as_bytes())`)
+fn __exr_slice_strip_prefix<T: PartialEq>(s: &[T], p: &[T]) -> Option<&[T]> {
+    if __exr_slice_starts_with::<T>(s, p) { Some(&s[p.len()..]) } else { None }
+}
+fn __exr_slice_strip_suffix<T: PartialEq>(s: &[T], p: &[T]) -> Option<&[T]> {
+    if __exr_slice_ends_with::<T>(s, p) { Some(&s[..s.len() - p.len()]) } else { None }
+}
 // (a slice's `starts_with` / `ends_with`: by the elements' PartialEq)
 fn __exr_slice_starts_with<T: PartialEq>(s: &[T], p: &[T]) -> bool {
     if p.len() > s.len() {
@@ -19819,6 +19881,11 @@ fn __exr_str_split_ws<G>(s: &str) -> Split {
 
 fn __exr_str_lines<G>(s: &str) -> Split {
     Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 10, mode: 2, done: false, bk: false }
+}
+
+// `s.split_terminator('"')` (an ASCII char, as `split`'s)
+fn __exr_str_split_terminator<G>(s: &str, c: char) -> Split {
+    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: c as u8, mode: 3, done: false, bk: false }
 }
 
 fn __exr_str_trim<G>(s: &str) -> &str {

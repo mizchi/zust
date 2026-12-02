@@ -1,0 +1,16 @@
+copied 9
+line "one"
+line "two"
+["a.txt", "b.txt"]
+true
+true
+b
+Some("flag") None
+("--f", "lag")
+true
+0
+Some([1, 2]) None Some([3])
+[a]
+[b]
+["y", "x"]
+["ssl"]

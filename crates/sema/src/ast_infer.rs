@@ -2392,6 +2392,16 @@ impl Inf<'_> {
             self.pos_record -= 1;
             return v;
         }
+        // (`try!(e)` (2015): `e?`, its value the Ok's (`try!(path.file_stem().ok_or_else(..)).to_string_lossy()`,
+        // `for e in try!(path.read_dir().map_err(..))`: vcpkg), recorded by position for the code generator, which
+        // lowers it as `e?`)
+        if matches!(name, "try" | "r#try") {
+            let Some(x) = ast_closure::macro_args_at(g, self.mbase).and_then(|xs| xs.into_iter().next()) else { return self.var() };
+            self.pos_record += 1;
+            let v = self.expr_kept(Expr::Try(Box::new(x)), false);
+            self.pos_record -= 1;
+            return v;
+        }
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
@@ -4520,7 +4530,7 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

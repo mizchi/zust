@@ -517,6 +517,7 @@ impl<'p> Cx<'p> {
             int_as_float: 0,
             raw_ref: 0,
             unsafe_ok: 0,
+            trait_pick: false,
             overflow_checks: prog.overflow_checks,
             traps: vec![],
             origin: ItemOrigin::default(),
@@ -1424,6 +1425,9 @@ pub struct Cx<'p> {
     pub int_as_float: usize,
     /// > 0 inside `unsafe { }`, an `unsafe fn`, or code not checked for E0133 (the prelude)
     pub unsafe_ok: u32,
+    /// Lowering the arguments of a path call to a generic trait's impl method (`ToolA::from(&buf)`): the impl is
+    /// chosen by the argument's own type, so a `&PathBuf` is not coerced to the `&Path` (`&str`) of one of them
+    pub trait_pick: bool,
     /// > 0 under `&raw const` / `&raw mut` / `addr_of!` (a raw reference to a `static mut` is safe)
     pub raw_ref: u32,
     pub overflow_checks: bool,
