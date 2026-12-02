@@ -27,9 +27,18 @@ fn main() {
     symlink(&keep, &tree.join("a").join("link")).unwrap();
     fs::remove_dir_all(&tree).unwrap();
     println!("{} {}", fs::metadata(&tree).is_err(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
-    // (a symlink given as the path: the link goes, the directory it names stays)
     let root_link = base.join("root_link");
     symlink(&keep, &root_link).unwrap();
+    // A trailing separator requires a directory: an error, the link kept. (That the directory it names keeps its
+    // entries is checked by tests/security/cve_2022_21658_remove_dir_all: rustc's std deletes them, so it is not
+    // printed here, where the output is rustc's.)
+    let with_separator = format!("{}/", root_link.display());
+    let rejected = fs::remove_dir_all(&with_separator).is_err();
+    println!("{} {}", rejected, fs::symlink_metadata(&root_link).is_ok());
+    // (put back for rustc, whose std emptied it)
+    fs::create_dir_all(keep.join("inner")).unwrap();
+    fs::write(keep.join("inner").join("k.txt"), "k").unwrap();
+    // A plain root symlink can be removed while leaving its target intact.
     fs::remove_dir_all(&root_link).unwrap();
     println!("{} {}", fs::symlink_metadata(&root_link).is_err(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
     // (a path with a NUL is refused, by both)

@@ -20649,8 +20649,9 @@ unsafe extern "C" {
 // parent's descriptor with O_NOFOLLOW | O_DIRECTORY, by the entry's own name bytes, so an entry that is (or has become) a
 // symlink or a file is unlinked, not descended into. The root: its trailing separators dropped first, so its last
 // component is what lstat and the no-follow open look at (with "link/", Linux follows the link even under O_NOFOLLOW:
-// std does, deleting what it names, then fails); a symlink there removed itself, as std's; anything else opened with
-// the same no-follow open, whose failure (a file) is returned with nothing removed
+// std does, deleting what it names, then fails); a symlink there removed itself, as std's, or, named with a trailing
+// separator, ENOTDIR with nothing removed; anything else opened with the same no-follow open, whose failure (a file)
+// is returned with nothing removed
 pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
     let b = path.__as_bytes();
     if __exr_has_nul::<()>(b) {
@@ -20666,6 +20667,10 @@ pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
         return Err(IoError::last_os_error());
     }
     if m.file_type().is_symlink() {
+        // (a trailing separator asks for a directory: the link and what it names both kept)
+        if n != b.len() {
+            return Err(IoError::from_raw_os_error(20));
+        }
         if unsafe { __exr_unlinkat(-100, c.as_ptr(), 0) } != 0 {
             return Err(IoError::last_os_error());
         }
