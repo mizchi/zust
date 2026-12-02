@@ -1676,8 +1676,15 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
         return true;
     }
-    // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively)
-    if ["= str;", "= [", "=str;"].iter().any(|p| sc.has(p)) {
+    // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
+    // right side only, not an array literal's `= [`)
+    if sc.has("type ")
+        && src.match_indices("type ").any(|(i, _)| {
+            let r = &src[i + 5..];
+            let r = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '\'');
+            r.strip_prefix('=').map(str::trim_start).is_some_and(|r| r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| r.trim_start().starts_with(';')))
+        })
+    {
         return true;
     }
     if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
