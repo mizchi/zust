@@ -6752,6 +6752,11 @@ impl __FWr for String {
     }
 }
 
+// `std::fmt::write(out, args)` (prep::std_renames names it `__fwr`, apart from `ptr::write`)
+pub fn __fwr<W: __FWr + ?Sized>(out: &mut W, args: Arguments<'_>) -> Result<(), __FmtError> {
+    out.write_str(args.__args_s.as_str())
+}
+
 // (std's `impl Write for Formatter`: a `&mut Formatter` given for `W: fmt::Write`, regex-syntax's printer)
 impl __FWr for Formatter {
     fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
@@ -9714,6 +9719,165 @@ impl StdoutLock {
             __exr_fflush(core::ptr::null_mut());
         }
         Ok(())
+    }
+}
+
+// std::io::Write of stdout and its lock: the bytes go through stdio's buffer, as print!'s do (in order with them)
+fn __exr_out_bytes<G>(buf: &[u8]) {
+    let h = unsafe { __EXR_THREAD_HOOK };
+    if let Some(f) = h {
+        f(2);
+    }
+    for &b in buf {
+        unsafe {
+            __exr_putchar(b as i32);
+        }
+    }
+    if let Some(f) = h {
+        f(3);
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_out_bytes::<()>(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        unsafe {
+            __exr_fflush(core::ptr::null_mut());
+        }
+        Ok(())
+    }
+}
+
+impl Write for StdoutLock {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_out_bytes::<()>(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        unsafe {
+            __exr_fflush(core::ptr::null_mut());
+        }
+        Ok(())
+    }
+}
+
+// std::io::Stderr: unbuffered, as eprint!'s writes (fd 2)
+pub struct Stderr {
+    _x: u8,
+}
+
+pub struct StderrLock {
+    _x: u8,
+}
+
+pub fn __core_stderr() -> Stderr {
+    Stderr { _x: 0 }
+}
+
+fn __exr_err_bytes<G>(buf: &[u8]) -> Result<usize, IoError> {
+    loop {
+        let n = unsafe { __exr_write(2, buf.as_ptr(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = IoError::last_os_error();
+        if e.code != 4 {
+            return Err(e);
+        }
+    }
+}
+
+fn __exr_err_all<G>(buf: &[u8]) -> Result<(), IoError> {
+    let mut at = 0;
+    while at < buf.len() {
+        let n = __exr_err_bytes::<()>(&buf[at..])?;
+        if n == 0 {
+            return Err(IoError { code: -4, os: false, cx: 0 });
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+impl Stderr {
+    pub fn lock(&self) -> StderrLock {
+        StderrLock { _x: 0 }
+    }
+    pub fn write_str(&mut self, s: &str) -> Result<(), IoError> {
+        __exr_err_all::<()>(s.as_bytes())
+    }
+    pub fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+impl StderrLock {
+    pub fn write_str(&mut self, s: &str) -> Result<(), IoError> {
+        __exr_err_all::<()>(s.as_bytes())
+    }
+    pub fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+impl Write for Stderr {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_err_bytes::<()>(buf)
+    }
+}
+
+impl Write for StderrLock {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_err_bytes::<()>(buf)
+    }
+}
+
+// std::io::IsTerminal: isatty of the stream's descriptor
+unsafe extern "C" {
+    #[link_name = "isatty"]
+    fn __exr_isatty(fd: i32) -> i32;
+}
+
+pub trait IsTerminal {
+    fn is_terminal(&self) -> bool;
+}
+
+impl IsTerminal for Stdin {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(0) == 1 }
+    }
+}
+
+impl IsTerminal for StdinLock {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(0) == 1 }
+    }
+}
+
+impl IsTerminal for Stdout {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(1) == 1 }
+    }
+}
+
+impl IsTerminal for StdoutLock {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(1) == 1 }
+    }
+}
+
+impl IsTerminal for Stderr {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(2) == 1 }
+    }
+}
+
+impl IsTerminal for StderrLock {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(2) == 1 }
     }
 }
 
@@ -20129,6 +20293,12 @@ impl Write for File {
                 return Err(e);
             }
         }
+    }
+}
+
+impl IsTerminal for File {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(self.__f_fd) == 1 }
     }
 }
 

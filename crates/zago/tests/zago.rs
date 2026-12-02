@@ -387,6 +387,16 @@ fn check_takes_bytes_shapes() {
     assert!(ok && !err.contains("error"), "{err}");
 }
 
+/// is_terminal_polyfill's and anstream's std io shapes: IsTerminal / io::Write of Stdout, Stderr, their locks and
+/// File, and `std::fmt::write` into a fmt::Write adapter
+#[test]
+fn check_takes_io_shapes() {
+    let m = fixture("io-shapes/Cargo.toml");
+    let t = tdir("io-shapes");
+    let (ok, _, err) = zago(&["check"], &m, &t);
+    assert!(ok && !err.contains("error"), "{err}");
+}
+
 #[test]
 fn check_reports_every_error() {
     let sc = Scratch::new("check");

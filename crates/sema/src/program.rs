@@ -12227,6 +12227,8 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                // (`std::fmt::write(..)`, which prep::std_renames names `fmt::__fwr`)
+                ("fmt", "__fwr") => Some("__fwr"),
                 ("atomic", "spin_loop_hint")
                     if n == 4 && matches!(name(0), "core" | "std") && name(1) == "sync" =>
                 {

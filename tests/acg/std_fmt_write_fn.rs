@@ -1,0 +1,29 @@
+// std::fmt::write(out, args): a fmt::Write destination written through format_args!, apart from ptr::write
+use std::fmt::{self, Write};
+
+struct Upper {
+    s: String,
+}
+
+impl Write for Upper {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.s.push_str(&s.to_uppercase());
+        Ok(())
+    }
+}
+
+fn put(w: &mut Upper, args: fmt::Arguments<'_>) -> fmt::Result {
+    fmt::write(w, args)
+}
+
+fn main() {
+    let mut s = String::new();
+    std::fmt::write(&mut s, format_args!("{}-{}", 1, "two")).unwrap();
+    println!("{}", s);
+    let mut u = Upper { s: String::new() };
+    put(&mut u, format_args!("hello {}", "world")).unwrap();
+    println!("{}", u.s);
+    let mut x = 0u32;
+    unsafe { std::ptr::write(&mut x, 7) };
+    println!("{}", x);
+}

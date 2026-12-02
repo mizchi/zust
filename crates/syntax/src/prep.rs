@@ -1275,6 +1275,8 @@ const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("mpsc", "Receiver", "__Rcvr__"),
     // (`std::fmt::Write`, not `std::io::Write`)
     ("fmt", "Write", "__FWr"),
+    // (the fn `std::fmt::write(out, args)`, not `ptr::write`: renamed only where the path names fmt)
+    ("fmt", "write", "__fwr"),
 ];
 
 /// The prelude's name for std's `module::name` that std_renames renames (`fmt`, `Write`: `__FWr`): the trait a bound's
@@ -1289,7 +1291,7 @@ pub fn std_renames(src: &str) -> Option<String> {
     // (each module name is looked for once: this runs on every build)
     let has_atomic = src.contains("atomic");
     let has_mpsc = src.contains("mpsc");
-    let has_fmt_write = src.contains("Write") && src.contains("fmt");
+    let has_fmt_write = src.contains("fmt") && (src.contains("Write") || src.contains("fmt::write") || src.contains("fmt :: write"));
     if !has_atomic && !has_mpsc && !has_fmt_write {
         return None;
     }
@@ -1331,12 +1333,13 @@ pub fn std_renames(src: &str) -> Option<String> {
                 e == b.len() || !is_id(b[e])
             })
         });
-        let bare = imported && !other && !defined;
+        // (a fn's name (`write`) is a method's and a macro's too: only its `fmt::write` path is renamed)
+        let bare = imported && !other && !defined && bare_able(name);
         // (when some `use` imports the name from that module, each block's own `use`s decide for it: a fn's
         // `use std::fmt::Write;` is that fn's, and a module's are that module's (a crate's files, loaded as
         // `mod name { .. }`). The scan above is the answer only without one: it reads every statement that starts with
         // `use` alike, wherever it is, and misses one right after `mod name {`)
-        let scoped = (!defined && imports_from(src, m, name)).then(|| use_scopes(src, toks.get_or_init(|| crate::lexer::tokenize(b)), m, name));
+        let scoped = (!defined && bare_able(name) && imports_from(src, m, name)).then(|| use_scopes(src, toks.get_or_init(|| crate::lexer::tokenize(b)), m, name));
         let cur = std::mem::take(&mut out);
         let cb = cur.as_bytes();
         let mut i = 0;
@@ -1370,6 +1373,11 @@ pub fn std_renames(src: &str) -> Option<String> {
         out.push_str(&cur[i..]);
     }
     changed.then_some(out)
+}
+
+/// Whether std_renames renames the name where a `use` imports it bare: a type's or a trait's name, not a fn's
+fn bare_able(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
 /// The brace blocks of a source and, for each (the root first), whether its own `use`s import a name from module m
@@ -1859,5 +1867,14 @@ mod tests {
             assert_eq!(got.as_deref(), Some(format!("{head_to}{want}{text}").as_str()), "{head:?}");
         }
         assert_eq!(super::std_renames(text), None);
+    }
+
+    /// `fmt::write(..)` is the prelude's `__fwr`; a `write!`, a `.write(..)` method and `ptr::write` stay, even under
+    /// a glob import of fmt
+    #[test]
+    fn std_renames_fmt_write_fn() {
+        let src = "use std::fmt::*;\nfn f(w: &mut String, a: Arguments, p: *mut u8) {\n    write!(w, \"x\");\n    let _ = w.write(1);\n    let _ = fmt::write(w, a);\n    let _ = std::fmt :: write(w, a);\n    unsafe { std::ptr::write(p, 1) }\n}\n";
+        let want = src.replace("fmt::write(", "fmt::__fwr(").replace("fmt :: write(", "fmt :: __fwr(");
+        assert_eq!(super::std_renames(src).as_deref(), Some(want.as_str()));
     }
 }
