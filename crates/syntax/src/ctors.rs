@@ -270,7 +270,12 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                         && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     .then_some(1)
                 }),
-            (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2),
+            (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2).or_else(|| {
+                // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program has no enum of the name)
+                matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded"))
+                    .then_some(1)
+                    .filter(|_| !ar.iter().any(|a| a.0 == t))
+            }),
         };
         // (Self::V is not rewritten, since its type is not known on the spot)
         let Some(n) = n.filter(|&n| n > 0 && ty != "Self") else {

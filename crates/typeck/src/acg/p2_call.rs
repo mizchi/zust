@@ -7504,6 +7504,27 @@ impl Cx<'_> {
         Some(self.ufcs_block(q, tr, m, p.pos, first, rest))
     }
 
+    /// `<T as Tr>::m(t, ..)` where T is a trait object of Tr (a generic fn's `T: ?Sized + Tr` given a `dyn Tr`,
+    /// dyn-clone's `<T as DynClone>::__clone_box(t, Private)`): the method call on `t`, through the object's vtable,
+    /// not a blanket impl's for every T (`impl<T: Clone> DynClone for T`, whose bound the object does not meet)
+    pub(crate) fn dyn_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+        let [.., tr, m] = &p.segs[..] else { return None };
+        // (Q a type parameter of the fn, made a trait object by its instance: a `dyn X` written there is rustc's to
+        // check as written, `<dyn X as X>::foo(&())` of a trait that is not dyn compatible is E0038)
+        let crate::parse::Ty::Path(None, qp) = q else { return None };
+        if qp.segs.len() != 1 || !self.generic_args.iter().any(|a| a.0 == qp.segs[0].name) && !self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == qp.segs[0].name)) {
+            return None;
+        }
+        let Ty::Dyn(d) = self.parse_ty(q).ok()? else { return None };
+        // (the object's traits by their last segments, a crate's mangled `dyn_clone__DynClone` too)
+        let names_tr = d.as_str().split('+').any(|t| {
+            let t = t.trim().split('<').next().unwrap_or("").trim();
+            let t = t.rsplit("::").next().unwrap_or(t);
+            t == tr.name || t.rsplit("__").next() == Some(tr.name.as_str())
+        });
+        names_tr.then(|| self.ufcs_block(q, tr, m, p.pos, first, rest))
+    }
+
     /// `S::clone(&guard)` / `S::eq(&a, &b)` of a trait S derives (no fn of that name, which a derive does not make):
     /// as `<S as Clone>::clone(..)`, the method call on the argument as a `&S`, so a guard or Box derefs to S (#265)
     pub(crate) fn derived_ufcs(&self, func: &Expr, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
