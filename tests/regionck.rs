@@ -8671,3 +8671,39 @@ fn part108_higher_ranked_object_subtypes_returned() {
     errors_at("fn id<'c, 'b>(f: &'c &'b dyn Fn(&i32)) -> &'c &'b dyn Fn(&'static i32) {\n    f\n}\nfn main() {}\n", &[], "subtype");
     errors_at("fn id<'c, 'b>(f: &'c &'b dyn Fn(&'static i32)) -> &'c &'b dyn Fn(&i32) {\n    f\n}\nfn main() {}\n", &[(2, "mismatched types")], "supertype");
 }
+
+#[test]
+fn part109_self_literals_in_closures() {
+    // (`Self { .. }` in a closure of an impl's method is of the impl's self type, its lifetime the impl's: a value of
+    // the closure's parameter's invariant lifetime in its field is "lifetime may not live long enough" both ways
+    // (borrowck/issue-102209.rs), as rustc 1.97 reports at line 7; `N { .. }` takes the parameter's lifetime)
+    let pre = "use std::marker::PhantomData;\npub struct B<'b> {\n    p: PhantomData<&'b mut &'b mut ()>,\n}\npub struct N<'n> {\n    p: PhantomData<&'n mut &'n mut ()>,\n}\nfn with<R, F: FnOnce(B<'_>) -> R>(f: F) -> R {\n    f(B { p: PhantomData })\n}\n";
+    errors_at(&format!("{pre}impl<'n> N<'n> {{\n    pub fn a(&self) -> u8 {{\n        with(|b| {{\n            let _n = Self {{ p: b.p }};\n            0\n        }})\n    }}\n}}\nfn main() {{}}\n"), &[(14, "lifetime may not live long enough")], "self");
+    errors_at(&format!("{pre}impl<'n> N<'n> {{\n    pub fn a(&self) -> u8 {{\n        with(|b| {{\n            let _n = N {{ p: b.p }};\n            0\n        }})\n    }}\n}}\nfn main() {{}}\n"), &[], "named");
+}
+
+#[test]
+fn part109_aliases_with_type_parameters() {
+    // (`type BF<'a, T> = Option<Box<dyn Fn(T) + 'a>>` written `BF<'a, A>`: its object's lifetime is 'a, so a closure
+    // returned as a `Box<dyn FnOnce() -> ..>` ('static) that holds one is "lifetime may not live long enough", as
+    // rustc 1.97 reports at line 4)
+    errors_at("type BF<'a, T> = Option<Box<dyn Fn(T) + 'a>>;\nfn e<'a, A: 'a>(v: &'a u8) -> Box<dyn FnOnce() -> BF<'a, A>> {\n    let fut: BF<'a, A> = Some(Box::new(move |_x: A| { let _ = v; }));\n    Box::new(move || fut)\n}\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "generic");
+}
+
+#[test]
+fn part109_borrows_tied_to_their_places() {
+    // (a parameter or a field borrowed for a lifetime its referent's type names too (`&'a mut &'a str`, `&'a mut
+    // Vec<&'a str>`, `struct P<'a>(&'a mut &'a str)`): the borrow lasts as long as the borrowed local's own type, so a
+    // later use of the local is an error, as rustc 1.97 reports at lines 7, 12 and 18; none where the local is not used
+    // after, or only before)
+    errors_at("fn f<'a>(_x: &'a mut &'a str) {}\nfn g<'a>(_x: &'a mut Vec<&'a str>) {}\nstruct P<'a>(&'a mut &'a str);\nfn a() {\n    let mut d = \"hi\";\n    f(&mut d);\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut v: Vec<&str> = Vec::new();\n    g(&mut v);\n    v.push(\"a\");\n}\nfn c() {\n    let mut d = \"hi\";\n    let p = P(&mut d);\n    let _ = p;\n    println!(\"{}\", d);\n}\nfn ok1() {\n    let mut d = \"hi\";\n    f(&mut d);\n}\nfn ok2() {\n    let mut d = \"hi\";\n    println!(\"{}\", d);\n    f(&mut d);\n}\nfn main() { a(); b(); c(); ok1(); ok2(); }\n", &[(7, "cannot use `d` because it was mutably borrowed"), (12, "cannot use `v` because it was mutably borrowed"), (18, "cannot use `d` because it was mutably borrowed")], "tied");
+}
+
+#[test]
+fn part109_impl_outlives_at_prelude_receivers() {
+    // (`impl<'a, 'b: 'a> Supertrait for (&'b str, &mut &'a str)` selected for `soup((x.as_str(), &mut d))` and
+    // `(x.as_str(), &mut d).action()`: x's borrow, made by a prelude method, outlives d's type, so x is E0597 where d
+    // is used after it is dropped (implied-bounds/implied-bounds-on-trait-hierarchy-1.rs's impl), as rustc 1.97 reports
+    // at lines 16 and 24; none where x outlives d)
+    errors_at("trait Supertrait {\n    fn action(self);\n}\nfn soup<T: Supertrait>(x: T) {\n    x.action();\n}\nimpl<'a, 'b: 'a> Supertrait for (&'b str, &mut &'a str) {\n    fn action(self) {\n        *self.1 = self.0;\n    }\n}\nfn a() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        soup((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        (x.as_str(), &mut d).action();\n    }\n    println!(\"{}\", d);\n}\nfn ok() {\n    let x = \"Hello World\".to_string();\n    let mut d = \"hi\";\n    soup((x.as_str(), &mut d));\n    println!(\"{}\", d);\n}\nfn main() { a(); b(); ok(); }\n", &[(16, "`x` does not live long enough"), (24, "`x` does not live long enough")], "impl outlives");
+}

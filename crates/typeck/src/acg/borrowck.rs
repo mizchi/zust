@@ -1978,7 +1978,19 @@ impl Bk {
                         }
                         self.check_moved(st, p, *a, *sp, errs);
                         if loans_on {
-                            let ll = live_loans(st, &live_at[i * w..(i + 1) * w]);
+                            let mut ll = live_loans(st, &live_at[i * w..(i + 1) * w]);
+                            // (a loan of the local that the regions of its own type hold (`f(&mut d)` with `fn f<'a>(x:
+                            // &'a mut &'a str)`): in use wherever the local is, so at this use of it too, which may be its
+                            // last (not at a write of all of it, which is no use))
+                            if !self.held_by.is_empty() && !(*a == Acc::Write && p.proj.is_empty()) {
+                                for ln in self.region_held(st, p.local) {
+                                    if self.loans[ln as usize].place.local == p.local {
+                                        if let Err(k) = ll.binary_search(&ln) {
+                                            ll.insert(k, ln);
+                                        }
+                                    }
+                                }
+                            }
                             self.check_loans(&ll, p, *a, *sp, errs);
                         }
                     }
