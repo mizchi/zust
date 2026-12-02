@@ -11,21 +11,21 @@ fn term<T: IsTerminal>(t: &T) -> bool {
 }
 
 unsafe extern "C" {
-    fn open(path: *const u8, flags: i32) -> i32;
+    fn open(path: *const i8, flags: i32, ...) -> i32;
     fn dup2(from: i32, to: i32) -> i32;
     fn close(fd: i32) -> i32;
 }
 
 fn full_stdout() -> (bool, bool) {
     unsafe {
-        let full = open(b"/dev/full\0".as_ptr(), 1);
+        let full = open(b"/dev/full\0".as_ptr() as *const i8, 1);
         assert!(full >= 0);
         assert_eq!(dup2(full, 1), 1);
         close(full);
         let mut out = io::stdout();
         let write_error = Write::write(&mut out, b"pending").is_err();
         let flush_error = Write::flush(&mut out).is_err();
-        let sink = open(b"/dev/null\0".as_ptr(), 1);
+        let sink = open(b"/dev/null\0".as_ptr() as *const i8, 1);
         assert!(sink >= 0);
         assert_eq!(dup2(sink, 1), 1);
         close(sink);
