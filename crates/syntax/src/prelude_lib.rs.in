@@ -17581,6 +17581,27 @@ fn __exr_str_to_ascii_lowercase<G>(s: &str) -> String {
     r
 }
 
+fn __exr_str_make_ascii_uppercase<G>(s: &mut str) {
+    __exr_change_str_ascii_case::<()>(s, true);
+}
+
+fn __exr_str_make_ascii_lowercase<G>(s: &mut str) {
+    __exr_change_str_ascii_case::<()>(s, false);
+}
+
+fn __exr_change_str_ascii_case<G>(s: &mut str, uppercase: bool) {
+    let len = s.len();
+    let ptr = s as *mut str as *mut u8;
+    // ASCII case changes preserve the length and validity of the UTF-8 string.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    let mut i = 0;
+    while i < len {
+        let byte = bytes[i];
+        bytes[i] = if uppercase { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+        i += 1;
+    }
+}
+
 fn __exr_str_eq_ignore_ascii_case<G>(s: &str, t: &str) -> bool {
     let a = s.as_bytes();
     let b = t.as_bytes();
