@@ -19,6 +19,34 @@ fn pow<T: Clone + CheckedMul>(mut base: T, mut exp: usize) -> Option<T> {
     let again = r.clone();
     again.checked_mul(&acc)
 }
+trait Make {
+    fn clone(&mut self) -> u8;
+}
+trait Checked {
+    fn checked_add(&self, x: u8) -> Option<Self> where Self: Sized;
+}
+impl Make for u8 {
+    fn clone(&mut self) -> u8 { 7 }
+}
+impl Checked for u8 {
+    fn checked_add(&self, _: u8) -> Option<u8> { Some(99) }
+}
+fn other_clone<T: Clone + Make + Checked>(x: &mut T) -> u8 {
+    let acc = x.clone();
+    acc.checked_add(1).unwrap()
+}
+trait Indirect: Make {}
+impl Indirect for u8 {}
+fn supertrait_clone<T: Copy + Indirect + Checked>(x: &mut T) -> u8 {
+    let acc = x.clone();
+    acc.checked_add(1).unwrap()
+}
+fn shared_clone<T: Clone + Make + Checked>(x: &T) -> T {
+    let acc = x.clone();
+    acc.checked_add(1).unwrap()
+}
+
 fn main() {
+    println!("{} {} {}", other_clone(&mut 3u8), supertrait_clone(&mut 3u8), shared_clone(&3u8));
     println!("{:?} {:?}", pow(2u8, 2), pow(3u8, 4));
 }
