@@ -8595,12 +8595,39 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
     let errors = check_ed(&format!("{elided}{narrower}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
 
+    let static_parameter = implementation.replace("y: &'a u8", "y: &'static u8");
+    let errors = check_ed(&format!("{header}{static_parameter}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    let static_parameter_in_trait = header.replace("y: &'b u8", "y: &'static u8");
+    let errors = check_ed(&format!("{static_parameter_in_trait}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let bounded_header = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a: 'static>(&self, x: &dyn Obj<'t, 'a>, y: &'a u8); }\nstruct S;\n";
+    let bounded = "impl<'x> Tr<'x> for S { fn f<'b: 'static>(&self, x: &dyn Obj<'x, 'b>, y: &'static u8) {} }";
+    let errors = check_ed(&format!("{bounded_header}{bounded}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
     let returning = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>) -> &u8; }\nstruct S;\n";
     let tied_to_receiver = "impl<'x> Tr<'x> for S { fn f<'b, 'r>(&'r self, x: &dyn Obj<'x, 'b>) -> &'r u8 { &0 } }";
     let errors = check_ed(&format!("{returning}{tied_to_receiver}\nfn main() {{}}"), 2021);
     assert!(errors.is_empty(), "{errors:?}");
     let tied_to_argument = tied_to_receiver.replace("-> &'r u8", "-> &'b u8");
     let errors = check_ed(&format!("{returning}{tied_to_argument}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    let static_return_in_trait = returning.replace("-> &u8", "-> &'static u8");
+    let errors = check_ed(&format!("{static_return_in_trait}{tied_to_receiver}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    let static_return = tied_to_receiver.replace("-> &'r u8", "-> &'static u8");
+    let errors = check_ed(&format!("{returning}{static_return}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let header_ref = "trait Obj<'t, 'a> {}\ntrait Tr<'t, 'u> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>, y: &'t u8); }\nstruct S;\n";
+    let mapped = "impl<'x, 'y> Tr<'y, 'x> for S { fn f<'b>(&self, x: &dyn Obj<'y, 'b>, y: &'y u8) {} }";
+    let errors = check_ed(&format!("{header_ref}{mapped}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let wrong_header = mapped.replace("y: &'y u8", "y: &'x u8");
+    let errors = check_ed(&format!("{header_ref}{wrong_header}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
 }
 

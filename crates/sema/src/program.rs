@@ -11724,6 +11724,8 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
     });
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum MethodRegion {
+        Static,
+        Header(usize),
         Named(usize),
         ElidedInput(usize, usize),
     }
@@ -11735,11 +11737,39 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         method_regions.push((i, j));
         true
     };
-    if let Some((_, dr)) = header && let Some(mr) = ms.regions.as_deref()
+    if let Some((h, dr)) = header && let Some(mr) = ms.regions.as_deref()
         && dr.slots.iter().any(|slots| slots.contains(&R_DYN_ARGS))
     {
         // References in the signature can share a method lifetime with a trait-object argument.
-        let region = |sig: &FnSig, r: &crate::types::RSigSyn, code, parameter, depth| {
+        let outliving = |edges: &[(u8, u8)], mut fixed: [bool; 256]| {
+            loop {
+                let mut changed = false;
+                for &(long, short) in edges {
+                    if fixed[short as usize] && !fixed[long as usize] {
+                        fixed[long as usize] = true;
+                        changed = true;
+                    }
+                }
+                if !changed { return fixed; }
+            }
+        };
+        let fixed_static = |r: &crate::types::RSigSyn, trait_args: &[u8]| {
+            let mut fixed = [false; 256];
+            fixed[R_STATIC as usize] = true;
+            for (i, &code) in trait_args.iter().enumerate() {
+                if code == R_STATIC && let Some(slot) = fixed.get_mut(i) { *slot = true; }
+            }
+            outliving(&r.outlives, fixed)
+        };
+        let header_outlives = |long, short| {
+            if long == short { return true; }
+            let mut fixed = [false; 256];
+            fixed[short] = true;
+            outliving(&h.outlives, fixed)[long]
+        };
+        let decl_static = fixed_static(dr, &h.trait_lts);
+        let impl_static = fixed_static(mr, &[]);
+        let region = |sig: &FnSig, r: &crate::types::RSigSyn, code, parameter, depth, fixed: &[bool], declaration| {
             let (code, parameter, depth) = if code == R_ELIDED && parameter == sig.params.len() {
                 // A method's elided result uses the lifetime of its borrowed receiver.
                 if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) { return None; }
@@ -11747,7 +11777,19 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
             } else {
                 (code, parameter, depth)
             };
-            if code == R_ELIDED && parameter < sig.params.len() {
+            if fixed[code as usize] {
+                Some(MethodRegion::Static)
+            } else if code < r.outer {
+                let i = if declaration {
+                    let index = h.trait_lts.get(code as usize).copied()? as usize;
+                    h.lts.get(index).map(|_| index)?
+                } else {
+                    let name = r.lts.get(code as usize)?;
+                    h.lts.iter().position(|lifetime| lifetime == name)?
+                };
+                if i >= R_STATIC as usize { return None; }
+                if header_outlives(i, R_STATIC as usize) { Some(MethodRegion::Static) } else { Some(MethodRegion::Header(i)) }
+            } else if code == R_ELIDED && parameter < sig.params.len() {
                 Some(MethodRegion::ElidedInput(parameter, depth))
             } else if code >= r.outer && (code as usize) < r.lts.len() {
                 Some(MethodRegion::Named(code as usize))
@@ -11757,13 +11799,28 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         };
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((mut dt, mut mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
+            let input = i < ds.params.len();
+            let mut covariant = true;
             for (depth, (&d, &m)) in dslots.iter().zip(mslots).enumerate() {
-                let (Ty::Ref(_, di), Ty::Ref(_, mi)) = (dt, mt) else { break; };
-                if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth), region(ms, mr, m, i, depth))
-                    && !pair_method_region(d, m)
-                {
-                    return Some(if i < ds.params.len() { format!("p{i}") } else { "r".into() });
+                let (Ty::Ref(dm, di), Ty::Ref(mm, mi)) = (dt, mt) else { break; };
+                if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
+                    let valid = match (d, m) {
+                        (MethodRegion::Static, MethodRegion::Static) => true,
+                        (MethodRegion::Static, _) => input && covariant,
+                        (_, MethodRegion::Static) => !input && covariant,
+                        (MethodRegion::Header(d), MethodRegion::Header(m)) => {
+                            let (long, short) = if input { (d, m) } else { (m, d) };
+                            header_outlives(long, short) && (covariant || header_outlives(short, long))
+                        }
+                        (MethodRegion::Header(_), _) => input && covariant && pair_method_region(d, m),
+                        (_, MethodRegion::Header(_)) => false,
+                        _ => pair_method_region(d, m),
+                    };
+                    if !valid {
+                        return Some(if input { format!("p{i}") } else { "r".into() });
+                    }
                 }
+                covariant &= !dm && !mm;
                 dt = *di;
                 mt = *mi;
             }
