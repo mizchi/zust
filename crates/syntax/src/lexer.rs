@@ -6358,12 +6358,13 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
             if path.len() < 2 || alias == b"*" || alias == b"_" || !names.contains(&last.as_slice()) {
                 continue;
             }
-            // (a path from outside the program, std's or another crate's, of a name the scope declares a module of:
-            //  not that module (a `use` of a module there would be E0255), but bumpalo's fn in `use
-            //  core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`. Where the scope declares none, it is
-            //  the outside module: `use std::error;` in the program's `mod error` makes `error::Error` there std's)
-            let outside = !(matches!(path[0].as_slice(), b"crate" | b"self" | b"super") || names.contains(&path[0].as_slice()));
-            if outside && declared_in.iter().any(|&(n, o)| n == alias.as_slice() && o == sc.map(|s| s.0)) {
+            // (an import of a name the scope declares a module of is not that module, as a `use` of a module there would
+            //  be E0255, but the other namespace's item: from outside the program, bumpalo's fn in `use
+            //  core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`; from the program, chrono's fn in `pub
+            //  use parse::{parse, ..};` beside `mod parse;`, whose `parse` in `use parse::parse_rfc3339;` stays the
+            //  module. Where the scope declares none, it is the module imported: `use std::error;` in the program's `mod
+            //  error` makes `error::Error` there std's)
+            if declared_in.iter().any(|&(n, o)| n == alias.as_slice() && o == sc.map(|s| s.0)) {
                 continue;
             }
             // (from `::` as the `use` is: `use ::common::inner as i;`, `::common::inner::hi()`)

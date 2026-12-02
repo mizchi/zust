@@ -5744,10 +5744,12 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
-        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's)
+        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's; also `<&[T;
+        // N]>::try_from(&s[..N])` of a slice (chrono's parse_rfc3339))
         if let Expr::Call(f, args) = c {
             if let (Expr::Path(Some(q), p), [x]) = (&**f, &args[..]) {
-                if matches!(&**q, crate::parse::Ty::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
+                let array = |t: &crate::parse::Ty| matches!(t, crate::parse::Ty::Array(..));
+                if (array(q) || matches!(&**q, crate::parse::Ty::Ref(_, false, a) if array(a))) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
                     let rt = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
                     // (the argument itself, which inference recorded (a `vec![..]`'s elements))
                     if let (Some(Ty::Struct(rs)), Some(Ty::Struct(vs))) = (rt, self.peek(x)) {
@@ -6108,7 +6110,11 @@ impl Cx<'_> {
         // `&Q` (`let __q: &Q = a; __q.m(b)`), so it is Q's, not that of a type the argument derefs from (bytes' `Bytes`
         // calls `[u8]`'s in its own `partial_cmp`) (#265)
         if let (Expr::Path(Some(q), p), Some(first)) = (&**func, cargs.first()) {
-            if let Some(e) = self.builtin_ufcs(q, p, first, &cargs[1..]) {
+            let e = match self.builtin_ufcs(q, p, first, &cargs[1..]) {
+                Some(e) => Some(e),
+                None => self.dyn_ufcs(q, p, first, &cargs[1..])?,
+            };
+            if let Some(e) = e {
                 let e = self.keep_expr(e);
                 return self.expr(e, expected);
             }

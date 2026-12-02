@@ -2671,9 +2671,10 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
-        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets))
+        // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets); also `<&[T;
+        // N]>::try_from(&s[..N])` of a slice (chrono))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
-            if matches!(&**q, PTy::Array(..)) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
+            if (matches!(&**q, PTy::Array(..)) || matches!(&**q, PTy::Ref(_, false, a) if matches!(**a, PTy::Array(..)))) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
                 let target = self.ty_var(q);
                 let r = self.method_call(x, "try_into", &vec![], &[]);
                 let rb = self.prog.struct_index["Result"];

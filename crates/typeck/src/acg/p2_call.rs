@@ -1059,6 +1059,18 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (`b.m()` with b: `&Box<str>` (chrono's `Item::OwnedLiteral(ref prefix)`, `prefix.len()`): the Box's, below, of
+        //  `(*b).m()`; not the methods the Box's own impls answer through the reference)
+        if let Some(Ty::Ref(_, inner)) = local_ty.or_else(|| self.peek(recv)).filter(|t| matches!(t, Ty::Ref(..)) && self.strip_refs(*t) == Ty::Box(intern(Ty::Str))) {
+            if !matches!(method.as_str(), "into_string" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp") {
+                let d = paren(Expr::Unary("*".into(), recv.clone(), Default::default()));
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
+                if let Expr::MethodCall(r, ..) = ne {
+                    self.lets.insert(&**r as *const Expr as usize, *inner);
+                }
+                return self.expr(ne, expected);
+            }
+        }
         // (`b.m()` with b: Box<str>: the str's method, through `&*b` (#315); `into_string` the bytes back as a String,
         //  `clone` / `to_owned` a copy boxed again)
         if let Some(bt @ Ty::Box(Ty::Str)) = local_ty.or_else(|| self.peek(recv)) {
@@ -4755,7 +4767,10 @@ impl Cx<'_> {
                 // Token> Parse for Option<T>`)
                 Ty::Struct(sid) => {
                     let f = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
-                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0]))
+                    // (and of the trait's arguments the call has, among impls of the trait with others for the same type:
+                    // `impl Contains<&u32> for Net` beside `impl Contains<&Net> for Net` (ipnet))
+                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0]) && !self.impl_targs_differ(i, &args))
+                        .or_else(|| self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0]) && self.prog.impl_bounds_hold(i, args[0])))
                         .or_else(|| self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0])))
                         // (an inherent method answers it only for the prelude's types, which write std's traits' methods so:
                         // never the program's own, `C::baz(&w)` beside `impl<T> W<T> { fn baz(&self) }` is C's)
@@ -4948,7 +4963,17 @@ impl Cx<'_> {
         }
         let Some(r) = s.regions.as_deref() else { return false };
         let n = s.params.len();
-        if n < 2 || r.slots.len() < n || s.params[1..].iter().any(|&t| self.prog.has_param(t)) {
+        // (an argument of a type parameter the self type does not name, whose bounds name no lifetime: what it borrows
+        // cannot be stored in self, as no field can hold a value of that type (ipnet's `self.read_atomically(|p: &mut
+        // Parser| pf(p))` with `F: FnOnce(&mut Parser) -> Option<T>`))
+        let own_param = |t: Ty| match t {
+            Ty::Param(k) => s.self_ty.is_some_and(|st| !self.prog.has_param(st)) && s.generics.get(k as usize).is_some_and(|(name, bs)| {
+                let named_lt = |b: &String| b.match_indices('\'').any(|(i, _)| !(b[i + 1..].starts_with('_') || b[i + 1..].starts_with("static")));
+                !bs.iter().any(named_lt) && !r.ty_outlives.iter().any(|(x, c)| x == name && *c != R_STATIC)
+            }),
+            _ => false,
+        };
+        if n < 2 || r.slots.len() < n || s.params[1..].iter().any(|&t| self.prog.has_param(t) && !own_param(t)) {
             return false;
         }
         let inner: &[u8] = r.slots[0].get(1..).unwrap_or(&[]);
@@ -7608,6 +7633,55 @@ impl Cx<'_> {
             return None;
         }
         Some(self.ufcs_block(q, tr, m, p.pos, first, rest))
+    }
+
+    /// `<T as Tr>::m(t, ..)` where T is a trait object of Tr (a generic fn's `T: ?Sized + Tr` given a `dyn Tr`,
+    /// dyn-clone's `<T as DynClone>::__clone_box(t, Private)`): the method call on `t`, through the object's vtable,
+    /// not a blanket impl's for every T (`impl<T: Clone> DynClone for T`, whose bound the object does not meet)
+    pub(crate) fn dyn_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> R<Option<Expr>> {
+        Ok(match self.dyn_ufcs_of(q, p, first, rest) {
+            Some((e, Some(id))) => {
+                self.check_unsafe_call(id, p.pos)?;
+                Some(e)
+            }
+            Some((e, None)) => Some(e),
+            None => None,
+        })
+    }
+
+    /// dyn_ufcs's rewrite, and the trait's method when it is `unsafe`
+    fn dyn_ufcs_of(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<(Expr, Option<u32>)> {
+        let [.., tr, m] = &p.segs[..] else { return None };
+        // (Q a type parameter of the fn, made a trait object by its instance: a `dyn X` written there is rustc's to
+        // check as written, `<dyn X as X>::foo(&())` of a trait that is not dyn compatible is E0038)
+        let crate::parse::Ty::Path(None, qp) = q else { return None };
+        if qp.segs.len() != 1 || !self.generic_args.iter().any(|a| a.0 == qp.segs[0].name) && !self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == qp.segs[0].name)) {
+            return None;
+        }
+        // (a receiver by reference: `self: Box<Self>` and other receivers by value go the way they went)
+        if !matches!(self.peek(first), Some(Ty::Ref(..))) {
+            return None;
+        }
+        let Ty::Dyn(d) = self.parse_ty(q).ok()? else { return None };
+        // (the object's traits by their last segments, a crate's mangled `dyn_clone__DynClone` too; with the trait's
+        // arguments written, `<T as Pick<u16>>::pick`, only an object of that trait with the same ones, whose vtable is
+        // that impl's)
+        let squash = |x: &str| x.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let names_tr = d.as_str().split('+').any(|t| {
+            let full = t.trim();
+            let t = full.split('<').next().unwrap_or("").trim();
+            let t = t.rsplit("::").next().unwrap_or(t);
+            let args = full.find('<').map(|i| squash(&full[i..])).unwrap_or_default();
+            (t == tr.name || t.rsplit("__").next() == Some(tr.name.as_str())) && (tr.args.is_empty() || tr.text.find('<').is_some_and(|i| squash(&tr.text[i..]) == args))
+        });
+        if !names_tr {
+            return None;
+        }
+        // (an `unsafe` method: the call's E0133 outside an `unsafe` block, which the method call on the object does not
+        // check)
+        let ids = self.prog.traits.get(tr.name.as_str()).or_else(|| self.prog.traits.iter().find(|(k, _)| k.rsplit("__").next() == Some(tr.name.as_str())).map(|(_, v)| v));
+        let unsafe_m = ids.and_then(|ids| ids.iter().copied().find(|&i| self.prog.sigs[i as usize].is_unsafe && self.prog.names[i as usize].rsplit("::").next() == Some(m.name.as_str())));
+        Some((self.ufcs_block(q, tr, m, p.pos, first, rest), unsafe_m))
     }
 
     /// `S::clone(&guard)` / `S::eq(&a, &b)` of a trait S derives (no fn of that name, which a derive does not make):

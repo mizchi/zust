@@ -2146,10 +2146,25 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`&b[a..b]` of a `Box<str>`, through references too (chrono's `&prefix[..]` with `ref prefix` of a Box<str>):
+        // the range of `&*b`, a `&str`)
+        // (`&b[a..b]` of a `Box<str>`, through references too (chrono's `&prefix[..]` with `ref prefix` of a Box<str>):
+        // the range of `&*b`, a `&str`)
+        let boxed_str = (!m && matches!(bt, Some(Ty::Box(Ty::Str)))).then(|| {
+            let mut x = base.clone();
+            let mut t = base_ty;
+            while let Some(Ty::Ref(_, i)) = t {
+                x = Expr::Unary("*".into(), Box::new(paren(&x)), Default::default());
+                t = Some(*i);
+            }
+            &*self.keep_expr(Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(paren(&x)), Default::default()))))
+        });
         let str_fat = if is_string {
             let ne = mcall(paren(base), "as_str", vec![]);
             let ne = self.keep_expr(ne);
             Some(self.expr(ne, None)?)
+        } else if let Some(d) = boxed_str {
+            Some(self.expr(d, Some(Ty::Ref(false, intern(Ty::Str))))?)
         } else if bt == Some(Ty::Str) {
             // A range can index through several references. Coerce the receiver to the
             // fat &str pair before reading its data pointer and length.

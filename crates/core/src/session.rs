@@ -5589,7 +5589,10 @@ fn first_unused_import(src: &str, items: &[SrcItem], lint_denied: bool, warn_den
             if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) || traits.contains(name) {
                 continue;
             }
-            if !used.contains(name) {
+            // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
+            // rename is followed, `cal(..)` read as `cc(..)`)
+            let orig = alias.map(|_| path.rsplit("::").next().unwrap_or(path));
+            if !used.contains(name) && !orig.is_some_and(|o| used.contains(o)) {
                 let shown = if list.len() == 1 && prefix.is_empty() { (*entry).to_string() } else { (*entry).to_string() };
                 return Some((line, 1, format!("unused import: `{shown}`")));
             }
@@ -7179,6 +7182,11 @@ fn private_path(
                 continue;
             }
             if defs.iter().any(|d| visible(cur, &d.vis, m)) {
+                return None;
+            }
+            // (nor when an import of the module brings in the name too, in the other namespace: `mod parse;` beside `pub
+            // use parse::parse;` (chrono's format), whose fn `use crate::format::parse` imports)
+            if binds[cur].contains(name) {
                 return None;
             }
             let d = defs[0];

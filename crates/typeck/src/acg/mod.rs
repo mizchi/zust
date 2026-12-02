@@ -2570,8 +2570,22 @@ impl Cx<'_> {
             let env = env.ok_or("closure without environment")?;
             let first_capture = self.owned.len();
             let owns_env = sig.symbol.ends_with("#once");
+            let mut offs: Vec<u32> = vec![];
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
-                let a = if by_ref { self.b.ins().load(PTR, mf(), env, off as i32) } else { self.addr_plus(env, off as i32) };
+                // (captures of size 0 held by value share an offset, and their addresses are distinct values: each is a
+                // local of its own for the borrow checker, which knows a local by its location (`pa(p); pb(p)` of two
+                // `FnOnce` parameters))
+                let shared = !by_ref && offs.contains(&off);
+                let a = if by_ref {
+                    self.b.ins().load(PTR, mf(), env, off as i32)
+                } else if shared {
+                    self.b.ins().iadd_imm_s(env, off as i64)
+                } else {
+                    self.addr_plus(env, off as i32)
+                };
+                if !by_ref {
+                    offs.push(off);
+                }
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
