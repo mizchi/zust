@@ -10711,6 +10711,12 @@ impl Program {
         }
     }
 
+    /// The variance of the prelude's ADT parameters. Its modeled interior-mutability types are invariant.
+    pub fn prelude_adt_covariant(&self, base: u32) -> Option<bool> {
+        self.struct_item.get(base as usize).filter(|&&i| i >= self.prelude_from)?;
+        Some(!matches!(self.structs[base as usize].name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard"))
+    }
+
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
     pub fn is_prelude_rc(&self, base: u32) -> bool {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
@@ -11709,7 +11715,23 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
     ((r.outer as usize..r.lts.len()).map(|i| idx.contains(&i)).collect(), rel)
 }
 
-// Visit corresponding reference slots in the order used by the signature summary.
+// Recognize the plainly covariant field shapes used by ordinary wrappers.
+// Other fields require an invariant comparison in this signature fallback.
+fn method_adt_covariant(p: &Program, base: u32) -> bool {
+    fn field(t: Ty) -> bool {
+        match t {
+            Ty::Ref(false, inner) | Ty::Ptr(false, inner) | Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) => field(*inner),
+            Ty::Ref(true, inner) | Ty::Ptr(true, inner) => !matches!(inner, Ty::Ref(..) | Ty::Ptr(..) | Ty::Struct(_) | Ty::Param(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Box(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Assoc(_)),
+            Ty::Struct(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Assoc(_) => false,
+            _ => true,
+        }
+    }
+    let info = &p.structs[base as usize];
+    if let Some(covariant) = p.prelude_adt_covariant(base) { return covariant; }
+    info.fields.iter().all(|f| field(f.1)) && info.variants.iter().all(|v| v.fields.iter().all(|f| field(f.1)))
+}
+
+// Visit corresponding reference and ADT slots in signature-summary order.
 // A type whose slot layout is unavailable ends the walk for this parameter.
 fn visit_method_refs(
     p: &Program, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), covariant: bool, depth: u32,
@@ -11753,10 +11775,29 @@ fn visit_method_refs(
                 for (&df, &mf) in da.iter().zip(ma) {
                     visit_method_refs(p, (df, mf), slots, covariant, depth + 1, visit)?;
                 }
-            } else if !da.is_empty() || !ma.is_empty()
-                || next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT
-            {
-                return None;
+            } else {
+                let base = p.base_of(ds);
+                let count = p.adt_regions.get(&base).map_or(0, |r| r.lts.len());
+                let covariant = covariant && method_adt_covariant(p, base);
+                let take = |slots: &mut &[u8]| {
+                    if slots.first() == Some(&R_ELIDED_ADT) {
+                        next(slots)?;
+                        Some(vec![R_ELIDED; count])
+                    } else if count != 0 {
+                        let (head, rest) = slots.split_at_checked(count)?;
+                        if head.iter().any(|&code| code >= R_ELIDED_ADT) { return None; }
+                        *slots = rest;
+                        Some(head.to_vec())
+                    } else {
+                        None
+                    }
+                };
+                for (dc, mc) in take(&mut slots.0)?.into_iter().zip(take(&mut slots.1)?) {
+                    visit(dc, mc, covariant);
+                }
+                for (&df, &mf) in da.iter().zip(ma) {
+                    visit_method_refs(p, (df, mf), slots, covariant, depth + 1, visit)?;
+                }
             }
         }
         (Ty::Dyn(_), Ty::Dyn(_)) => { skip_dyn(&mut slots.0)?; skip_dyn(&mut slots.1)?; }

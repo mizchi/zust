@@ -5244,18 +5244,28 @@ fn replace_dyn_owner_inner(prog: &crate::program::Program, owner: Ty, inner: Ty)
 
 /// Pair the represented trait-object types without allocating formatted names for ordinary calls.
 fn dyn_lifetime_texts(prog: &crate::program::Program, mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
+    let mut owners = 0;
     if let (Ty::Ptr(false, p), Ty::Ptr(true, v)) = (pat, value) {
         pat = *p;
         value = *v;
+        owners = 1;
     }
     loop {
         match (pat, value) {
             (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => {
                 let (pattern, send, sync) = crate::types::dyn_autos(p);
                 let (value, actual_send, actual_sync) = crate::types::dyn_autos(v);
-                return ((!send || actual_send) && (!sync || actual_sync)).then_some((pattern, value));
+                // Unsizing can remove auto traits through one owner. An already
+                // sized owner behind another pointer cannot be unsized this way.
+                let compatible = if owners <= 1 {
+                    (!send || actual_send) && (!sync || actual_sync)
+                } else {
+                    send == actual_send && sync == actual_sync
+                };
+                return compatible.then_some((pattern, value));
             }
             (a, b) if same_dyn_owner(prog, a, b) => {
+                owners += 1;
                 pat = dyn_owner_inner(prog, a)?;
                 value = dyn_owner_inner(prog, b)?;
             }

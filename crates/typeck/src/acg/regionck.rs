@@ -1595,12 +1595,10 @@ impl RgSt {
             self.variance.insert(base, v.clone());
             return v;
         }
-        let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
         // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
         // invariant)
-        if prelude {
-            let inv = matches!(sd.name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard");
-            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
+        if let Some(covariant) = prog.prelude_adt_covariant(base) {
+            let v: std::sync::Arc<[Var]> = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng].into();
             self.variance.insert(base, v.clone());
             return v;
         }

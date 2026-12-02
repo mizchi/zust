@@ -8612,6 +8612,21 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
         assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
     }
 
+    let wrapped = format!("struct W<'a>(&'a u8);\n{}", header.replace("y: &'b u8", "y: W<'b>"));
+    let independent = implementation.replace("y: &'a u8", "y: W<'a>");
+    let errors = check_ed(&format!("{wrapped}{independent}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let tied = independent.replace("y: W<'a>", "y: W<'b>");
+    let errors = check_ed(&format!("{wrapped}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let covariant = wrapped.replace("y: W<'b>", "y: W<'static>");
+    let errors = check_ed(&format!("{covariant}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invariant = covariant.replace("W<'a>(&'a u8)", "W<'a>(std::cell::Cell<&'a u8>)");
+    let errors = check_ed(&format!("{invariant}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
     let linked = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &'a u8");
     let errors = check_ed(&format!("{linked}{implementation}\nfn main() {{}}"), 2021);
     assert!(errors.is_empty(), "an impl may accept an independent ordinary input: {errors:?}");
@@ -8656,6 +8671,14 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
     let wrong_header = mapped.replace("y: &'y u8", "y: &'x u8");
     let errors = check_ed(&format!("{header_ref}{wrong_header}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+}
+
+#[test]
+fn trait_object_auto_traits_can_only_be_erased_by_direct_unsizing() {
+    let source = "use std::sync::Arc;\ntrait T<'a> {}\nfn take<'a>(_: &mut Arc<dyn T<'a>>) {}\nfn pass<'b>(x: &mut Arc<dyn T<'b> + Send + Sync>) { take(x); }\nfn main() {}";
+    errors_at(source, &[(4, "mismatched types")], "a mutable reference to a sized owner is invariant");
+    let direct = source.replace("&mut Arc<dyn T<'a>>", "&mut dyn T<'a>").replace("&mut Arc<dyn T<'b> + Send + Sync>", "&mut (dyn T<'b> + Send + Sync)");
+    errors_at(&direct, &[], "a directly unsized mutable pointee can lose auto traits");
 }
 
 #[test]
