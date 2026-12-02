@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796225042491,
+  "lastUpdate": 1796225046647,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -229409,6 +229409,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/885ca34d0471cfffc452dcc0f7f7b027c9f7e347"
         },
         "date": 1796224004824,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2034,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5708,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "693f9ccab85a9dd8f5f2d39c11b5c632fc8618ac",
+          "message": "Merge pull request #648 from mizchi/fix/ascii-case-str\n\nSupport in-place ASCII case conversion on str and String",
+          "timestamp": "2026-12-03T00:16:05+09:00",
+          "tree_id": "a6da1dc34345310094e4144cd7f1e86db4d6b2d6",
+          "url": "https://github.com/mizchi/zust/commit/693f9ccab85a9dd8f5f2d39c11b5c632fc8618ac"
+        },
+        "date": 1796225046046,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
