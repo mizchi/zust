@@ -687,7 +687,7 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(before.iter().map(word))
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
-                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
+                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
@@ -1498,6 +1498,7 @@ fn has_fs_copy(source: &str) -> bool {
     crate::lexer::may_have_module_function(source, "fs", "copy") && has_module_function(source, b"fs", b"copy")
 }
 
+#[inline]
 fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
@@ -2443,9 +2444,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &split_may_use_char_set) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
-    // These methods produce Split and can use its Iterator impl directly.
-    if need.contains("split_ascii_whitespace") || need.contains("split_terminator") {
+    // (`s.split_ascii_whitespace().collect()`: Split's next)
+    if need.contains("split_ascii_whitespace") {
         need.extend(["Iterator", "next"]);
+    }
+    if need.contains("split_terminator") {
+        need.extend(["SplitTerminator", "Iterator", "next"]);
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
@@ -2674,7 +2678,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
     }
-    if sc.has("fs") && sc.has("copy") && sc.any("fs_copy", &has_fs_copy) {
+    if sc.has("copy") && sc.any("fs_copy", &has_fs_copy) {
         need.insert("__exr_fs_copy");
     }
     if sc.has("env::") {
@@ -3613,5 +3617,18 @@ fn select_keeps_fs_copy_without_a_literal_call() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_split_terminator_only_for_its_callers() {
+    for (source, expected) in [
+        ("fn f() { [1u8].iter().next(); }", false),
+        (r#"fn f() { "aéb".split_terminator('é').next(); }"#, true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("impl Iterator for SplitTerminator"), expected, "{source}");
     }
 }

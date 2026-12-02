@@ -17797,40 +17797,26 @@ pub struct Split {
     p: *const u8,
     len: usize,
     i: usize,
-    sep: u32,
-    width: u8,
-    // 0 = 区切り文字 1 個, 1 = 空白の連続 (split_whitespace; sep 1: split_ascii_whitespace, without U+000B), 2 = 行 (lines),
-    // 3 = split_terminator (区切り文字 1 個、末尾の区切りの後の空の部分を出さない)
+    sep: u8,
+    // 0 = 区切り文字 1 個, 1 = 空白の連続 (split_whitespace; sep 1: split_ascii_whitespace, without U+000B), 2 = 行 (lines)
     mode: u8,
     done: bool,
     // 後ろから読み始めたか (lines の末尾の改行を 1 度だけ落とす)
     bk: bool,
 }
 
-// Callers check that width bytes remain before testing a separator.
-fn __exr_split_matches<G>(p: *const u8, sep: u32, width: usize) -> bool {
-    let mut j = 0;
-    while j < width {
-        if unsafe { *p.add(j) } != (sep >> (j * 8)) as u8 {
-            return false;
-        }
-        j += 1;
-    }
-    true
-}
-
 impl Split {
     // rev() 用: 後ろの端 (len) を縮めながら読む
     pub fn next_back(&mut self) -> Option<&str> {
         if self.mode == 1 {
-            while self.len > self.i && __exr_split_space::<()>(unsafe { *self.p.add(self.len - 1) }, self.sep as u8) {
+            while self.len > self.i && __exr_split_space::<()>(unsafe { *self.p.add(self.len - 1) }, self.sep) {
                 self.len -= 1;
             }
             if self.len <= self.i {
                 return None;
             }
             let end = self.len;
-            while self.len > self.i && !__exr_split_space::<()>(unsafe { *self.p.add(self.len - 1) }, self.sep as u8) {
+            while self.len > self.i && !__exr_split_space::<()>(unsafe { *self.p.add(self.len - 1) }, self.sep) {
                 self.len -= 1;
             }
             return Some(__exr_sub::<()>(unsafe { self.p.add(self.len) }, end - self.len));
@@ -17838,11 +17824,10 @@ impl Split {
         if self.done {
             return None;
         }
-        let width = self.width as usize;
-        if (self.mode == 2 || self.mode == 3) && !self.bk {
+        if self.mode == 2 && !self.bk {
             self.bk = true;
-            if self.len - self.i >= width && __exr_split_matches::<()>(unsafe { self.p.add(self.len - width) }, self.sep, width) {
-                self.len -= width;
+            if self.len > self.i && unsafe { *self.p.add(self.len - 1) } == 10 {
+                self.len -= 1;
             } else if self.len <= self.i {
                 self.done = true;
                 return None;
@@ -17851,22 +17836,12 @@ impl Split {
         self.bk = true;
         let end = self.len;
         let mut k = self.len;
-        if width == 1 {
-            let sep = self.sep as u8;
-            while k > self.i && unsafe { *self.p.add(k - 1) } != sep {
-                k -= 1;
-            }
-        } else {
-            while k > self.i {
-                if k - self.i >= width && __exr_split_matches::<()>(unsafe { self.p.add(k - width) }, self.sep, width) {
-                    break;
-                }
-                k -= 1;
-            }
+        while k > self.i && unsafe { *self.p.add(k - 1) } != self.sep {
+            k -= 1;
         }
         let st = k;
         if k > self.i {
-            self.len = k - width;
+            self.len = k - 1;
         } else {
             self.done = true;
         }
@@ -17882,14 +17857,14 @@ impl Iterator for Split {
     type Item = &str;
     fn next(&mut self) -> Option<&str> {
         if self.mode == 1 {
-            while self.i < self.len && __exr_split_space::<()>(unsafe { *self.p.add(self.i) }, self.sep as u8) {
+            while self.i < self.len && __exr_split_space::<()>(unsafe { *self.p.add(self.i) }, self.sep) {
                 self.i += 1;
             }
             if self.i >= self.len {
                 return None;
             }
             let st = self.i;
-            while self.i < self.len && !__exr_split_space::<()>(unsafe { *self.p.add(self.i) }, self.sep as u8) {
+            while self.i < self.len && !__exr_split_space::<()>(unsafe { *self.p.add(self.i) }, self.sep) {
                 self.i += 1;
             }
             return Some(__exr_sub::<()>(unsafe { self.p.add(st) }, self.i - st));
@@ -17897,32 +17872,22 @@ impl Iterator for Split {
         if self.done {
             return None;
         }
-        // A reverse split leaves a leading empty field in the range.
-        if self.i >= self.len && (self.mode == 2 || self.mode == 3 && !self.bk) {
+        if self.mode == 2 && self.i >= self.len {
             return None;
         }
         // (フィールドをローカルに写して回す: ループの中で self を読み書きしない)
         let (p, len, sep) = (self.p, self.len, self.sep);
-        let width = self.width as usize;
         let st = self.i;
         let mut i = st;
-        if width == 1 {
-            let sep = sep as u8;
-            while i < len && unsafe { *p.add(i) } != sep {
-                i += 1;
-            }
-        } else {
-            while len - i >= width && !__exr_split_matches::<()>(unsafe { p.add(i) }, sep, width) {
-                i += 1;
-            }
+        while i < len && unsafe { *p.add(i) } != sep {
+            i += 1;
         }
         let mut end = i;
-        if len - i < width {
+        if i >= len {
             self.done = true;
-            self.i = len;
-            end = len;
+            self.i = i;
         } else {
-            self.i = i + width;
+            self.i = i + 1;
         }
         // lines は末尾の \r も取る
         if self.mode == 2 && end > st && unsafe { *self.p.add(end - 1) } == 13 {
@@ -19831,19 +19796,8 @@ fn __exr_is_space<G>(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
 }
 
-fn __exr_str_split_char_mode<G>(s: &str, c: char, mode: u8) -> Split {
-    let (sep, width) = if (c as u32) < 128 {
-        (c as u32, 1u8)
-    } else {
-        let mut bytes = [0u8; 4];
-        __exr_char_utf8::<()>(c, bytes.as_mut_ptr());
-        (u32::from_le_bytes(bytes), __exr_char_len_utf8::<()>(c) as u8)
-    };
-    Split { p: s.as_ptr(), len: s.len(), i: 0, sep, width, mode, done: false, bk: false }
-}
-
 fn __exr_str_split<G>(s: &str, c: char) -> Split {
-    __exr_str_split_char_mode::<()>(s, c, 0)
+    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: c as u8, mode: 0, done: false, bk: false }
 }
 
 // `s.split(['.', '-'])`: the iterator keeps the pattern by value, including borrowed patterns.
@@ -19992,19 +19946,90 @@ fn __exr_split_space<G>(b: u8, ascii: u8) -> bool {
 }
 
 fn __exr_str_split_ascii_whitespace<G>(s: &str) -> Split {
-    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 1, width: 1, mode: 1, done: false, bk: false }
+    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 1, mode: 1, done: false, bk: false }
 }
 
 fn __exr_str_split_ws<G>(s: &str) -> Split {
-    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 0, width: 1, mode: 1, done: false, bk: false }
+    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 0, mode: 1, done: false, bk: false }
 }
 
 fn __exr_str_lines<G>(s: &str) -> Split {
-    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 10, width: 1, mode: 2, done: false, bk: false }
+    Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 10, mode: 2, done: false, bk: false }
 }
 
-fn __exr_str_split_terminator<G>(s: &str, c: char) -> Split {
-    __exr_str_split_char_mode::<()>(s, c, 3)
+pub struct SplitTerminator {
+    p: *const u8,
+    len: usize,
+    i: usize,
+    sep: u32,
+    width: usize,
+    done: bool,
+}
+
+// Callers check that width bytes remain before testing a separator.
+fn __exr_split_term_matches<G>(p: *const u8, sep: u32, width: usize) -> bool {
+    let mut j = 0;
+    while j < width {
+        if unsafe { *p.add(j) } != (sep >> (j * 8)) as u8 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn __exr_str_split_terminator<G>(s: &str, c: char) -> SplitTerminator {
+    let mut bytes = [0u8; 4];
+    __exr_char_utf8::<()>(c, bytes.as_mut_ptr());
+    let sep = u32::from_le_bytes(bytes);
+    let width = __exr_char_len_utf8::<()>(c);
+    let mut len = s.len();
+    let done = len == 0;
+    let p = s.as_ptr();
+    if len >= width && __exr_split_term_matches::<()>(unsafe { p.add(len - width) }, sep, width) {
+        len -= width;
+    }
+    SplitTerminator { p, len, i: 0, sep, width, done }
+}
+
+impl SplitTerminator {
+    pub fn next_back(&mut self) -> Option<&str> {
+        if self.done {
+            return None;
+        }
+        let mut end = self.len;
+        while end - self.i >= self.width {
+            let start = end - self.width;
+            if __exr_split_term_matches::<()>(unsafe { self.p.add(start) }, self.sep, self.width) {
+                let len = self.len - end;
+                self.len = start;
+                return Some(__exr_sub::<()>(unsafe { self.p.add(end) }, len));
+            }
+            end -= 1;
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { self.p.add(self.i) }, self.len - self.i))
+    }
+}
+
+impl Iterator for SplitTerminator {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.done {
+            return None;
+        }
+        let start = self.i;
+        let mut end = start;
+        while self.len - end >= self.width {
+            if __exr_split_term_matches::<()>(unsafe { self.p.add(end) }, self.sep, self.width) {
+                self.i = end + self.width;
+                return Some(__exr_sub::<()>(unsafe { self.p.add(start) }, end - start));
+            }
+            end += 1;
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { self.p.add(start) }, self.len - start))
+    }
 }
 
 fn __exr_str_trim<G>(s: &str) -> &str {
