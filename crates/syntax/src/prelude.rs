@@ -1893,6 +1893,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
+            "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2248,7 +2249,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("process::id") {
         need.insert("__exr_process_id");
     }
-    if need.contains("from_encoded_bytes_unchecked") {
+    if need.contains("from_encoded_bytes_unchecked") || need.contains("r#from_encoded_bytes_unchecked") {
         need.insert("__exr_os_from_bytes");
     }
     if sc.has("create_dir_all") {
@@ -2717,11 +2718,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`future::ready(v)` / `future::Ready<T>`, and `pending`)
-    if need.contains("future") {
-        if need.contains("ready") || need.contains("Ready") {
+    if need.contains("future") || need.contains("r#future") {
+        if ["ready", "Ready", "r#ready", "r#Ready"].iter().any(|name| need.contains(name)) {
             need.extend(["__FutReady", "__exr_future_ready", "Future"]);
         }
-        if need.contains("pending") || need.contains("Pending") {
+        if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
             need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
     }
@@ -3619,6 +3620,21 @@ fn select_keeps_fs_copy_without_a_literal_call() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_standard_helpers_for_raw_identifiers() {
+    for (source, helper) in [
+        ("fn f() { std::r#future::r#ready(1); }", "__exr_future_ready"),
+        ("fn f() { std::future::r#pending::<i32>(); }", "__exr_future_pending"),
+        ("type ReadyValue = std::future::r#Ready<i32>;", "__FutReady"),
+        ("type PendingValue = std::future::r#Pending<i32>;", "__FutPending"),
+        ("fn f() { std::ffi::OsStr::r#from_encoded_bytes_unchecked(b\"x\"); }", "__exr_os_from_bytes"),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains(helper), "{source}");
     }
 }
 
