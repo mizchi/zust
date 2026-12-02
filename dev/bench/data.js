@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796223995695,
+  "lastUpdate": 1796224000706,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -189902,6 +189902,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/010abe2c2efe26b66d7cbd044f79bd781656d8ac"
         },
         "date": 1796222417471,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.185,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "885ca34d0471cfffc452dcc0f7f7b027c9f7e347",
+          "message": "Merge pull request #647 from mizchi/claude/focused-einstein-oeko82\n\nzerocopy: SIMD bf16 vectors, no E0119 between vector types, Copy through a supertrait, slice UFCS, Ref::map_split",
+          "timestamp": "2026-12-02T23:53:36+09:00",
+          "tree_id": "8197d883e2263964db2f0790d847157f029d2424",
+          "url": "https://github.com/mizchi/zust/commit/885ca34d0471cfffc452dcc0f7f7b027c9f7e347"
+        },
+        "date": 1796223999971,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
