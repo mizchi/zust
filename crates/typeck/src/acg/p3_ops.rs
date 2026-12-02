@@ -1019,6 +1019,13 @@ impl Cx<'_> {
             return false;
         }
         let gives = |bs: &[String]| bs.iter().any(|x| x.contains('<') && x.split('<').next().unwrap_or(x).trim() == tr);
+        // (in the forwarding impl itself, `impl<'a, T: ?Sized> PartialOrd<&'a T> for Bytes where Bytes: PartialOrd<T>`
+        // (bytes'), whose where clause on Self is not among the fn's preds and of whose trait the trait solver keeps no
+        // clauses: the right side one of its parameters, Self the left)
+        let rs = &self.prog.sigs[self.root as usize];
+        if ph(b) && rs.self_ty == Some(a) && rs.impl_trait.as_deref().is_some_and(|t| t.strip_prefix(tr).is_some_and(|r| r.starts_with('<'))) {
+            return true;
+        }
         if let Ty::Struct(s) = a {
             if self.prog.structs[s as usize].placeholder.as_deref().is_some_and(gives) {
                 return true;
@@ -1987,6 +1994,23 @@ impl Cx<'_> {
         let m = if !shared && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
         let did = self.prog.method(sid, m)?;
         if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, i) if !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) {
+            return None;
+        }
+        Some(Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()))
+    }
+
+    /// `*x` of a Deref type whose target is unsized (`impl Deref for BytesMut { type Target = [u8]; .. }`, bytes'
+    /// `(**self).partial_cmp(other)`): `*x.deref()` (or `deref_mut`, as user_deref_sid picks), whose reference is the
+    /// fat pointer the slice's / str's place is made of
+    pub(crate) fn user_deref_unsized(&self, e: &Expr) -> Option<Expr> {
+        let Ty::Struct(sid) = self.peek(e)? else { return None };
+        if self.vec_fields(sid).is_some() {
+            return None;
+        }
+        let shared = !self.bk.place_mut && self.prog.method(sid, "deref").is_some();
+        let m = if !shared && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+        let did = self.prog.method(sid, m)?;
+        if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_))) {
             return None;
         }
         Some(Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()))

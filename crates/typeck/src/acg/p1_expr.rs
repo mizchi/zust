@@ -648,6 +648,11 @@ impl Cx<'_> {
                     }
                     return r;
                 }
+                if let Some(d) = self.user_deref_unsized(x) {
+                    let d = self.keep_expr(d);
+                    self.deref_shared(d);
+                    return self.place(d);
+                }
                 // `*b` does not move b
                 let (v, t) = self.read_no_move(x)?;
                 match (v, t) {

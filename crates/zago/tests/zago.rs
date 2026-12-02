@@ -376,6 +376,17 @@ fn check_takes_serde_shapes() {
     assert!(ok && !err.contains("error"), "{err}");
 }
 
+/// Shapes of bytes' BytesMut (#259): `**self` of a Deref to `[u8]`, `a.eq(&r)` / `a.partial_cmp(&r)` of `impl
+/// PartialEq<R> for S` beside its own, and the forwarding `impl<'a, T: ?Sized> PartialOrd<&'a T> for S where S:
+/// PartialOrd<T>`
+#[test]
+fn check_takes_bytes_shapes() {
+    let m = fixture("bytes-shapes/Cargo.toml");
+    let t = tdir("bytes-shapes");
+    let (ok, _, err) = zago(&["check"], &m, &t);
+    assert!(ok && !err.contains("error"), "{err}");
+}
+
 #[test]
 fn check_reports_every_error() {
     let sc = Scratch::new("check");
