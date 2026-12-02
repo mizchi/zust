@@ -2674,7 +2674,11 @@ impl Session {
         resolve_opaque(&mut prog, &src, &items)?;
         // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`)
         for it in &items[..user] {
-            let text = src.get(it.start..it.end).unwrap_or("").trim_start();
+            // (an item's first byte first: most are no `use`)
+            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p')) {
+                continue;
+            }
+            let text = src.get(it.start..it.end).unwrap_or("");
             let text = text.strip_prefix("pub ").unwrap_or(text);
             let Some(rest) = text.strip_prefix("use ") else { continue };
             let rest = rest.trim_start();
