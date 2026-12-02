@@ -15062,6 +15062,17 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         let names_regions = sig.regions.as_deref().is_some_and(|r| {
             !r.lts.is_empty() || r.slots.iter().flatten().any(|&c| c == crate::types::R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)
         });
+        // (a reference the result's type writes: `-> Vec<&I::Item>`)
+        fn written_ref(p: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Ref(..) => true,
+                    Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => written_ref(p, *i, depth + 1),
+                    Ty::Struct(s) => p.structs[s as usize].args.iter().any(|&a| written_ref(p, a, depth + 1)),
+                    _ => false,
+                }
+        }
+        let free_ret_ref = sig.impl_of.is_none() && sig.trait_of.is_none() && written_ref(p, sig.ret, 0);
         let calls_bound = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
             // (`Fn(..)` / `FnMut(..)` / `FnOnce(..)`: a call of the parameter is checked against the bound itself)
             if matches!(b.as_str(), "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || crate::ast_summary::parse_fn_bound(b).is_some() {
@@ -15079,7 +15090,11 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             // (std's traits the program's table leaves out when nothing needs their declarations (`T: Clone`,
             // `T: PartialEq`, `T: Default`): by their methods' names, and the operators for the comparisons. A body
             // that calls none of them is checked, as for a trait the table has)
-            if decls.is_none() {
+            // (only for a fn whose signature names a lifetime or `'static`, or a free fn that returns a reference:
+            // what a borrow of its body may be returned as, which is what it is checked for. Checking each other
+            // generic fn bounded so costs its typeck (+0.78% of the patterns check KPI; the methods that return a
+            // reference, +0.17%))
+            if decls.is_none() && (names_regions || free_ret_ref) {
                 let short = tr.rsplit("::").next().unwrap_or(tr);
                 let (ms, ops): (&[&str], bool) = match short {
                     "Clone" => (&["clone", "clone_from"], false),
