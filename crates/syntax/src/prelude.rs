@@ -1892,7 +1892,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
-            "abort", "spin_loop_hint",
+            "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2248,7 +2248,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("process::id") {
         need.insert("__exr_process_id");
     }
-    if sc.has("from_encoded_bytes_unchecked") {
+    if need.contains("from_encoded_bytes_unchecked") {
         need.insert("__exr_os_from_bytes");
     }
     if sc.has("create_dir_all") {
@@ -2678,7 +2678,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
     }
-    if sc.has("copy") && sc.any("fs_copy", &has_fs_copy) {
+    if need.contains("fs") && need.contains("copy") && sc.any("fs_copy", &has_fs_copy) {
         need.insert("__exr_fs_copy");
     }
     if sc.has("env::") {
@@ -2717,11 +2717,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`future::ready(v)` / `future::Ready<T>`, and `pending`)
-    if sc.has("future") && (sc.has("ready") || sc.has("Ready")) {
-        need.extend(["__FutReady", "__exr_future_ready", "Future"]);
-    }
-    if sc.has("future") && (sc.has("pending") || sc.has("Pending")) {
-        need.extend(["__FutPending", "__exr_future_pending", "Future"]);
+    if need.contains("future") {
+        if need.contains("ready") || need.contains("Ready") {
+            need.extend(["__FutReady", "__exr_future_ready", "Future"]);
+        }
+        if need.contains("pending") || need.contains("Pending") {
+            need.extend(["__FutPending", "__exr_future_pending", "Future"]);
+        }
     }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
     if sc.has("Range<") && sc.has(".len()") {
