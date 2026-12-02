@@ -2654,8 +2654,9 @@ impl Cx<'_> {
                 _ => SP,
             }
         };
-        // (`fn f(x: &&T) -> &T { x }`: the deref coercion)
-        let (v, t) = if t != self.ret { self.deref_coerce(v, t, self.ret) } else { (v, t) };
+        // (`fn f(x: &&T) -> &T { x }`: the deref coercion; not of a value that is the result type already but in its
+        // trait objects' lifetimes (`&'c &'b dyn Fn(&i32)` for `&'c &'b dyn Fn(&'static i32)`, a subtype))
+        let (v, t) = if t != self.ret && self.same(SP, t, self.ret).is_err() { self.deref_coerce(v, t, self.ret) } else { (v, t) };
         if let Err(m) = self.same(SP, t, self.ret) {
             return Err(self.at(tail(), m));
         }

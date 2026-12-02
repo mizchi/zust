@@ -3307,8 +3307,12 @@ impl Cx<'_> {
             Expr::Field(x, _, _) => self.not_const(x),
             Expr::Block(None, _, b) if b.stmts.len() == 1 => matches!(&b.stmts[0], Stmt::Expr(t, false) if self.not_const(t)),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(|x| self.not_const(x)),
-            // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515)
-            Expr::Repeat(x, _) => self.not_const(x),
+            // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515. Not `[x; 0]`, an empty array rustc
+            // promotes whatever x is (x is moved and dropped where it is written): `let v: &'static [D; 0] = &[d; 0];`)
+            Expr::Repeat(x, len) => {
+                let empty = matches!(strip(len), Expr::Lit(l, _) if matches!(super::lit::lit(l), Some(super::lit::Lit::Int(i)) if i.value() == Some(0)));
+                !empty && self.not_const(x)
+            }
             Expr::Struct(_, fs, _) => fs.iter().any(|f| self.not_const(&f.1)),
             _ => false,
         }

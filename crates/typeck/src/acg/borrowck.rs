@@ -150,6 +150,19 @@ pub struct BkError {
     pub msg: String,
 }
 
+/// Bk::ret_temps: an error of a loan still in use where what it borrows goes away, which is E0515 where a value that
+/// holds the loan is returned
+#[derive(Clone, Debug)]
+pub struct RetTemp {
+    pub loan: u32,
+    /// the error's index in the report
+    pub err: usize,
+    /// the live locals that hold the loan then
+    pub holders: Vec<u32>,
+    /// the local's name (`cannot return value referencing local variable`), None for a temporary
+    pub name: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Bk {
     /// The receivers of a block's tail's method calls that are temporaries (bk_tail_drop_temps): Cx::expr collects
@@ -289,11 +302,11 @@ pub struct Bk {
     /// The `mut` locals declared without a value and assigned whole (`let mut x; x = 1;`), whose second assignment the
     /// dataflow looks for; and those it found (check)
     pub mut_flow: std::cell::RefCell<(Vec<u32>, Vec<u32>)>,
-    /// In the report: the E0716 of each temporary's loan still in use when the temporary goes away (the loan, the
-    /// error's index, the live locals that hold it then), the loans a returned value holds and the locals it is read
-    /// from, with where it is returned. Such an E0716 is E0515 at the return, as rustc reports it (`for ref x in xs {
-    /// v.push(x) } v`), also where a loop's next item drops the loan from what the returned local holds
-    pub ret_temps: std::cell::RefCell<(Vec<(u32, usize, Vec<u32>)>, Vec<(u32, Sp)>, Vec<(u32, Sp)>)>,
+    /// In the report: the E0716 of each temporary's loan still in use when the temporary goes away, and the E0597 of a
+    /// local's (RetTemp), the loans a returned value holds and the locals it is read from, with where it is returned.
+    /// Such an error is E0515 at the return, as rustc reports it (`for ref x in xs { v.push(x) } v`), also where a
+    /// loop's next item drops the loan from what the returned local holds
+    pub ret_temps: std::cell::RefCell<(Vec<RetTemp>, Vec<(u32, Sp)>, Vec<(u32, Sp)>)>,
     /// Locals that own a value whose type implements `Drop` (a user's), and the place of that value in the local,
     /// through boxes and fields (`Box<Scribble>`: `*`; `Wrapper(Scribble)`: `.0`): its `drop` may use what a `&mut`
     /// field points to, so a borrow through it must not outlive the local (E0713)
@@ -1732,10 +1745,14 @@ impl Bk {
         // (a temporary's loan that a returned value holds: E0515 where it is returned, not E0716 where it goes away)
         {
             let rt = self.ret_temps.borrow();
-            for (ln, ei, hs) in &rt.0 {
-                let ret = rt.1.iter().find(|r| r.0 == *ln).or_else(|| rt.2.iter().find(|r| hs.contains(&r.0)));
-                if let (Some(&(_, sp)), Some(e)) = (ret, errs.get_mut(*ei)) {
-                    *e = BkError { sp, msg: "cannot return value referencing temporary value (E0515)".to_string() };
+            for t in &rt.0 {
+                let ret = rt.1.iter().find(|r| r.0 == t.loan).or_else(|| rt.2.iter().find(|r| t.holders.contains(&r.0)));
+                if let (Some(&(_, sp)), Some(e)) = (ret, errs.get_mut(t.err)) {
+                    let msg = match &t.name {
+                        Some(n) => format!("cannot return value referencing local variable `{n}` (E0515)"),
+                        None => "cannot return value referencing temporary value (E0515)".to_string(),
+                    };
+                    *e = BkError { sp, msg };
                 }
             }
         }
@@ -1898,9 +1915,17 @@ impl Bk {
                                     if name == TEMP {
                                         let live = &live_at[i * w..(i + 1) * w];
                                         let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
-                                        self.ret_temps.borrow_mut().0.push((ln, errs.len(), hs));
+                                        self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: None });
                                         errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                         continue;
+                                    }
+                                    // (a value that holds the loan and is returned: E0515 where it is returned, as
+                                    // rustc's (`{ let x = 1; r.push(&x); } r`, `for x in v { r.push(&x); } Some(r)`))
+                                    // (not a closure's capture: rustc's E0373 at the closure)
+                                    if !lo.capture {
+                                        let live = &live_at[i * w..(i + 1) * w];
+                                        let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
+                                        self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: Some(name.clone()) });
                                     }
                                     errs.push(BkError { sp: lo.sp, msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
                                 }
@@ -2023,9 +2048,13 @@ impl Bk {
                                 if lo.place.owned_len() < lo.place.proj.len() {
                                     errs.push(BkError { sp: lo.sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
                                 } else if name == TEMP {
-                                    self.ret_temps.borrow_mut().0.push((ln, errs.len(), vec![*l]));
+                                    self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: None });
                                     errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                 } else {
+                                    // (E0515 where the local that keeps it is returned: `let y = { let z = 0; &z }; y`)
+                                    if !lo.capture {
+                                        self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
+                                    }
                                     errs.push(BkError { sp: lo.sp, msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
                                 }
                             }
@@ -2069,6 +2098,10 @@ impl Bk {
                             if let Some(&ln) = kept.iter().find(|ln| st.dead.binary_search(ln).is_ok() && self.loans[**ln as usize].place.owned_len() == self.loans[**ln as usize].place.proj.len()) {
                                 let lo = &self.loans[ln as usize];
                                 let name = path_str(&self.locals, &BPlace { local: lo.place.local, proj: vec![] });
+                                // (E0515 where the local is returned: `let y = { let z = 0; &z }; y`)
+                                if name != TEMP && !lo.capture {
+                                    self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
+                                }
                                 errs.push(BkError { sp: lo.sp, msg: if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") } });
                             }
                         }
@@ -4012,6 +4045,36 @@ impl Cx<'_> {
         Some(1 << 63 | m)
     }
 
+    /// The result of a call of id holds what its argument i holds by the types: the parameter's type holds a value of
+    /// a type parameter the result's type names (`fn id<T>(t: T) -> T`, `fn new(t: T) -> W<T>`, the prelude's
+    /// `Mutex::new`), whose regions are the argument's. Not through a reference or a pointer, whose referent the
+    /// argument's value does not hold
+    pub(crate) fn bk_param_flows(&self, id: u32, i: usize) -> bool {
+        // (t holds a value of the type parameter k)
+        fn holds(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+            match t {
+                Ty::Param(p) => p == k,
+                _ if depth >= 8 => false,
+                Ty::Box(x) | Ty::Array(x, _) | Ty::Slice(x) => holds(prog, *x, k, depth + 1),
+                Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| holds(prog, a, k, depth + 1)),
+                _ => false,
+            }
+        }
+        // (t names the type parameter k)
+        fn names(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+            match t {
+                Ty::Param(p) => p == k,
+                _ if depth >= 8 => false,
+                Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Box(x) | Ty::Array(x, _) | Ty::Slice(x) => names(prog, *x, k, depth + 1),
+                Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| names(prog, a, k, depth + 1)),
+                _ => false,
+            }
+        }
+        let sig = &self.prog.sigs[id as usize];
+        let Some(&pt) = sig.params.get(i) else { return false };
+        (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
+    }
+
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
         // (a method of a prelude view (`chunks.remainder()`): the result borrows what the view borrows, which the view's
@@ -4972,13 +5035,48 @@ impl Cx<'_> {
         if !self.bk_on() || srcs.is_empty() {
             return;
         }
-        if let Some((p, _)) = self.bk_place(e) {
+        let place = self.bk_place(e).or_else(|| self.bk_chain_root(e));
+        if let Some((p, _)) = place {
             let l = p.local;
             if self.bk.locals[l as usize].refs {
                 let srcs: Vec<Src> = srcs.iter().filter(|s| **s != Src::Local(l)).copied().collect();
                 self.bk_ev(Ev::Flow(l, srcs));
             }
         }
+    }
+
+    /// The place a chain of method calls starts at, when each result holds the `&mut` borrow of what the method is
+    /// called on: the method takes it by `&mut`, or by value of a type that holds references (`m.entry(k).or_insert(v)`
+    /// stores into m what `.push(x)` stores, as the `&mut V` borrows m; group_by's `result.entry(key).or_insert(..)`,
+    /// borrowck/return-local-binding-from-desugaring.rs)
+    fn bk_chain_root(&self, e: &Expr) -> Option<(BPlace, Option<Ty>)> {
+        let mut x = strip_paren(e);
+        for _ in 0..8 {
+            let Expr::MethodCall(r, name, _, _, _) = x else { return None };
+            if !self.peek(x).is_some_and(|t| has_refs(self.prog, t, 0)) {
+                return None;
+            }
+            let rt = self.peek(r)?;
+            let mut st = rt;
+            while let Ty::Ref(_, i) = st {
+                st = *i;
+            }
+            let Ty::Struct(sid) = st else { return None };
+            let id = self.prog.method(sid, name)?;
+            let by_mut = match self.prog.sigs[id as usize].params.first() {
+                Some(Ty::Ref(m, _)) => *m,
+                Some(_) => has_refs(self.prog, rt, 0),
+                None => false,
+            };
+            if !by_mut {
+                return None;
+            }
+            x = strip_paren(r);
+            if let Some(p) = self.bk_place(x) {
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// Start collecting what flows into a value
@@ -5377,11 +5475,10 @@ impl Cx<'_> {
                     out.push(Src::Loan(ln));
                 }
                 if let Some(id) = self.fn_item(f) {
-                    if self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
-                        for (i, a) in args.iter().enumerate() {
-                            if self.bk_ret_from(id, i) {
-                                self.bk_direct(a, out);
-                            }
+                    let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+                    for (i, a) in args.iter().enumerate() {
+                        if (user && self.bk_ret_from(id, i)) || self.bk_param_flows(id, i) {
+                            self.bk_direct(a, out);
                         }
                     }
                 } else if matches!(&**f, Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_uppercase()))) {

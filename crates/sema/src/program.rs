@@ -7621,6 +7621,25 @@ impl Program {
                 if args.is_empty() && tps.contains(&n.as_str()) {
                     return true;
                 }
+                // (an alias with lifetime parameters: its codes with each of its own lifetimes the use's, elided ones
+                // where the use writes none)
+                if let (Some(ac), Some(&k), true) = (self.alias_rcodes.get(n), self.alias_lts.get(n), args.is_empty()) {
+                    let k = k as usize;
+                    let given: Vec<u8> = match codes {
+                        None => vec![elided; k],
+                        Some(c) if c.get(*pos) == Some(&R_ELIDED_ADT) => {
+                            *pos += 1;
+                            vec![elided; k]
+                        }
+                        Some(c) => {
+                            let Some(g) = c.get(*pos..*pos + k) else { return false };
+                            *pos += k;
+                            g.to_vec()
+                        }
+                    };
+                    out.extend(ac.iter().map(|&x| if (x as usize) < k { given[x as usize] } else { x }));
+                    return true;
+                }
                 if let (Some(ac), true) = (self.alias_rcodes.get(n), args.is_empty()) {
                     // (the alias written without lifetimes: its one mark, its own codes for it)
                     if next(pos).is_some_and(|x| x != Some(R_ELIDED_ADT)) {
@@ -7673,6 +7692,32 @@ impl Program {
     /// The (fn, index of its type parameter) a placeholder was made for (Program::placeholder)
     pub fn placeholder_owner(&self, sid: u32) -> Option<(u32, u32)> {
         self.structs.placeholders.lock().unwrap().iter().find(|x| *x.1 == sid).map(|x| *x.0)
+    }
+
+    /// The type a bound of placeholder sid binds name to (`I: Iterator<Item = u8>`: u8), read where the bound is written:
+    /// a type parameter's of its fn's generics, each the fn's placeholder; an associated type's of its trait, `Self` the
+    /// placeholder it is of (`type EdgesIter: Iterator<Item = Self::Edge>` gives `<Self# as G>::Edge#`). None where no
+    /// bound binds it, or two do
+    pub fn placeholder_binding(&self, sid: u32, name: &str) -> Option<Ty> {
+        let bs = self.structs[sid as usize].placeholder.as_ref()?;
+        if !bs.iter().any(|b| b.contains('=')) {
+            return None;
+        }
+        let mut found = bs.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).filter(|(n, _)| n == name);
+        let (_, syn) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        let env = match self.assoc_placeholder_of(sid) {
+            Some((base, _, _)) => TyEnv { self_sid: None, params: vec![], self_ty: Some(Ty::Struct(base)) },
+            None => {
+                let (id, _) = self.placeholder_owner(sid)?;
+                let gens = &self.sigs.get(id as usize)?.generics;
+                let params = gens.iter().enumerate().map(|(i, (n, b))| (n.clone(), Ty::Struct(self.placeholder(id, i as u32, n, b)))).collect();
+                TyEnv { self_sid: None, params, self_ty: None }
+            }
+        };
+        self.resolve_env(&syn, &env).ok().filter(|&t| !self.has_param(t))
     }
 
     /// A placeholder's associated type (`<T# as MyTrait>::Output` with `T: MyTrait` and `trait MyTrait { type Output;
@@ -9090,9 +9135,16 @@ impl Program {
             }
         }
         // (a placeholder's associated type its bounds' traits declare: a placeholder of its own)
+        // (or one a bound binds, `I: Iterator<Item = u8>`, `type EdgesIter: Iterator<Item = Self::Edge>`: the binding's
+        // type, of the generics the bound is written in (placeholder_binding))
         if let Ty::Struct(sid) = t {
-            if self.is_placeholder(sid) && self.assoc_placeholder_of(sid).is_none() {
-                return self.assoc_placeholder(sid, name).map(Ty::Struct);
+            if self.is_placeholder(sid) {
+                if let Some(v) = self.placeholder_binding(sid, name) {
+                    return Some(v);
+                }
+                if self.assoc_placeholder_of(sid).is_none() {
+                    return self.assoc_placeholder(sid, name).map(Ty::Struct);
+                }
             }
         }
         // (std's impls the prelude does not write out: `<i32 as Add<T>>::Output` is i32 (the operators of a number or
@@ -11170,6 +11222,12 @@ pub fn ty_code(t: Ty) -> u8 {
 
 /// A path segment (name, and whether it has `<..>` / `(..)` args): lookups convert syn and own-tree paths to it
 
+/// std's modules whose fns the prelude has as `__core_*` (`mem::swap`, `mpsc::channel`, `sync::mpsc::channel`): the
+/// module path of a call names std's fn, also where the program has a fn of that name (Program::fn_by_p)
+fn std_fn_mod(m: &str) -> bool {
+    matches!(m, "mem" | "ptr" | "cmp" | "sync" | "mpsc" | "thread" | "hint" | "convert" | "iter" | "process" | "alloc")
+}
+
 /// std's traits that the lowering takes in a path call without a declaration of theirs (`Clone::clone(&x)`,
 /// `Add::add(a, b)`, `Ord::cmp(&a, &b)`): the same names its two-segment `Trait::method(x, ..)` rule knows
 pub const STD_PATH_TRAITS: &[&str] = &[
@@ -11523,6 +11581,14 @@ impl Program {
             q.segs[0].name = "core".into();
             if let Some(r) = self.fn_by_p_inner(&q, self_sid).or_else(|| self.strip_mods_p(&q).and_then(|q| self.fn_by_p_inner(&q, self_sid))) {
                 return Some(r);
+            }
+        }
+        // (`mpsc::channel()` / `mem::swap(..)` in a program with a fn of that name of its own: std's, the prelude's
+        // `__core_*`, as rustc resolves the module's path. Not in a program with modules: their paths are its own)
+        let n = p.segs.len();
+        if n >= 2 && !self.has_mods && !p.global && p.segs[..n - 1].iter().all(|s| !s.args && std_fn_mod(&s.name)) {
+            if let Some(&id) = self.index.get(&format!("__core_{}", p.segs[n - 1].name)) {
+                return Some(id);
             }
         }
         let q = self.strip_mods_p(p)?;
