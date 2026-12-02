@@ -1308,6 +1308,8 @@ impl Cx<'_> {
         // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
             && ws != gs
+            // (only to an unsized argument: most structs expected are not these)
+            && matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
         {
             let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
             if wb == gb && self.prog.is_prelude_rc(wb) {
