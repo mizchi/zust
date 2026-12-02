@@ -29,6 +29,10 @@ fn calls() {
     let t: Vec<&str> = a.split(' ').map(|x| str::trim(x)).collect();
     let e: Vec<bool> = a.split(' ').map(|x| str::is_empty(x)).collect();
     println!("{:?} {:?} {:?} {:?} {:?} {:?}", v, w, o, u, t, e);
+    let padded = String::from(" borrowed ");
+    assert_eq!(str::trim(&padded), "borrowed");
+    let boxed = String::from("owned").into_boxed_str();
+    assert_eq!(str::into_string(boxed), "owned");
 }
 
 // (`core::str`'s functions by the same path: not methods of `str`)

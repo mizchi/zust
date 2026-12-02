@@ -4863,3 +4863,13 @@ fn main() {
     let d = s.check(src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+#[test]
+fn imports_of_names_starting_with_the_prelude_prefix() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    for names in ["__u_Local", "{__u_Local, Other}"] {
+        let src = format!("mod foo {{ pub struct __u_Local; pub struct Other; }}\nuse foo::{names};\nfn main() {{ let _ = __u_Local; }}");
+        let d = s.check(&src);
+        assert!(d.is_empty(), "{d:?}");
+    }
+}
