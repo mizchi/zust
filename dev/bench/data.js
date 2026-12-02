@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796229899829,
+  "lastUpdate": 1796229903364,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -230151,6 +230151,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5b591ea3e10482a3a0f025570a6ae48aea091559"
         },
         "date": 1796226693310,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2038,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6eb39291753570c6996458295d8f93df9a2cebbd",
+          "message": "Merge pull request #650 from mizchi/claude/focused-einstein-oeko82\n\nSupport str method paths and imports that shadow prelude types",
+          "timestamp": "2026-12-03T01:39:27+09:00",
+          "tree_id": "7f7a2763cd339e97936fb2037a3fa935c753c0a5",
+          "url": "https://github.com/mizchi/zust/commit/6eb39291753570c6996458295d8f93df9a2cebbd"
+        },
+        "date": 1796229902873,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
