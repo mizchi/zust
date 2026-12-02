@@ -5889,6 +5889,45 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let names = names_with!(&final_globs, &imp_map);
     let mut k = 0;
     while k < toks.len() {
+        // (a format string's inline capture of a renamed const or static, `format!("{TZ}/{n}")` in a crate's module:
+        // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
+        // a local, which this pass does not see inside the string)
+        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && in_macro_call(&toks, s, k) {
+            let lit = tok(k);
+            let mut out: Vec<u8> = Vec::with_capacity(lit.len());
+            let (mut i, mut changed) = (0, false);
+            while i < lit.len() {
+                if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
+                    out.extend_from_slice(b"{{");
+                    i += 2;
+                    continue;
+                }
+                if lit[i] == b'{' && lit.get(i + 1).is_some_and(|c| c.is_ascii_uppercase()) {
+                    let st = i + 1;
+                    let mut e = st;
+                    while e < lit.len() && is_ident_cont(lit[e]) {
+                        e += 1;
+                    }
+                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
+                        let nn = names.lookup(scope_of(k), &lit[st..e], NS_VALUE).filter(|nn| !nn.contains(&b':'));
+                        if let Some(nn) = nn {
+                            out.push(b'{');
+                            out.extend_from_slice(&nn);
+                            changed = true;
+                            i = e;
+                            continue;
+                        }
+                    }
+                }
+                out.push(lit[i]);
+                i += 1;
+            }
+            if changed {
+                repl.push((k, k, out));
+            }
+            k += 1;
+            continue;
+        }
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
         if toks[k].0 != 0 || skip[k] || local_tok[k] || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
             k += 1;
@@ -6991,6 +7030,29 @@ impl<'a> Names<'a> {
 /// where no item is). typenum's `#[derive(Eq, ..)]` took the `pub type Eq<A, B>` that `operator_aliases::*` brings,
 /// `typenum__operator_aliases__Eq`: no derive has that name. The modules before a macro's name are a path's, renamed
 /// with their module: two fn bodies' `mod m` hoisted as `m__h0` / `m__h1` have `m__h0::say!(..)` / `m__h1::say!(..)`
+/// Whether token k sits directly in a macro call's arguments, `name!(..)` / `name![..]` / `name!{..}` (not in a
+/// bracket nested in them)
+fn in_macro_call(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let sym = |j: usize| (toks[j].0 == 1 && toks[j].2 == toks[j].1 + 1).then(|| s[toks[j].1]);
+    let (mut j, mut d, mut steps) = (k, 0i32, 0);
+    while j > 0 && steps < 64 {
+        j -= 1;
+        steps += 1;
+        match sym(j) {
+            Some(b')' | b']' | b'}') => d += 1,
+            Some(b'(' | b'[' | b'{') => {
+                if d == 0 {
+                    return j >= 2 && sym(j - 1) == Some(b'!') && toks[j - 2].0 == 0;
+                }
+                d -= 1;
+            }
+            Some(b';') => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut out = vec![false; toks.len()];
