@@ -93,6 +93,13 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
 
 /// The rewritten source (None if there is nothing to rewrite)
 /// The built-in methods of numbers and chars that take nothing but self (rewritten as closures where named as values)
+/// `str`'s methods of no other parameter, as values (`.map(str::trim)`): see PRIM_UNARY
+const STR_UNARY: &[&str] = &[
+    "len", "is_empty", "trim", "trim_start", "trim_end", "to_uppercase", "to_lowercase", "to_ascii_uppercase",
+    "to_ascii_lowercase", "as_bytes", "is_ascii", "chars", "bytes", "lines", "char_indices", "split_whitespace",
+    "into_string", "into_boxed_str",
+];
+
 const PRIM_UNARY: &[&str] = &[
     "is_ascii_digit", "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_uppercase", "is_ascii_lowercase",
     "is_ascii_whitespace", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control", "is_ascii",
@@ -203,7 +210,7 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
             && matches!(name.as_str(), "from" | "into" | "to_string" | "to_owned" | "clone" | "as_ref" | "as_mut" | "try_from" | "try_into" | "borrow")
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
         {
-            let owner = matches!(ty.as_str(), "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow")
+            let owner = matches!(ty.as_str(), "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow" | "str")
                 || crate::types::Ty::prim(&ty).is_some();
             if owner {
                 repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
@@ -216,8 +223,10 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
         if next_ok
             && last == k + 3
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
-            && crate::types::Ty::prim(&ty).is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
-            && PRIM_UNARY.contains(&name.as_str())
+            && (crate::types::Ty::prim(&ty).is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
+                && PRIM_UNARY.contains(&name.as_str())
+                // (`str`'s, `.map(str::len)` / `.map(str::trim)`)
+                || ty == "str" && STR_UNARY.contains(&name.as_str()))
         {
             repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
             k = last + 1;
