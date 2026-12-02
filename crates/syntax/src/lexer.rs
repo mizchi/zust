@@ -5308,9 +5308,8 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     let raw_alias_tokens = if variant_aliases {
         src.contains("r#")
     } else {
-        src.match_indices("r#").any(|(at, _)| {
-            let name = &src[at + 2..];
-            name.starts_with("fs") || name.starts_with("copy")
+        src.match_indices('#').any(|(at, _)| {
+            at > 0 && s[at - 1] == b'r' && (s[at + 1..].starts_with(b"fs") || s[at + 1..].starts_with(b"copy"))
         })
     };
     let mut toks = tokenize(s);
