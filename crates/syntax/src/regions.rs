@@ -549,7 +549,7 @@ fn name_anon(t: &mut PTy, out: &mut Vec<String>) {
 }
 
 /// The lifetimes named anywhere in a path's arguments (with those of `Fn(..)` sugar)
-fn path_lts(p: &crate::parse::Path, out: &mut Vec<String>) {
+pub(crate) fn path_lts(p: &crate::parse::Path, out: &mut Vec<String>) {
     fn ty(t: &PTy, out: &mut Vec<String>) {
         match t {
             PTy::Ref(l, _, i) => {
@@ -1267,6 +1267,20 @@ pub fn has_fn_ptr(t: &PTy, depth: u32) -> bool {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_fn_ptr(i, depth + 1),
         PTy::Tuple(ts) => ts.iter().any(|x| has_fn_ptr(x, depth + 1)),
         PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) if has_fn_ptr(x, depth + 1)))),
+        _ => false,
+    }
+}
+
+/// t has a fn pointer type or a trait object in it (outside a trait object's own arguments)
+pub fn has_dyn_or_fn_ptr(t: &PTy, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match t {
+        PTy::Fn(..) | PTy::Dyn(_) => true,
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_dyn_or_fn_ptr(i, depth + 1),
+        PTy::Tuple(ts) => ts.iter().any(|x| has_dyn_or_fn_ptr(x, depth + 1)),
+        PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) if has_dyn_or_fn_ptr(x, depth + 1)))),
         _ => false,
     }
 }

@@ -35,7 +35,7 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
         attrs: vec![],
         sig: crate::parse::FnSig {
             name: "call".into(),
-            generics: crate::parse::Generics { params: vec![], preds: vec![] },
+            generics: crate::parse::Generics::default(),
             recv: None,
             recv_ty: None,
             params,
@@ -2275,8 +2275,10 @@ impl Cx<'_> {
                 };
                 let f0 = self.bk.frames.last().map(|f| f.len());
                 let (v, from) = self.expr(x, hint)?;
-                // (a cast to a number holds nothing of what x borrows: `r as *mut _ as usize` does not keep r's loans)
-                if to.is_int() || to.is_float() || matches!(to, Ty::Bool | Ty::Char) {
+                // (a cast to a number holds nothing of what x borrows: `r as *mut _ as usize` does not keep r's loans;
+                // nor one to a raw pointer, which the borrow check does not follow: `&(f(&mut r) as *mut _)` and then
+                // `&mut r.0`, mir/mir_autoderef.rs)
+                if to.is_int() || to.is_float() || matches!(to, Ty::Bool | Ty::Char | Ty::Ptr(..)) {
                     if let (Some(n), Some(f)) = (f0, self.bk.frames.last_mut()) {
                         f.truncate(n);
                     }
@@ -6203,6 +6205,7 @@ impl Cx<'_> {
             },
             _ => None,
         };
+        let mut explicit_impl = None;
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
             let n = p.segs.len();
@@ -6218,7 +6221,15 @@ impl Cx<'_> {
                 if !tys.is_empty() {
                     let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
                     if wa.len() == tys.len() {
-                        if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
+                        if let Some(st) = self.seg_self {
+                            let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
+                            explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
+                                self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
+                            });
+                        }
+                        if let Some(selected) = explicit_impl {
+                            id = selected;
+                        } else if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
                             let m = p.segs[1].name.as_str();
                             if let Some(d) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))) {
                                 id = d;
@@ -6389,6 +6400,12 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        if let Some(one) = explicit_impl {
+            // The qualified trait arguments fix the impl before literals are inferred.
+            chosen = one;
+            self.keep_overload.set(Some(one));
+            kept = true;
         }
         let id = chosen;
         let r = self.call_fn(id, None, &args, tf, expected, SP);

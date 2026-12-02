@@ -3791,6 +3791,16 @@ impl Inf<'_> {
                 return self.known(t);
             }
         }
+        // (`r.clone()` with `r: &&X`: the `&X`, a copy of the reference rustc's probe takes at the receiver as it is; in
+        // generic code what the written type's bounds choose (Program::ref_clone))
+        if n == "clone" && args.is_empty() {
+            if let Some(t @ Ty::Ref(..)) = self.resolve(r) {
+                let declared = self.gen_root.zip(self.gen_ty(recv, 0));
+                if let Some(t) = self.prog.ref_clone(t, declared) {
+                    return self.known(t);
+                }
+            }
+        }
         // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
         // String, as the code generator's; the others are str's, through the deref below)
         if args.is_empty() && matches!(n, "clone" | "to_owned" | "into_string") {
@@ -4169,8 +4179,17 @@ impl Inf<'_> {
                 _ => None,
             };
             if let Some(e @ Ty::Struct(es)) = elem {
-                if n == "concat" && self.prog.base_of(es) == self.prog.struct_index.get("Vec").copied().unwrap_or(u32::MAX) {
-                    return self.known(e);
+                let base = self.prog.base_of(es);
+                if let Some(&vec) = self.prog.struct_index.get("Vec") {
+                    if n == "concat" && base == vec {
+                        return self.known(e);
+                    }
+                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                        && let Some(&t) = self.prog.structs[es as usize].args.first()
+                    {
+                        let element = self.known(t);
+                        return self.adt(vec, vec![element]);
+                    }
                 }
             }
             if elem.is_some() || t.is_none() {
@@ -4694,6 +4713,13 @@ impl Inf<'_> {
                 }
                 _ => self.var(),
             };
+        }
+        if avs.is_empty() && matches!(name, "as_ref" | "as_mut")
+            && let Some(Ty::Ptr(m, e)) = self.resolve(rv)
+            && (m || name == "as_ref")
+        {
+            let referent = self.known(Ty::Ref(name == "as_mut", e));
+            return self.option_of(referent);
         }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {

@@ -69,7 +69,6 @@ compile-fail	cast/cast-rfc0401-fail.rs
 compile-fail	dst/dst-bad-deep.rs
 compile-fail	dst/dst-bad-deep-2.rs
 compile-fail	iterators/rpit-method-chain-no-ice.rs
-compile-fail	span/send-is-not-static-std-sync-2.rs
 compile-fail	pin-macro/pin_move.rs
 compile-fail	parser/macro/kw-in-const-item-pos-recovery-149692.rs
 compile-fail	suggestions/dont-suggest-ref/duplicate-suggestions.rs
@@ -80,3 +79,4 @@ compile-fail	impl-trait/in-trait/cycle-effective-visibilities-during-dyn-compati
 compile-fail	impl-trait/return-never-type.rs
 compile-fail	lifetimes/lifetime-elision-return-type-trait.rs
 compile-fail	wf/wf-fn-def-check-sig-1.rs
+compile-fail	implied-bounds/implied-bounds-on-trait-hierarchy-1.rs
