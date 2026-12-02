@@ -8557,6 +8557,14 @@ fn trait_object_coercions_keep_concrete_reborrow_regions() {
 fn trait_object_coercions_respect_concrete_slot_variance() {
     let src = "trait T<'a> {}\nstruct S<'a>(&'a u8);\nimpl<'a> T<'a> for S<'a> {}\nfn f<'o, 'a: 'b, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> { let x: &dyn T = s; x }\nfn main() {}";
     errors_at(src, &[], "a covariant source lifetime can shorten to a proven lower bound");
+    let generic = src.replace("struct S<'a>(&'a u8);", "struct S<'a, U>(&'a u8, U);")
+        .replace("impl<'a> T<'a> for S<'a>", "impl<'a, U> T<'a> for S<'a, U>")
+        .replace("s: &'o S<'a>", "s: &'o S<'a, u8>");
+    errors_at(&generic, &[], "independent type parameters preserve the source lifetime's covariance");
+    let repeated = src.replace("S<'a>", "S<'a, 'a>").replace("struct S<'a, 'a>(&'a u8)", "struct S<'a, 'b>(&'a u8, &'b u8)");
+    errors_at(&repeated, &[], "every occurrence of a repeated covariant lifetime can shorten");
+    let repeated_invariant = repeated.replace("&'b u8);", "std::cell::Cell<&'b u8>);");
+    errors_at(&repeated_invariant, &[(4, "mismatched types")], "an invariant occurrence prevents shortening");
     let invariant = src.replace("S<'a>(&'a u8)", "S<'a>(std::cell::Cell<&'a u8>)");
     errors_at(&invariant, &[(4, "mismatched types")], "a one-directional bound cannot vary an invariant slot");
     let equivalent = invariant.replace("'a: 'b, 'b>", "'a: 'b, 'b: 'a>");
@@ -8606,6 +8614,23 @@ fn trait_objects_in_legacy_methods_use_impl_header_regions() {
     let unused = "trait Obj<'a> {}\ntrait Tr<'a> { fn f(&self, x: &dyn Obj<'static>); }\nstruct S;\nimpl<'a> Tr<'a> for S { fn f(&self, _: &dyn Obj<'_>) {} }\nfn main() {}";
     let errors = check_ed(unused, 2021);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn trait_object_method_regions_include_implied_input_bounds() {
+    let header = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a, 'b>(&self, x: &dyn Obj<'t, 'a>, y: &'a &'b u8); }\nstruct S;\n";
+    let method = "impl<'t> Tr<'t> for S { fn f<'a, 'b>(&self, _: &dyn Obj<'t, 'a>, _: &'a &'a u8) {} }";
+    let src = format!("{header}{method}\nfn main() {{}}");
+    errors_at(&src, &[], "the declaration input implies that the inner reference outlives the outer one");
+    let reversed = src.replace("y: &'a &'b u8", "y: &'b &'a u8");
+    errors_at(&reversed, &[(4, "incompatible type")], "the implied bound is directional");
+    let wrapped = src.replace("&'a &'b u8", "Option<&'a &'b u8>").replace("&'a &'a u8", "Option<&'a &'a u8>");
+    errors_at(&wrapped, &[], "a nested reference in a well-formed type argument implies the same bound");
+    let adt = src.replace("&'a &'b u8", "W<'a, 'b>").replace("&'a &'a u8", "W<'a, 'a>");
+    let adt = format!("struct W<'a, 'b: 'a>(&'a u8, &'b u8);\n{adt}");
+    errors_at(&adt, &[], "an input type's declared outlives bound applies at the call");
+    let pointer = src.replace("&'a &'b u8", "fn(&'a &'b u8)").replace("&'a &'a u8", "fn(&'a &'a u8)");
+    errors_at(&pointer, &[(4, "incompatible type")], "a function pointer input's own reference bounds do not constrain the method");
 }
 
 #[test]

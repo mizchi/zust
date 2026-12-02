@@ -2243,15 +2243,16 @@ impl Cx<'_> {
         let mut flexible = Vec::new();
         if self.rg_on() && !matches!(target, Ty::Ref(true, _) | Ty::Ptr(true, _))
             && let Ty::Struct(sid) = concrete
-            && self.prog.structs[sid as usize].args.is_empty()
         {
             let base = self.prog.base_of(sid);
             let count = crate::program::adt_region_count(self.prog, base);
             if count == head.self_slots.len() && count != 0 {
                 let variances = self.rg.variance(self.prog, base);
-                for (i, &code) in head.self_slots.iter().enumerate() {
-                    if (code as usize) < head.lts.len() && variances[i] == regionck::Var::Co
-                        && head.self_slots.iter().filter(|&&other| other == code).count() == 1
+                let slots = head.self_slots.iter().copied().zip(variances.iter().copied());
+                for (code, variance) in slots.clone() {
+                    if (code as usize) < head.lts.len() && variance == regionck::Var::Co
+                        && !flexible.contains(&code)
+                        && slots.clone().all(|(other, variance)| other != code || variance == regionck::Var::Co)
                     {
                         flexible.push(code);
                     }
