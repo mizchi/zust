@@ -2671,14 +2671,19 @@ impl Session {
             }
         }
         prog.opt = self.opts.opt;
-        resolve_opaque(&mut prog, &src, &items)?;
-        // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`)
+        // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`, an
+        // attributed one (`#[allow(unused_imports)] use ..`), a renamed one (`var as get_var`); before the opaque
+        // return types' inference, whose bodies may call them)
         for it in &items[..user] {
             // (an item's first byte first: most are no `use`)
-            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p')) {
+            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p' | b'#')) {
                 continue;
             }
-            let text = src.get(it.start..it.end).unwrap_or("");
+            let mut text = src.get(it.start..it.end).unwrap_or("");
+            while let Some(rest) = text.strip_prefix("#[") {
+                let Some(close) = rest.find(']') else { break };
+                text = rest[close + 1..].trim_start();
+            }
             let text = text.strip_prefix("pub ").unwrap_or(text);
             let Some(rest) = text.strip_prefix("use ") else { continue };
             let rest = rest.trim_start();
@@ -2687,14 +2692,21 @@ impl Session {
                 let Some(list) = ["std::", "core::"].iter().find_map(|k| rest.strip_prefix(k)).and_then(|r| r.strip_prefix(m)).and_then(|r| r.strip_prefix("::")) else { continue };
                 let list = list.trim_end().trim_end_matches(';').trim();
                 let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
-                for name in list.split(',').map(str::trim) {
-                    // (not a renamed one, `read as r`, nor a module or a type)
-                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && name != "self" {
-                        prog.std_fn_imports.push((name.to_string(), m.to_string()));
+                for entry in list.split(',').map(str::trim) {
+                    // (`var as get_var`: the local name, the fn's own)
+                    let (orig, local) = match entry.split_once(" as ") {
+                        Some((o, l)) => (o.trim(), l.trim()),
+                        None => (entry, entry),
+                    };
+                    let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                    // (not a module or a type, nor `self`)
+                    if lower(orig) && lower(local) && orig != "self" && local != "_" {
+                        prog.std_fn_imports.push((local.to_string(), m.to_string(), orig.to_string()));
                     }
                 }
             }
         }
+        resolve_opaque(&mut prog, &src, &items)?;
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
         // `use` keyword's to its `;`)
         // (one search of the source first: most programs have no `use`)

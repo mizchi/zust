@@ -2937,12 +2937,15 @@ impl String {
     // (any range of usize, `s.replace_range(..n, "")` too (iana-time-zone))
     pub fn replace_range<R: RangeBounds<usize>>(&mut self, r: R, with: &str) {
         let b = self.as_bytes();
+        // (a bound past usize::MAX is out of range, as std's slice::range reports it: not wrapped to 0)
         let start = match r.start_bound() {
             Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, b.len()),
             Bound::Excluded(s) => *s + 1,
             Bound::Unbounded => 0,
         };
         let end = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, b.len()),
             Bound::Included(e) => *e + 1,
             Bound::Excluded(e) => *e,
             Bound::Unbounded => b.len(),
@@ -9099,6 +9102,10 @@ unsafe extern "C" {
 
 // `fs::read_link(p)`: the link's target, as a PathBuf (a target past 4096 bytes is cut, as the buffer)
 pub fn __exr_fs_read_link<P>(path: P) -> Result<PathBuf, IoError> {
+    // (a path with a NUL in it is InvalidInput, as std's: not the prefix before it)
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
     let c = __exr_c_path::<()>(path.__as_bytes());
     let mut buf: Vec<u8> = vec![0u8; 4096];
     let n = unsafe { __exr_readlink(c.as_ptr(), buf.as_mut_ptr(), 4096) };

@@ -1676,6 +1676,10 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
         return true;
     }
+    // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively)
+    if ["= str;", "= [", "=str;"].iter().any(|p| sc.has(p)) {
+        return true;
+    }
     if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
         return false;
     }

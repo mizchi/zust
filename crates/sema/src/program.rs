@@ -660,10 +660,10 @@ pub struct Program {
     /// the names the program's `use` declarations write (fn bodies' too): a value of one is imported, not undeclared,
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
-    /// std's free fns the program's top-level `use`s bring in by their names, with their module: `use
-    /// std::fs::{read_link, read_to_string};` gives (read_link, fs) and (read_to_string, fs), so a call of the bare
-    /// name is `fs::read_to_string`'s (iana-time-zone)
-    pub std_fn_imports: Vec<(String, String)>,
+    /// std's free fns the program's top-level `use`s bring in by their names, with their module and own name: `use
+    /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
+    /// std::env::var as get_var;` (get_var, env, var), so a call of the bare name is the module's fn (iana-time-zone)
+    pub std_fn_imports: Vec<(String, String, String)>,
     /// the fmt traits the program's `use` declarations import (fn bodies' too; of the whole program, not each
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
@@ -11654,11 +11654,14 @@ impl Program {
             }
         }
         // (a bare name a `use std::fs::{..}` / `use std::env::..` brought in: its module's)
-        if n == 1 && !p.global && !p.segs[0].args {
-            if let Some((_, m)) = self.std_fn_imports.iter().find(|(f, _)| *f == p.segs[0].name) {
+        // (a turbofish too, `read_to_string::<&str>(p)`, on the fn's segment, as the module's path takes it)
+        if n == 1 && !p.global {
+            if let Some((_, m, orig)) = self.std_fn_imports.iter().find(|(f, _, _)| *f == p.segs[0].name) {
                 let mut q = p.clone();
+                q.segs[0].name = orig.clone();
                 q.segs.insert(0, q.segs[0].clone());
                 q.segs[0].name = m.clone();
+                q.segs[0].args = false;
                 if let Some(r) = self.fn_by_p_inner(&q, self_sid) {
                     return Some(r);
                 }
