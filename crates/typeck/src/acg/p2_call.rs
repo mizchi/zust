@@ -279,17 +279,19 @@ impl Cx<'_> {
             return false;
         }
         let t = Ty::Struct(sid);
-        if self.prog.has_param(t) || has_hole(self.prog, t) || self.prog.method(sid, "deref").is_none() {
-            return false;
-        }
         // (an impl that fits by its self type but whose bounds do not hold of this instance, `impl<P: PrefilterI +
         // ?Sized> PrefilterI for Arc<P>` on an `Arc<dyn Strategy>` (regex-automata's `self.imp.strat.memory_usage()`):
-        // not this receiver's either)
+        // not this receiver's either; the bounds asked only of an impl with some)
         let fits = |c: u32| {
             let sg = &self.prog.sigs[c as usize];
-            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)])) && self.prog.impl_bounds_hold(c, t)
+            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]))
+                && (sg.generics.iter().all(|g| g.1.is_empty()) || self.prog.impl_bounds_hold(c, t))
         };
-        !fits(id) && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
+        // (the cheap answers first: most receivers' types have no Deref)
+        if !self.prog.has_deref(sid) || self.prog.has_param(t) || has_hole(self.prog, t) || fits(id) {
+            return false;
+        }
+        self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
     }
 
     fn other_instances_only(&self, id: u32, sid: u32) -> bool {
@@ -6437,6 +6439,13 @@ impl Cx<'_> {
                     let (size, align) = self.unsized_size_align(meta, *t);
                     let v = if self.prog.names[id as usize] == "__core_size_of_val" { size } else { align };
                     return Ok((Some(v), Ty::Usize));
+                }
+                // (of a sized type known here: its constant, no instance of the fn compiled (an Rc's counts, at its
+                // value's alignment, ask it on every access))
+                if !t.is_unsized() && !self.prog.has_param(*t) && !has_hole(self.prog, *t) && matches!(t, Ty::Struct(_)) {
+                    let (size, align) = self.prog.size_align(*t);
+                    let k = if self.prog.names[id as usize] == "__core_size_of_val" { size } else { align };
+                    return Ok((Some(self.b.ins().iconst(types::I64, k as i64)), Ty::Usize));
                 }
             }
         }
