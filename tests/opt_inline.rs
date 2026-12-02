@@ -8,6 +8,34 @@ use std::path::PathBuf;
 mod par;
 
 #[test]
+fn optimized_trait_object_results_keep_inferred_lifetimes() {
+    let src = r#"
+trait T<'a> {}
+struct S<U>(U);
+impl<'a, U: 'a> T<'a> for S<U> {}
+
+fn coerce<'a>(s: &'a S<u8>) -> &'a dyn T<'a> {
+    let object: &dyn T = s;
+    object
+}
+
+fn main() {
+    let s = S(5u8);
+    let _ = coerce(&s);
+    println!("ok");
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("drv2inl_dyn_bound_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = dir.join("probe");
+    zustc::session::build(src, &binary, true, None).unwrap();
+    let output = std::process::Command::new(&binary).output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ok\n");
+}
+
+#[test]
 fn inline_keeps_behavior() {
     let dir = std::env::temp_dir().join(format!("drv2inl_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

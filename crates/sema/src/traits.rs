@@ -122,6 +122,8 @@ pub struct TraitDb {
     /// fn pointer type, or one of its where clauses is of such a trait (regionck's trait obligations look only at
     /// bounds of these)
     pub lt_traits: crate::fxhash::FxSet<String>,
+    /// An impl's trait arguments carry region information used by trait-object coercions.
+    pub has_trait_arg_regions: bool,
     /// the program's traits an impl of which asks 'static of a type parameter, from a where clause under a binder on
     /// its GAT (`for<'a> T::Projected<'a>: MyTrait` with `type Projected<'a> where Self: 'a`: the driver's head
     /// `T: 'static`), and those an impl of which has a where clause of such a trait: their goals on types with
@@ -423,8 +425,9 @@ impl TraitDb {
             }
             let alias = aliased_head(p, s, &gn, user, &own);
             let head = s.impl_head.clone();
-            if head.is_some() {
+            if let Some(regions) = &head {
                 db.lt_traits.insert(tr.clone());
+                db.has_trait_arg_regions |= !regions.trait_lts.is_empty() || regions.trait_args.iter().any(|arg| !arg.is_empty());
             }
             db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, where_ok: s.where_types.is_empty(), assocs, alias, head });
         }

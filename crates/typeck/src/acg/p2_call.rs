@@ -6869,6 +6869,7 @@ impl Cx<'_> {
         } else {
             None
         };
+        let has_dyn_lifetimes = sig0.regions.as_deref().is_some_and(|r| !r.lts.is_empty());
         let mut dyn_bindings = Vec::new();
         for (k, ((v, t, sp), &pt)) in vals.into_iter().zip(&sig.params).enumerate() {
             // (a value coerced to a `dyn` type with the names of the parameters not known then (dyn_unmarked): the
@@ -6902,7 +6903,7 @@ impl Cx<'_> {
             };
             // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
             // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
-            let t = if self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp) { pt } else { t };
+            let t = if has_dyn_lifetimes && self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp, args, k, skip) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
@@ -6936,16 +6937,17 @@ impl Cx<'_> {
             }
             self.push_arg(&mut cv, v, t);
         }
+        let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
-            return self.c_call(target, &sig, cv, sret, span);
+            return self.c_call(target, &sig, cv, sret, span).map(|(v, _)| (v, result));
         }
         // (-O: 小さい prelude の関数は呼ばずに本体を展開する)
         if let Some(r) = self.try_inline(target, &sig, &cv)? {
             if let Some(a) = sret {
-                return Ok((Some(a), sig.ret));
+                return Ok((Some(a), result));
             }
-            return Ok((r, sig.ret));
+            return Ok((r, result));
         }
         // (the location of the method call that reaches target, written before the receiver and the arguments
         // were evaluated, may have been overwritten by a call among them)
@@ -6995,10 +6997,10 @@ impl Cx<'_> {
             return Ok(self.dead());
         }
         if let Some(a) = sret {
-            return Ok((Some(a), sig.ret));
+            return Ok((Some(a), result));
         }
         let r = self.b.inst_results(call).first().copied();
-        Ok((r, sig.ret))
+        Ok((r, result))
     }
 
     /// The scalars at the leaves of a C struct: (offset, float, size). None: a type C cannot take by value (an enum ..)
@@ -8426,7 +8428,7 @@ pub(crate) fn is_float_lit(e: &Expr) -> bool {
 }
 
 /// `Box::new(..)` (also `std::boxed::Box::new(..)`), in parentheses or not
-fn is_box_new(e: &Expr) -> bool {
+pub(super) fn is_box_new(e: &Expr) -> bool {
     match e {
         Expr::Paren(x) => is_box_new(x),
         Expr::Call(f, _) => matches!(&**f, Expr::Path(None, p) if p.segs.len() >= 2 && p.segs[p.segs.len() - 2].name == "Box" && p.segs[p.segs.len() - 1].name == "new"),
