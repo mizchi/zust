@@ -11699,6 +11699,10 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
             if (comparable || header.is_some())
                 && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
                 && at.len() == bt.len()
+                // The method region graph cannot represent lifetimes bound
+                // inside a trait argument's function pointer.
+                && !at.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
+                && !bt.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
                 && at.iter().zip(&bt).all(|(a, b)| {
                     if a.kind != crate::parse::TokKind::Lifetime || b.kind != crate::parse::TokKind::Lifetime {
                         return a.text == b.text;

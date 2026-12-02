@@ -8539,6 +8539,21 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
 }
 
 #[test]
+fn trait_object_method_comparison_keeps_nested_binders() {
+    let src = "trait T<A> {} struct S;\ntrait M { fn f<'a>(&self, x: &dyn T<for<'b> fn(&'b u8, &'a u8)>); }\nimpl M for S { fn f<'a>(&self, _: &dyn T<for<'b> fn(&'a u8, &'b u8)>) {} }\nfn main() {}";
+    errors_at(src, &[(3, "incompatible type")], "a function pointer binder cannot exchange its region with a method lifetime");
+    errors_at(&src.replace("fn(&'a u8, &'b u8)", "fn(&'b u8, &'a u8)"), &[], "identical nested binders agree");
+}
+
+#[test]
+fn trait_object_coercions_keep_concrete_reborrow_regions() {
+    let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
+    errors_at(&format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[], "a reborrow keeps the concrete source lifetime");
+    errors_at(&format!("{header}fn f<'o, 'a>(s: &'o &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = &**s; x }}\nfn main() {{}}"), &[], "a nested reborrow finds the same concrete source lifetime");
+    errors_at(&format!("{header}fn f<'o, 'a, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a reborrow cannot change the concrete source lifetime");
+}
+
+#[test]
 fn trait_objects_in_legacy_methods_use_impl_header_regions() {
     let src = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'q, 'p> Tr<'p, 'q> for S { fn f(&self, _: &Obj<'p>) {} }\nfn main() {}";
     let errors = check_ed(src, 2018);

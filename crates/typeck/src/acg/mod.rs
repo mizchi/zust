@@ -2184,12 +2184,9 @@ impl Cx<'_> {
         if segments.clone().any(|part| part.is_empty() || !part.chars().all(|c| c == '_' || c.is_alphanumeric())) { return None; }
         // The solver indexes the last segment of the resolved (possibly flattened) trait path.
         let trait_name = segments.last()?;
-        let local = match source {
-            Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)),
-            _ => None,
-        };
+        let local = self.dyn_coercion_source_local(source);
         // The inferred expression type may already include the destination coercion.
-        let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
+        let source_ty = local.map(|(_, t, _)| t).or_else(|| self.peek(source));
         let concrete = source_ty.filter(|&ty| same_dyn_owner(self.prog, target, ty)
                 || matches!((target, ty), (Ty::Ref(false, _), Ty::Ref(true, _)) | (Ty::Ptr(false, _), Ty::Ptr(true, _))))
             .and_then(|ty| dyn_owner_inner(self.prog, ty)).filter(|ty| !matches!(ty, Ty::Dyn(_)))
@@ -2220,8 +2217,7 @@ impl Cx<'_> {
         let Some(head) = clause.head.as_ref() else { return None };
         if !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
         if head.trait_lts.is_empty() && head.trait_args.iter().all(Vec::is_empty) { return None; }
-        let source_slots = local.and_then(|(loc, ty)| {
-            let offset = usize::from(matches!(ty, Ty::Ref(..)));
+        let source_slots = local.and_then(|(loc, _, offset)| {
             let slots = self.rg.locals.get(&loc)?.get(offset..)?;
             (slots.len() == head.self_slots.len()).then_some(slots)
         });
@@ -2320,6 +2316,39 @@ impl Cx<'_> {
             target
         };
         Some(DynCoercion { ty, groups, bounds })
+    }
+
+    /// Find the concrete local and the offset of its pointee's regions.
+    /// A new borrow contributes no slot to the local's existing region tree.
+    fn dyn_coercion_source_local(&self, source: &Expr) -> Option<(Loc, Ty, usize)> {
+        let local = |e| {
+            let Expr::Path(None, path) = strip_paren(e) else { return None };
+            self.lookup(ident_of(path)?)
+        };
+        let Expr::Ref(mutable, referent) = source else {
+            let (loc, ty) = local(source)?;
+            return Some((loc, ty, usize::from(matches!(ty, Ty::Ref(..)))));
+        };
+        let mut operand = strip_paren(referent);
+        let mut derefs = 0;
+        while let Expr::Unary(op, inner, _) = operand {
+            if op != "*" { return None; }
+            derefs += 1;
+            operand = strip_paren(inner);
+        }
+        let (loc, mut ty) = local(operand)?;
+        let mut offset = 0;
+        for _ in 0..derefs {
+            ty = match ty {
+                Ty::Ref(_, inner) => {
+                    offset += 1;
+                    *inner
+                }
+                Ty::Ptr(_, inner) | Ty::Box(inner) => *inner,
+                _ => return None,
+            };
+        }
+        Some((loc, Ty::Ref(*mutable, intern(ty)), offset))
     }
 
     fn inferred_dyn_coercion_matches(&mut self, e: &Expr, t: Ty, want: Ty) -> bool {
