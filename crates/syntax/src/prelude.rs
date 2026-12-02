@@ -1491,6 +1491,7 @@ fn box_from_path(src: &str) -> bool {
 }
 
 fn has_fmt_write(source: &str) -> bool {
+    if !crate::lexer::may_have_fmt_write(source) { return false; }
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);

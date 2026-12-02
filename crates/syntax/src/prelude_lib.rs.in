@@ -9768,8 +9768,13 @@ fn __exr_out_bytes<G>(buf: &[u8]) -> Result<usize, IoError> {
     result
 }
 
+unsafe extern "C" {
+    #[link_name = "stdout"]
+    static __EXR_C_STDOUT: *mut u8;
+}
+
 fn __exr_out_flush<G>() -> Result<(), IoError> {
-    if unsafe { __exr_fflush(core::ptr::null_mut()) } == 0 {
+    if unsafe { __exr_fflush(__EXR_C_STDOUT) } == 0 {
         Ok(())
     } else {
         Err(IoError::last_os_error())
