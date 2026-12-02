@@ -1680,6 +1680,11 @@ impl Cx<'_> {
                 (_, Some(r)) => self.into_bound_target(recv, r).or(target),
                 _ => target,
             };
+            // (a fn pointer with nothing expected of it, `foo().into()(&())` of an `impl Into<for<'a> fn(&'a ())>`:
+            // std's only impl for it, into itself)
+            if let (None, Some(r @ Ty::Fn(_))) = (target, rt) {
+                return self.expr(recv, Some(r));
+            }
             if !recv_own {
                 match target {
                     // `"msg".into()` / `e.into()` → Box<dyn Error>

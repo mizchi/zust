@@ -8671,3 +8671,21 @@ fn part108_higher_ranked_object_subtypes_returned() {
     errors_at("fn id<'c, 'b>(f: &'c &'b dyn Fn(&i32)) -> &'c &'b dyn Fn(&'static i32) {\n    f\n}\nfn main() {}\n", &[], "subtype");
     errors_at("fn id<'c, 'b>(f: &'c &'b dyn Fn(&'static i32)) -> &'c &'b dyn Fn(&i32) {\n    f\n}\nfn main() {}\n", &[(2, "mismatched types")], "supertype");
 }
+
+#[test]
+fn part109_self_literals_in_closures() {
+    // (`Self { .. }` in a closure of an impl's method is of the impl's self type, its lifetime the impl's: a value of
+    // the closure's parameter's invariant lifetime in its field is "lifetime may not live long enough" both ways
+    // (borrowck/issue-102209.rs), as rustc 1.97 reports at line 7; `N { .. }` takes the parameter's lifetime)
+    let pre = "use std::marker::PhantomData;\npub struct B<'b> {\n    p: PhantomData<&'b mut &'b mut ()>,\n}\npub struct N<'n> {\n    p: PhantomData<&'n mut &'n mut ()>,\n}\nfn with<R, F: FnOnce(B<'_>) -> R>(f: F) -> R {\n    f(B { p: PhantomData })\n}\n";
+    errors_at(&format!("{pre}impl<'n> N<'n> {{\n    pub fn a(&self) -> u8 {{\n        with(|b| {{\n            let _n = Self {{ p: b.p }};\n            0\n        }})\n    }}\n}}\nfn main() {{}}\n"), &[(14, "lifetime may not live long enough")], "self");
+    errors_at(&format!("{pre}impl<'n> N<'n> {{\n    pub fn a(&self) -> u8 {{\n        with(|b| {{\n            let _n = N {{ p: b.p }};\n            0\n        }})\n    }}\n}}\nfn main() {{}}\n"), &[], "named");
+}
+
+#[test]
+fn part109_aliases_with_type_parameters() {
+    // (`type BF<'a, T> = Option<Box<dyn Fn(T) + 'a>>` written `BF<'a, A>`: its object's lifetime is 'a, so a closure
+    // returned as a `Box<dyn FnOnce() -> ..>` ('static) that holds one is "lifetime may not live long enough", as
+    // rustc 1.97 reports at line 4)
+    errors_at("type BF<'a, T> = Option<Box<dyn Fn(T) + 'a>>;\nfn e<'a, A: 'a>(v: &'a u8) -> Box<dyn FnOnce() -> BF<'a, A>> {\n    let fut: BF<'a, A> = Some(Box::new(move |_x: A| { let _ = v; }));\n    Box::new(move || fut)\n}\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "generic");
+}
