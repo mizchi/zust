@@ -2257,8 +2257,10 @@ impl Cx<'_> {
                 };
                 let f0 = self.bk.frames.last().map(|f| f.len());
                 let (v, from) = self.expr(x, hint)?;
-                // (a cast to a number holds nothing of what x borrows: `r as *mut _ as usize` does not keep r's loans)
-                if to.is_int() || to.is_float() || matches!(to, Ty::Bool | Ty::Char) {
+                // (a cast to a number holds nothing of what x borrows: `r as *mut _ as usize` does not keep r's loans;
+                // nor one to a raw pointer, which the borrow check does not follow: `&(f(&mut r) as *mut _)` and then
+                // `&mut r.0`, mir/mir_autoderef.rs)
+                if to.is_int() || to.is_float() || matches!(to, Ty::Bool | Ty::Char | Ty::Ptr(..)) {
                     if let (Some(n), Some(f)) = (f0, self.bk.frames.last_mut()) {
                         f.truncate(n);
                     }
