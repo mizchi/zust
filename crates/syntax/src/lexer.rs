@@ -1422,6 +1422,9 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
             "use {std::sync::atomic}; fn main() { atomic::spin_loop_hint(); }",
             "use std /* module */ ::sync::atomic; fn main() { atomic::spin_loop_hint(); }",
             "use/* imports */ std::sync::atomic; fn main() { atomic::spin_loop_hint(); }",
+            "use std::*; use sync::atomic; fn main() { atomic::spin_loop_hint(); }",
+            "mod exports { pub use std::*; } use exports::*; use sync::atomic; fn main() { atomic::spin_loop_hint(); }",
+            "use std::sync::atomic; use atomic as a; use a::spin_loop_hint; fn main() { spin_loop_hint(); }",
         ] {
             let out = super::rename_module_collisions_in(src, &[]).unwrap();
             assert!(out.contains("fn main() { std::sync::atomic::spin_loop_hint(); }"), "{out}");
@@ -5515,7 +5518,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             // a module of that name (whose re-exports the path may go on through, `common::inner` with `pub use
             // crate::local::inner;` in it), or a type. Another crate's module of the name, which the root of the source
             // holds, is none of the crate's; a fn of the name is a value)
-            if !ext_alias.is_empty() && rest.len() == segs.len() {
+            if !ext_alias.is_empty() && !rest.is_empty() && rest.len() == segs.len() {
                 let own = |m: usize| !(crate_root(from) == usize::MAX && in_crate(m));
                 let mut first = base.clone();
                 first.push(segs[0].clone());
@@ -5625,7 +5628,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         let block = block_of[k];
         let lead = use_lead(k);
         for (i, (path, local)) in items.into_iter().enumerate() {
-            if uses_spin_hint && !matches!(local.as_slice(), b"*" | b"_") && path.len() >= 2 {
+            if uses_spin_hint && !matches!(local.as_slice(), b"*" | b"_") && !path.is_empty() {
                 sync_uses.push((k, path.clone(), local.clone(), selfs.contains(&i)));
             }
             if uses_atomic && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
@@ -5974,13 +5977,24 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     // Follow sync and atomic imports through both explicit aliases and visible globs.
     let module_block = |sc: usize| if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
     let mut sync_globs: LMap<usize, Vec<(usize, bool)>> = LMap::default();
+    let mut std_root_globs: LMap<usize, Vec<(&[u8], bool)>> = LMap::default();
     if uses_spin_hint {
         for (sc, at, path, public, leading) in &glob_uses {
-            if let Some(target) = resolve_path(*sc, path, *at, &sync_names, *leading) {
+            let source = resolve_path(*sc, path, *at, &sync_names, *leading);
+            if let [root] = path.as_slice() && matches!(root.as_slice(), b"std" | b"core")
+                && (*leading || source.is_none())
+            {
+                std_root_globs.entry(block_of[*at]).or_default().push((root, *public));
+            } else if let Some(target) = source {
                 sync_globs.entry(block_of[*at]).or_default().push((target, *public));
             }
         }
     }
+    let std_glob_sync = |block, name: &[u8], within| {
+        if name != b"sync" { return None; }
+        let (root, _) = std_root_globs.get(&block)?.iter().find(|(_, public)| within || *public)?;
+        Some(vec![root.to_vec(), b"sync".to_vec()])
+    };
     type SyncAliases = LMap<(usize, Vec<u8>), (Vec<Vec<u8>>, bool)>;
     let glob_alias = |viewer: usize, mut providers: Vec<usize>, name: &[u8], names: &Names<'_>, aliases: &SyncAliases| {
         let mut visited = LSet::default();
@@ -6001,6 +6015,10 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 || names.def_ns.get(&(module, name.to_vec())).is_some_and(|ns| ns & NS_TYPE != 0)
             {
                 continue;
+            }
+            if let Some(path) = std_glob_sync(block, name, visible) {
+                if found.as_ref().is_some_and(|other| other[1..] != path[1..]) { return None; }
+                if found.is_none() { found = Some(path); }
             }
             providers.extend(sync_globs.get(&block).into_iter().flatten().filter_map(|&(target, public)| {
                 (visible || public).then_some(target)
@@ -6044,7 +6062,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 let modules = sync_globs.get(&block)?.iter().map(|&(target, _)| target).collect();
                 glob_alias(sc, modules, first, names, aliases)
             };
-            if let Some(mut full) = direct.or_else(from_glob) {
+            let from_std = || {
+                let path = std_glob_sync(block, first, true)?;
+                let local_type = block == own && (names.child(sc, sc, first).is_some()
+                    || def_ns.get(&(sc, first.clone())).is_some_and(|ns| ns & NS_TYPE != 0));
+                (!local_type).then_some(path)
+            };
+            if let Some(mut full) = direct.or_else(from_glob).or_else(from_std) {
                 full.extend_from_slice(tail);
                 return Some(full);
             }
@@ -6072,7 +6096,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     if !explicit_atomic_imports.is_empty() {
         for (at, path, local, self_item) in &sync_uses {
             let sc = scope_of(*at);
-            if block_of[*at] != module_block(sc) || !pub_before(&toks, s, *at) { continue; }
+            if path.len() < 2 || block_of[*at] != module_block(sc) || !pub_before(&toks, s, *at) { continue; }
             let (name, parent) = path.split_last().unwrap();
             if let Some(module) = resolve_path(sc, parent, *at, &sync_names, use_lead(*at)) {
                 let want = if *self_item { NS_TYPE } else { NS_ANY };
@@ -6242,7 +6266,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)
             let own = def_set.contains(&(sc, local.clone()));
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
-                && (!mpath.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
+                && (!path.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
             //  path, so a bare `from_ref(r)` is slice's, not ptr's)
@@ -6265,7 +6289,14 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     full.extend_from_slice(seg);
                 }
                 // (a `self` entry, `use std::io::{self as sio};`, the module only: no macro)
-                let ns = if shadows {
+                let std_sync_module = match path.as_slice() {
+                    [_, sync] => sync == b"sync",
+                    [_, sync, atomic] => sync == b"sync" && atomic == b"atomic",
+                    _ => false,
+                };
+                let ns = if std_sync_module {
+                    NS_TYPE
+                } else if shadows {
                     shadow_ns
                 } else if own && !by_path {
                     NS_MACRO

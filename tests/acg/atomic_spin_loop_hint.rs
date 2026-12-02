@@ -34,6 +34,8 @@ fn main() {
     local_std_root::run();
     enum_variant_shadow::run();
     forwarded_value::run();
+    std_root_glob::run();
+    single_segment_alias::run();
 }
 
 fn imported() {
@@ -308,5 +310,27 @@ mod forwarded_value {
     pub fn run() {
         let _: () = atomic::spin_loop_hint();
         assert_eq!(atomic(), 53);
+    }
+}
+
+mod std_root_glob {
+    mod exported {
+        pub use std::*;
+    }
+    use exported::*;
+    use sync::atomic;
+
+    pub fn run() {
+        let _: () = atomic::spin_loop_hint();
+    }
+}
+
+mod single_segment_alias {
+    use std::sync::atomic;
+    use atomic as alias;
+    use alias::spin_loop_hint;
+
+    pub fn run() {
+        let _: () = spin_loop_hint();
     }
 }
