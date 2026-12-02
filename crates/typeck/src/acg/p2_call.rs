@@ -2787,6 +2787,7 @@ impl Cx<'_> {
             // (not `NonNull::as_ref`'s, whose result is of a lifetime of its own (bk_ret_from); and for Rg::holders only:
             // what such a result must outlive is reported where it is returned, as before)
             let exact = !user
+                && self.rg_on()
                 && matches!(recv_ty, Ty::Ref(..))
                 && self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
                 && self.prog.method(sid, "next").is_none()
