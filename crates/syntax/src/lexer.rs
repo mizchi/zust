@@ -1431,6 +1431,20 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
         assert!(out.contains("std::sync::atomic::spin_loop_hint(); atomic();"), "{out}");
 
+        let src = "use std::sync::atomic::*; trait Tr<const N: u32> {} struct S; impl Tr<{ const fn spin_loop_hint() -> u32 { 7 } spin_loop_hint() }> for S {} fn main() { spin_loop_hint(); }";
+        let out = super::rename_module_collisions_in(src, &[]).unwrap();
+        assert!(out.contains("{ 7 } spin_loop_hint() }> for S"), "{out}");
+        assert!(out.contains("fn main() { std::sync::atomic::spin_loop_hint(); }"), "{out}");
+
+        let src = "use std::sync::atomic::*; fn main() { struct spin_loop_hint<T> where T: Fn() { f: T } spin_loop_hint(); }";
+        let out = super::rename_module_collisions_in(src, &[]).unwrap();
+        assert!(out.contains("{ f: T } std::sync::atomic::spin_loop_hint();"), "{out}");
+
+        let src = "use std::sync::atomic::*; fn main() { spin_loop_hint(); { unsafe extern \"C\" { fn spin_loop_hint() -> i32; } let _: i32 = unsafe { spin_loop_hint() }; } }";
+        let out = super::rename_module_collisions_in(src, &[]).unwrap();
+        assert!(out.contains("unsafe { spin_loop_hint() };"), "{out}");
+        assert!(out.contains("fn main() { std::sync::atomic::spin_loop_hint();"), "{out}");
+
         let src = "mod a { fn spin_loop_hint() {} struct S; impl S { fn spin_loop_hint() {} fn run() { spin_loop_hint(); } } } mod b { fn spin_loop_hint() {} }";
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
         assert!(out.contains("fn spin_loop_hint() {} fn run() { a__spin_loop_hint(); }"), "{out}");
@@ -4277,6 +4291,21 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
         let after_path = |k: usize| {
+            // The module pass can qualify an imported atomic hint before this
+            // pass lifts a same-named item out of the block.
+            let atomic = if k >= 3 && tok(k) == b"spin_loop_hint" && tok(k - 3) == b"atomic"
+                && is_sym(k - 1, b":") && is_sym(k - 2, b":")
+            {
+                k - 3
+            } else {
+                k
+            };
+            if atomic >= 6 && tok(atomic) == b"atomic" && tok(atomic - 3) == b"sync"
+                && matches!(tok(atomic - 6), b"std" | b"core")
+                && [1, 2, 4, 5].into_iter().all(|offset| is_sym(atomic - offset, b":"))
+            {
+                return true;
+            }
             let b = s[..toks[k].1].trim_ascii_end();
             if let Some(p) = b.strip_suffix(b"::") {
                 let p = p.trim_ascii_end();
@@ -5496,6 +5525,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             if let Some(i) = hit {
                 return Some(i);
             }
+            if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") {
+                let mut first = base.clone();
+                first.push(rest[0].clone());
+                if mod_of_path.contains_key(&first) {
+                    return None;
+                }
+            }
             if !croot.is_empty() {
                 let mut rel = croot.clone();
                 rel.extend(rest.iter().cloned());
@@ -5684,6 +5720,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                         && matches!(&s[toks[j - 1].1..start], b"-" | b"=");
                     if !arrow { angle += 1; }
                 }
+                b'<' if angle == 0 => return false,
                 b'<' => angle -= 1,
                 // Skip brace groups in a const generic argument in the impl header.
                 b'}' if angle > 0 => {
@@ -5701,58 +5738,6 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         }
         assoc
     }
-    // A block's own item takes precedence over a standard glob in its namespace.
-    if uses_atomic {
-        for at in 1..toks.len() {
-            let imported_ns = match tok(at) { b"atomic" => NS_TYPE, b"spin_loop_hint" => NS_VALUE, _ => continue };
-            let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
-            if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
-            if tok(kw) == b"const" {
-                // A const generic starts after '<' or ',', possibly after attributes.
-                let mut start = kw;
-                while start > 0 && is_sym(start - 1, b']') {
-                    let mut open = start - 1;
-                    let mut depth = 1usize;
-                    while open > 0 && depth != 0 {
-                        open -= 1;
-                        if is_sym(open, b']') { depth += 1; }
-                        if is_sym(open, b'[') { depth -= 1; }
-                    }
-                    if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
-                    start = open - 1;
-                }
-                if start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b',')) { continue; }
-            }
-            let ns = match tok(kw) {
-                b"fn" | b"const" | b"static" => NS_VALUE,
-                b"struct" => {
-                    let mut depth = 0;
-                    let mut q = at + 1;
-                    while q < toks.len() {
-                        match tok(q) {
-                            b"<" => depth += 1,
-                            b">" if q == 0 || tok(q - 1) != b"-" => depth -= 1,
-                            b"{" | b"(" | b";" if depth == 0 => break,
-                            _ => {}
-                        }
-                        q += 1;
-                    }
-                    if q < toks.len() && is_sym(q, b'{') { NS_TYPE } else { NS_ANY }
-                }
-                _ => NS_TYPE,
-            };
-            let block = block_of[at];
-            if block != usize::MAX && is_assoc_body(&toks, s, block) { continue; }
-            if ns & imported_ns != 0 { named_atomic_imports.insert((block, tok(at).to_vec())); }
-            let sc = scope_of(at);
-            if let Some(&end) = close_at.get(&block) && (sc == usize::MAX || mods[sc].1 != block) {
-                block_imports.push((block, end, tok(at).to_vec(), tok(at).to_vec(), sc, ns));
-            }
-        }
-    }
-    // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a
-    //  struct / union both (a tuple struct's constructor); one defined twice under a name, both)
-    let mut def_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     let item_ns = |kw: usize, name: usize| {
         if is_id(kw, b"fn") || is_id(kw, b"const") || is_id(kw, b"static") {
             NS_VALUE
@@ -5785,6 +5770,47 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             NS_ANY
         }
     };
+    // A block's own item takes precedence over a standard glob in its namespace.
+    if uses_atomic {
+        for at in 1..toks.len() {
+            let imported_ns = match tok(at) { b"atomic" => NS_TYPE, b"spin_loop_hint" => NS_VALUE, _ => continue };
+            let kw = if at >= 2 && tok(at - 1) == b"mut" { at - 2 } else { at - 1 };
+            if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
+            if tok(kw) == b"const" {
+                // A const generic starts after '<' or ',', possibly after attributes.
+                let mut start = kw;
+                while start > 0 && is_sym(start - 1, b']') {
+                    let mut open = start - 1;
+                    let mut depth = 1usize;
+                    while open > 0 && depth != 0 {
+                        open -= 1;
+                        if is_sym(open, b']') { depth += 1; }
+                        if is_sym(open, b'[') { depth -= 1; }
+                    }
+                    if depth != 0 || open == 0 || !is_sym(open - 1, b'#') { break; }
+                    start = open - 1;
+                }
+                if start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b',')) { continue; }
+            }
+            let ns = if is_id(kw, b"mod") { NS_TYPE } else { item_ns(kw, at) };
+            let mut block = block_of[at];
+            if block != usize::MAX && is_assoc_body(&toks, s, block) { continue; }
+            // A foreign declaration binds its name outside the extern braces.
+            if block > 0 && block != usize::MAX && (is_id(block - 1, b"extern")
+                || block > 1 && toks[block - 1].0 == 2 && is_id(block - 2, b"extern"))
+            {
+                block = block_of[block];
+            }
+            if ns & imported_ns != 0 { named_atomic_imports.insert((block, tok(at).to_vec())); }
+            let sc = scope_of(at);
+            if let Some(&end) = close_at.get(&block) && (sc == usize::MAX || mods[sc].1 != block) {
+                block_imports.push((block, end, tok(at).to_vec(), tok(at).to_vec(), sc, ns));
+            }
+        }
+    }
+    // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a
+    //  struct / union both (a tuple struct's constructor); one defined twice under a name, both)
+    let mut def_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     for d in &defs {
         let kw = if d.2 >= 2 && is_id(d.2 - 1, b"mut") { d.2 - 2 } else { d.2.saturating_sub(1) };
         let ns = item_ns(kw, d.2);
@@ -5986,6 +6012,20 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 && (leading || resolve_path(sc, &path[..1], at, names, false).is_none())).then(|| path.to_vec());
         }
         if leading { return None; }
+        let own = module_block(sc);
+        let mut block = block_of[at];
+        loop {
+            if block_alias.iter().chain(&block_mods).any(|b| b.0 == block && b.2 == *first && b.4 == sc)
+                || first == b"atomic" && named_atomic_imports.contains(&(block, first.clone()))
+            {
+                break;
+            }
+            if let Some((full, _)) = aliases.get(&(block, first.clone())) {
+                return Some([full.as_slice(), tail].concat());
+            }
+            if block == own || block == usize::MAX { break; }
+            block = block_of[block];
+        }
         for cut in (1..path.len()).rev() {
             if let Some(m) = resolve_path(sc, &path[..cut], at, names, false) {
                 let mut full = glob_alias(sc, vec![m], &path[cut], names, aliases)?;
@@ -5993,8 +6033,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 return Some(full);
             }
         }
-        let own = module_block(sc);
-        let mut block = block_of[at];
+        block = block_of[at];
         loop {
             let direct = aliases.get(&(block, first.clone())).map(|(full, _)| full.clone());
             let from_glob = || {
@@ -6472,8 +6511,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     for r in &renamed {
         interest.insert(name_hash(&r.1));
     }
+    fn bare_name(name: &[u8]) -> &[u8] {
+        name.strip_suffix(b"#t").or_else(|| name.strip_suffix(b"#v")).unwrap_or(name)
+    }
     for (_, name, _) in &imports {
-        interest.insert(name_hash(name.strip_suffix(b"#t").or_else(|| name.strip_suffix(b"#v")).unwrap_or(name)));
+        interest.insert(name_hash(bare_name(name)));
     }
     for i in &block_imports {
         interest.insert(name_hash(&i.2));
@@ -6486,8 +6528,8 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         let renamed_names: Vec<&[u8]> = renamed
             .iter()
             .map(|r| r.1.as_slice())
-            .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| i.1.as_slice()))
-            .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| i.2.as_slice()))
+            .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| bare_name(&i.1)))
+            .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| bare_name(&i.2)))
             .collect();
         local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false);
     }
@@ -6512,12 +6554,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 if out[k] || toks[k].0 != 0 { continue; }
                 let kw = tok(k);
                 let base_type = matches!(kw, b"enum" | b"trait" | b"type" | b"union");
-                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases);
+                let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
+                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type);
                 let value_item = has_value_aliases && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
-                let ty = base_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
+                let ty = base_type || atomic_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
                 let value = value_item && value_variant_aliases.contains(tok(name))
                     // A const generic is scoped to its own item.
                     && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
@@ -6682,6 +6725,31 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         } else {
             NS_ANY
         };
+        // An imported standard module has no source module ID. Honor its lexical
+        // binding before falling back to a same-named module at the crate root.
+        if !leading && segs.len() == 2 && segs[1] == b"spin_loop_hint" {
+            let first = segs[0].as_slice();
+            let binding = block_imports.iter().filter(|b| {
+                b.0 < k && k < b.1 && b.2 == first && b.4 == sc && b.5 & NS_TYPE != 0
+            }).max_by_key(|b| b.0);
+            let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
+                b.0 < k && k < b.1 && b.2 == first && b.4 == sc
+            }).map(|b| b.0).max();
+            let selected = if let Some(binding) = binding {
+                source_block.is_none_or(|block| block < binding.0).then(|| binding.3.clone())
+            } else if source_block.is_none() && names.child(sc, sc, first).is_none() {
+                names.lookup_type(sc, first)
+            } else {
+                None
+            };
+            if let Some(path) = selected.filter(|path| {
+                matches!(path.as_slice(), b"std::sync::atomic" | b"core::sync::atomic")
+            }) {
+                repl.push((k, k, path));
+                k = j + 1;
+                continue;
+            }
+        }
         if segs.len() >= 2 {
             // 接頭辞のいちばん長いモジュールから見る
             let mut done = false;
@@ -7118,6 +7186,9 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
                     continue;
                 }
                 if is_id(t) && tk(t) == alias.as_slice() && is_sym(t + 1, b':') && is_sym(t + 2, b':') && !(t >= 2 && is_sym(t - 1, b':') && is_sym(t - 2, b':')) && !(t >= 1 && is_sym(t - 1, b'.')) {
+                    // Atomic hint paths need type-namespace resolution. The
+                    // last segment of the import alone cannot identify a module.
+                    if t + 3 < toks.len() && tk(t + 3) == b"spin_loop_hint" { continue; }
                     reps.push((t, text.clone(), hi - lo));
                 }
             }

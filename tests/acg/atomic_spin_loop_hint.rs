@@ -37,7 +37,7 @@ fn main() {
 
 fn imported() {
     use core::sync::atomic::{self};
-    atomic::spin_loop_hint();
+    let _: () = atomic::spin_loop_hint();
     std::sync::atomic::spin_loop_hint();
     run(spin);
     run(core::sync::atomic::spin_loop_hint);
@@ -54,6 +54,13 @@ fn through_glob() {
     {
         fn spin_loop_hint() -> u32 { 9 }
         assert_eq!(spin_loop_hint(), 9);
+    }
+    {
+        unsafe extern "C" {
+            #[link_name = "getpid"]
+            fn spin_loop_hint() -> i32;
+        }
+        assert!(unsafe { spin_loop_hint() } > 0);
     }
 }
 
@@ -90,7 +97,7 @@ mod value_and_module_imports {
     use std::sync::*;
 
     pub fn run() {
-        atomic::spin_loop_hint();
+        let _: () = atomic::spin_loop_hint();
         assert_eq!(atomic(), 17);
     }
 }
@@ -114,8 +121,8 @@ mod chained_standard_imports {
     use atomic::spin_loop_hint as hint;
 
     pub fn run() {
-        hint();
-        atomic::spin_loop_hint();
+        let _: () = hint();
+        let _: () = atomic::spin_loop_hint();
         {
             use core::sync as threaded;
             use threaded::atomic::*;
@@ -128,7 +135,7 @@ mod imported_module_shadowed_by_a_type {
     use std::sync::atomic;
 
     pub fn run() {
-        atomic::spin_loop_hint();
+        let _: () = atomic::spin_loop_hint();
         {
             struct atomic;
             impl atomic {
@@ -236,6 +243,8 @@ mod split_namespaces {
         spin_loop_hint();
         let n: spin_loop_hint = 7;
         assert_eq!(n, 7);
+        let spin_loop_hint: fn() -> u32 = || 13;
+        assert_eq!(spin_loop_hint(), 13);
     }
 }
 
