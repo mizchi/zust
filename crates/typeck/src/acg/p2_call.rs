@@ -2955,6 +2955,16 @@ impl Cx<'_> {
         let call_pos = if defer_unsafe { msp.start } else { SP };
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
         self.peek_ret = peek0;
+        // (the prelude's AsRef / AsMut / Borrow / BorrowMut are declared by name only, `fn as_ref(&self) -> &Self`: of a
+        // placeholder whose bound writes the target, `L: AsRef<Target>`, the result is a `&Target`, as std's (either's
+        // `for_both!(self, inner => inner.as_ref())`). The placeholder's instance is not run: the pointer is as good)
+        let r = match r {
+            Ok((v, Ty::Ref(m, _))) if self.prog.is_placeholder(sid) => match self.name_only_conv(sid, id) {
+                Some(x) => Ok((v, Ty::Ref(m, intern(x)))),
+                None => r,
+            },
+            r => r,
+        };
         // (used there, by the callee's drop of it, so its loans are live while the arguments are made)
         if let Some(h) = consumed_holder {
             self.bk_drop_held(&[h], SP);
@@ -3096,6 +3106,25 @@ impl Cx<'_> {
             let by_ref = tr.starts_with('&');
             decls(tr.trim_start_matches('&'))?.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name) && (!by_ref || self.prog.recv_code(d) == 1))
         })
+    }
+
+    /// The target of a placeholder's bound of a conversion trait the prelude declares by name only (`AsRef<X>`, `AsMut<X>`,
+    /// `Borrow<X>`, `BorrowMut<X>`) whose method fn id is: X
+    fn name_only_conv(&self, sid: u32, id: u32) -> Option<Ty> {
+        let tr = match self.prog.names[id as usize].as_str() {
+            "AsRef::as_ref" => "AsRef",
+            "AsMut::as_mut" => "AsMut",
+            "Borrow::borrow" => "Borrow",
+            "BorrowMut::borrow_mut" => "BorrowMut",
+            _ => return None,
+        };
+        if !self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        match self.placeholder_bound_targs(sid, tr)?.as_slice() {
+            [Some(x)] => Some(*x),
+            _ => None,
+        }
     }
 
     /// The type arguments the bound of placeholder sid on trait tr writes (`FnLike<&'a isize, u8>`: `&isize`, `u8`),
@@ -7248,6 +7277,20 @@ impl Cx<'_> {
             Expr::Call(f, _) => {
                 let (id, _) = self.callee(f)?;
                 self.declared_ret(id)
+            }
+            // (`x.clone()` of a value of a type parameter a bound makes Clone (or Copy): a value of it, as rustc's
+            // `<T as Clone>::clone`, so `let mut acc = base.clone(); acc.checked_mul(&base)` calls the bound's method
+            // too (num-traits' checked_pow), not u8's inherent one)
+            // (of a `T` or a `&T`: through `&&T` it is `&T`'s clone, a `&T`)
+            Expr::MethodCall(r, m, _, margs, _) if m == "clone" && margs.is_empty() && matches!(self.gen_ty(r, depth + 1), Some(Ty::Param(_) | Ty::Ref(_, Ty::Param(_)))) => {
+                let i = match self.gen_ty(r, depth + 1)? {
+                    Ty::Param(i) => i,
+                    Ty::Ref(_, &Ty::Param(i)) => i,
+                    _ => return None,
+                };
+                let gens = &self.prog.sigs.get(self.root as usize)?.generics;
+                let bs = &gens.get(i as usize)?.1;
+                bs.iter().any(|b| matches!(b.trim().rsplit("::").next(), Some("Clone" | "Copy"))).then_some(Ty::Param(i))
             }
             Expr::MethodCall(r, m, ..) => {
                 let sid = match self.peek(r).map(|t| self.strip_refs(t)) {
