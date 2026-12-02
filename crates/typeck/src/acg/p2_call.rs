@@ -8152,7 +8152,7 @@ fn tail_only(e: &Expr) -> &Expr {
 }
 
 /// t names the type parameter k (an associated type or a `dyn` with parameters may: counted as naming it)
-fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+pub(crate) fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
     match t {
         Ty::Param(p) => p == k,
         _ if depth >= 8 => prog.has_param(t),

@@ -894,6 +894,34 @@ impl TraitDb {
         found
     }
 
+    /// The impl a goal `t: tr<..>` selects by its self type alone, where the goal's trait arguments are not known
+    /// (a callee's type parameter that only the bound names, `U` of `T: Subtrait<U>`): exactly one impl's self type
+    /// matches t and its where clauses hold. Its clause and what its parameters are (those only its trait's
+    /// arguments name are None)
+    pub fn select_by_self(&self, p: &Program, t: Ty, tr: &str) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        if !ground(p, t, 0) {
+            return None;
+        }
+        let cs = self.clauses.get(tr)?;
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut found = None;
+        for c in cs {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            let Some(st) = c.self_ty else { return None };
+            if !mtch(p, st, t, &mut sol, false, 0) {
+                continue;
+            }
+            if found.is_some() || !c.exact || !c.where_ok || c.args.is_none() {
+                return None;
+            }
+            if cx.body(FUEL, c, &sol) != Ans::Yes {
+                return None;
+            }
+            found = Some((c, sol));
+        }
+        found
+    }
+
     /// holds_in of the trait named `tr` with the type arguments `args`, given as types
     pub fn holds_with(&self, p: &Program, t: Ty, tr: &str, args: Vec<Ty>) -> Ans {
         let Some(mut pr) = pred_of(p, t, tr, &[]) else { return Ans::Overflow };
