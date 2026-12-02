@@ -2169,6 +2169,8 @@ impl Cx<'_> {
     /// Determine which trait arguments a concrete coercion can infer and record
     /// the selected impl's requirements on those choices.
     fn dyn_coercion_lifetimes(&mut self, e: &Expr, target: Ty) -> Option<DynCoercion> {
+        use regionck::Var;
+
         if !self.prog.tdb.has_trait_arg_regions { return None; }
         let expr = strip_paren(e);
         let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
@@ -2240,40 +2242,32 @@ impl Cx<'_> {
             }
         }).collect();
         let types: Vec<_> = types.iter().zip(&expanded).map(|(&ty, written)| written.as_deref().unwrap_or(ty)).collect();
-        let mut flexible = Vec::new();
-        if self.rg_on() && !matches!(target, Ty::Ref(true, _) | Ty::Ptr(true, _))
-            && let Ty::Struct(sid) = concrete
+        let variances = if self.rg_on() && !head.self_slots.is_empty()
+            && !matches!(target, Ty::Ref(true, _) | Ty::Ptr(true, _))
         {
-            let base = self.prog.base_of(sid);
-            let count = crate::program::adt_region_count(self.prog, base);
-            if count == head.self_slots.len() && count != 0 {
-                let variances = self.rg.variance(self.prog, base);
-                let slots = head.self_slots.iter().copied().zip(variances.iter().copied());
-                for (code, variance) in slots.clone() {
-                    if (code as usize) < head.lts.len() && variance == regionck::Var::Co
-                        && !flexible.contains(&code)
-                        && slots.clone().all(|(other, variance)| other != code || variance == regionck::Var::Co)
-                    {
-                        flexible.push(code);
-                    }
-                }
-            }
-        }
+            clause.self_ty.and_then(|ty| self.rg.code_variances(self.prog, ty, &head.self_slots, head.lts.len(), 0))
+        } else {
+            None
+        };
         let source_regions = local.and_then(|(loc, _, offset)| self.rg.locals.get(&loc)?.get(offset..))
             .or_else(|| projected.as_ref().and_then(|(_, regions, offset)| regions.get(*offset..)));
-        let source_slots = source_regions.filter(|slots| slots.len() == head.self_slots.len());
+        let source_slots = source_regions.and_then(|source| {
+            regionck::impl_self_regions(self.prog, clause.self_ty?, head, &substitutions, source)
+        });
+        let self_region = |code| source_slots.as_ref()?.iter().find_map(|&(c, region)| (c == code).then_some(region));
         let names = |region| {
             if region == regionck::STATIC { return Some("'static"); }
             self.rg.lts.iter().position(|&lt| lt == region).and_then(|i| self.rg.lt_names.get(i)).map(String::as_str)
         };
-        let can_shorten = |code| source_slots.is_some() && flexible.contains(&code);
+        let source_variance = |code: u8| {
+            self_region(code)?;
+            variances.as_ref()?.get(code as usize).copied().filter(|v| matches!(v, Var::Co | Var::Contra))
+        };
         let fixed_region = |code| {
             if code == crate::types::R_STATIC { return Some("'static"); }
-            if can_shorten(code) { return None; }
-            let position = head.self_slots.iter().position(|&l| l == code)?;
-            let source = source_slots?;
-            let region = source[position];
-            if head.self_slots.iter().zip(source).any(|(&lt, &actual)| lt == code && actual != region) { return None; }
+            if source_variance(code).is_some() { return None; }
+            let region = self_region(code)?;
+            if source_slots.as_ref()?.iter().any(|&(lt, actual)| lt == code && actual != region) { return None; }
             names(region)
         };
         let mut params = Vec::with_capacity(head.trait_lts.len() + types.len());
@@ -2296,7 +2290,7 @@ impl Cx<'_> {
         let mut bind = |code| {
             let actual = match fixed_region(code) {
                 Some(actual) => actual,
-                None if head.self_slots.contains(&code) && !can_shorten(code) && !(call && source_slots.is_some()) => return None,
+                None if head.self_slots.contains(&code) && source_variance(code).is_none() && !(call && source_slots.is_some()) => return None,
                 None => written_regions.iter().find_map(|&(c, name)| (c == code).then_some(name)).unwrap_or("'_"),
             };
             let group = if actual == "'_" {
@@ -2343,23 +2337,24 @@ impl Cx<'_> {
             if let Some(&(_, name)) = written_regions.iter().find(|&&(c, _)| c == code) {
                 return self.rg_named_dyn_region(name).map(DynBoundRegion::Known);
             }
-            if let Some(position) = head.self_slots.iter().position(|&l| l == code) {
-                return source_slots?.get(position).copied().map(DynBoundRegion::Known);
+            if head.self_slots.contains(&code) {
+                return self_region(code).map(DynBoundRegion::Known);
             }
             ((code as usize) < head.lts.len()).then_some(DynBoundRegion::Hidden(code))
         };
         let mut bounds = head.outlives.iter().map(|&(long, short)| Some((bound_region(long)?, bound_region(short)?)))
             .collect::<Option<Vec<_>>>()?;
-        if let Some(source) = source_slots {
-            for (&code, &actual) in head.self_slots.iter().zip(source) {
-                if code > crate::types::R_STATIC || !call && !can_shorten(code) { continue; }
+        if let Some(source) = &source_slots {
+            for &(code, actual) in source {
+                let variance = source_variance(code).unwrap_or(Var::Inv);
+                if !call && variance == Var::Inv { continue; }
                 let Some(selected) = bound_region(code) else { continue; };
                 let actual = DynBoundRegion::Known(actual);
-                // A shared coercion can shorten a covariant concrete slot.
-                // A call's other slots still constrain the selected impl even
-                // when their inferred regions have no name in this signature.
-                bounds.push((actual, selected));
-                if !can_shorten(code) { bounds.push((selected, actual)); }
+                // Shared coercions may vary the source's own region slots.
+                // A call's invariant slots still need equality even when the
+                // inferred regions have no name in this signature.
+                if variance != Var::Contra { bounds.push((actual, selected)); }
+                if variance != Var::Co { bounds.push((selected, actual)); }
             }
         }
         for &(parameter, code) in &head.ty_outlives {

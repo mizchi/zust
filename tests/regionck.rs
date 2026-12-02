@@ -8565,10 +8565,23 @@ fn trait_object_coercions_respect_concrete_slot_variance() {
     errors_at(&repeated, &[], "every occurrence of a repeated covariant lifetime can shorten");
     let repeated_invariant = repeated.replace("&'b u8);", "std::cell::Cell<&'b u8>);");
     errors_at(&repeated_invariant, &[(4, "mismatched types")], "an invariant occurrence prevents shortening");
+    let contra = src.replace("S<'a>(&'a u8)", "S<'a>(fn(&'a u8))")
+        .replace("'a: 'b, 'b", "'a, 'b: 'a");
+    errors_at(&contra, &[], "a contravariant source lifetime can lengthen");
+    let reversed = contra.replace("'a, 'b: 'a", "'a: 'b, 'b");
+    errors_at(&reversed, &[(4, "lifetime may not live long enough")], "a contravariant lifetime cannot shorten");
     let invariant = src.replace("S<'a>(&'a u8)", "S<'a>(std::cell::Cell<&'a u8>)");
     errors_at(&invariant, &[(4, "mismatched types")], "a one-directional bound cannot vary an invariant slot");
     let equivalent = invariant.replace("'a: 'b, 'b>", "'a: 'b, 'b: 'a>");
     errors_at(&equivalent, &[], "reciprocal outlives bounds prove an invariant source lifetime equivalent");
+    let reference = "trait T<'a> {}\nimpl<'a> T<'a> for &'a u8 {}\nfn f<'a>(s: &'a &'static u8) -> &'a dyn T<'a> { let x: &dyn T = s; x }\nfn main() {}";
+    errors_at(reference, &[], "the concrete reference's lifetime can shorten during unsizing");
+    let boxed = reference.replace("for &'a u8", "for Box<&'a u8>")
+        .replace("s: &'a &'static u8", "s: &'a Box<&'static u8>");
+    errors_at(&boxed, &[], "the compiler aligns the written lifetime with the boxed source's region tree");
+    let invariant_reference = reference.replace("for &'a u8", "for &'a mut &'a u8")
+        .replace("s: &'a &'static u8", "s: &'a &'static mut &'static u8");
+    errors_at(&invariant_reference, &[(3, "")], "a lifetime used under a mutable reference is invariant");
 }
 
 #[test]

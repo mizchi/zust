@@ -1125,6 +1125,36 @@ pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     })
 }
 
+struct ImplRegionLayout {
+    tree: RT,
+    lifetimes: Vec<u32>,
+    arguments: Vec<Option<RT>>,
+}
+
+/// Align a selected impl's written region codes with its concrete region tree.
+fn impl_region_layout(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>]) -> Option<ImplRegionLayout> {
+    let mut layout = RgSt::default();
+    let arguments: Vec<Option<RT>> = substitutions.iter().map(|&arg| {
+        let size = count(prog, arg?, 0)?;
+        Some((0..size).map(|_| layout.var()).collect())
+    }).collect();
+    let lifetimes: Vec<u32> = head.lts.iter().map(|_| layout.var()).collect();
+    let tree = layout.instantiate(prog, self_ty, Some(&head.self_slots), &lifetimes, &arguments, &mut RgSt::var)?;
+    Some(ImplRegionLayout { tree, lifetimes, arguments })
+}
+
+/// The lifetime parameters of an impl's self type and their source regions.
+pub(super) fn impl_self_regions(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>], source: &[u32]) -> Option<Vec<(u8, u32)>> {
+    let ImplRegionLayout { tree, lifetimes, .. } = impl_region_layout(prog, self_ty, head, substitutions)?;
+    if tree.len() != source.len() { return None; }
+    Some(tree.into_iter().zip(source).filter_map(|(marker, &actual)| {
+        let code = if marker == STATIC { R_STATIC } else {
+            lifetimes.iter().position(|&id| id == marker).filter(|&i| i < R_STATIC as usize)? as u8
+        };
+        Some((code, actual))
+    }).collect())
+}
+
 /// Find the source regions of the selected impl type argument in a `T: 'a` bound.
 pub(super) fn impl_bound_type_regions(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>], parameter: u8, source: Option<&[u32]>) -> Option<RT> {
     let parameter = parameter as usize;
@@ -1136,14 +1166,7 @@ pub(super) fn impl_bound_type_regions(prog: &Program, self_ty: Ty, head: &crate:
     // can carry additional regions that are needed to prove this outlives bound.
     if prog.tn(ty).contains("dyn ") { return None; }
 
-    // Use the existing impl-header layout with unique markers for each type argument.
-    let mut layout = RgSt::default();
-    let arguments: Vec<Option<RT>> = substitutions.iter().map(|&arg| {
-        let size = count(prog, arg?, 0)?;
-        Some((0..size).map(|_| layout.var()).collect())
-    }).collect();
-    let lifetimes: Vec<u32> = head.lts.iter().map(|_| layout.var()).collect();
-    let tree = layout.instantiate(prog, self_ty, Some(&head.self_slots), &lifetimes, &arguments, &mut RgSt::var)?;
+    let ImplRegionLayout { tree, arguments, .. } = impl_region_layout(prog, self_ty, head, substitutions)?;
     if tree.len() != source.len() { return None; }
 
     let mut regions = Vec::new();
