@@ -1,0 +1,4 @@
+['h', '�', 'i', '😀', '�']
+[55296, 56320]
+unpaired surrogate found: dc00 DecodeUtf16Error { code: 56320 } unpaired surrogate found: dc00
+héllo

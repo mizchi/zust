@@ -4873,3 +4873,16 @@ fn imports_of_names_starting_with_the_prelude_prefix() {
         assert!(d.is_empty(), "{d:?}");
     }
 }
+
+// `std::process::ExitStatus` / `Output` named in a program with no Command (autocfg, pkg-config: #250)
+#[test]
+fn process_exit_status_and_output_without_a_command() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    for src in [
+        "use std::process::{ExitStatus, Output};\nfn ok(o: &Output) -> bool { let s: ExitStatus = o.status; s.success() && o.stdout.is_empty() }\nfn main() {}\n",
+        "fn code(s: std::process::ExitStatus) -> Option<i32> { s.code() }\nfn main() {}\n",
+    ] {
+        let d = s.check(src);
+        assert!(d.is_empty(), "{d:?}");
+    }
+}
