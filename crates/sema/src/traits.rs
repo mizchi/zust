@@ -2020,7 +2020,7 @@ impl Cx<'_> {
                         "Rc" => Ans::No,
                         "Cell" | "RefCell" | "OnceCell" if sync => Ans::No,
                         // (std's stdout guard holds a reentrant lock owned by its thread: not Send)
-                        "StdoutLock" if !sync => Ans::No,
+                        "StdoutLock" | "StderrLock" if !sync => Ans::No,
                         "Cell" | "RefCell" | "Option" | "Vec" | "VecDeque" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "BinaryHeap" | "Result" | "PhantomData" => {
                             all(self, &each(sync), stack)
                         }

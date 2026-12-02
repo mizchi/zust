@@ -1491,16 +1491,18 @@ fn box_from_path(src: &str) -> bool {
 }
 
 fn has_fmt_write(source: &str) -> bool {
-    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    source.match_indices("fmt").any(|(at, text)| {
-        if source[..at].ends_with(is_ident) { return false; }
-        let Some(path) = source[at + text.len()..].trim_start().strip_prefix("::") else { return false };
-        let tail = path.trim_start();
-        if let Some(group) = tail.strip_prefix('{').and_then(|s| s.split_once('}').map(|(group, _)| group)) {
-            group.split(',').any(|entry| entry.trim_start().strip_prefix("write").is_some_and(|rest| !rest.starts_with(is_ident)))
-        } else {
-            tail.strip_prefix("write").is_some_and(|rest| !rest.starts_with(is_ident))
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
+    (0..tokens.len()).any(|i| {
+        if text(i) != b"fmt" || text(i + 1) != b":" || text(i + 2) != b":" {
+            return false;
         }
+        if text(i + 3) == b"{" {
+            return (i + 4..tokens.len()).take_while(|&j| text(j) != b"}")
+                .any(|j| text(j) == b"write" && matches!(text(j - 1), b"{" | b","));
+        }
+        text(i + 3) == b"write"
     })
 }
 
@@ -3567,7 +3569,11 @@ fn manually_drop_clone_selects_its_trait() {
 mod fmt_write_tests {
     #[test]
     fn select_keeps_fmt_write_for_grouped_imports() {
-        for source in ["use std::fmt::{write};", "use core::fmt::{Arguments, write as render};"] {
+        for source in [
+            "use std::fmt::{write};",
+            "use core::fmt::{Arguments, /* comment */ write as render};",
+            "fn f() { std::fmt /* comment */ ::write(); }",
+        ] {
             let items = crate::lexer::split(source).unwrap();
             assert!(super::select(source, &items).contains("fn __fwr"), "{source}");
         }

@@ -1,5 +1,5 @@
 // std::fmt::write(out, args): a fmt::Write destination written through format_args!, apart from ptr::write
-use std::fmt::{self, Write};
+use std::fmt::{self, Write, /* comment */ write as write2};
 
 struct Upper {
     s: String,
@@ -14,6 +14,10 @@ impl Write for Upper {
 
 fn put(w: &mut Upper, args: fmt::Arguments<'_>) -> fmt::Result {
     fmt::write(w, args)
+}
+
+fn write() -> u8 {
+    5
 }
 
 mod local {
@@ -39,5 +43,9 @@ fn main() {
     println!("{}", x);
     let mut s = String::new();
     std::fmt ::write(&mut s, format_args!("spaced")).unwrap();
-    println!("{} {}", s, local::write_value());
+    println!("{} {} {}", s, write(), local::write_value());
+    let mut alias = String::new();
+    write2(&mut alias, format_args!("alias")).unwrap();
+    fmt /* comment */ ::write(&mut alias, format_args!(" path")).unwrap();
+    println!("{}", alias);
 }

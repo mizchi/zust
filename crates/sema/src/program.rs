@@ -5052,7 +5052,7 @@ impl Program {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
                     "Rc" | "Ref" | "RefMut" if ours => return false,
-                    "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" if !sync && ours => return false,
+                    "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
                     "Arc" | "RwLock" | "OnceLock" if ours && (sync || name == "Arc") => {
@@ -12121,11 +12121,6 @@ impl Program {
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
-        if p.segs.len() == 1 && !p.global && !self.index.contains_key(&p.segs[0].name)
-            && self.std_fn_imports.iter().any(|(local, module, original)| *local == p.segs[0].name && module == "fmt" && original == "write")
-        {
-            return self.index.get("__fwr").copied();
-        }
         if let Some(r) = self.fn_by_p_inner(p, self_sid) {
             return Some(r);
         }
@@ -12233,10 +12228,6 @@ impl Program {
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
                 ("fmt", "write") if n == 3 && matches!(name(0), "std" | "core") => Some("__fwr"),
-                ("fmt", "write") if n == 2 && !self.index.contains_key("fmt::write")
-                    && (!self.has_mods || !self.index.get("write").is_some_and(|&i| {
-                        self.item_of[i as usize].is_some_and(|item| item < self.prelude_from)
-                    })) => Some("__fwr"),
                 ("atomic", "spin_loop_hint")
                     if n == 4 && matches!(name(0), "core" | "std") && name(1) == "sync" =>
                 {
