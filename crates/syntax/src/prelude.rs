@@ -2044,6 +2044,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Repeat") && !sc.has("iter::") && !sc.has("__p_Repeat") {
         need.remove("Repeat");
     }
+    // (`btree_map::Iter<'a, K, V>` / `vec_deque::Iter<'a, T>` / `hash_set::Iter<'a, T>`, named by their std paths: the
+    // prelude's types ast_types gives them, `BtIter` / `DqIter` / `HmKeys`, which the program does not name (itertools'
+    // `impl PeekingNext for alloc::collections::btree_map::Iter<'a, K, V>`). The module's name alone: a macro's expansion
+    // spaces the path its fragment gives)
+    for (m, tys) in [
+        ("btree_map", &["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"][..]),
+        ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
+        ("hash_map", &["HashMap"][..]),
+        ("hash_set", &["HashSet", "SetIntoIter", "HashMap"][..]),
+    ] {
+        if sc.has(m) {
+            need.extend(tys.iter().copied());
+        }
+    }
     // (`a.zip(&v)` / `a.chain([x])`: codegen makes Vec / array arguments `.iter()` / `.into_iter()`; `a.zip(dst)` with
     //  dst: &mut [T] is its `.iter_mut()`)
     if need.contains("zip") || need.contains("chain") {

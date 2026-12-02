@@ -4970,6 +4970,40 @@ impl Formatter {
         __exr_fmt_str::<()>(self, s);
         Ok(())
     }
+    // (an integer's digits a program wrote, with its sign, its `{:#}` prefix and `{:0N}` / `{:N}` padding: num-bigint's
+    // `Display`. A precision does not cut it; the digits are ASCII, so their length is their width)
+    pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result<(), __FmtError> {
+        let mut s = String::new();
+        if !is_nonnegative {
+            s.push('-');
+        } else if self.plus {
+            s.push('+');
+        }
+        if self.alt {
+            s.push_str(prefix);
+        }
+        if self.zero {
+            let mut n = s.len() + buf.len();
+            while n < self.width {
+                s.push('0');
+                n += 1;
+            }
+            s.push_str(buf);
+            self.buf.push_str(&s);
+            return Ok(());
+        }
+        s.push_str(buf);
+        // (a number is right-aligned unless the spec says otherwise)
+        let (p, a) = (self.has_prec, self.align);
+        self.has_prec = false;
+        if a == 0 {
+            self.align = 2;
+        }
+        __exr_fmt_str::<()>(self, &s);
+        self.has_prec = p;
+        self.align = a;
+        Ok(())
+    }
     pub fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
         self.buf.push_str(s);
         Ok(())
