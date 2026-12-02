@@ -4012,6 +4012,36 @@ impl Cx<'_> {
         Some(1 << 63 | m)
     }
 
+    /// The result of a call of id holds what its argument i holds by the types: the parameter's type holds a value of
+    /// a type parameter the result's type names (`fn id<T>(t: T) -> T`, `fn new(t: T) -> W<T>`, the prelude's
+    /// `Mutex::new`), whose regions are the argument's. Not through a reference or a pointer, whose referent the
+    /// argument's value does not hold
+    pub(crate) fn bk_param_flows(&self, id: u32, i: usize) -> bool {
+        // (t holds a value of the type parameter k)
+        fn holds(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+            match t {
+                Ty::Param(p) => p == k,
+                _ if depth >= 8 => false,
+                Ty::Box(x) | Ty::Array(x, _) | Ty::Slice(x) => holds(prog, *x, k, depth + 1),
+                Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| holds(prog, a, k, depth + 1)),
+                _ => false,
+            }
+        }
+        // (t names the type parameter k)
+        fn names(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+            match t {
+                Ty::Param(p) => p == k,
+                _ if depth >= 8 => false,
+                Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Box(x) | Ty::Array(x, _) | Ty::Slice(x) => names(prog, *x, k, depth + 1),
+                Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| names(prog, a, k, depth + 1)),
+                _ => false,
+            }
+        }
+        let sig = &self.prog.sigs[id as usize];
+        let Some(&pt) = sig.params.get(i) else { return false };
+        (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
+    }
+
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
         // (a method of a prelude view (`chunks.remainder()`): the result borrows what the view borrows, which the view's
@@ -5377,11 +5407,10 @@ impl Cx<'_> {
                     out.push(Src::Loan(ln));
                 }
                 if let Some(id) = self.fn_item(f) {
-                    if self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
-                        for (i, a) in args.iter().enumerate() {
-                            if self.bk_ret_from(id, i) {
-                                self.bk_direct(a, out);
-                            }
+                    let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+                    for (i, a) in args.iter().enumerate() {
+                        if (user && self.bk_ret_from(id, i)) || self.bk_param_flows(id, i) {
+                            self.bk_direct(a, out);
                         }
                     }
                 } else if matches!(&**f, Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_uppercase()))) {
