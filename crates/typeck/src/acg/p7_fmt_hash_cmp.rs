@@ -257,7 +257,25 @@ impl Cx<'_> {
     fn dyn_has_fmt(&self, s: &str, debug: bool) -> bool {
         let want = if debug { "Debug" } else { "Display" };
         let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
-        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some()
+        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some() || self.dyn_impl_fmt(s, debug).is_some()
+    }
+
+    /// Calls the program's impl of Display / Debug for a trait object with dv, the address of a `&dyn ..` pair (its
+    /// `self` as the impl's signature writes the object, `+ '_` and all)
+    fn call_dyn_impl_fmt(&mut self, id: u32, dv: Value, f: Value) -> R<()> {
+        let name = self.prog.names[id as usize].clone();
+        let ps = self.prog.sigs[id as usize].params.clone();
+        let (Some(&st), Some(&ft)) = (ps.first(), ps.get(1)) else { return err(SP, format!("internal: `{name}` takes self and a Formatter")) };
+        self.call_named(&name, vec![], &[(dv, st), (f, ft)], SP)?;
+        Ok(())
+    }
+
+    /// The program's own impl of Display / Debug for the trait object (`impl Display for dyn Expected + '_`): its fmt
+    fn dyn_impl_fmt(&self, s: &str, debug: bool) -> Option<u32> {
+        let want = if debug { "Debug" } else { "Display" };
+        let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
+        let name = obj.rsplit("::").next().unwrap_or(obj);
+        self.prog.index.get(&format!("__dyn_{name}::<{want}>::fmt")).copied()
     }
 
     /// Whether it can be written as a value (whether it implements Display for `{}`, Debug for `{:?}`)
@@ -690,6 +708,10 @@ impl Cx<'_> {
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
                             continue;
                         }
+                        if let Some(id) = self.dyn_impl_fmt(s, *debug) {
+                            self.call_dyn_impl_fmt(id, dv, f)?;
+                            continue;
+                        }
                         if self.dyn_has_fmt(s, *debug) {
                             self.scopes.push(vec![]);
                             // (seen as `&dyn ..`: a Box is not dropped here)
@@ -886,6 +908,10 @@ impl Cx<'_> {
             Ty::Dyn(s) if debug && self.prog.dyn_any_debug(s) => {
                 let l = self.str_const("Any { .. }");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
+            }
+            Ty::Dyn(s) if self.dyn_impl_fmt(s, debug).is_some() => {
+                let id = self.dyn_impl_fmt(s, debug).unwrap_or_default();
+                self.call_dyn_impl_fmt(id, x, f)?;
             }
             Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
                 self.scopes.push(vec![]);
