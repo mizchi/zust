@@ -1989,6 +1989,20 @@ impl Cx<'_> {
                 return self.indexable(r);
             }
         }
+        // (a place written or borrowed mutably through an Rc's / Arc's shared value, `&mut a[0]` of an `Rc<[u8]>`:
+        // rustc's E0596)
+        if self.bk.place_mut {
+            let mut pt = self.peek(e);
+            while let Some(Ty::Ref(_, i)) = pt {
+                pt = Some(*i);
+            }
+            if let Some(Ty::Struct(sid)) = pt {
+                if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                    let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    return err(expr_start(e), format!("cannot borrow data in an `{n}` as mutable (E0596)"));
+                }
+            }
+        }
         let own = std::mem::take(&mut self.index_owns);
         // (`g[i]` (g: MutexGuard<Vec<T>> and so on): `(*g)[i]`)
         if let Some(d) = self.user_deref(e) {

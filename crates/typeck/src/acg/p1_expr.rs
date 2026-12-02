@@ -1795,6 +1795,15 @@ impl Cx<'_> {
                 if let Some(m) = self.const_ptr_write(left).filter(|_| self.bk.level >= 1) {
                     return err(expr_start(left), m);
                 }
+                // (`a[0] += 1` of an Rc's / Arc's slice: its value is shared, rustc's E0594)
+                if let Expr::Index(b, _, _) = strip_paren(left) {
+                    if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
+                        if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                            let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                            return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
+                        }
+                    }
+                }
                 // (an overloaded `+=` is a call of `add_assign(&mut self, ..)`: no access of its own)
                 let builtin = !matches!(self.peek(left), Some(Ty::Struct(_) | Ty::Ref(_, Ty::Struct(_))));
                 let r = self.binary(e, expected)?;
@@ -1816,6 +1825,10 @@ impl Cx<'_> {
                         let n = self.prog.structs[self.prog.base_of(sid) as usize].name.as_str();
                         if matches!(n, "HashMap" | "BTreeMap") {
                             return err(expr_start(left), format!("cannot assign to data in an index of `{n}` (E0594)"));
+                        }
+                        // (an Rc's / Arc's value is shared: `a[0] = 2` of an `Arc<[u8]>`, rustc's E0594)
+                        if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                            return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
                         }
                     }
                 }
