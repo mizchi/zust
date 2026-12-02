@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796220747966,
+  "lastUpdate": 1796220752309,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -189036,6 +189036,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.731,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74d98596813192d6dfd172b5d0d5d0b3490533ce",
+          "message": "itertools / num-bigint: btree_map iterators by path, `use Option::{self as X}`, `-> Self::Bytes` beside another impl's, Formatter::pad_integral (#643)\n\n- prelude: a std iterator type named by its module's path only (`alloc::collections::btree_map::Iter<'a, K, V>`, in\n  a macro's argument as itertools writes it) brings in the prelude's type for it, by the module's name\n- lexer: `use Option::{self as State, None as Ended}` (std's prelude enum under its bare name) is imported from\n  `std::option::Option`, where the program defines no item of that name\n- sized check: a fn's projection of a named type (`-> Self::Bytes`, summarized `Big::Bytes`) is not resolved by name\n  there: it could be another impl's `type Bytes = [u8]` (num-bigint's FromBytes beside ToBytes), a false E0277\n- prelude: `Formatter::pad_integral` (sign, `{:#}` prefix, `{:0N}`, right-aligned by default)\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T14:04:30Z",
+          "tree_id": "d3504f1b8c0068830d9b081c877be9e688ee31f3",
+          "url": "https://github.com/mizchi/zust/commit/74d98596813192d6dfd172b5d0d5d0b3490533ce"
+        },
+        "date": 1796220751661,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.417,
             "unit": "%"
           }
         ]
