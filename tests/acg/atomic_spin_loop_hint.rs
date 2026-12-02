@@ -30,6 +30,8 @@ fn main() {
     unrelated_const_parameter::run();
     type_only_hint::run();
     globbed_standard_alias::run();
+    split_namespaces::run();
+    local_std_root::run();
 }
 
 fn imported() {
@@ -219,5 +221,34 @@ mod globbed_standard_alias {
             use sync::atomic as local_atomic;
             local_atomic::spin_loop_hint();
         }
+    }
+}
+
+mod split_namespaces {
+    mod own {
+        pub type spin_loop_hint = u32;
+    }
+    use own::spin_loop_hint;
+    use std::sync::atomic::*;
+
+    pub fn run() {
+        spin_loop_hint();
+        let n: spin_loop_hint = 7;
+        assert_eq!(n, 7);
+    }
+}
+
+mod local_std_root {
+    mod std {
+        pub mod sync {
+            pub mod atomic {
+                pub fn spin_loop_hint() -> u32 { 7 }
+            }
+        }
+    }
+    use std::sync::atomic::*;
+
+    pub fn run() {
+        assert_eq!(spin_loop_hint(), 7);
     }
 }

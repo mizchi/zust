@@ -5773,11 +5773,12 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     };
     let resolve_sync = |at: usize, path: &[Vec<u8>], leading: bool, names: &Names<'_>, aliases: &SyncAliases| -> Option<Vec<Vec<u8>>> {
         let (first, tail) = path.split_first()?;
+        let sc = scope_of(at);
         if matches!(first.as_slice(), b"std" | b"core") {
-            return tail.first().is_some_and(|p| p == b"sync").then(|| path.to_vec());
+            return (tail.first().is_some_and(|p| p == b"sync")
+                && (leading || resolve_path(sc, &path[..1], at, names, false).is_none())).then(|| path.to_vec());
         }
         if leading { return None; }
-        let sc = scope_of(at);
         for cut in (1..path.len()).rev() {
             if let Some(m) = resolve_path(sc, &path[..cut], at, names, false) {
                 let mut full = glob_alias(sc, vec![m], &path[cut], names, aliases)?;
@@ -5871,6 +5872,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     [sync] if sync == b"sync" => b"atomic",
                     _ => return None,
                 };
+                if !use_lead(k) && resolve_path(sc, &path[..1], k, &use_names, false).is_some() { return None; }
                 let block = block_of[k];
                 let ns = if child == b"atomic" { NS_TYPE } else { NS_VALUE };
                 let key = (block, child.to_vec());
@@ -5958,7 +5960,9 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             // too, `pub use std::println as say;`: what `m::say!(..)` names, a macro only beside the module's own
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)
             let own = def_set.contains(&(sc, local.clone()));
-            let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc");
+            let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
+                && (!mpath.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
+                    || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
             //  path, so a bare `from_ref(r)` is slice's, not ptr's)
             let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()), (Some(b"slice"), b"from_ref" | b"from_mut"));
@@ -6167,8 +6171,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     for r in &renamed {
         interest.insert(name_hash(&r.1));
     }
-    for i in &imports {
-        interest.insert(name_hash(&i.1));
+    for (_, name, _) in &imports {
+        interest.insert(name_hash(name.strip_suffix(b"#t").or_else(|| name.strip_suffix(b"#v")).unwrap_or(name)));
     }
     for i in &block_imports {
         interest.insert(name_hash(&i.2));
