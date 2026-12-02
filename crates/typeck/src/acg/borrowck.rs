@@ -5002,13 +5002,48 @@ impl Cx<'_> {
         if !self.bk_on() || srcs.is_empty() {
             return;
         }
-        if let Some((p, _)) = self.bk_place(e) {
+        let place = self.bk_place(e).or_else(|| self.bk_chain_root(e));
+        if let Some((p, _)) = place {
             let l = p.local;
             if self.bk.locals[l as usize].refs {
                 let srcs: Vec<Src> = srcs.iter().filter(|s| **s != Src::Local(l)).copied().collect();
                 self.bk_ev(Ev::Flow(l, srcs));
             }
         }
+    }
+
+    /// The place a chain of method calls starts at, when each result holds the `&mut` borrow of what the method is
+    /// called on: the method takes it by `&mut`, or by value of a type that holds references (`m.entry(k).or_insert(v)`
+    /// stores into m what `.push(x)` stores, as the `&mut V` borrows m; group_by's `result.entry(key).or_insert(..)`,
+    /// borrowck/return-local-binding-from-desugaring.rs)
+    fn bk_chain_root(&self, e: &Expr) -> Option<(BPlace, Option<Ty>)> {
+        let mut x = strip_paren(e);
+        for _ in 0..8 {
+            let Expr::MethodCall(r, name, _, _, _) = x else { return None };
+            if !self.peek(x).is_some_and(|t| has_refs(self.prog, t, 0)) {
+                return None;
+            }
+            let rt = self.peek(r)?;
+            let mut st = rt;
+            while let Ty::Ref(_, i) = st {
+                st = *i;
+            }
+            let Ty::Struct(sid) = st else { return None };
+            let id = self.prog.method(sid, name)?;
+            let by_mut = match self.prog.sigs[id as usize].params.first() {
+                Some(Ty::Ref(m, _)) => *m,
+                Some(_) => has_refs(self.prog, rt, 0),
+                None => false,
+            };
+            if !by_mut {
+                return None;
+            }
+            x = strip_paren(r);
+            if let Some(p) = self.bk_place(x) {
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// Start collecting what flows into a value
