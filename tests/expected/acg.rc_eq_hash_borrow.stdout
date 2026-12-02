@@ -1,0 +1,7 @@
+true true false
+true false
+false true true
+Some(2) Some(1) None true
+true false
+Some('x') Some('x')
+{"a", "b", "c"}

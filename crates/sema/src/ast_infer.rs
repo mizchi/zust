@@ -1323,8 +1323,6 @@ impl Inf<'_> {
             match st {
                 Stmt::Let(pat, ann_ty, init, _, ..) => {
                     let ann = ann_ty.as_ref().and_then(|t| self.parse_ty(t));
-                    // (`let _: Rc<dyn Send> = Rc::new(x);`: the unsizing zustc does not do, set aside as typeck does)
-                    let ann = ann.filter(|&t| !(matches!(pat, Pat::Wild) && self.prog.std_rc_of_dyn(t)));
                     let v = match init {
                         Some(init) => self.expr_expected(init, ann),
                         None => self.var(),
@@ -2338,7 +2336,12 @@ impl Inf<'_> {
     }
 
     fn macro_expr(&mut self, p: &Path, g: &str) -> u32 {
-        let name = if p.segs.len() == 1 { p.segs[0].name.as_str() } else { "" };
+        // (std's macros by their paths too, `alloc::vec![]` / `std::vec![]` (regex-automata's determinize state))
+        let name = match &p.segs[..] {
+            [s] => s.name.as_str(),
+            [k, s] if matches!(k.name.as_str(), "std" | "alloc" | "core") => s.name.as_str(),
+            _ => "",
+        };
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
@@ -2520,23 +2523,33 @@ impl Inf<'_> {
         }
         let d = self.deref_expr(b);
         let r = self.find(d);
+        let mut pre_i = None;
         if let Some(Shape::Known(Ty::Struct(sid))) = self.shape[r as usize] {
+            // (the program's impl for a prelude type that indexes by usize itself, `impl Index<K> for Vec<u32>`: only
+            // for an index of the impl's key type, `self[1]` in it is the Vec's own; an `&Key` key's too)
+            let base_prelude = self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&x| x >= self.prog.prelude_from);
+            let prog = self.prog;
+            let own_impl = |id: u32| prog.item_of.get(id as usize).copied().flatten().is_some_and(|x| x < prog.prelude_from);
             if let Some(id) = self.prog.method(sid, "index") {
                 if let Ty::Ref(_, out) = self.prog.sigs[id as usize].ret {
                     if !self.prog.has_param(*out) {
+                        let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
                         let i = self.expr(ix);
-                        if let Some(&pt) = self.prog.sigs[id as usize].params.get(1) {
-                            if !self.prog.has_param(pt) {
+                        // (a usize index of the prelude type's own: not unified with the impl's key)
+                        let own_index = base_prelude && own_impl(id) && self.resolve(i).is_none_or(|it| Some(it) != pt);
+                        if !own_index {
+                            if let Some(pt) = pt {
                                 let k = self.known(pt);
                                 self.unify(i, k);
                             }
+                            return self.known(*out);
                         }
-                        return self.known(*out);
+                        pre_i = Some(i);
                     }
                 }
             }
         }
-        let i = self.expr(ix);
+        let i = pre_i.unwrap_or_else(|| self.expr(ix));
         // (an index of a struct of the program's into a Vec / slice / array, its own `impl<T> Index<StateID> for
         // Vec<T>` (aho-corasick, #259): the element, as the impl's `Output = T`; not a usize)
         if let Some(Ty::Struct(ks)) = self.resolve(i) {

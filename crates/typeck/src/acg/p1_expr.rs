@@ -755,7 +755,8 @@ impl Cx<'_> {
             {
                 let Some(Ty::Struct(sid)) = self.peek_or_static(b).map(|t| self.strip_refs(t)) else { unreachable!() };
                 // (a read by value is index's, as rustc: the two impls may give different elements (index_read))
-                let read = std::mem::take(&mut self.index_read) == e as *const Expr as usize && self.prog.method(sid, "index").is_some();
+                // (and a place only read or borrowed shared, `items[k].get()` with `get(&self)`: Index's too)
+                let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.method(sid, "index").is_some();
                 let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(mcall(Expr::Paren(b.clone()), m, vec![(**k).clone()]));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
@@ -823,7 +824,13 @@ impl Cx<'_> {
     /// `b[k]` with b a Vec, a slice or an array (under references) and k of a struct of the program's that b's type has
     /// an `index` for: the program's Index impl, not the builtin indexing
     pub(crate) fn user_index_ty(&self, b: &Expr, k: &Expr) -> bool {
-        let Some(Ty::Struct(ks)) = self.peek(k) else { return false };
+        // (by a reference to one too, `impl Index<&Key> for Vec<u32>`)
+        let Some(kt) = self.peek(k) else { return false };
+        let ks = match kt {
+            Ty::Struct(ks) => ks,
+            Ty::Ref(_, Ty::Struct(ks)) => *ks,
+            _ => return false,
+        };
         let ks0 = self.prog.base_of(ks);
         if !self.prog.struct_item.get(ks0 as usize).is_some_and(|&i| i < self.prog.prelude_from) {
             return false;
@@ -837,7 +844,7 @@ impl Cx<'_> {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
             _ => false,
         };
-        seq && base.is_some_and(|t| self.prog.index_method(t, Ty::Struct(ks), "index").is_some())
+        seq && base.is_some_and(|t| self.prog.index_method(t, kt, "index").is_some())
     }
 
     /// The base of a field access: finds the struct's address with auto-deref
@@ -1303,6 +1310,49 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
+        // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
+        // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
+            && ws != gs
+            // (only to an unsized argument: most structs expected are not these)
+            && matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
+        {
+            let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
+            if wb == gb && self.prog.is_prelude_rc(wb) {
+                let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
+                match (wa, ga) {
+                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g && self.dyn_coerces(g, w) => return Ok((Some(v), want)),
+                    (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
+                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
+                        return Ok((Some(fat), want));
+                    }
+                    (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
+                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let fat = self.make_fat(p, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (`*mut T` / `*const T` → `*const dyn Trait`, and `*mut [T; N]` → `*mut [T]`: the same pair as a reference's)
+        if let (Some(want @ Ty::Ptr(m2, wi)), Some(v), Ty::Ptr(m1, gi)) = (expected, v, t) {
+            if m1 || !m2 {
+                match (*wi, *gi) {
+                    (Ty::Dyn(tr), inner) if !inner.is_unsized() => {
+                        let fat = self.to_dyn(v, inner, tr.as_str(), SP)?;
+                        return Ok((Some(fat), want));
+                    }
+                    (Ty::Slice(we), Ty::Array(ge, n)) if we == ge => {
+                        let fat = self.make_fat(v, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // (`&ManuallyDrop<dyn Tr>` → `&dyn Tr`, unsized already: its deref, not an unsizing (syn's `NoDrop<dyn
         // IterTrait>`'s `&self.0`))
         if let (Some(want @ Ty::Ref(m2, wi @ Ty::Dyn(_))), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
@@ -1745,6 +1795,15 @@ impl Cx<'_> {
                 if let Some(m) = self.const_ptr_write(left).filter(|_| self.bk.level >= 1) {
                     return err(expr_start(left), m);
                 }
+                // (`a[0] += 1` of an Rc's / Arc's slice: its value is shared, rustc's E0594)
+                if let Expr::Index(b, _, _) = strip_paren(left) {
+                    if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
+                        if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                            let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                            return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
+                        }
+                    }
+                }
                 // (an overloaded `+=` is a call of `add_assign(&mut self, ..)`: no access of its own)
                 let builtin = !matches!(self.peek(left), Some(Ty::Struct(_) | Ty::Ref(_, Ty::Struct(_))));
                 let r = self.binary(e, expected)?;
@@ -1766,6 +1825,10 @@ impl Cx<'_> {
                         let n = self.prog.structs[self.prog.base_of(sid) as usize].name.as_str();
                         if matches!(n, "HashMap" | "BTreeMap") {
                             return err(expr_start(left), format!("cannot assign to data in an index of `{n}` (E0594)"));
+                        }
+                        // (an Rc's / Arc's value is shared: `a[0] = 2` of an `Arc<[u8]>`, rustc's E0594)
+                        if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                            return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
                         }
                     }
                 }

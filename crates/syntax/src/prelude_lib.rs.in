@@ -2934,18 +2934,32 @@ impl String {
         __core_forget(self);
         unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
     }
-    pub fn replace_range(&mut self, r: Range<usize>, with: &str) {
+    // (any range of usize, `s.replace_range(..n, "")` too (iana-time-zone))
+    pub fn replace_range<R: RangeBounds<usize>>(&mut self, r: R, with: &str) {
         let b = self.as_bytes();
-        if r.start > r.end || r.end > b.len() {
-            panic!("range end index {} out of range for slice of length {}", r.end, b.len());
+        // (a bound past usize::MAX is out of range, as std's slice::range reports it: not wrapped to 0)
+        let start = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, b.len()),
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let end = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, b.len()),
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => b.len(),
+        };
+        if start > end || end > b.len() {
+            panic!("range end index {} out of range for slice of length {}", end, b.len());
         }
-        if (r.start < b.len() && (b[r.start] & 0xC0) == 0x80) || (r.end < b.len() && (b[r.end] & 0xC0) == 0x80) {
+        if (start < b.len() && (b[start] & 0xC0) == 0x80) || (end < b.len() && (b[end] & 0xC0) == 0x80) {
             panic!("assertion failed: self.is_char_boundary(n)");
         }
-        let mut v: Vec<u8> = Vec::with_capacity(b.len() - (r.end - r.start) + with.len());
-        v.extend_from_slice(&b[..r.start]);
+        let mut v: Vec<u8> = Vec::with_capacity(b.len() - (end - start) + with.len());
+        v.extend_from_slice(&b[..start]);
         v.extend_from_slice(with.as_bytes());
-        v.extend_from_slice(&b[r.end..]);
+        v.extend_from_slice(&b[end..]);
         self.vec = v;
     }
     // (`s.drain(a..b)`: the range's chars, taken out of the string now; the string is borrowed while the Drain
@@ -4511,6 +4525,20 @@ impl<T> Iterator for IntoIter<T> {
 impl<T> IntoIter<T> {
     pub fn len(&self) -> usize {
         self.v.len - self.i
+    }
+    // (std's `impl<T: Clone> Clone for vec::IntoIter<T>`: the elements not taken yet, cloned into a Vec of their own;
+    // an inherent method, as the prelude's other Clones are the code generator's)
+    pub fn clone(&self) -> IntoIter<T>
+    where
+        T: Clone,
+    {
+        let mut v: Vec<T> = Vec::new();
+        let mut k = self.i;
+        while k < self.v.len {
+            v.push(unsafe { (*self.v.ptr.add(k)).clone() });
+            k += 1;
+        }
+        IntoIter { v, i: 0 }
     }
     pub fn next_back(&mut self) -> Option<T> {
         if self.i < self.v.len {
@@ -8999,6 +9027,13 @@ impl PathBuf {
     }
 }
 
+// (`os_string.into_string()`: OsString is the prelude's String, UTF-8 already)
+impl String {
+    pub fn into_string(self) -> Result<String, String> {
+        Ok(self)
+    }
+}
+
 impl Deref for PathBuf {
     type Target = str;
     fn deref(&self) -> &str {
@@ -9058,6 +9093,30 @@ impl __AsBytes for PathBuf {
 // `Path::new(s)`: 同じ文字列
 pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
     p.__as_path_str()
+}
+
+unsafe extern "C" {
+    #[link_name = "readlink"]
+    fn __exr_readlink(path: *const u8, buf: *mut u8, n: usize) -> isize;
+}
+
+// `fs::read_link(p)`: the link's target, as a PathBuf (a target past 4096 bytes is cut, as the buffer)
+pub fn __exr_fs_read_link<P>(path: P) -> Result<PathBuf, IoError> {
+    // (a path with a NUL in it is InvalidInput, as std's: not the prefix before it)
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    let mut buf: Vec<u8> = vec![0u8; 4096];
+    let n = unsafe { __exr_readlink(c.as_ptr(), buf.as_mut_ptr(), 4096) };
+    if n < 0 {
+        return Err(IoError::last_os_error());
+    }
+    buf.truncate(n as usize);
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(PathBuf { s }),
+        Err(_) => Err(IoError { code: -1, os: false, cx: 0 }),
+    }
 }
 
 pub fn __exr_fs_remove_file<P>(path: P) -> Result<(), IoError> {
@@ -10051,44 +10110,41 @@ struct __RcBox<T> {
     val: T,
 }
 
+// (the counts at the start of an Rc's / an Arc's box, before its value)
+struct __RcHead {
+    strong: usize,
+    weak: usize,
+}
+
+// (the value's offset in its box: past the two counts, at its alignment)
+fn __rc_off(align: usize) -> usize {
+    (16 + align - 1) / align * align
+}
+
 // 参照カウント (単一スレッド)。弱参照はまだない
-// (ポインタは型を消して持つ: `Rc<RefCell<Node>>` を Node が持つとき、レイアウトが中身を辿らないように)
-pub struct Rc<T> {
-    p: *mut u8,
+// (the value's address, as std's: a pointer to an unsized value (`Rc<dyn Tr>`, `Rc<str>`, `Rc<[T]>`) is the pair,
+// and the counts are before the value (__bx))
+pub struct Rc<T: ?Sized> {
+    p: *mut T,
 }
 
 impl<T> Rc<T> {
     pub fn new(v: T) -> Rc<T> {
-        let p = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
+        let b = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
         unsafe {
-            p.write(__RcBox { strong: 1, weak: 0, val: v });
+            b.write(__RcBox { strong: 1, weak: 0, val: v });
         }
-        Rc { p: p as *mut u8 }
-    }
-    fn __bx(&self) -> *mut __RcBox<T> {
-        self.p as *mut __RcBox<T>
-    }
-    pub fn clone(&self) -> Rc<T> {
-        unsafe {
-            (*self.__bx()).strong += 1;
-        }
-        Rc { p: self.p }
-    }
-    pub fn strong_count(this: &Rc<T>) -> usize {
-        unsafe { (*this.__bx()).strong }
-    }
-    pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
-        a.p == b.p
+        Rc { p: unsafe { &mut (*b).val as *mut T } }
     }
     // (the value, when this is the one Rc: the box is freed without dropping the value)
     pub fn try_unwrap(this: Rc<T>) -> Result<T, Rc<T>> {
-        let b = this.__bx();
-        if unsafe { (*b).strong } != 1 {
+        let h = this.__bx();
+        if unsafe { (*h).strong } != 1 {
             return Err(this);
         }
-        let v = unsafe { (&(*b).val as *const T).read() };
+        let v = unsafe { this.p.read() };
         unsafe {
-            __exr_free(this.p);
+            __exr_free(h as *mut u8);
         }
         __core_forget(this);
         Ok(v)
@@ -10099,15 +10155,35 @@ impl<T> Rc<T> {
             Err(_) => None,
         }
     }
-    pub fn as_ref(&self) -> &T {
-        unsafe { &(*self.__bx()).val }
-    }
 }
 
-// (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
-impl<T> Rc<T> {
+impl<T: ?Sized> Rc<T> {
+    fn __bx(&self) -> *mut __RcHead {
+        // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
+        // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
+        let a = core::mem::align_of_val(unsafe { &*self.p });
+        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+    }
+    pub fn clone(&self) -> Rc<T> {
+        unsafe {
+            (*self.__bx()).strong += 1;
+        }
+        Rc { p: self.p }
+    }
+    pub fn strong_count(this: &Rc<T>) -> usize {
+        unsafe { (*this.__bx()).strong }
+    }
+    // (the values' addresses, whatever their metadata, as std's)
+    pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
+        a.p as *mut u8 == b.p as *mut u8
+    }
+    pub fn as_ref(&self) -> &T {
+        unsafe { &*self.p }
+    }
+    // (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す; in this impl, one header
+    // fewer to parse)
     pub fn deref(&self) -> &T {
-        unsafe { &(*self.__bx()).val }
+        unsafe { &*self.p }
     }
 }
 
@@ -10115,37 +10191,37 @@ impl<T> Rc<T> {
 // weak ones, so the strong count tells; the value's address; and the value in place while this is the one Rc, else a
 // clone of it in a new Rc that this one becomes, the others keeping the old value. The prelude takes them only when the
 // program writes their names)
-impl<T> Rc<T> {
+impl<T: ?Sized> Rc<T> {
     pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
-        if unsafe { (*this.__bx()).strong } == 1 { Some(unsafe { &mut (*this.__bx()).val }) } else { None }
+        if unsafe { (*this.__bx()).strong } == 1 { Some(unsafe { &mut *this.p }) } else { None }
     }
     pub fn as_ptr(this: &Rc<T>) -> *const T {
-        unsafe { &(*this.__bx()).val as *const T }
+        this.p as *const T
     }
 }
 
 impl<T: Clone> Rc<T> {
     pub fn make_mut(this: &mut Rc<T>) -> &mut T {
         if unsafe { (*this.__bx()).strong } != 1 {
-            let v = unsafe { (*this.__bx()).val.clone() };
+            let v = unsafe { (*this.p).clone() };
             *this = Rc::new(v);
         }
-        unsafe { &mut (*this.__bx()).val }
+        unsafe { &mut *this.p }
     }
 }
 
-impl<T> Drop for Rc<T> {
+impl<T: ?Sized> Drop for Rc<T> {
     fn drop(&mut self) {
         // (a null pointer is a moved-out Rc: codegen zeroes a value moved out of a closure's captures)
-        if self.p as usize == 0 {
+        if self.p as *mut u8 as usize == 0 {
             return;
         }
         unsafe {
             let b = self.__bx();
             (*b).strong -= 1;
             if (*b).strong == 0 {
-                __exr_drop_in_place(&mut (*b).val as *mut T);
-                __exr_free(self.p);
+                __exr_drop_in_place(self.p);
+                __exr_free(b as *mut u8);
             }
         }
     }
@@ -10173,14 +10249,14 @@ impl<T> Debug for RangeInclusive<T> {
     }
 }
 
-impl<T> Debug for Rc<T> {
+impl<T: ?Sized> Debug for Rc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.as_ref(), f);
         Ok(())
     }
 }
 
-impl<T> Display for Rc<T> {
+impl<T: ?Sized> Display for Rc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_display(self.as_ref(), f);
         Ok(())
@@ -10192,20 +10268,66 @@ impl<T> Display for Rc<T> {
 // one, a drop takes one away and the one that takes the last frees the value. (Sequentially consistent, which is
 // stronger than std's Relaxed / Release + an Acquire fence)
 // (ポインタは型を消して持つ: `Arc<RefCell<Node>>` を Node が持つとき、レイアウトが中身を辿らないように)
-pub struct Arc<T> {
-    p: *mut u8,
+pub struct Arc<T: ?Sized> {
+    p: *mut T,
 }
 
 impl<T> Arc<T> {
     pub fn new(v: T) -> Arc<T> {
-        let p = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
+        let b = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
         unsafe {
-            p.write(__RcBox { strong: 1, weak: 0, val: v });
+            b.write(__RcBox { strong: 1, weak: 0, val: v });
         }
-        Arc { p: p as *mut u8 }
+        Arc { p: unsafe { &mut (*b).val as *mut T } }
     }
-    fn __bx(&self) -> *mut __RcBox<T> {
-        self.p as *mut __RcBox<T>
+    // (the value, when this is the one Arc: the box is freed without dropping the value)
+    pub fn try_unwrap(this: Arc<T>) -> Result<T, Arc<T>> {
+        let h = this.__bx();
+        // (1 -> 0 at once: no other thread can clone from this one meanwhile)
+        if __exr_atomic_cas(this.__strong(), 1, 0) != 1 {
+            return Err(this);
+        }
+        let v = unsafe { this.p.read() };
+        unsafe {
+            __exr_free(h as *mut u8);
+        }
+        __core_forget(this);
+        Ok(v)
+    }
+    // (as std's: this Arc's count is given up either way, and of two threads that each give up one of the last two,
+    // one gets the value)
+    pub fn into_inner(this: Arc<T>) -> Option<T> {
+        // (the counts' address first: once this count is given up, another owner may free the box)
+        let h = this.__bx();
+        let last = __exr_atomic_xadd(unsafe { &mut (*h).strong as *mut usize }, 18446744073709551615) == 1;
+        let p = this.p;
+        __core_forget(this);
+        if !last {
+            return None;
+        }
+        let v = unsafe { p.read() };
+        unsafe {
+            __exr_free(h as *mut u8);
+        }
+        Some(v)
+    }
+}
+
+impl<T: ?Sized> Arc<T> {
+    // (the value's address, a pair for an unsized one; the count stays, for from_raw to take back) (#265)
+    pub fn into_raw(this: Arc<T>) -> *const T {
+        let v = this.p as *const T;
+        __core_forget(this);
+        v
+    }
+    pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
+        Arc { p: ptr as *mut T }
+    }
+    fn __bx(&self) -> *mut __RcHead {
+        // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
+        // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
+        let a = core::mem::align_of_val(unsafe { &*self.p });
+        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
     }
     fn __strong(&self) -> *mut usize {
         unsafe { &mut (*self.__bx()).strong as *mut usize }
@@ -10220,96 +10342,181 @@ impl<T> Arc<T> {
     pub fn strong_count(this: &Arc<T>) -> usize {
         __exr_atomic_load(this.__strong())
     }
+    // (the values' addresses, whatever their metadata, as std's)
     pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
-        a.p == b.p
-    }
-    // (the value, when this is the one Arc: the box is freed without dropping the value)
-    pub fn try_unwrap(this: Arc<T>) -> Result<T, Arc<T>> {
-        let b = this.__bx();
-        // (1 -> 0 at once: no other thread can clone from this one meanwhile)
-        if __exr_atomic_cas(this.__strong(), 1, 0) != 1 {
-            return Err(this);
-        }
-        let v = unsafe { (&(*b).val as *const T).read() };
-        unsafe {
-            __exr_free(this.p);
-        }
-        __core_forget(this);
-        Ok(v)
-    }
-    // (as std's: this Arc's count is given up either way, and of two threads that each give up one of the last two,
-    // one gets the value)
-    pub fn into_inner(this: Arc<T>) -> Option<T> {
-        let last = __exr_atomic_xadd(this.__strong(), 18446744073709551615) == 1;
-        let p = this.p;
-        __core_forget(this);
-        if !last {
-            return None;
-        }
-        let v = unsafe { (&(*(p as *mut __RcBox<T>)).val as *const T).read() };
-        unsafe {
-            __exr_free(p);
-        }
-        Some(v)
+        a.p as *mut u8 == b.p as *mut u8
     }
     // `&mut T` only while this is the one Arc (CVE-2018-25008 was this check, too weakly synchronized: the load is
     // sequentially consistent, so the other Arcs' drops, and what their threads wrote before them, are seen)
     pub fn get_mut(this: &mut Arc<T>) -> Option<&mut T> {
-        if __exr_atomic_load(this.__strong()) == 1 { Some(unsafe { &mut (*this.__bx()).val }) } else { None }
+        if __exr_atomic_load(this.__strong()) == 1 { Some(unsafe { &mut *this.p }) } else { None }
     }
     pub fn as_ref(&self) -> &T {
-        unsafe { &(*self.__bx()).val }
-    }
-    // (the value's address; the count stays, for from_raw to take back) (#265)
-    pub fn into_raw(this: Arc<T>) -> *const T {
-        let v = unsafe { &(*this.__bx()).val as *const T };
-        __core_forget(this);
-        v
+        unsafe { &*self.p }
     }
     pub fn as_ptr(this: &Arc<T>) -> *const T {
-        unsafe { &(*this.__bx()).val as *const T }
+        this.p as *const T
     }
-    // (the box is the value's address less the value's offset in __RcBox<T>, which a box at any aligned address
-    // gives)
-    pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
-        let b = core::mem::align_of::<__RcBox<T>>() as *const __RcBox<T>;
-        let off = (&(*b).val as *const T as usize) - (b as usize);
-        Arc { p: (ptr as usize - off) as *mut u8 }
-    }
-}
-
-// (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
-impl<T> Arc<T> {
+    // (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
     pub fn deref(&self) -> &T {
-        unsafe { &(*self.__bx()).val }
+        unsafe { &*self.p }
     }
 }
 
-impl<T> Drop for Arc<T> {
+impl<T: ?Sized> Drop for Arc<T> {
     fn drop(&mut self) {
         // (a null pointer is a moved-out Arc: codegen zeroes a value moved out of a closure's captures)
-        if self.p as usize == 0 {
+        if self.p as *mut u8 as usize == 0 {
             return;
         }
         // (the thread that takes the count from 1 to 0 is the last: it drops the value)
         if __exr_atomic_xadd(self.__strong(), 18446744073709551615) == 1 {
             unsafe {
                 let b = self.__bx();
-                __exr_drop_in_place(&mut (*b).val as *mut T);
-                __exr_free(self.p);
+                __exr_drop_in_place(self.p);
+                __exr_free(b as *mut u8);
             }
         }
     }
 }
 
-impl<T> Debug for Arc<T> {
+// (a box for an Rc / Arc of n bytes at an alignment, its counts 1 and 0: the value's address)
+fn __rc_new_box(n: usize, align: usize) -> *mut u8 {
+    let off = __rc_off(align);
+    unsafe {
+        // (malloc's blocks are aligned to 16: aligned_alloc past that, so the value lands at its alignment)
+        let b = if align <= 16 { __exr_malloc(off + n) } else { __exr_aligned_alloc(align, (off + n + align - 1) & !(align - 1)) };
+        // (a failed allocation stops the program, as std's handle_alloc_error)
+        if b.is_null() {
+            __exr_abort();
+        }
+        (b as *mut __RcHead).write(__RcHead { strong: 1, weak: 0 });
+        b.add(off)
+    }
+}
+
+// (`Rc::from("..")` / `Arc::from(s)`: the str's bytes in a box of their own)
+fn __rc_str(s: &str) -> *mut str {
+    let d = __rc_new_box(s.len(), 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), d, s.len());
+    }
+    core::ptr::slice_from_raw_parts_mut(d, s.len()) as *mut str
+}
+
+// (`Rc::from(&v[..])`: clones of the elements; `Rc::from(vec)`: the elements moved, the Vec left empty)
+fn __rc_slice_clone<T: Clone>(s: &[T]) -> *mut [T] {
+    let d = __rc_new_box(s.len() * core::mem::size_of::<T>(), core::mem::align_of::<T>()) as *mut T;
+    let mut i = 0;
+    while i < s.len() {
+        unsafe {
+            d.add(i).write(s[i].clone());
+        }
+        i += 1;
+    }
+    core::ptr::slice_from_raw_parts_mut(d, s.len())
+}
+
+fn __rc_vec<T>(v: Vec<T>) -> *mut [T] {
+    let n = v.len();
+    let d = __rc_new_box(n * core::mem::size_of::<T>(), core::mem::align_of::<T>()) as *mut T;
+    let mut i = 0;
+    for x in v {
+        unsafe {
+            d.add(i).write(x);
+        }
+        i += 1;
+    }
+    core::ptr::slice_from_raw_parts_mut(d, n)
+}
+
+impl From<&str> for Rc<str> {
+    fn from(s: &str) -> Rc<str> {
+        Rc { p: __rc_str(s) }
+    }
+}
+
+impl From<String> for Rc<str> {
+    fn from(s: String) -> Rc<str> {
+        Rc { p: __rc_str(&s) }
+    }
+}
+
+impl<T: Clone> From<&[T]> for Rc<[T]> {
+    fn from(s: &[T]) -> Rc<[T]> {
+        Rc { p: __rc_slice_clone(s) }
+    }
+}
+
+impl<T> From<Vec<T>> for Rc<[T]> {
+    fn from(v: Vec<T>) -> Rc<[T]> {
+        Rc { p: __rc_vec(v) }
+    }
+}
+
+impl From<&str> for Arc<str> {
+    fn from(s: &str) -> Arc<str> {
+        Arc { p: __rc_str(s) }
+    }
+}
+
+impl From<String> for Arc<str> {
+    fn from(s: String) -> Arc<str> {
+        Arc { p: __rc_str(&s) }
+    }
+}
+
+impl<T: Clone> From<&[T]> for Arc<[T]> {
+    fn from(s: &[T]) -> Arc<[T]> {
+        Arc { p: __rc_slice_clone(s) }
+    }
+}
+
+impl<T> From<Vec<T>> for Arc<[T]> {
+    fn from(v: Vec<T>) -> Arc<[T]> {
+        Arc { p: __rc_vec(v) }
+    }
+}
+
+impl<T: ?Sized> AsRef<T> for Rc<T> {
+    fn as_ref(&self) -> &T {
+        unsafe { &*self.p }
+    }
+}
+
+impl<T: ?Sized> AsRef<T> for Arc<T> {
+    fn as_ref(&self) -> &T {
+        unsafe { &*self.p }
+    }
+}
+
+// (`name.as_deref()` of an `Option<Arc<str>>`: the value each points to)
+impl<T: ?Sized> Option<Rc<T>> {
+    pub fn as_deref(&self) -> Option<&T> {
+        match self {
+            Some(r) => Some(unsafe { &*r.p }),
+            None => None,
+        }
+    }
+}
+
+impl<T: ?Sized> Option<Arc<T>> {
+    pub fn as_deref(&self) -> Option<&T> {
+        match self {
+            Some(r) => Some(unsafe { &*r.p }),
+            None => None,
+        }
+    }
+}
+
+impl<T: ?Sized> Debug for Arc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.as_ref(), f);
         Ok(())
     }
 }
 
-impl<T> Display for Arc<T> {
+impl<T: ?Sized> Display for Arc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_display(self.as_ref(), f);
         Ok(())
@@ -17197,6 +17404,21 @@ fn __exr_str_to_ascii_lowercase<G>(s: &str) -> String {
 fn __exr_str_eq_ignore_ascii_case<G>(s: &str, t: &str) -> bool {
     let a = s.as_bytes();
     let b = t.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// `[u8]::eq_ignore_ascii_case`: the byte strings equal but for ASCII case
+fn __exr_slice_eq_ignore_ascii_case<G>(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

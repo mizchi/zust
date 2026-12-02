@@ -3809,6 +3809,7 @@ compile-fail	impl-trait/universal-mismatched-type.rs
 run-pass	impl-trait/universal_hrtb_anon.rs
 run-pass	impl-trait/universal_hrtb_named.rs
 run-pass	impl-trait/universal_in_adt_in_parameters.rs
+run-pass	impl-trait/universal_in_impl_trait_in_parameters.rs
 run-pass	impl-trait/universal_in_trait_defn_parameters.rs
 run-pass	impl-trait/universal_multiple_bounds.rs
 compile-fail	impl-trait/universal_wrong_bounds.rs
@@ -7518,6 +7519,7 @@ compile-fail	rust-2021/ice-return-unsized-can-impl-2.rs
 compile-fail	rust-2021/ice-return-unsized-can-impl.rs
 compile-fail	rust-2021/ice-unsized-fn-params.rs
 check-pass	rust-2021/inherent-dyn-collision.rs
+check-pass	rust-2021/inherent-method-collision.rs
 check-pass	rust-2021/prelude2021.rs
 check-pass	rust-2021/reserved-prefixes-migration.rs
 compile-fail	rust-2021/reserved-prefixes.rs

@@ -149,6 +149,8 @@ impl Cx<'_> {
             // (a slice's: not a str's, which has its own (a receiver known to be no text))
             "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),
             "ends_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_ends_with", false)),
+            // (`[u8]::eq_ignore_ascii_case`, chrono's scan.rs)
+            "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));

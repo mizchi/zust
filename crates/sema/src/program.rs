@@ -660,6 +660,10 @@ pub struct Program {
     /// the names the program's `use` declarations write (fn bodies' too): a value of one is imported, not undeclared,
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
+    /// std's free fns the program's top-level `use`s bring in by their names, with their module and own name: `use
+    /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
+    /// std::env::var as get_var;` (get_var, env, var), so a call of the bare name is the module's fn (iana-time-zone)
+    pub std_fn_imports: Vec<(String, String, String)>,
     /// the fmt traits the program's `use` declarations import (fn bodies' too; of the whole program, not each
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
@@ -740,6 +744,9 @@ pub struct Program {
     /// The methods the program's own traits declare taking self (name → (trait, how it takes self, as
     /// trait_recv_kind)), made the first time prim_probe asks (#360)
     pub user_methods: std::sync::OnceLock<FxMap<String, Vec<(String, Option<bool>)>>>,
+    /// The names of the types with a `deref` method (their `Type::deref` in the index), made the first time
+    /// has_deref asks: a method probe asks it of most calls
+    pub deref_types: std::sync::OnceLock<FxSet<String>>,
     /// What prim_probe found for a method name, a receiver type and the trait the call names
     pub prim_picks: PrimPicks,
     /// The structs that are unions
@@ -1911,6 +1918,7 @@ impl Program {
             self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
+            deref_types: Default::default(),
             prim_picks: Default::default(),
             unions: Default::default(),
             unit_structs: Default::default(),
@@ -1953,6 +1961,7 @@ impl Program {
             ambiguous_methods: FxMap::default(),
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
+            std_fn_imports: vec![],
             fmt_imports: 0,
             borrow_imported: false,
             impl_selfs: FxMap::default(),
@@ -3899,6 +3908,10 @@ impl Program {
         match t {
             Ty::Box(_) => true,
             Ty::Array(e, n) => n > 0 && self.needs_drop(*e),
+            // (what a pointer to an unsized value points to, `drop_in_place::<dyn Tr>` of an Rc's or Arc's value: a
+            // trait object's vtable tells at run time; a slice's elements as theirs)
+            Ty::Dyn(_) => true,
+            Ty::Slice(e) => self.needs_drop(*e),
             // (ManuallyDrop / MaybeUninit never drop what they hold)
             Ty::Struct(sid) if matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "ManuallyDrop" | "MaybeUninit")
                 && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
@@ -3973,9 +3986,10 @@ impl Program {
             (Ty::Ref(true, i), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash") => Some(self.implements(*i, tr)),
             // (`&mut I` is an iterator when I is)
             (Ty::Ref(true, i), "Iterator") => Some(self.implements(*i, "Iterator")),
-            // (`&dyn Fn(..)` / `&mut dyn FnMut(..)` call as the trait object does)
-            (Ty::Ref(_, Ty::Dyn(_)), _) if parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce") => Some(self.implements(match t {
-                Ty::Ref(_, i) => *i,
+            // (`&dyn Fn(..)` / `&mut dyn FnMut(..)` / `Box<dyn Fn(..) + Send>` call as the trait object does, std's impls
+            // for references and `impl<Args, F: Fn<Args> + ?Sized> Fn<Args> for Box<F>`)
+            (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)), _) if parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce") => Some(self.implements(match t {
+                Ty::Ref(_, i) | Ty::Box(i) => *i,
                 _ => t,
             }, tr)),
             // (Rc / Arc compare, format and hash as their contents)
@@ -8361,11 +8375,23 @@ impl Program {
         let sg = &self.sigs[i as usize];
         let Some(st) = sg.self_ty else { return true };
         let mut sol = vec![None; sg.generics.len().max(1)];
-        self.match_ty(st, t, &mut sol)
-            && sg.generics.iter().zip(&sol).all(|(g, a)| match a {
-                Some(a) if !self.has_param(*a) => g.1.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
-                _ => true,
-            })
+        if !self.match_ty(st, t, &mut sol) {
+            return false;
+        }
+        // (a bound naming the impl's other parameters, `F: Fn() -> T`: asked again with what they matched, `Fn() ->
+        // Cache` of a `Box<dyn Fn() -> Cache>` (regex-automata's Pool))
+        let inst = || -> Option<(Vec<&str>, Vec<Ty>)> {
+            let args: Vec<Ty> = sol.iter().take(sg.generics.len()).map(|a| a.filter(|&a| !self.has_param(a))).collect::<Option<_>>()?;
+            Some((sg.generics.iter().map(|g| g.0.as_str()).collect(), args))
+        };
+        sg.generics.iter().zip(&sol).all(|(g, a)| match a {
+            Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
+                relaxed_bound(b)
+                    || self.implements(*a, b)
+                    || inst().and_then(|(gn, args)| crate::traits::instantiate_bound(self, b, &gn, &args)).is_some_and(|ib| ib != *b && self.implements(*a, &ib))
+            }),
+            _ => true,
+        })
     }
 
     /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for
@@ -9079,15 +9105,6 @@ impl Program {
             }
             found
         }
-    }
-
-    /// t is std's `Rc` / `Arc` of a trait object (`Rc<dyn Send>`), whose unsizing zustc does not do
-    pub fn std_rc_of_dyn(&self, t: Ty) -> bool {
-        let Ty::Struct(sid) = t else { return false };
-        let base = self.base_of(sid) as usize;
-        matches!(self.structs[base].name.as_str(), "Rc" | "Arc")
-            && matches!(self.structs[sid as usize].args.first(), Some(Ty::Dyn(_)))
-            && self.struct_item.get(base).is_some_and(|&ii| ii >= self.prelude_from)
     }
 
     /// t is a type whose impls of the program's implements does not see: a Box, an array or a slice, or one with a
@@ -10459,6 +10476,12 @@ impl Program {
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
     pub fn is_prelude_rc(&self, base: u32) -> bool {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
+    /// Whether sid's type has a `deref` method, as `method(sid, "deref").is_some()` without building the key
+    pub fn has_deref(&self, sid: u32) -> bool {
+        let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
+        set.contains(self.structs[self.base_of(sid) as usize].name.as_str())
     }
 
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
@@ -11886,6 +11909,20 @@ impl Program {
                 return Some(id);
             }
         }
+        // (a bare name a `use std::fs::{..}` / `use std::env::..` brought in: its module's)
+        // (a turbofish too, `read_to_string::<&str>(p)`, on the fn's segment, as the module's path takes it)
+        if n == 1 && !p.global {
+            if let Some((_, m, orig)) = self.std_fn_imports.iter().find(|(f, _, _)| *f == p.segs[0].name) {
+                let mut q = p.clone();
+                q.segs[0].name = orig.clone();
+                q.segs.insert(0, q.segs[0].clone());
+                q.segs[0].name = m.clone();
+                q.segs[0].args = false;
+                if let Some(r) = self.fn_by_p_inner(&q, self_sid) {
+                    return Some(r);
+                }
+            }
+        }
         let q = self.strip_mods_p(p)?;
         self.fn_by_p_inner(&q, self_sid)
     }
@@ -11938,6 +11975,7 @@ impl Program {
         if n >= 2 {
             let core = match (name(n - 2), name(n - 1)) {
                 ("fs", "read_to_string") => Some("__exr_fs_read_to_string"),
+                ("fs", "read_link") => Some("__exr_fs_read_link"),
                 ("fs", "read") => Some("__exr_fs_read"),
                 ("fs", "write") => Some("__exr_fs_write"),
                 ("env", "args") => Some("__exr_env_args"),
