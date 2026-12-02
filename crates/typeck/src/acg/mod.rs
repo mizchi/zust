@@ -2174,7 +2174,7 @@ impl Cx<'_> {
         // The inferred expression type may already include the destination coercion.
         let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
         let concrete = source_ty.filter(|&ty| same_dyn_owner(self.prog, target, ty)
-                || matches!((target, ty), (Ty::Ref(false, _), Ty::Ref(true, _))))
+                || matches!((target, ty), (Ty::Ref(false, _), Ty::Ref(true, _)) | (Ty::Ptr(false, _), Ty::Ptr(true, _))))
             .and_then(|ty| dyn_owner_inner(self.prog, ty)).filter(|ty| !matches!(ty, Ty::Dyn(_)))
             .or_else(|| {
                 // The annotation can erase the argument of Rc::new or Arc::new
@@ -5095,7 +5095,7 @@ struct DynCoercion {
 
 fn dyn_owner_inner(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
     match ty {
-        Ty::Ref(_, inner) | Ty::Box(inner) => Some(*inner),
+        Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) => Some(*inner),
         Ty::Struct(s) if prog.is_prelude_rc(prog.base_of(s)) => prog.structs[s as usize].args.first().copied(),
         _ => None,
     }
@@ -5104,7 +5104,7 @@ fn dyn_owner_inner(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
 #[inline]
 fn dyn_owner_object(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
     match ty {
-        Ty::Ref(_, inner @ Ty::Dyn(_)) | Ty::Box(inner @ Ty::Dyn(_)) => Some(*inner),
+        Ty::Ref(_, inner @ Ty::Dyn(_)) | Ty::Ptr(_, inner @ Ty::Dyn(_)) | Ty::Box(inner @ Ty::Dyn(_)) => Some(*inner),
         Ty::Struct(s) => {
             let def = &prog.structs[s as usize];
             let &inner @ Ty::Dyn(_) = def.args.first()? else { return None; };
@@ -5116,7 +5116,7 @@ fn dyn_owner_object(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
 
 fn same_dyn_owner(prog: &crate::program::Program, a: Ty, b: Ty) -> bool {
     match (a, b) {
-        (Ty::Ref(m, _), Ty::Ref(n, _)) => m == n,
+        (Ty::Ref(m, _), Ty::Ref(n, _)) | (Ty::Ptr(m, _), Ty::Ptr(n, _)) => m == n,
         (Ty::Box(_), Ty::Box(_)) => true,
         (Ty::Struct(a), Ty::Struct(b)) => {
             let base = prog.base_of(a);
@@ -5129,6 +5129,7 @@ fn same_dyn_owner(prog: &crate::program::Program, a: Ty, b: Ty) -> bool {
 fn replace_dyn_owner_inner(prog: &crate::program::Program, owner: Ty, inner: Ty) -> Option<Ty> {
     match owner {
         Ty::Ref(m, _) => Some(Ty::Ref(m, intern(inner))),
+        Ty::Ptr(m, _) => Some(Ty::Ptr(m, intern(inner))),
         Ty::Box(_) => Some(Ty::Box(intern(inner))),
         Ty::Struct(s) if prog.is_prelude_rc(prog.base_of(s)) => {
             let mut args = prog.structs[s as usize].args.clone();
@@ -5148,7 +5149,7 @@ fn dyn_lifetime_texts(prog: &crate::program::Program, mut pat: Ty, mut value: Ty
                 let (value, actual_send, actual_sync) = crate::types::dyn_autos(v);
                 return ((!send || actual_send) && (!sync || actual_sync)).then_some((pattern, value));
             }
-            (Ty::Ptr(m, p), Ty::Ptr(n, v)) if m == n => { pat = *p; value = *v; }
+            (Ty::Ptr(false, p), Ty::Ptr(true, v)) => { pat = *p; value = *v; }
             (a, b) if same_dyn_owner(prog, a, b) => {
                 pat = dyn_owner_inner(prog, a)?;
                 value = dyn_owner_inner(prog, b)?;
@@ -5323,7 +5324,6 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
 fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &str)]) -> Ty {
     if bindings.is_empty() { return t; }
     match t {
-        Ty::Ptr(m, p) => Ty::Ptr(m, intern(dyn_call_result(prog, *p, bindings))),
         Ty::Dyn(s) => {
             let mut text = String::new();
             let mut start = 0;

@@ -8596,6 +8596,11 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
 
     errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; let pair = ((x,),); (pair.0).0 }}\nfn main() {{}}"), &[], "projection retains the nested object's origin");
 
+    errors_at(&format!("{fresh}fn f<'a>(s: *const S) -> *const dyn T<'a> {{ let x: *const dyn T = s; x }}\nfn main() {{}}"), &[], "a raw pointer unsizes with an inferred trait argument");
+    errors_at(&format!("{fresh}fn f<'a>(s: *mut S) -> *mut dyn T<'a> {{ let x: *mut dyn T = s; x }}\nfn main() {{}}"), &[], "a mutable raw pointer keeps the same inferred trait argument");
+    errors_at(&format!("{fresh}fn f<'a>(s: *mut S) -> *const dyn T<'a> {{ let x: *mut dyn T = s; x }}\nfn main() {{}}"), &[], "changing pointer mutability preserves the inferred lifetime");
+    errors_at(&format!("{fresh}fn f(s: *const dyn T) -> *const dyn T<'static> {{ let x = s; x }}\nfn main() {{}}"), &[(3, "mismatched types")], "an incoming raw pointer has a fixed trait lifetime");
+
     let qualified = "mod m { pub trait T<'a> {} pub struct S; impl<'a> T<'a> for S {} }\n";
     errors_at(&format!("{qualified}fn f<'a>(s: &'a m::S) -> &'a dyn m::T<'a> {{ let x: &dyn m::T = s; x }}\nfn main() {{}}"), &[], "a qualified principal keeps the impl's inferred lifetimes");
 
