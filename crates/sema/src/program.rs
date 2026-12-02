@@ -1443,7 +1443,8 @@ impl Insts {
                 if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| prog.tdb.holds_in(prog, t, tr, &gn, &args)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
-                        prog.tn(t),
+                        // (without zustc's mark of std's types: `String`, not `__u_String`)
+                        prog.tn(t).replace("__u_", ""),
                         crate::traits::bound_text(tr)
                     ));
                 }
@@ -11262,7 +11263,10 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
                     return true;
                 }
                 match sub.iter().find(|x| x.0 == (rs, m.clone())) {
-                    Some((_, (s2, t2))) => (rb, rs) = (t2.clone(), *s2),
+                    Some((_, (s2, t2))) => {
+                        rb = t2.clone();
+                        rs = *s2;
+                    }
                     None => break,
                 }
             }
