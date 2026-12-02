@@ -2736,7 +2736,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 need.insert("into_inner");
             }
         }
-        if ["poll_fn", "r#poll_fn"].iter().any(|name| need.contains(name)) {
+        // (`poll_fn` names no prelude item of its own (`__exr_future_poll_fn`): by the text)
+        if sc.has("poll_fn") {
             need.extend(["__PollFn", "__exr_future_poll_fn", "Future"]);
         }
         if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
