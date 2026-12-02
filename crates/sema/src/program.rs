@@ -518,6 +518,20 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
         ("MAX", false) if t == Ty::Char => 0x10FFFF,
         ("MAX", false) => (u128::MAX >> (128 - bits)) as i128,
         ("MIN", false) => 0,
+        // (a float's integer consts: `f64::MANTISSA_DIGITS` in zmij's `const NUM_SIG_BITS`)
+        _ if t.is_float() => {
+            let f32t = t == Ty::F32;
+            match name {
+                "RADIX" => 2,
+                "MANTISSA_DIGITS" => if f32t { 24 } else { 53 },
+                "DIGITS" => if f32t { 6 } else { 15 },
+                "MIN_EXP" => if f32t { -125 } else { -1021 },
+                "MAX_EXP" => if f32t { 128 } else { 1024 },
+                "MIN_10_EXP" => if f32t { -37 } else { -307 },
+                "MAX_10_EXP" => if f32t { 38 } else { 308 },
+                _ => return None,
+            }
+        }
         _ => return None,
     })
 }
@@ -6961,6 +6975,42 @@ impl Program {
         Ok(it.map_or(v, |it| it.wrap(v)))
     }
 
+    /// The value of a trait's default const `tr::last` for the type named ty, where ty has an impl of the trait (one
+    /// const of it under `ty as tr::`), with `Self` as ty
+    fn trait_default_const(&self, ty: &str, last: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+        if depth > 64 {
+            return Some(Err(format!("cycle while evaluating constant `{ty}::{last}`")));
+        }
+        // (the traits are not known yet where a struct's layout asks: a const `Tr::last` whose owner ty has an impl of)
+        let mut found = None;
+        let suffix = format!("::{last}");
+        for (k, &ci) in &self.const_index {
+            let Some(tr) = k.strip_suffix(suffix.as_str()).filter(|t| !t.contains("::") && !t.contains(' ') && *t != ty) else { continue };
+            let pre = format!("{ty} as {tr}::");
+            if self.const_index.keys().any(|k| k.starts_with(&pre)) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ci);
+            }
+        }
+        let ci = found?;
+        let c = &self.consts[ci as usize];
+        if c.expr.trim().is_empty() {
+            return None;
+        }
+        let text = crate::parse::rewrite_tokens(&c.expr, &mut |k, toks| (toks[k].text == "Self").then(|| ty.to_string())).unwrap_or_else(|| c.expr.clone());
+        let e = match crate::parse::parse_expr(&text) {
+            Ok(e) => e,
+            Err(e) => return Some(Err(e)),
+        };
+        let decl = It::of_ty(c.ty);
+        Some(self.eval_t(&e, depth + 1, decl).map(|(v, t)| match decl {
+            Some(it) => (it.wrap(v), Some(it)),
+            None => (v, t),
+        }))
+    }
+
     /// A constant's value and its integer type, wrapped to the type it is declared with (`const X: i8 = -1`)
     fn const_int_t(&self, name: &str, depth: u32) -> R<(i128, Option<It>)> {
         if depth > 64 {
@@ -7395,6 +7445,11 @@ impl Program {
                 self.prim_const_t(t, &p.segs.last().unwrap().name)
             }
             Expr::Path(None, p) if p.segs.len() == 2 => {
+                // (a primitive's own const before a trait impl's of the name: `Self::MANTISSA_DIGITS` in zmij's `impl
+                // Float for f64 { const MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is f64's)
+                if let Some(t) = Ty::prim(&p.segs[0].name).filter(|&t| prim_assoc_const(t, &p.segs[1].name).is_some()) {
+                    return self.prim_const_t(t, &p.segs[1].name);
+                }
                 // (an impl's associated const: `i128::MAX_STR_LEN`)
                 let full = format!("{}::{}", p.segs[0].name, p.segs[1].name);
                 if self.const_index.contains_key(&full) {
@@ -7414,6 +7469,11 @@ impl Program {
                 // flattened name)
                 if let Some(k) = self.module_const(p) {
                     return self.const_int_t(&k, depth);
+                }
+                // (a trait's default, for a type with an impl of the trait: `f64::EXP_MASK` with zmij's `const
+                // EXP_MASK: i32 = (1 << Self::NUM_EXP_BITS) - 1;` in FloatTraits)
+                if let Some(r) = self.trait_default_const(&p.segs[0].name, &p.segs[1].name, depth) {
+                    return r;
                 }
                 // (through an alias of a primitive: `type Mask = u16;` and `Mask::BITS`)
                 let t = Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))).ok_or("unsupported path in constant")?;
@@ -7604,7 +7664,14 @@ impl Program {
     /// `u8::MAX` and the like, with their type (`BITS` is a u32)
     fn prim_const_t(&self, t: Ty, name: &str) -> R<(i128, Option<It>)> {
         let v = prim_assoc_const(t, name).ok_or("unsupported constant")?;
-        Ok((v, if name == "BITS" { Some(It::U32) } else { It::of_ty(t) }))
+        Ok((
+            v,
+            match name {
+                "BITS" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Some(It::U32),
+                _ if t.is_float() => Some(It::I32),
+                _ => It::of_ty(t),
+            },
+        ))
     }
 
     /// The (built-in) generic definition of an n-element tuple

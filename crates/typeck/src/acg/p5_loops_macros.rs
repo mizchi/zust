@@ -2647,6 +2647,11 @@ impl Cx<'_> {
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
         let Expr::Path(_, p) = e else { unreachable!() };
+        // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
+        let id = match self.fn_value_bound.take() {
+            Some(bp) => self.overload_fitting(id, &bp),
+            None => id,
+        };
         // (`mem::transmute` is an intrinsic in std, which has no fn pointer: where the program asks for one, `let f:
         // fn(i64) -> i64 = transmute;`, a parameter or field of a fn pointer type, or an `if` / `else` of it and
         // another fn, E0308. Not the fn item itself, `let f = transmute::<u32, f32>;`: inference gives it no fn
@@ -2889,6 +2894,15 @@ impl Cx<'_> {
             let ne: &Expr = self.keep_expr(crate::parse::parse_expr(&tuple).map_err(|e| self.at(p.pos, e))?);
             return self.expr(ne, _expected);
         }
+        // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
+        if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
+            if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char) && crate::program::prim_assoc_const(*t, &segs[1]).is_some()) {
+                let mut np = p.clone();
+                np.segs[0].name = self.prog.tn(t);
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.expr(ne, _expected);
+            }
+        }
         // `f64::MAX` / `f64::consts::PI` / `std::f64::consts::E` and so on
         let fl = segs.iter().position(|s| s == "f64" || s == "f32");
         if let Some(i) = fl {
@@ -3115,6 +3129,17 @@ impl Cx<'_> {
             let last = &p.segs.last()?.name;
             if !self.prog.const_by_last.contains_key(last) && !self.prog.const_index.contains_key(last) {
                 return None;
+            }
+        }
+        // (a primitive's own const before a trait impl's of the name: `Self::MANTISSA_DIGITS` in zmij's `impl Float
+        // for f64 { const MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is f64's)
+        if let (None, [s0, s1]) = (qself, p.segs.as_slice()) {
+            if s0.args.is_empty() && (s0.name == "Self" || crate::types::Ty::prim(&s0.name).is_some()) {
+                if let Some(t) = self.path_self_ty(p).filter(|t| t.is_int() || t.is_float() || *t == Ty::Char) {
+                    if crate::program::prim_assoc_const(t, &s1.name).is_some() {
+                        return None;
+                    }
+                }
             }
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part

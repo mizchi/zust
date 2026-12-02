@@ -549,6 +549,7 @@ impl<'p> Cx<'p> {
             explicit_traits: HashMap::default(),
             explicit_trait: None,
             keep_overload: std::cell::Cell::new(None),
+            fn_value_bound: None,
             closure_hint: None,
             closure_bound: None,
             closure_prelude: false,
@@ -1495,6 +1496,9 @@ pub struct Cx<'p> {
     pub explicit_trait: Option<(String, String)>,
     /// an overload already chosen (`X::__ref_eq#1`, PartialEq's among a reference's `eq`s): pick_overload keeps it once
     pub keep_overload: std::cell::Cell<Option<u32>>,
+    /// The parameter types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of
+    /// `.map(P::from)`): of an overloaded fn passed by its path, the one they fit
+    pub fn_value_bound: Option<Vec<Ty>>,
     pub closure_hint: Option<(Vec<Ty>, Option<Ty>)>,
     /// The bound the closure being passed is checked against (`FnOnce(&u32) -> &u32`), with the callee's lifetimes and
     /// type parameters (regionck)

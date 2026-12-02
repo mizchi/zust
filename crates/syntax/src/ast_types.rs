@@ -130,6 +130,19 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             format!("{}.{m}({})", const_expr_text(r)?, args.join(", "))
         }
         Expr::Unary(op, x, _) if op == "!" => format!("(!{})", const_expr_text(x)?),
+        // (`if Self::COMPRESS { 0 } else { Self::N * 2 }`, zmij's table length: each branch a block of one expression)
+        Expr::If(c, t, Some(els)) => {
+            let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
+                [crate::parse::Stmt::Expr(x, false)] => const_expr_text(x),
+                _ => None,
+            };
+            let e = match &**els {
+                Expr::Block(None, false, b) => tail(b)?,
+                x @ Expr::If(..) => const_expr_text(x)?,
+                _ => return None,
+            };
+            format!("(if {} {{ {} }} else {{ {e} }})", const_expr_text(c)?, tail(t)?)
+        }
         // (a cast keeps its type's name, which Program::eval_const wraps to when it is an integer type or an alias
         // of one: `-1i8 as i32` is -1, `4294967298u64 as i32` is 2; another type does not change the value)
         Expr::Cast(x, t) => {
@@ -379,6 +392,8 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (an expression over other consts, `[u8; N * 2]` / `[T; ARR[0]]`: its text, for Program to evaluate)
                     // (at the length, its line in the item's text: tysyn's only error with a position)
                     Err(_) => match const_expr_text(x) {
+                        // (`Self::N` in a struct's own field type: the struct's const)
+                        Some(t) if t.contains("Self::") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },
@@ -698,6 +713,29 @@ fn replace_self_word(s: &str, n: &str) -> String {
 
 /// The type name an associated const's path starts with: `Self` in an impl is its self type (`impl Sealed for u8`:
 /// `Self::MAX_STR_LEN` is `u8::MAX_STR_LEN`)
+/// `Self::N` in a const expression's text as the self type's name, where it has one (the text as it is otherwise)
+fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
+    let n = self_name("Self", self_ty);
+    if n == "Self" {
+        return t.to_string();
+    }
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        let word = |j: usize| j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_');
+        if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
+            out.push_str(&n);
+            i += 4;
+        } else {
+            let c = t[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 fn self_name(a: &str, self_ty: Option<&TySyn>) -> String {
     match (a, self_ty) {
         ("Self", Some(TySyn::Named(n))) => n.clone(),
