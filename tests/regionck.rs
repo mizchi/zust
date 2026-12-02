@@ -8555,6 +8555,10 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
     errors_at(&format!("{mixed_method}impl M for S {{ fn f<'q, 'p>(&self, x: &dyn T<'p>, y: &'q u8) {{}} }}\nfn main() {{}}"), &[], "reordered lifetimes keep their relationships with ordinary references");
     errors_at(&format!("{mixed_method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a trait object cannot acquire a relationship with an independent parameter");
 
+    let static_method = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>, y: &'a u8); } struct S;\n";
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[], "renaming both object and ordinary references preserves their relationship");
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'static u8) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a fixed static parameter is distinct from a method lifetime");
+
     let many = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{many}fn f<'b>(s: &S, y: &dyn T<'b>, z: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[], "distinct sources may carry the same named lifetime");
     errors_at(&format!("{many}fn f<'b, 'c>(s: &S, y: &dyn T<'b>, z: &dyn T<'c>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[(3, "mismatched types")], "different named lifetimes remain independent");

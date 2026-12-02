@@ -11672,7 +11672,9 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
                         continue;
                     }
                     i += 1;
-                    let slot = if code >= r.outer && let Some(name) = r.lts.get(code as usize) {
+                    let slot = if code == crate::types::R_STATIC {
+                        Some(usize::MAX)
+                    } else if code >= r.outer && let Some(name) = r.lts.get(code as usize) {
                         Some(order.iter().position(|l| l == name).unwrap_or_else(|| {
                             order.push(name.clone());
                             order.len() - 1
