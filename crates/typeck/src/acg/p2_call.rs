@@ -6763,6 +6763,7 @@ impl Cx<'_> {
         } else {
             None
         };
+        let has_dyn_lifetimes = sig0.regions.as_deref().is_some_and(|r| !r.lts.is_empty());
         let mut dyn_bindings = Vec::new();
         for (k, ((v, t, sp), &pt)) in vals.into_iter().zip(&sig.params).enumerate() {
             // (a value coerced to a `dyn` type with the names of the parameters not known then (dyn_unmarked): the
@@ -6796,7 +6797,7 @@ impl Cx<'_> {
             };
             // (a trait object type that names the callee's own lifetimes (`fn g<'a>(x: &dyn Bar<'a>)`): a value of
             // the same type but in them (`&dyn Bar<'b>`) is of the call's instance of it)
-            let t = if self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp, args, k, skip) { pt } else { t };
+            let t = if has_dyn_lifetimes && self.callee_dyn_instance(id, t, pt, &mut dyn_bindings, sp, args, k, skip) { pt } else { t };
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
@@ -6830,7 +6831,7 @@ impl Cx<'_> {
             }
             self.push_arg(&mut cv, v, t);
         }
-        let result = super::dyn_call_result(self.prog, sig.ret, &dyn_bindings);
+        let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(target, &sig, cv, sret, span).map(|(v, _)| (v, result));

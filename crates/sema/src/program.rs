@@ -11654,30 +11654,50 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
         return None;
     }
     let concrete = |t: Ty| !p.has_param(t) && !p.tn(t).contains("Self");
-    // Trait-object text retains named lifetimes. Method binders are positional, so compare
-    // their occurrences under each signature's own names.
-    let canonical = |t: Ty, sig: &FnSig| {
-        let r = sig.regions.as_deref()?;
-        let name = p.tn(t);
-        if !name.contains("dyn ") || !name.contains('\'') { return None; }
-        let tokens = crate::parse::tokenize(&name).ok()?;
-        Some(tokens.into_iter().map(|t| {
-            if t.kind == crate::parse::TokKind::Lifetime
-                && let Some(i) = r.lts[r.outer as usize..].iter().position(|l| l == &t.text) {
-                return format!("#{i}");
-            }
-            t.text
-        }).collect::<Vec<_>>())
+    // Number method-bound lifetime names by first occurrence across the signature.
+    // One signature-wide order preserves relationships between different parameters.
+    let canonical = |sig: &FnSig| {
+        let mut order = Vec::new();
+        let regions = sig.regions.as_deref();
+        sig.params.iter().chain([&sig.ret]).map(|&ty| {
+            let r = regions?;
+            let name = p.tn(ty);
+            if !name.contains("dyn ") || !name.contains('\'') { return None; }
+            let tokens = crate::parse::tokenize(&name).ok()?;
+            Some(tokens.into_iter().map(|t| {
+                if t.kind == crate::parse::TokKind::Lifetime && r.lts[r.outer as usize..].contains(&t.text) {
+                    let at = order.iter().position(|l| l == &t.text).unwrap_or_else(|| {
+                        order.push(t.text.clone());
+                        order.len() - 1
+                    });
+                    return format!("#{at}");
+                }
+                t.text
+            }).collect::<Vec<_>>())
+        }).collect::<Vec<_>>()
     };
-    let differ = |a: Ty, b: Ty| a != b && concrete(a) && concrete(b)
-        && !canonical(a, ds).zip(canonical(b, ms)).is_some_and(|(a, b)| a == b);
     let k0 = usize::from(ds.has_self);
-    if let Some(i) = (k0..ds.params.len()).find(|&i| differ(ds.params[i], ms.params[i])) {
+    let types = |i| (ds.params.get(i).copied().unwrap_or(ds.ret), ms.params.get(i).copied().unwrap_or(ms.ret));
+    let normalize = (k0..=ds.params.len()).map(types).any(|(a, b)| {
+        a != b && [a, b].into_iter().all(|ty| {
+            let name = p.tn(ty);
+            name.contains("dyn ") && name.contains('\'')
+        })
+    });
+    let normalized = normalize.then(|| (canonical(ds), canonical(ms)));
+    let differ = |i| {
+        let (a, b) = types(i);
+        if let Some((decl, imp)) = &normalized && let Some((decl, imp)) = decl[i].as_ref().zip(imp[i].as_ref()) {
+            return decl != imp && concrete(a) && concrete(b);
+        }
+        a != b && concrete(a) && concrete(b)
+    };
+    if let Some(i) = (k0..ds.params.len()).find(|&i| differ(i)) {
         return Some(format!("p{i}"));
     }
     // (the result: not when the declaration's is `-> impl Trait` (kept as `()`, a placeholder) or the declaration is an
     // `async fn` (kept as its output): the impl may return any type of those bounds, a future for an `async fn`)
-    (ds.ret != Ty::Unit && differ(ds.ret, ms.ret) && !p.implements(ms.ret, "Future")).then(|| "r".into())
+    (ds.ret != Ty::Unit && differ(ds.params.len()) && !p.implements(ms.ret, "Future")).then(|| "r".into())
 }
 
 /// An impl's method against the trait's declaration: E0195 when they have a different number of early-bound

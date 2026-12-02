@@ -1940,7 +1940,7 @@ impl Cx<'_> {
             Stmt::Expr(..) => false,
         })) { return None; }
         let (loc, ty) = self.lookup(name)?;
-        let inner @ Ty::Dyn(_) = dyn_owner_inner(self.prog, ty)? else { return None };
+        let inner = dyn_owner_object(self.prog, ty)?;
         let ty = if reborrow { Ty::Ref(false, intern(inner)) } else { ty };
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
@@ -2096,7 +2096,6 @@ impl Cx<'_> {
         if let Some((root, _)) = self.dyn_input(source) && let Some(groups) = self.dyn_inference_groups(root) {
             return Some(DynCoercion { ty: target, groups: Some(groups.to_vec()), bounds: vec![] });
         }
-        if lifetimes.iter().any(|&l| l != "'_") { return None; }
         // The inferred expression type may already include the destination coercion.
         let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
         let concrete = source_ty.filter(|&ty| same_dyn_owner(self.prog, target, ty)
@@ -2145,40 +2144,40 @@ impl Cx<'_> {
         let mut params = Vec::with_capacity(head.trait_lts.len() + types.len());
         let mut groups = Vec::with_capacity(head.trait_lts.len());
         let mut selected = Vec::<(u8, usize)>::new();
-        let mut fixed = Vec::new();
+        let mut written_regions = Vec::new();
+        let nested = types.iter().zip(&head.trait_args).flat_map(|(ty, codes)| {
+            lifetime_positions(ty, true).map(|(_, name)| name).zip(codes)
+        });
+        for (name, &code) in lifetimes.iter().copied().zip(&head.trait_lts).chain(nested) {
+            if name == "'_" { continue; }
+            if fixed_region(code).is_some_and(|fixed| fixed != name)
+                || written_regions.iter().any(|&(c, previous)| c == code && previous != name)
+            {
+                return None;
+            }
+            written_regions.push((code, name));
+        }
         let mut changed = false;
-        let mut bind = |name, code| {
+        let mut bind = |code| {
             let actual = match fixed_region(code) {
                 Some(actual) => actual,
                 None if head.self_slots.contains(&code) => return None,
-                None => name,
+                None => written_regions.iter().find_map(|&(c, name)| (c == code).then_some(name)).unwrap_or("'_"),
             };
-            if name != "'_" && actual != name { return None; }
             let group = if actual == "'_" {
-                if code as usize >= head.lts.len()
-                    || head.ty_outlives.iter().any(|&(_, b)| b == code)
-                    || fixed.iter().any(|&(c, _)| c == code)
-                {
-                    return None;
-                }
+                if code as usize >= head.lts.len() || head.ty_outlives.iter().any(|&(_, b)| b == code) { return None; }
                 let slot = groups.len();
                 Some(selected.iter().find(|&&(c, _)| c == code).map_or(slot, |&(_, group)| group))
             } else {
-                if selected.iter().any(|&(c, _)| c == code)
-                    || fixed.iter().any(|&(c, expected)| c == code && expected != actual)
-                {
-                    return None;
-                }
-                fixed.push((code, actual));
                 None
             };
             if group == Some(groups.len()) { selected.push((code, groups.len())); }
             groups.push(group);
             Some(actual)
         };
-        for &code in &head.trait_lts {
-            let actual = bind("'_", code)?;
-            changed |= actual != "'_";
+        for (i, &code) in head.trait_lts.iter().enumerate() {
+            let actual = bind(code)?;
+            changed |= actual != lifetimes.get(i).copied().unwrap_or("'_");
             params.push(actual.to_string());
         }
         for (i, ty) in types.iter().enumerate() {
@@ -2189,7 +2188,7 @@ impl Cx<'_> {
             let mut written = String::new();
             let mut from = 0;
             for ((_, range, name), &code) in spans.into_iter().zip(codes) {
-                let actual = bind(name, code)?;
+                let actual = bind(code)?;
                 if actual == name { continue; }
                 written.push_str(&ty[from..range.start]);
                 written.push(' ');
@@ -2206,7 +2205,7 @@ impl Cx<'_> {
             if let Some(&(_, group)) = selected.iter().find(|&&(c, _)| c == code) {
                 return Some(DynBoundRegion::Slot(group));
             }
-            if let Some(&(_, name)) = fixed.iter().find(|&&(c, _)| c == code) {
+            if let Some(&(_, name)) = written_regions.iter().find(|&&(c, _)| c == code) {
                 return self.rg_named_dyn_region(name).map(DynBoundRegion::Known);
             }
             if let Some(position) = head.self_slots.iter().position(|&l| l == code) {
@@ -3809,7 +3808,7 @@ impl Cx<'_> {
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
                     let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
-                    let stable_dyn = matches!(dyn_owner_inner(self.prog, ty), Some(Ty::Dyn(_)))
+                    let stable_dyn = dyn_owner_object(self.prog, ty).is_some()
                         && match pat_mut(pat) {
                             Some(false) => true,
                             Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
@@ -5005,6 +5004,19 @@ fn dyn_owner_inner(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
     match ty {
         Ty::Ref(_, inner) | Ty::Box(inner) => Some(*inner),
         Ty::Struct(s) if prog.is_prelude_rc(prog.base_of(s)) => prog.structs[s as usize].args.first().copied(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn dyn_owner_object(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Ref(_, inner @ Ty::Dyn(_)) | Ty::Box(inner @ Ty::Dyn(_)) => Some(*inner),
+        Ty::Struct(s) => {
+            let def = &prog.structs[s as usize];
+            let &inner @ Ty::Dyn(_) = def.args.first()? else { return None; };
+            prog.is_prelude_rc(def.base.unwrap_or(s)).then_some(inner)
+        }
         _ => None,
     }
 }

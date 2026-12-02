@@ -1178,8 +1178,8 @@ impl Cx<'_> {
             self.at(err_pos(e), m)
         })?;
         if let Some(want) = expected && t != want
-            && matches!(super::dyn_owner_inner(self.prog, want), Some(Ty::Dyn(_)))
-            && matches!(super::dyn_owner_inner(self.prog, t), Some(Ty::Dyn(_)))
+            && super::dyn_owner_object(self.prog, want).is_some()
+            && super::dyn_owner_object(self.prog, t).is_some()
             && self.inferred_dyn_coercion_matches(e, t, want)
         {
             return Ok((v, want));

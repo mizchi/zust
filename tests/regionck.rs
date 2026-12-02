@@ -8547,9 +8547,17 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
     errors_at(&format!("{repeated}fn f(s: &S) {{ let x: &dyn T = s; take(x); }}\nfn main() {{}}"), &[], "fresh slots may unify");
     errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "fixed input slots remain independent");
 
+    let method = "trait T<'a> {} trait M { fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'b>); } struct S;\n";
+    errors_at(&format!("{method}impl M for S {{ fn f<'b, 'a>(&self, x: &dyn T<'a>, y: &dyn T<'b>) {{}} }}\nfn main() {{}}"), &[], "a reordered method binder preserves its lifetime relationships");
+    errors_at(&format!("{method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'a>) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a shared method lifetime differs from two independent ones");
+
     let forwarded = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{forwarded}fn f(x: &dyn T) {{ let y = id(x); take(x, y); take(id(y), x); }}\nfn main() {{}}"), &[], "call results can forward an unnamed input lifetime");
     errors_at(&format!("{forwarded}fn f(x: &dyn T, y: &dyn T) {{ let z = id(y); take(x, z); }}\nfn main() {{}}"), &[(4, "mismatched types")], "unrelated inputs keep distinct lifetimes across calls");
+
+    let result = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn get<'o, 'a>(_: &'o dyn T<'a>) -> &'a u8 { &0 }\n";
+    errors_at(&format!("{result}fn f<'o>(x: &'o dyn T) -> &'o u8 {{ get(id(x)) }}\nfn main() {{}}"), &[], "the forwarded trait lifetime still outlives the original borrow");
+    errors_at(&format!("{result}fn f<'o>(x: &'o dyn T) -> &'static u8 {{ get(id(x)) }}\nfn main() {{}}"), &[(4, "may not live long enough")], "forwarding a borrow does not make it static");
 
     let nested = "trait T<U> {}\nfn take<'a>(_: &dyn T<&'a u8>) {}\n";
     errors_at(&format!("{nested}fn f(x: &dyn T<&u8>) {{ take(x); }}\nfn main() {{}}"), &[], "a reference lifetime inside a trait argument");
@@ -8569,6 +8577,15 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
     errors_at(&format!("{fresh}fn f<'b>(x: &dyn T, y: &dyn T<'b>) {{ take(x, y); }}\nfn main() {{}}"), &[(3, "mismatched types")], "an unnamed input stays fixed");
     errors_at(&format!("{fresh}fn f<'s, 'b>(s: &'s S, y: &dyn T<'b>) -> &'s dyn T<'b> {{ let x: &dyn T = s; take(x, y); x }}\nfn main() {{}}"), &[], "the return agrees with the call's lifetime");
     errors_at(&format!("{fresh}fn f<'s, 'b>(s: &'s S, y: &dyn T<'b>) -> &'s dyn T<'static> {{ let x: &dyn T = s; take(x, y); x }}\nfn main() {{}}"), &[(3, "may not live long enough")], "returning a local cannot undo an earlier call constraint");
+
+    errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); let _: &dyn T<'b> = x; }}\nfn main() {{}}"), &[], "a wildcard annotation can use a constrained lifetime");
+    errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); let _: &dyn T<'static> = x; }}\nfn main() {{}}"), &[(3, "may not live long enough")], "a wildcard annotation cannot replace the chosen lifetime");
+
+    let partial = "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n";
+    errors_at(&format!("{partial}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T<'a, '_> = s; x }}\nfn main() {{}}"), &[], "an explicit trait argument leaves other slots open");
+    let tied = "trait T<'a, 'b> {} struct S; impl<'a> T<'a, 'a> for S {}\n";
+    errors_at(&format!("{tied}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T<'_, 'a> = s; x }}\nfn main() {{}}"), &[], "an earlier inferred slot can share a later explicit lifetime");
+    errors_at(&format!("{tied}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<'b, 'a> {{ let x: &dyn T<'_, 'a> = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a repeated slot remains tied to the explicit lifetime");
 
     let mixed = "trait T<'a, 'b> {} struct S; impl<'a> T<'static, 'a> for S {}\n";
     errors_at(&format!("{mixed}fn f<'a>(s: &'a S) -> &'a dyn T<'static, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "a fixed static slot beside a selectable slot");
