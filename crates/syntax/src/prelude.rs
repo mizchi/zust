@@ -1490,6 +1490,20 @@ fn box_from_path(src: &str) -> bool {
     false
 }
 
+fn has_fmt_write(source: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    source.match_indices("fmt").any(|(at, text)| {
+        if source[..at].ends_with(is_ident) { return false; }
+        let Some(path) = source[at + text.len()..].trim_start().strip_prefix("::") else { return false };
+        let tail = path.trim_start();
+        if let Some(group) = tail.strip_prefix('{').and_then(|s| s.split_once('}').map(|(group, _)| group)) {
+            group.split(',').any(|entry| entry.trim_start().strip_prefix("write").is_some_and(|rest| !rest.starts_with(is_ident)))
+        } else {
+            tail.strip_prefix("write").is_some_and(|rest| !rest.starts_with(is_ident))
+        }
+    })
+}
+
 pub fn select(user_src: &str, user_items: &[SrcItem]) -> String {
     select_with(user_src, user_items, &mut SelectCache::default())
 }
@@ -2738,11 +2752,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("IsTerminal") {
         need.extend(["IsTerminal", "is_terminal"]);
     }
-    if sc.has("fmt") && sc.has("write") && user_src.match_indices("write").any(|(i, _)| {
-        user_src[..i].trim_end().strip_suffix("::").is_some_and(|prefix| {
-            prefix.trim_end().strip_suffix("fmt").is_some_and(|p| !p.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
-        })
-    }) {
+    if sc.has("fmt") && sc.has("write") && sc.any("fmt_write", &has_fmt_write) {
         need.insert("__fwr");
     }
     // (`i32::try_from(x)` is `x.try_into()`)
@@ -3551,4 +3561,15 @@ fn manually_drop_clone_selects_its_trait() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
     assert!(!selected.contains("pub trait Clone {"));
+}
+
+#[cfg(test)]
+mod fmt_write_tests {
+    #[test]
+    fn select_keeps_fmt_write_for_grouped_imports() {
+        for source in ["use std::fmt::{write};", "use core::fmt::{Arguments, write as render};"] {
+            let items = crate::lexer::split(source).unwrap();
+            assert!(super::select(source, &items).contains("fn __fwr"), "{source}");
+        }
+    }
 }
