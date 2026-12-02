@@ -143,9 +143,12 @@ mod imported_module_shadowed_by_a_type {
         {
             struct atomic;
             impl atomic {
-                fn spin_loop_hint() -> u32 { 7 }
+                fn spin_loop_hint() -> u32 { 37 }
             }
-            assert_eq!(atomic::spin_loop_hint(), 7);
+            use atomic as forwarded_type;
+            let direct: u32 = atomic::spin_loop_hint();
+            let alias: u32 = forwarded_type::spin_loop_hint();
+            assert_eq!((direct, alias), (37, 37));
         }
     }
 }
