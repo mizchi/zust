@@ -5101,16 +5101,16 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 
 /// fix: 名前を変えて桁がずれた所 (行, 新しいテキストでの桁, その行でそこから後ろのずれの合計)。
 /// 元の桁 = 桁 - ずれ (その行で桁が col 以上の最後の項)
-/// A cheap filter before resolving or tokenizing a possible `fmt::write` path.
-pub(crate) fn may_have_fmt_write(src: &str) -> bool {
-    src.match_indices("fmt").any(|(at, fmt)| {
-        let rest = src[at + fmt.len()..].trim_ascii_start();
+/// A cheap filter before resolving or tokenizing a possible module function.
+pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) -> bool {
+    src.match_indices(module).any(|(at, name)| {
+        let rest = src[at + name.len()..].trim_ascii_start();
         let Some(tail) = rest.strip_prefix("::") else {
             return rest.starts_with('/') || rest.strip_prefix(':')
                 .is_some_and(|tail| tail.trim_ascii_start().starts_with([':', '/']));
         };
         let tail = tail.trim_ascii_start();
-        tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with("write")
+        tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with(function)
     })
 }
 
@@ -5159,7 +5159,10 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
-            if words().any(|w| w == "fmt") && may_have_fmt_write(src) {
+            if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
+                return true;
+            }
+            if stmt.contains("copy") && may_have_module_function(stmt, "fs", "copy") {
                 return true;
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
@@ -5172,6 +5175,16 @@ fn renames_std(src: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn unaliased_file_copy_import_keeps_its_module() {
+    for import in ["use std::fs::copy;", "use std::r#fs::copy;", "use std::fs::{r#copy};"] {
+        let source = format!("{import}\nfn f() {{ copy(\"a\", \"b\"); }}");
+        let renamed = rename_module_collisions(&source).unwrap();
+        assert!(renamed.contains("fn f() { std::fs::copy("), "{renamed}");
+    }
 }
 
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
@@ -5292,7 +5305,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = variant_aliases && src.contains("r#");
+    let raw_alias_tokens = if variant_aliases {
+        src.contains("r#")
+    } else {
+        src.match_indices('#').any(|(at, _)| {
+            at > 0 && s[at - 1] == b'r' && (s[at + 1..].starts_with(b"fs") || s[at + 1..].starts_with(b"copy"))
+        })
+    };
     let mut toks = tokenize(s);
     let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -5496,7 +5515,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     let mut renamed_map: LMap<(usize, Vec<u8>), Vec<u8>> = LMap::default();
     for d in &defs {
-        if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone())) && (in_crate(d.1) || colliding(&d.0)) {
+        if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone()))
+            && (in_crate(d.1) || colliding(&d.0)
+                // Preserve the distinction between a program's fs::copy and the prelude helper.
+                || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
+        {
             let nn = new_name(d.1, &d.0);
             renamed_map.insert((d.1, d.0.clone()), nn.clone());
             renamed.push((d.1, d.0.clone(), nn));
@@ -6387,9 +6410,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
-            // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
-            //  path, so a bare `from_ref(r)` is slice's, not ptr's)
-            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()), (Some(b"slice"), b"from_ref" | b"from_mut"));
+            // Keep imports of shared function names tied to the module they name.
+            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
+                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy"));
             // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
             //  every namespace)
             let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);

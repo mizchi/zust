@@ -3397,7 +3397,7 @@ impl Session {
                 }
             }
         }
-        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y))) {
+        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());

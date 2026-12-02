@@ -2657,7 +2657,7 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
-        let Expr::Path(_, p) = e else { unreachable!() };
+        let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
         let id = match self.fn_value_bound.take() {
             Some(bp) => self.overload_fitting(id, &bp),
@@ -2681,6 +2681,14 @@ impl Cx<'_> {
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {
             if let Some(t) = self.path_self_ty(p).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
+            }
+        }
+        // (an impl's method through its self type, `<Box<Num> as Parse>::parse` of `impl<T: Parse> Parse for Box<T>`:
+        // the impl's parameters from it)
+        if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none)) {
+            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
+            if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
+                self.prog.match_ty(st, qt, &mut sol);
             }
         }
         if let Some(Ty::Fn(f)) = expected {
@@ -2884,6 +2892,17 @@ impl Cx<'_> {
             let found = self.prog.fn_by_p(&PPath::of(p), self.self_sid).map(|id| self.prog.fn_of_path_self(id, p, &self.env));
             if let Some(dt) = found.and_then(|id| self.bound_fn_path(p, id)) {
                 if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {dt}>::{}", p.segs[0].name, p.segs[1].name)) {
+                    let ne: &Expr = self.keep_expr(ne);
+                    return self.expr(ne, _expected);
+                }
+            }
+        }
+        // (`T::m` of a type parameter `T: Tr` as a value, `Parser::parse_str(T::parse, s)` (syn): `<T as Tr>::m`, of
+        // the trait of the fn a call `T::m(..)` takes)
+        if q.is_none() && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
+            let tr = self.callee(e).and_then(|(_, sg)| sg.trait_of.clone().or(sg.impl_trait.clone()));
+            if let Some(tr) = tr.filter(|tr| !tr.contains('<') && self.prog.trait_ngen.get(tr).is_none_or(|&n| n <= 1)) {
+                if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {tr}>::{}", p.segs[0].name, p.segs[1].name)) {
                     let ne: &Expr = self.keep_expr(ne);
                     return self.expr(ne, _expected);
                 }

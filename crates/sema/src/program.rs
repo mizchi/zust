@@ -3228,21 +3228,46 @@ impl Program {
         // (the traits of `impl<T> Tr for &T` / `&mut T` (whether mut), and of `impl<T> Tr for T`)
         let mut ref_blankets: HashSet<(String, bool)> = Default::default();
         let mut bare_blankets: HashSet<String> = Default::default();
+        // (the bare and reference blanket impls of each trait, by item: two with trait arguments overlap only when
+        // their headers unify, `impl<B: U> SB<B> for B` and `impl<B: U> SB<B> for &B` do not, B is no &B)
+        let mut blanket_items: FxMap<String, Vec<usize>> = Default::default();
+        let heads_unify = |p: &Program, a: usize, b: usize| {
+            if sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty() {
+                return true;
+            }
+            let key = |sm: &Summary| {
+                let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
+                v.extend(sm.impl_trait_args.iter().cloned());
+                let mut header = TySyn::Tuple(v);
+                normalize_impl_collection_args(p, &mut header);
+                (header, impl_unification_generics(sm))
+            };
+            let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
+            syn_unify(&x, &gx, &y, &gy, &mut vec![])
+        };
+        let mut blanket_overlaps = |p: &Program, tr: &String, ii: usize| {
+            let l = blanket_items.entry(tr.clone()).or_default();
+            let r = l.is_empty() || l.iter().any(|&k| heads_unify(p, k, ii));
+            l.push(ii);
+            r
+        };
         // (impls for Box: (trait, line), checked against blanket impls of the same trait after the loop)
         let mut box_impls: Vec<(String, usize, Option<TySyn>)> = vec![];
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
         let mut blanket_bounds: FxMap<String, Vec<Vec<String>>> = Default::default();
         let mut ref_box_impls: Vec<(String, usize, Ty)> = vec![];
-        // (unbounded blanket impls (trait, line), and every impl of the program's (trait, line))
-        let mut unbounded_blankets: Vec<(String, usize)> = vec![];
-        let mut other_impls: Vec<(String, usize)> = vec![];
+        // Unbounded blankets record whether they cover unsized types. Other
+        // impls record whether their self type is unsized.
+        let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
+        let mut other_impls: Vec<(String, usize, bool)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
-            // (an impl for a type, not another blanket one: whose where clauses the summary may not keep)
+            // A concrete implementation can overlap an unbounded blanket.
             if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
-                other_impls.push((tr.clone(), it.line));
+                let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)));
+                other_impls.push((tr.clone(), it.line, unsized_self));
             }
             // (comparison impls with a right-hand type and impls for arrays / slices are not counted: `==` picks the fn)
             // (an impl for a trait object, `impl<A, R> Tr for dyn Fn(A) -> R`: by the object's trait's name; one with no
@@ -3412,7 +3437,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&mut self_tys, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -3425,9 +3450,17 @@ impl Program {
                 // (one for a reference to a Box, `impl Tr for &Box<str>`, is a reference's, which a blanket impl of
                 // `T` can also cover only when the reference meets its bounds)
                 if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
-                    // (its self type when it has no parameters, `impl Tr for Box<Pat>`: a type the blankets' bounds are
-                    //  asked of)
-                    let st = sm.impl_self_ty.clone().filter(|_| sm.impl_generics.is_empty());
+                    // A generic Box<T> may cover a downstream local type.
+                    // A slice inside Box cannot make it local to that crate.
+                    let st = sm.impl_self_ty.as_ref().and_then(|t| {
+                        if sm.impl_generics.is_empty() {
+                            return Some(t.clone());
+                        }
+                        let TySyn::App(_, args) = t else { return None };
+                        let [TySyn::Slice(_)] = args.as_slice() else { return None };
+                        let generics: Vec<_> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
+                        Some(subst_tysyn(t, &generics, &vec![TySyn::Infer; generics.len()]))
+                    });
                     box_impls.push((tr.clone(), it.line as usize, st));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
@@ -3456,7 +3489,8 @@ impl Program {
             if ref_of_param {
                 // (`impl<T> Foo for T` covers `&U` too; `&T` and `&mut T` are two types)
                 let m = matches!(&sm.impl_self_ty, Some(TySyn::Ref(true, _)));
-                if bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m)) {
+                let o = blanket_overlaps(&p, tr, ii);
+                if (bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&{}_` (E0119)", it.line, if m { "mut " } else { "" }));
                 }
                 p.blanket_selfs.insert(sn.clone());
@@ -3467,9 +3501,10 @@ impl Program {
             if sm.impl_generics.iter().any(|g| g.0 == *sn) && matches!(sm.impl_self_ty, Some(TySyn::Named(_))) {
                 // (`impl<T> Tr for T` with no bound and no where clause: every other impl of Tr overlaps it, E0119)
                 if ii < user && sm.impl_generics.iter().any(|g| g.0 == *sn && g.1.is_empty()) && sm.where_types.is_empty() && sm.impl_trait_args.is_empty() {
-                    unbounded_blankets.push((tr.clone(), it.line));
+                    unbounded_blankets.push((tr.clone(), it.line, sm.adt_unsized.contains(sn)));
                 }
-                if ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true)) {
+                let o = blanket_overlaps(&p, tr, ii);
+                if (ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&_` (E0119)", it.line));
                 }
                 bare_blankets.insert(tr.clone());
@@ -3540,7 +3575,7 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
-            if impl_overlaps(&mut self_tys, sums, user, ii, sn, tr, dup)
+            if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup)
                 && !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
@@ -3558,8 +3593,8 @@ impl Program {
         }
 
         // (an unbounded blanket impl and any other impl of its trait in the program)
-        for (tr, bl) in &unbounded_blankets {
-            if let Some(line) = other_impls.iter().filter(|(t, l)| t == tr && l != bl).map(|(_, l)| *l).min() {
+        for (tr, bl, accepts_unsized) in &unbounded_blankets {
+            if let Some(line) = other_impls.iter().filter(|(t, l, unsized_self)| t == tr && l != bl && (*accepts_unsized || !unsized_self)).map(|(_, l, _)| *l).min() {
                 let at = line.max(*bl);
                 return Err(format!("{at}:1: conflicting implementations of trait `{tr}` (E0119)"));
             }
@@ -4025,7 +4060,7 @@ impl Program {
                     }
                 }
                 // (with `impl<T> A for T {}`, a type that implements B: `S.foo()` is A's and B's)
-                let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _)| u == *tr)).count() as u32;
+                let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _, _)| u == *tr)).count() as u32;
                 let ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
                 if !ts.is_empty() {
                     amb.insert(n.to_string(), ts);
@@ -4034,7 +4069,7 @@ impl Program {
             p.ambiguous_methods = amb;
         }
         p.multi_trait_methods = multi;
-        p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _)| tr).collect();
+        p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         Ok(p)
     }
 
@@ -6623,11 +6658,7 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
-                // `HashMap<K, V, S>` / `HashSet<K, S>`: ignore the hasher type (BuildHasherDefault<..>), use the default hash
-                let mut args = args.as_slice();
-                if matches!(n.as_str(), "HashMap" | "HashSet") && args.len() == self.structs[id as usize].generics.len() + 1 {
-                    args = &args[..args.len() - 1];
-                }
+                let args = collection_args_without_hasher(n, self.structs[id as usize].generics.len(), args);
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
@@ -9676,6 +9707,13 @@ impl Program {
         }
     }
 
+    /// Whether this is the prelude's eager std::future::Ready wrapper.
+    pub fn is_std_ready(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.structs[base as usize].name == "__FutReady"
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
@@ -9696,7 +9734,8 @@ impl Program {
         let slice_iter = |m: bool, e: Ty| {
             let (s, f) = if m { ("IterMut", "__exr_slice_iter_mut") } else { ("Iter", "__exr_slice_iter") };
             let &b = self.struct_index.get(s)?;
-            self.index.contains_key(f).then(|| self.instantiate(b, vec![e]).ok().map(Ty::Struct)).flatten()
+            // (or before the fns are read: a struct's field, `<&'a [Content<'de>] as IntoIterator>::IntoIter` (serde))
+            (self.prelude_from == u32::MAX || self.index.contains_key(f)).then(|| self.instantiate(b, vec![e]).ok().map(Ty::Struct)).flatten()
         };
         let it = match t {
             // (an iterator is its own, and `&mut I` of one: its Item was looked for already, by the Iterator impl)
@@ -9726,7 +9765,32 @@ impl Program {
                 };
                 ret_of(*sid, own, t)?
             }
-            Ty::Struct(sid) => ret_of(sid, "into_iter", t)?,
+            // (or, before the methods are there, a prelude collection's own iterator by name: a struct's field of type
+            // `<Vec<Content> as IntoIterator>::IntoIter` (serde) is laid out before any method is read)
+            Ty::Struct(sid) => match ret_of(sid, "into_iter", t) {
+                Some(it) => it,
+                None => {
+                    let sd = &self.structs[sid as usize];
+                    let base = &self.structs[self.base_of(sid) as usize];
+                    let std_collection = self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.std_items_from);
+                    if sd.base.is_none() || !std_collection {
+                        return None;
+                    }
+                    let iter = match base.name.as_str() {
+                        "Vec" => "IntoIter",
+                        "VecDeque" => "DqIntoIter",
+                        "HashMap" => "HmIntoIter",
+                        "HashSet" => "SetIntoIter",
+                        "BTreeMap" => "BtIntoIter",
+                        _ => return None,
+                    };
+                    let &b = self.struct_index.get(iter)?;
+                    if self.structs[b as usize].generics.len() != sd.args.len() {
+                        return None;
+                    }
+                    Ty::Struct(self.instantiate(b, sd.args.clone()).ok()?)
+                }
+            },
             _ => return None,
         };
         if name == "IntoIter" {
@@ -11344,16 +11408,60 @@ pub fn char_lit(s: &str) -> Option<char> {
     })
 }
 
+/// The prelude collections use their default hasher regardless of a trailing hasher argument.
+fn collection_args_without_hasher<'a>(name: &str, arity: usize, args: &'a [TySyn]) -> &'a [TySyn] {
+    if matches!(name, "HashMap" | "HashSet") && args.len() == arity + 1 {
+        &args[..arity]
+    } else {
+        args
+    }
+}
+
+/// Compare impl headers with the same collection arguments that method dispatch uses.
+fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
+    match ty {
+        TySyn::App(name, args) => {
+            if matches!(name.as_str(), "HashMap" | "HashSet")
+                && let Some(&base) = p.struct_index.get(name)
+            {
+                let arity = p.structs[base as usize].generics.len();
+                args.truncate(collection_args_without_hasher(name, arity, args).len());
+            }
+            for arg in args {
+                normalize_impl_collection_args(p, arg);
+            }
+        }
+        TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for arg in args {
+                normalize_impl_collection_args(p, arg);
+            }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
+            normalize_impl_collection_args(p, inner);
+        }
+        _ => {}
+    }
+}
+
+/// The syntactic unifier marks parameters exempt from the implicit Sized bound.
+fn impl_unification_generics(summary: &Summary) -> Vec<String> {
+    summary.impl_generics.iter().map(|(name, _)| {
+        if summary.adt_unsized.contains(name) { format!("?{name}") } else { name.clone() }
+    }).collect()
+}
+
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
     let list = seen.entry((sn, tr)).or_default();
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
         let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Named(sn.to_string()))];
         v.extend(sm.impl_trait_args.iter().cloned());
-        let gs: Vec<String> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
-        (TySyn::Tuple(v), gs)
+        let gs = impl_unification_generics(sm);
+        let mut header = TySyn::Tuple(v);
+        normalize_impl_collection_args(p, &mut header);
+        (header, gs)
     };
     let r = dup && {
         let (t, gs) = key(&sums[ii]);
@@ -11409,7 +11517,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     }
     let user = user.min(sums.len());
     let applies = |s: &Summary, st: &TySyn| {
-        let gs: Vec<String> = s.impl_generics.iter().map(|g| g.0.clone()).collect();
+        let gs = impl_unification_generics(s);
         let mut sub = vec![];
         syn_unify(st, &gs, c, &[], &mut sub)
             && (d >= 3
@@ -11453,23 +11561,27 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
 /// The self types of two impls can be the same type: a and b unify, with the names in ga / gb (the impls' parameters)
 /// as variables (bound in `sub`, keyed by side)
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
+    fn param<'a>(t: &'a TySyn, gs: &[String]) -> Option<&'a str> {
+        match t {
+            TySyn::Named(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
+            _ => None,
+        }
+    }
+    fn unsized_type(t: &TySyn) -> bool {
+        matches!(t, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_))
+            || matches!(t, TySyn::Named(m) if matches!(m.rsplit("::").next().unwrap_or(m), "Path" | "OsStr" | "CStr"))
+    }
     fn go(a: &TySyn, sa: bool, b: &TySyn, sb: bool, g: [&[String]; 2], sub: &mut Vec<((bool, String), (bool, TySyn))>, d: u32) -> bool {
         if d > 32 {
             return true;
         }
-        let var = |t: &TySyn, s: bool| match t {
-            TySyn::Named(n) if g[s as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n.clone()),
-            _ => None,
-        };
+        let var = |t: &TySyn, s: bool| param(t, g[s as usize]).map(str::to_owned);
         if let Some(n) = var(a, sa) {
             let sized = !g[sa as usize].iter().any(|x| x.strip_prefix('?') == Some(n.as_str()));
             // (and std's unsized types, `impl<T> AsMut<T>` beside `impl AsMut<::std::path::Path>`: `Path`, `OsStr`,
             // `CStr`, by their last segment)
-            let std_unsized = |t: &TySyn| {
-                matches!(t, TySyn::Named(m) if matches!(m.rsplit("::").next().unwrap_or(m), "Path" | "OsStr" | "CStr"))
-            };
             // (not the other impl's own parameter of the name, `impl<Path> Pick<Path> for S`)
-            if sized && (matches!(b, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)) || (var(b, sb).is_none() && std_unsized(b))) {
+            if sized && unsized_type(b) && param(b, g[sb as usize]).is_none() {
                 return false;
             }
             if let Some((_, (s2, t2))) = sub.iter().find(|x| x.0 == (sa, n.clone())).cloned() {
@@ -11536,7 +11648,22 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             _ => false,
         }
     }
-    go(a, false, b, true, [ga, gb], sub, 0)
+    let gs = [ga, gb];
+    go(a, false, b, true, gs, sub, 0)
+        && sub.iter().all(|((side, name), (target_side, target))| {
+            if !gs[*side as usize].contains(name) {
+                return true;
+            }
+            // A Sized parameter can have been linked to a ?Sized one before the latter was bound to a concrete type.
+            let (mut side, mut ty) = (*target_side, target);
+            for _ in 0..=sub.len() {
+                let Some(n) = param(ty, gs[side as usize]) else { return !unsized_type(ty) };
+                let Some((_, (next_side, next_ty))) = sub.iter().find(|((s, v), _)| *s == side && v == n) else { return true };
+                side = *next_side;
+                ty = next_ty;
+            }
+            true
+        })
 }
 
 /// The prefix of a type parameter's mark in a `dyn` type's text (`__zp{i}_{name}`), and of a struct's (`__zs{id}`):
@@ -12894,13 +13021,21 @@ impl Program {
                 return Some(i);
             }
         }
+        let qualified_path = || n == 4 && name(0) == "std" && matches!((name(1), name(2)), ("path", "Path") | ("ffi", "OsStr"));
+        let std_path_alias = || qualified_path()
+            || !self.struct_index.contains_key(name(n - 2))
+                && self.aliases.get(name(n - 2)).is_none_or(|(_, ty)| matches!(ty, TySyn::Str));
         // `std::collections::HashMap::new` and the like are `HashMap::new`
         if n >= 3 && matches!(name(0), "core" | "std" | "alloc") {
             let ty = name(n - 2);
             // (`std::cell::Ref::map`: below, as `Ref::map`; `std::vec::Vec::from_raw_parts` as well, when the prelude's
             // helper stands for it)
             let helper = matches!((ty, name(n - 1)), ("Vec", "from_raw_parts") | ("String", "from_utf8_unchecked"));
-            if self.struct_index.contains_key(ty) && !matches!(ty, "Ref" | "RefMut") && !(helper && !self.index.contains_key(&format!("{ty}::{}", name(n - 1)))) {
+            if self.struct_index.contains_key(ty) && !matches!(ty, "Ref" | "RefMut")
+                && !(matches!((ty, name(n - 1)), ("Path" | "OsStr", "new") | ("OsStr", "from_encoded_bytes_unchecked"))
+                    && qualified_path())
+                && !(helper && !self.index.contains_key(&format!("{ty}::{}", name(n - 1))))
+            {
                 return self.index.get(&format!("{ty}::{}", name(n - 1))).copied();
             }
         }
@@ -12912,6 +13047,7 @@ impl Program {
                 ("fs", "read_link") => Some("__exr_fs_read_link"),
                 ("fs", "read") => Some("__exr_fs_read"),
                 ("fs", "write") => Some("__exr_fs_write"),
+                ("fs", "copy") if (n == 3 && name(0) == "std") || !self.index.contains_key("fs::copy") => Some("__exr_fs_copy"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),
@@ -12921,7 +13057,13 @@ impl Program {
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
-                ("Path", "new") => Some("__exr_path_new"),
+                ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
+                // (an OsStr is a str: its encoded bytes are the text's own)
+                ("OsStr", "from_encoded_bytes_unchecked") if std_path_alias() => Some("__exr_os_from_bytes"),
+                ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
+                // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
+                ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
+                ("env", "args_os") => Some("__exr_env_args"),
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),
@@ -12936,6 +13078,8 @@ impl Program {
                     Some("__core_spin_loop")
                 }
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
+                ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
+                ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),

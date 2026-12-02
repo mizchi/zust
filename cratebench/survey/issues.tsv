@@ -11,7 +11,7 @@ constants of type `\*mut \(\)` are not supported	253	a fn pointer cast to `*mut 
 `Infallible: Error`	250	prelude: `impl Error for Infallible`
 `__FmtError: Error`	197	prelude: `impl Error for fmt::Error`
 `\[u8; \d+\]: AsMut<\[u8\]>`	250	prelude: `[T; N]: AsMut<[T]>`
-core::arch::x86_64 intrinsics zustc supports|cannot find value `(_mm\w*|__cpuid\w*)`		x86_64 intrinsics zustc lacks
+core::arch::x86_64 intrinsics zustc supports|cannot find value `(_mm\w*|__cpuid\w*)`	666	x86_64 intrinsics zustc lacks
 no method (named )?`[^`]*` (on type|on|found for) `	256	methods zustc does not find (std methods the prelude lacks; lookup)
 expected (an? [a-z ]+|`[^`]*`) \(found	257	parser: syntax zustc does not parse
 no rules expected|no rules of `[^`]*` matched this call	258	macro_rules: calls zustc's matcher rejects
@@ -35,3 +35,13 @@ takes \d+ type arguments?, but \d+ (were|was) given	266	std iterator adapters' a
 not all trait items implemented	298	a std trait's default method zustc requires
 duplicate definition of	297	duplicate associated items of two impls
 type `<[^`]*>::\w+` cannot be dereferenced	313	a projection code generation does not normalize (fastrand's choice)
+conflicting implementations of trait	657	false E0119: impls read as overlapping
+is only allowed in impls	658	`self` in a macro's expansion read as outside impls
+cannot infer type parameter	659	type parameters left unsolved (const generics, `_` in turbofish, later uses)
+is not satisfied \(for `[^`]*`\) \(E0277\)	660	false E0277 from recursive impls (typenum)
+is not satisfied \(for `[^`]*`\)$	661	E0277: std impls the prelude lacks, found as a bound
+cannot find constant	662	a const generic parameter in an associated const / repeat length
+cannot be dereferenced	663	`**x` through a Deref impl
+unsupported array constant	664	a static array built by a loop in a const block
+is forbidden as the type of a const generic parameter	665	a const generic typed by an integer alias
+unsupported item	667	a macro call in item position

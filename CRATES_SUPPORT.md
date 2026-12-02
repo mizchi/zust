@@ -46,46 +46,46 @@ Every error, grouped by the fix it needs ([issues.tsv](cratebench/survey/issues.
 |---:|---|---|---:|---:|---|---:|---:|---|
 | 1 | mismatched types (to sort by cause) | #259 | 6.6% | 66 | 3: chrono, ipnet, want | 30 | 418 | anyhow 1.0.105: src/error.rs:760:5: mismatched types: expected `NonNull<T0>`, found `NonNull<anyhow_… |
 | 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | #254 | 5.2% | 30 | 9: indexmap, serde, autocfg, serde_urlencoded, der … | 13 | 21 | autocfg 1.5.1: src/error.rs:19:1: cannot find type `Error` |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | #256 | 3.8% | 51 | 0 | 27 | 97 | aho-corasick 1.1.5: src/packed/vector.rs:513:54: no method `to_bits` on type `i64` |
-| 4 | parser: syntax zustc does not parse | #257 | 2.3% | 23 | 2: ring, libm | 8 | 8 | axum-core 0.5.6: src/response/into_response.rs:326:27: expected a type (found `\|`) |
-| 5 | `…` is only allowed in impls | — | 2.0% | 18 | 2: tinystr, zerotrie | 3 | 3 | tinystr 0.8.5: src/error.rs:9:1: `self` is only allowed in impls |
-| 6 | the trait bound `…` is not satisfied (for `…`) (E0277) | — | 1.8% | 13 | 0 | 3 | 15 | generic-array 1.4.5: src/impls.rs:178:1242: the trait bound `UInt<UInt<UTerm, B1>, B1>: ArrayLength`… |
-| 7 | conflicting implementations of trait `…` for type `…` | — | 1.6% | 8 | 4: rustls-webpki, zeroize, rustls-pki-types, rustls-native-certs | 1 | 1 | zeroize 1.9.2: src/lib.rs:524:1: conflicting implementations of trait `zeroize__Zeroize` for type `B… |
-| 8 | prelude: type `Weak` | #250 | 1.6% | 13 | 3: tracing, tracing-core, tracing-log | 3 | 4 | futures-util 0.3.34: src/future/future/shared.rs:37:1: cannot find type `Weak` |
-| 9 | cannot infer type parameter `…` | — | 1.4% | 14 | 0 | 6 | 13 | aho-corasick 1.1.5: src/packed/teddy/generic.rs:413:21: cannot infer type parameter `BYTES` |
+| 3 | false E0119: impls read as overlapping | #657 | 5.0% | 28 | 9: winnow, foldhash, zerovec, rustls-webpki, zeroize … | 7 | 7 | crossbeam-epoch 0.9.21: src/atomic.rs:252:1: conflicting implementations of trait `crossbeam_epoch__… |
+| 4 | methods zustc does not find (std methods the prelude lacks; lookup) | #256 | 3.8% | 51 | 0 | 27 | 97 | aho-corasick 1.1.5: src/packed/vector.rs:513:54: no method `to_bits` on type `i64` |
+| 5 | parser: syntax zustc does not parse | #257 | 2.5% | 23 | 2: ring, libm | 8 | 8 | axum-core 0.5.6: src/response/into_response.rs:326:27: expected a type (found `\|`) |
+| 6 | `self` in a macro's expansion read as outside impls | #658 | 2.0% | 18 | 2: tinystr, zerotrie | 3 | 3 | tinystr 0.8.5: src/error.rs:9:1: `self` is only allowed in impls |
+| 7 | false E0277 from recursive impls (typenum) | #660 | 1.8% | 13 | 0 | 3 | 15 | generic-array 1.4.5: src/impls.rs:178:1242: the trait bound `UInt<UInt<UTerm, B1>, B1>: ArrayLength`… |
+| 8 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | #659 | 1.8% | 18 | 0 | 10 | 22 | aho-corasick 1.1.5: src/packed/teddy/generic.rs:413:21: cannot infer type parameter `BYTES` |
+| 9 | prelude: type `Weak` | #250 | 1.6% | 13 | 3: tracing, tracing-core, tracing-log | 3 | 4 | futures-util 0.3.34: src/future/future/shared.rs:37:1: cannot find type `Weak` |
 | 10 | prelude: type `RandomState` | #250 | 1.4% | 14 | 1: itertools | 3 | 3 | http 1.5.0: src/header/map.rs:365:1: cannot find type `RandomState` |
 | 11 | false E0277: a bound zustc does not see | #261 | 1.4% | 14 | 1: bumpalo | 3 | 3 | bumpalo 3.20.4: src/lib.rs:1020:9: the trait bound `NonNull<u8>: Pointer` is not satisfied (E0277) |
-| 12 | conflicting implementations of trait `…` for `…` | — | 1.3% | 6 | 3: winnow, toml_parser, fixedbitset | 2 | 2 | fixedbitset 0.5.9: src/lib.rs:1664:1: conflicting implementations of trait `BitAndAssign` for `fixed… |
-| 13 | conflicting implementations of trait `…` for type `…` (E0119) | — | 1.3% | 10 | 1: zerovec | 2 | 2 | rand 0.10.4: src/distr/uniform.rs:410:1: conflicting implementations of trait `rand__distr__uniform_… |
-| 14 | cannot find constant `…` | — | 1.2% | 11 | 1: arrayvec | 3 | 3 | arrayvec 0.7.8: src/utils.rs:9:1: cannot find constant `N` |
-| 15 | value paths zustc cannot resolve | #265 | 1.1% | 16 | 0 | 10 | 16 | aho-corasick 1.1.5: src/packed/teddy/generic.rs:428:9: cannot find value `v128::BYTES` (unsupported … |
-| 16 | build: unsupported array constant | — | 0.9% | 3 | 3: utf8_iter, bit-vec, bit-set | 3 | 3 | utf8_iter: utf_types 1.0.0: in static `utf_types__utf8__UTF8_DATA`: unsupported array constant |
-| 17 | `…` is forbidden as the type of a const generic parameter | — | 0.9% | 2 | 2: rustix, tempfile | 1 | 1 | rustix 1.1.6: src/ioctl/patterns.rs:19:1: `rustix__ioctl__Opcode` is forbidden as the type of a cons… |
-| 18 | the trait bound `…` is not satisfied (for `…`) | — | 0.8% | 13 | 0 | 5 | 19 | httparse 1.10.1: src/lib.rs:759:32: the trait bound `[u8; 8]: TryFrom<& 'a [u8]>` is not satisfied (… |
-| 19 | prelude: value `Self` | #250 | 0.8% | 13 | 0 | 2 | 2 | smallvec 1.16.6: src/lib.rs:2683:77: cannot find value `Self` |
-| 20 | conflicting implementations of trait `…` (E0119) | — | 0.8% | 5 | 1: foldhash | 2 | 2 | crossbeam-epoch 0.9.21: src/atomic.rs:252:1: conflicting implementations of trait `crossbeam_epoch__… |
-| 21 | x86_64 intrinsics zustc lacks | — | 0.8% | 9 | 1: crc32fast | 5 | 18 | core_detect 1.0.0: src/os/x86.rs:95:13: cannot find value `__cpuid` |
-| 22 | cannot index into a value of type `…` | — | 0.8% | 15 | 0 | 1 | 1 | bytes 1.12.2: src/buf/uninit_slice.rs:110:18: cannot index into a value of type `bytes__buf__uninit_… |
-| 23 | the parameter type `…` may not live long enough (it must outlive `…`) (E0309) | — | 0.8% | 15 | 0 | 1 | 1 | bytes 1.12.2: src/buf/buf_impl.rs:2888:293: the parameter type `T` may not live long enough (it must… |
-| 24 | prelude: type `RawWaker` | #250 | 0.8% | 7 | 1: futures-task | 1 | 1 | futures-task 0.3.34: src/noop_waker.rs:47:1: cannot find type `RawWaker` |
-| 25 | unsupported item | — | 0.7% | 7 | 3: portable-atomic, derive_more, static_cell | 3 | 3 | aws-lc-sys 0.47.0: src/lib.rs:22:1: unsupported item |
-| 26 | prelude: type `TcpStream` | #250 | 0.7% | 6 | 1: socket2 | 1 | 1 | socket2 0.6.5: src/socket.rs:2477:1: cannot find type `TcpStream` in this scope |
-| 27 | prelude: type `___ZcField_474985c534e918d56d0ab6e0b545ae67_0` | #250 | 0.7% | 5 | 0 | 1 | 1 | zerocopy 0.8.66: src/byteorder.rs:736:1: cannot find type `___ZcField_474985c534e918d56d0ab6e0b545ae… |
-| 28 | `…` does not live long enough (borrowed value dropped at N:N while still borrowed) | — | 0.7% | 4 | 1: regex-syntax | 1 | 1 | regex-syntax 0.8.12: src/ast/visitor.rs:338:67: `x` does not live long enough (borrowed value droppe… |
-| 29 | zago: two versions of one crate in a graph | #28 | 0.7% | 5 | 5: quinn-proto, quinn, petgraph, embassy-time[std,generic-queue-8], embassy-embedded-hal | 5 | 5 | quinn-proto: two packages give the library `getrandom`: `getrandom v0.4.3` and `getrandom v0.2.17`. … |
-| 30 | expected `…` or `…` (found …) | — | 0.6% | 8 | 0 | 1 | 1 | potential_utf 0.1.6: zerovec-0.11.9/src/ule/plain.rs:180:119: expected `,` or `>` (found `impl`) |
-| 31 | prelude: type `LengthHint` | #250 | 0.6% | 8 | 0 | 1 | 1 | potential_utf 0.1.6: src/writeable.rs:47:1: cannot find type `LengthHint` |
-| 32 | macro `…` is not supported | — | 0.6% | 9 | 0 | 5 | 23 | cmov 0.5.4: src/backends/x86.rs:105:17: macro `asm!` is not supported |
-| 33 | cannot infer type parameter `…`; use turbofish (`…`) or annotate the fn pointer type | — | 0.6% | 4 | 0 | 1 | 1 | syn 3.0.10: src/lib.rs:1074:30: cannot infer type parameter `T`; use turbofish (`f::<T>`) or annotat… |
-| 34 | moving a captured value out of a closure is not supported | — | 0.6% | 4 | 0 | 1 | 1 | syn 3.0.10: src/item.rs:2857:77: moving a captured value out of a closure is not supported |
-| 35 | src/sys/unix/mod.rs: file not found for module `…` | — | 0.5% | 5 | 1: mio | 1 | 1 | mio 1.2.5: src/sys/unix/mod.rs: file not found for module `selector` |
-| 36 | mismatched types: `…` takes `…`, found `…` | — | 0.5% | 3 | 1: simd-adler32 | 1 | 3 | simd-adler32 0.3.10: src/imp/avx2.rs:125:19: mismatched types: `_mm256_loadu_si256` takes `*const __… |
-| 37 | the trait `…` is not implemented for `…` (E0277) | — | 0.4% | 6 | 0 | 2 | 7 | encoding_rs 0.8.44: src/mem.rs:371:4297: the trait `From<i32>` is not implemented for `u16` (E0277) |
-| 38 | prelude: value `args_os` | #250 | 0.4% | 4 | 0 | 1 | 1 | clap_lex 1.1.2: src/lib.rs:154:19: cannot find value `args_os` |
-| 39 | prelude: type `NonZero` | #250 | 0.4% | 2 | 1: deranged | 1 | 1 | deranged 0.5.9: src/lib.rs:1831:1: cannot find type `NonZero` in this scope |
-| 40 | prelude: trait `Deref` | #250 | 0.4% | 1 | 1: lock_api | 1 | 1 | lock_api: probe_lock_api: homerunner.cargoregistrysrcindex.crates.io-1949cf8c6b5b557flock_api-0.5.0s… |
+| 12 | a const generic parameter in an associated const / repeat length | #662 | 1.2% | 12 | 1: arrayvec | 4 | 6 | arrayvec 0.7.8: src/utils.rs:9:1: cannot find constant `N` |
+| 13 | value paths zustc cannot resolve | #265 | 1.1% | 16 | 0 | 10 | 16 | aho-corasick 1.1.5: src/packed/teddy/generic.rs:428:9: cannot find value `v128::BYTES` (unsupported … |
+| 14 | a static array built by a loop in a const block | #664 | 0.9% | 3 | 3: utf8_iter, bit-vec, bit-set | 3 | 3 | utf8_iter: utf_types 1.0.0: in static `utf_types__utf8__UTF8_DATA`: unsupported array constant |
+| 15 | a const generic typed by an integer alias | #665 | 0.9% | 2 | 2: rustix, tempfile | 1 | 1 | rustix 1.1.6: src/ioctl/patterns.rs:19:1: `rustix__ioctl__Opcode` is forbidden as the type of a cons… |
+| 16 | E0277: std impls the prelude lacks, found as a bound | #661 | 0.9% | 13 | 0 | 5 | 19 | httparse 1.10.1: src/lib.rs:759:32: the trait bound `[u8; 8]: TryFrom<& 'a [u8]>` is not satisfied (… |
+| 17 | prelude: value `Self` | #250 | 0.8% | 13 | 0 | 2 | 2 | smallvec 1.16.6: src/lib.rs:2683:77: cannot find value `Self` |
+| 18 | x86_64 intrinsics zustc lacks | #666 | 0.8% | 9 | 1: crc32fast | 5 | 18 | core_detect 1.0.0: src/os/x86.rs:95:13: cannot find value `__cpuid` |
+| 19 | cannot index into a value of type `…` | — | 0.8% | 15 | 0 | 1 | 1 | bytes 1.12.2: src/buf/uninit_slice.rs:110:18: cannot index into a value of type `bytes__buf__uninit_… |
+| 20 | the parameter type `…` may not live long enough (it must outlive `…`) (E0309) | — | 0.8% | 15 | 0 | 1 | 1 | bytes 1.12.2: src/buf/buf_impl.rs:2888:293: the parameter type `T` may not live long enough (it must… |
+| 21 | prelude: type `RawWaker` | #250 | 0.8% | 7 | 1: futures-task | 1 | 1 | futures-task 0.3.34: src/noop_waker.rs:47:1: cannot find type `RawWaker` |
+| 22 | a macro call in item position | #667 | 0.7% | 7 | 3: portable-atomic, derive_more, static_cell | 3 | 3 | aws-lc-sys 0.47.0: src/lib.rs:22:1: unsupported item |
+| 23 | prelude: type `TcpStream` | #250 | 0.7% | 6 | 1: socket2 | 1 | 1 | socket2 0.6.5: src/socket.rs:2477:1: cannot find type `TcpStream` in this scope |
+| 24 | prelude: type `___ZcField_474985c534e918d56d0ab6e0b545ae67_0` | #250 | 0.7% | 5 | 0 | 1 | 1 | zerocopy 0.8.66: src/byteorder.rs:736:1: cannot find type `___ZcField_474985c534e918d56d0ab6e0b545ae… |
+| 25 | moving a captured value out of a closure is not supported | — | 0.7% | 4 | 0 | 1 | 1 | syn 3.0.10: src/item.rs:2857:77: moving a captured value out of a closure is not supported |
+| 26 | `…` does not live long enough (borrowed value dropped at N:N while still borrowed) | — | 0.7% | 4 | 1: regex-syntax | 1 | 1 | regex-syntax 0.8.12: src/ast/visitor.rs:338:67: `x` does not live long enough (borrowed value droppe… |
+| 27 | zago: two versions of one crate in a graph | #28 | 0.7% | 5 | 5: quinn-proto, quinn, petgraph, embassy-time[std,generic-queue-8], embassy-embedded-hal | 5 | 5 | quinn-proto: two packages give the library `getrandom`: `getrandom v0.4.3` and `getrandom v0.2.17`. … |
+| 28 | expected `…` or `…` (found …) | — | 0.6% | 8 | 0 | 1 | 1 | potential_utf 0.1.6: zerovec-0.11.9/src/ule/plain.rs:180:119: expected `,` or `>` (found `impl`) |
+| 29 | prelude: type `LengthHint` | #250 | 0.6% | 8 | 0 | 1 | 1 | potential_utf 0.1.6: src/writeable.rs:47:1: cannot find type `LengthHint` |
+| 30 | macro `…` is not supported | — | 0.6% | 9 | 0 | 5 | 23 | cmov 0.5.4: src/backends/x86.rs:105:17: macro `asm!` is not supported |
+| 31 | src/sys/unix/mod.rs: file not found for module `…` | — | 0.5% | 5 | 1: mio | 1 | 1 | mio 1.2.5: src/sys/unix/mod.rs: file not found for module `selector` |
+| 32 | mismatched types: `…` takes `…`, found `…` | — | 0.5% | 3 | 1: simd-adler32 | 1 | 3 | simd-adler32 0.3.10: src/imp/avx2.rs:125:19: mismatched types: `_mm256_loadu_si256` takes `*const __… |
+| 33 | the trait `…` is not implemented for `…` (E0277) | — | 0.4% | 6 | 0 | 2 | 7 | encoding_rs 0.8.44: src/mem.rs:371:4297: the trait `From<i32>` is not implemented for `u16` (E0277) |
+| 34 | prelude: value `args_os` | #250 | 0.4% | 4 | 0 | 1 | 1 | clap_lex 1.1.2: src/lib.rs:154:19: cannot find value `args_os` |
+| 35 | prelude: type `NonZero` | #250 | 0.4% | 2 | 1: deranged | 1 | 1 | deranged 0.5.9: src/lib.rs:1831:1: cannot find type `NonZero` in this scope |
+| 36 | prelude: trait `Deref` | #250 | 0.4% | 1 | 1: lock_api | 1 | 1 | lock_api: probe_lock_api: homerunner.cargoregistrysrcindex.crates.io-1949cf8c6b5b557flock_api-0.5.0s… |
+| 37 | build: internal: `…` is missing from the prelude | — | 0.4% | 1 | 1: futures-io | 1 | 1 | futures-io: src/lib.rs:56632:20: internal: `__exr_formatter` is missing from the prelude |
+| 38 | expected a function, found `…` | — | 0.4% | 2 | 1: signal-hook-registry | 1 | 1 | signal-hook-registry 1.4.8: src/lib.rs:416:13: expected a function, found `Arc<dyn Fn(& libc__new__g… |
+| 39 | prelude: type `CpuidResult` | #250 | 0.4% | 2 | 0 | 1 | 1 | chacha20 0.10.2: src/lib.rs:82:1: cannot find type `CpuidResult` |
+| 40 | prelude: type `BorrowedFd` | #250 | 0.4% | 1 | 1: nix | 1 | 1 | nix 0.32.0: src/fcntl.rs:77:1: cannot find type `BorrowedFd` |
 
-108 fixes; 64 have no tracking issue yet (together 26.4%). The top ones without an issue are the next to file.
+102 fixes; 47 have no tracking issue yet (together 9.8%). The top ones without an issue are the next to file.
 
 ## Packages with errors
 

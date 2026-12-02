@@ -1050,6 +1050,14 @@ impl Cx<'_> {
         Ok(r)
     }
 
+    /// An independently typed expression can coerce even inside a trait method's argument.
+    fn expr_with_fixed_type(&mut self, e: &Expr, ty: Ty) -> R<V> {
+        let trait_pick = std::mem::take(&mut self.trait_pick);
+        let result = self.expr(e, Some(ty));
+        self.trait_pick = trait_pick;
+        result
+    }
+
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
@@ -1425,7 +1433,10 @@ impl Cx<'_> {
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
-                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
+                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+                // (and a PathBuf's to a `&Path` (the prelude's `str`) where that is the one type wanted: `let p: &Path =
+                // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
+                || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
@@ -1770,6 +1781,22 @@ impl Cx<'_> {
                 }
                 Ok(self.read(p))
             }
+            Expr::Unary(op, future, span) if op == "await" => {
+                let want = match (self.peek(future), expected) {
+                    (Some(Ty::Struct(sid)), Some(output)) if self.prog.is_std_ready(sid) => {
+                        self.prog.instantiate(self.prog.base_of(sid), vec![output]).ok().map(Ty::Struct)
+                    }
+                    _ => expected,
+                };
+                let (value, ty) = self.expr(future, want)?;
+                if let (Some(value), Ty::Struct(sid)) = (value, ty) {
+                    if self.prog.is_std_ready(sid) {
+                        let method = self.prog.method(sid, "into_inner").ok_or_else(|| "Ready::into_inner was not selected".to_string())?;
+                        return self.call_fn_vals(method, &[(value, ty)], span.at);
+                    }
+                }
+                Ok((value, ty))
+            }
             Expr::Unary(..) => self.unary(e, expected),
             // (`&*s` / `&**r` with s: String or Vec<T> (through Deref): `s.as_str()` / `&s[..]`)
             // (also `&**s` with s: `Rc<String>`, whose `*s` has no type of its own recorded: the Rc's content)
@@ -1865,7 +1892,7 @@ impl Cx<'_> {
                 // old x. The value goes to a temporary first, an aggregate copied out of where it is)
                 if place_has_block(left) {
                     if let Some(t) = self.peek(left) {
-                        let (v, rt) = self.expr(right, Some(t))?;
+                        let (v, rt) = self.expr_with_fixed_type(right, t)?;
                         if rt == Ty::Never {
                             return Ok((None, Ty::Never));
                         }
@@ -1899,7 +1926,7 @@ impl Cx<'_> {
                 let lhs_evs = if self.b.live_block() == blk0 && blk0.is_some() { self.bk.evs.split_off(ev0) } else { vec![] };
                 let t = p.ty();
                 self.bk_frame();
-                let r = self.expr(right, Some(t));
+                let r = self.expr_with_fixed_type(right, t);
                 // (a place of a `&mut` assigned where a reference is: reborrowed, as at a `let` (`x = y;` is `x = &mut
                 // *y`; `*y = 1` while x lives is E0506))
                 if let (true, Ty::Ref(..)) = (r.is_ok(), t) {
@@ -5558,7 +5585,7 @@ impl Cx<'_> {
                 };
                 let recv = (v, Ty::Ptr(true, intern(t)));
                 let owns_env = owner.is_some() && matches!(raw_callee.1, Ty::Struct(_));
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env { self.clear_flag(o.flag); } else { self.emit_owned_drop(o); }
                 }
@@ -6327,6 +6354,7 @@ impl Cx<'_> {
             _ => None,
         };
         let mut explicit_impl = None;
+        let mut fixed_trait_args = false;
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
             let n = p.segs.len();
@@ -6342,6 +6370,7 @@ impl Cx<'_> {
                 if !tys.is_empty() {
                     let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
                     if wa.len() == tys.len() {
+                        fixed_trait_args = true;
                         if let Some(st) = self.seg_self {
                             let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
@@ -6529,7 +6558,7 @@ impl Cx<'_> {
             kept = true;
         }
         let id = chosen;
-        let r = self.call_fn(id, None, &args, tf, expected, SP);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args);
         if kept {
             self.keep_overload.set(None);
         }

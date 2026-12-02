@@ -679,6 +679,14 @@ impl Inf<'_> {
                 }
             }
             Some(id) => self.gen_fn_value(id, p),
+            // (`Box::new` as a value, `.map(Box::new)` (syn): the prelude's fn that calls it, Box's own being the
+            // compiler's, as acg takes it (path_value))
+            None if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
+                match self.prog.index.get("__exr_box_new") {
+                    Some(&id) => self.gen_fn_value(id, p),
+                    None => self.var(),
+                }
+            }
             None => self.var(),
         }
     }
@@ -2175,6 +2183,17 @@ impl Inf<'_> {
                 let v = self.expr(x);
                 if op == "*" {
                     self.deref_var(v)
+                } else if op == "await" {
+                    let r = self.find(v);
+                    match self.shape[r as usize] {
+                        Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) => {
+                            self.adt_vars_of(start, len).first().copied().unwrap_or(v)
+                        }
+                        Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
+                            self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t))
+                        }
+                        _ => v,
+                    }
                 } else {
                     // `-&x` / `!&b`: 数値・bool への参照は中身の型 (impl Neg for &i32)
                     let r = self.find(v);
@@ -2389,6 +2408,16 @@ impl Inf<'_> {
             let Some(x) = xs.into_iter().next() else { return self.var() };
             self.pos_record += 1;
             let v = self.expr_kept(x, false);
+            self.pos_record -= 1;
+            return v;
+        }
+        // (`try!(e)` (2015): `e?`, its value the Ok's (`try!(path.file_stem().ok_or_else(..)).to_string_lossy()`,
+        // `for e in try!(path.read_dir().map_err(..))`: vcpkg), recorded by position for the code generator, which
+        // lowers it as `e?`)
+        if matches!(name, "try" | "r#try") {
+            let Some(x) = ast_closure::macro_args_at(g, self.mbase).and_then(|xs| xs.into_iter().next()) else { return self.var() };
+            self.pos_record += 1;
+            let v = self.expr_kept(Expr::Try(Box::new(x)), false);
             self.pos_record -= 1;
             return v;
         }
@@ -4520,7 +4549,7 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

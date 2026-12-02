@@ -687,12 +687,12 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(before.iter().map(word))
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
-                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
+                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
-                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
+                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
-                        | "BufWriter" | "BufReader" | "Cursor" | "ChunksMut" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
+                        | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
                         | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
@@ -1491,19 +1491,31 @@ fn box_from_path(src: &str) -> bool {
 }
 
 fn has_fmt_write(source: &str) -> bool {
-    if !crate::lexer::may_have_fmt_write(source) { return false; }
+    crate::lexer::may_have_module_function(source, "fmt", "write") && has_module_function(source, b"fmt", b"write")
+}
+
+fn has_fs_copy(source: &str) -> bool {
+    crate::lexer::may_have_module_function(source, "fs", "copy") && has_module_function(source, b"fs", b"copy")
+}
+
+#[inline]
+fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
+    let function_at = |i: usize| {
+        text(i) == function || (text(i) == b"r" && text(i + 1) == b"#" && text(i + 2) == function
+            && tokens[i].2 == tokens[i + 1].1 && tokens[i + 1].2 == tokens[i + 2].1)
+    };
     (0..tokens.len()).any(|i| {
-        if text(i) != b"fmt" || text(i + 1) != b":" || text(i + 2) != b":" {
+        if text(i) != module || text(i + 1) != b":" || text(i + 2) != b":" {
             return false;
         }
         if text(i + 3) == b"{" {
             return (i + 4..tokens.len()).take_while(|&j| text(j) != b"}")
-                .any(|j| text(j) == b"write" && matches!(text(j - 1), b"{" | b","));
+                .any(|j| matches!(text(j - 1), b"{" | b",") && function_at(j));
         }
-        text(i + 3) == b"write"
+        function_at(i + 3)
     })
 }
 
@@ -1884,7 +1896,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
-            "abort", "spin_loop_hint",
+            "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
+            "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2240,6 +2253,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("process::id") {
         need.insert("__exr_process_id");
     }
+    if need.contains("from_encoded_bytes_unchecked") || need.contains("r#from_encoded_bytes_unchecked") {
+        need.insert("__exr_os_from_bytes");
+    }
     if sc.has("create_dir_all") {
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
@@ -2437,6 +2453,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("split_ascii_whitespace") {
         need.extend(["Iterator", "next"]);
     }
+    if need.contains("split_terminator") {
+        need.extend(["SplitTerminator", "Iterator", "next"]);
+    }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
         need.extend(["__exr_str_rsplit", "Iterator", "next"]);
@@ -2547,6 +2566,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
+        ("strip_prefix", "__exr_slice_strip_prefix"),
+        ("strip_suffix", "__exr_slice_strip_suffix"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -2662,6 +2683,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
     }
+    if (need.contains("fs") || need.contains("r#fs")) && (need.contains("copy") || need.contains("r#copy"))
+        && sc.any("fs_copy", &has_fs_copy)
+    {
+        need.insert("__exr_fs_copy");
+    }
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
         if sc.has("set_var") || sc.has("remove_var") {
@@ -2695,6 +2721,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["Iterator", "next"]);
         if sc.has("iter::from_fn") {
             need.insert("__exr_iter_from_fn");
+        }
+    }
+    // (`future::ready(v)` / `future::Ready<T>`, and `pending`)
+    if need.contains("future") || need.contains("r#future") {
+        if ["ready", "Ready", "r#ready", "r#Ready"].iter().any(|name| need.contains(name)) {
+            need.extend(["__FutReady", "__exr_future_ready", "Future"]);
+            if sc.has("await") {
+                need.insert("into_inner");
+            }
+        }
+        if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
+            need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
     }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
@@ -3578,5 +3616,49 @@ mod fmt_write_tests {
             let items = crate::lexer::split(source).unwrap();
             assert!(super::select(source, &items).contains("fn __fwr"), "{source}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_fs_copy_without_a_literal_call() {
+    for source in [
+        r#"fn f() { std::fs::copy ("a", "b"); }"#,
+        "fn f() { let _ = std::fs /* comment */ ::copy::<&str, &str>; }",
+        "use std::fs::{File, /* comment */ copy as copy_file};",
+        "fn f() { std::fs::r#copy(\"a\", \"b\"); }",
+        "fn f() { std::r#fs::copy(\"a\", \"b\"); }",
+        "use std::r#fs::{File, /* comment */ r#copy as copy_file};",
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_standard_helpers_for_raw_identifiers() {
+    for (source, helper) in [
+        ("fn f() { std::r#future::r#ready(1); }", "__exr_future_ready"),
+        ("fn f() { std::future::r#pending::<i32>(); }", "__exr_future_pending"),
+        ("type ReadyValue = std::future::r#Ready<i32>;", "__FutReady"),
+        ("type PendingValue = std::future::r#Pending<i32>;", "__FutPending"),
+        ("fn f() { std::ffi::OsStr::r#from_encoded_bytes_unchecked(b\"x\"); }", "__exr_os_from_bytes"),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains(helper), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_split_terminator_only_for_its_callers() {
+    for (source, expected) in [
+        ("fn f() { [1u8].iter().next(); }", false),
+        (r#"fn f() { "aéb".split_terminator('é').next(); }"#, true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("impl Iterator for SplitTerminator"), expected, "{source}");
     }
 }
