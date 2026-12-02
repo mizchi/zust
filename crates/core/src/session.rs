@@ -2671,10 +2671,19 @@ impl Session {
             }
         }
         prog.opt = self.opts.opt;
-        resolve_opaque(&mut prog, &src, &items)?;
-        // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`)
+        // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`, an
+        // attributed one (`#[allow(unused_imports)] use ..`), a renamed one (`var as get_var`); before the opaque
+        // return types' inference, whose bodies may call them)
         for it in &items[..user] {
-            let text = src.get(it.start..it.end).unwrap_or("").trim_start();
+            // (an item's first byte first: most are no `use`)
+            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p' | b'#')) {
+                continue;
+            }
+            let mut text = src.get(it.start..it.end).unwrap_or("");
+            while let Some(rest) = text.strip_prefix("#[") {
+                let Some(close) = rest.find(']') else { break };
+                text = rest[close + 1..].trim_start();
+            }
             let text = text.strip_prefix("pub ").unwrap_or(text);
             let Some(rest) = text.strip_prefix("use ") else { continue };
             let rest = rest.trim_start();
@@ -2683,14 +2692,21 @@ impl Session {
                 let Some(list) = ["std::", "core::"].iter().find_map(|k| rest.strip_prefix(k)).and_then(|r| r.strip_prefix(m)).and_then(|r| r.strip_prefix("::")) else { continue };
                 let list = list.trim_end().trim_end_matches(';').trim();
                 let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
-                for name in list.split(',').map(str::trim) {
-                    // (not a renamed one, `read as r`, nor a module or a type)
-                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && name != "self" {
-                        prog.std_fn_imports.push((name.to_string(), m.to_string()));
+                for entry in list.split(',').map(str::trim) {
+                    // (`var as get_var`: the local name, the fn's own)
+                    let (orig, local) = match entry.split_once(" as ") {
+                        Some((o, l)) => (o.trim(), l.trim()),
+                        None => (entry, entry),
+                    };
+                    let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                    // (not a module or a type, nor `self`)
+                    if lower(orig) && lower(local) && orig != "self" && local != "_" {
+                        prog.std_fn_imports.push((local.to_string(), m.to_string(), orig.to_string()));
                     }
                 }
             }
         }
+        resolve_opaque(&mut prog, &src, &items)?;
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
         // `use` keyword's to its `;`)
         // (one search of the source first: most programs have no `use`)
@@ -19162,6 +19178,41 @@ fn adt_generic_bounds(text: &str) -> Option<Vec<(String, Vec<String>)>> {
     Some(out)
 }
 
+/// A bound's text without its associated type bindings and bounds: `X<'r, G = &'r u8>` as `X<'r>`
+fn without_bindings(b: &str) -> String {
+    let Some(open) = b.find('<') else { return b.to_string() };
+    let Some(inner) = b[open + 1..].trim_end().strip_suffix('>') else { return b.to_string() };
+    let (mut args, mut depth, mut start) = (vec![], 0i32, 0);
+    let bytes = inner.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' | b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    // (`G = ..`, `G<'b> = ..` and `G: Copy`, not `==` nor a path's `::`)
+    let binding = |a: &str| {
+        let a = a.trim();
+        let n = a.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(a.len());
+        let rest = a[n..].trim_start();
+        let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+        n > 0 && ((rest.starts_with('=') && !rest.starts_with("==")) || (rest.starts_with(':') && !rest.starts_with("::")))
+    };
+    let kept: Vec<&str> = args.into_iter().filter(|a| !binding(a)).map(str::trim).filter(|a| !a.is_empty()).collect();
+    if kept.is_empty() {
+        b[..open].trim_end().to_string()
+    } else {
+        format!("{}<{}>", b[..open].trim_end(), kept.join(", "))
+    }
+}
+
 /// hr_assoc_error's judgement of the shorthands `found` of one item: generics, its parameters' bounds; binders, the
 /// lifetimes its `for<..>` declare; text, where the projections are written (from the item's start)
 #[allow(clippy::too_many_arguments)]
@@ -19176,7 +19227,15 @@ fn hr_assoc_found(prog: &Program, found: Vec<(&str, &str)>, generics: &[(String,
                 continue;
             }
             // (nor a binding's lifetimes, which are of a projection, not of the trait's arguments:
-            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs)
+            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs; the trait's
+            // arguments beside a binding are, `T: for<'r> X<'r, G = u8>`)
+            let args_only;
+            let b = if b.contains('=') {
+                args_only = without_bindings(b);
+                args_only.as_str()
+            } else {
+                b.as_str()
+            };
             let nested = b.contains("for") || b.contains("fn") || b.contains('(') || b.contains('=');
             let bound = !nested && b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w.len() > 1 && w.starts_with('\'') && binders.contains(&w));
             if bound {

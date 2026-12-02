@@ -7,5 +7,7 @@ compile-fail	5622
 run-pass	2029
 run-pass	2031
 check-pass	1623
+run-pass	2032
+check-pass	1625
 build-pass	108
-compile-fail	5633
+compile-fail	5648

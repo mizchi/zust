@@ -140,7 +140,7 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
         // with late-bound lifetimes (E0794, the late_bound_lifetime_arguments lint), another number of them (E0107))
         || e.ends_with("constant provided when a type was expected (E0747)")
         || e.contains("cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")
-        || (e.ends_with("(E0107)") && e.contains(" lifetime argument"))
+        || (e.ends_with("(E0107)") && (e.contains(" lifetime argument") || e.contains("method takes 0 generic arguments")))
         // (a generic fn passed where a bound gives its parameter a type of every lifetime (`f(data, identity)` with
         // `impl Fn(&T) -> S`): its own type parameter is one type, whatever the caller's are)
         || e.contains("is not general enough (the fn's type parameter is one type for one lifetime")
@@ -2438,7 +2438,9 @@ impl Cx<'_> {
             // bounds a type parameter by 'static: its types' well-formedness may need T: 'static (`None::<Static<T>>`
             // with `struct Static<T: 'static>(T)`, E0310))
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() {
+            // (or a parameter's type that names a struct bounding its parameter by a trait whose impl may ask of its
+            // regions: rg_adt_bounds)
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied())) {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
                 self.rg.late = Some((se, f.sig.recv.is_some() && !se));

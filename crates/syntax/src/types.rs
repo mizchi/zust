@@ -391,6 +391,10 @@ pub struct RSigSyn {
     pub derived: Vec<(String, u8, u8)>,
     /// The same for type parameters (`E<'a, T>: 'b`: T: 'b): (paths, parameter, code)
     pub derived_ty: Vec<(String, String, u8)>,
+    /// A result that is a projection (`<&'b &'a () as ToArg<&'b str>>::Arg`), whose slots are not known: the slots of
+    /// its self type, then of each of its trait's type arguments, for the program to take those of the one its impl
+    /// gives as the value (`type Arg = T;` of `impl<T, U> ToArg<T> for U`)
+    pub ret_proj: Vec<Vec<u8>>,
 }
 
 /// The regions of an impl header of a trait, as a trait obligation selecting the impl relates them to its goal's
@@ -657,6 +661,10 @@ pub struct Owner {
     pub is_trait: bool,
     /// The header's regions
     pub regions: Option<Box<RImplSyn>>,
+    /// The header's where clauses on its parameters' associated types (`impl<A: Iterator> S<A> where A::Item: Copy`,
+    /// `trait Case<A> where A: Iterator<Item: Copy>`): each member's too, as SigSyn::preds (Summary::assoc_bounds'
+    /// `#hdr` entries)
+    pub preds: Vec<(TySyn, String, Vec<String>)>,
 }
 
 /// The mark of a const generic (put in the place of a bound's name)

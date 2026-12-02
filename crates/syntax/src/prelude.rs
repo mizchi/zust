@@ -1676,6 +1676,17 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
         return true;
     }
+    // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
+    // right side only, not an array literal's `= [`)
+    if sc.has("type ")
+        && src.match_indices("type ").any(|(i, _)| {
+            let r = &src[i + 5..];
+            let r = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '\'');
+            r.strip_prefix('=').map(str::trim_start).is_some_and(|r| r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| r.trim_start().starts_with(';')))
+        })
+    {
+        return true;
+    }
     if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
         return false;
     }
@@ -2884,16 +2895,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("NonNull") {
         op_impls.push("From");
     }
+    // (asked of the From and AsRef gates below, once)
+    let mut rc_unsized: Option<bool> = None;
+    let mut rc_unsized_of = |sc: &mut PreludeScan| *rc_unsized.get_or_insert_with(|| rc_of_unsized(sc, user_src));
     // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
     // beside a `String::from` takes none of them)
     if (need.contains("Rc") || need.contains("Arc"))
         && (need.contains("from") || need.contains("into") || need.contains("From"))
-        && rc_of_unsized(&mut sc, user_src)
+        && rc_unsized_of(&mut sc)
     {
         op_impls.push("From");
         need.insert("__rc_from");
     }
-    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_of_unsized(&mut sc, user_src)) {
+    if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_unsized_of(&mut sc)) {
         op_impls.push("AsRef");
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
         need.extend(["__rc_asref", "as_ref"]);
@@ -3197,8 +3211,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // Vec's `reserve`): only when the program writes the name, #256)
             // (vec::IntoIter's clone: only for a program that writes `Clone`, a bound of an iterator it is given (every
             // program clones something; few clone an IntoIter))
+            // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
             if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
-                if owner(h as usize) == Some("IntoIter") && !sc.has("Clone") {
+                let hdr = &items()[h as usize].0;
+                let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
+                // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
+                if hdr.idents.iter().any(|w| word(w) == "IntoIter") && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
                     continue;
                 }
             }

@@ -3,7 +3,6 @@
 # error the test is about.
 compile-fail	generic-associated-types/issue-74684-1.rs
 compile-fail	generic-associated-types/issue-74684-2.rs
-compile-fail	generic-associated-types/projection-type-lifetime-mismatch.rs
 compile-fail	generics/generic-type-less-params-with-defaults.rs
 compile-fail	suggestions/dont-wrap-ambiguous-receivers.rs
 compile-fail	async-await/edition-deny-async-fns-2015.rs
@@ -32,21 +31,14 @@ compile-fail	extern/extern-crate-visibility.rs
 compile-fail	suggestions/impl-trait-missing-lifetime-gated.rs
 compile-fail	attributes/attr-eq-token-tree.rs
 compile-fail	attributes/unused-item-in-attr.rs
-compile-fail	comptime/feature-gate-test.rs
 compile-fail	conditional-compilation/cfg_accessible-unstable.rs
 compile-fail	const-generics/mgca/bad-type_const-syntax.rs
-compile-fail	consts/gate-do-not-const-check.rs
 compile-fail	feature-gates/feature-gate-cfi_encoding.rs
 compile-fail	feature-gates/feature-gate-custom_test_frameworks.rs
 compile-fail	feature-gates/feature-gate-mgca-type-const-syntax.rs
-compile-fail	feature-gates/feature-gate-rustc-allow-const-fn-unstable.rs
-compile-fail	feature-gates/feature-gate-static_align.rs
 compile-fail	lint/must_not_suspend/feature-gate-must_not_suspend.rs
-compile-fail	rustdoc/feature-gate-doc_primitive.rs
-compile-fail	tool-attributes/diagnostic_item.rs
 compile-fail	traits/const-traits/const_derives/derive-const-gate.rs
 compile-fail	traits/const-traits/partial/attr-gate.rs
-compile-fail	traits/default-method/rustc_must_implement_one_of_gated.rs
 compile-fail	error-codes/e0119/issue-27403.rs
 compile-fail	pattern/non-structural-match-types-cycle-err.rs
 compile-fail	pattern/non-structural-match-types.rs
@@ -64,7 +56,6 @@ compile-fail	coercion/unsize-lifetime-shrinking.rs
 compile-fail	generics/issue-65285-incorrect-explicit-lifetime-name-needed.rs
 compile-fail	privacy/projections.rs
 compile-fail	closure_context/issue-26046-fn-mut.rs
-compile-fail	implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs
 compile-fail	cast/cast-rfc0401-fail.rs
 compile-fail	dst/dst-bad-deep.rs
 compile-fail	dst/dst-bad-deep-2.rs
@@ -79,4 +70,3 @@ compile-fail	impl-trait/in-trait/cycle-effective-visibilities-during-dyn-compati
 compile-fail	impl-trait/return-never-type.rs
 compile-fail	lifetimes/lifetime-elision-return-type-trait.rs
 compile-fail	wf/wf-fn-def-check-sig-1.rs
-compile-fail	implied-bounds/implied-bounds-on-trait-hierarchy-1.rs

@@ -8707,3 +8707,98 @@ fn part109_impl_outlives_at_prelude_receivers() {
     // at lines 16 and 24; none where x outlives d)
     errors_at("trait Supertrait {\n    fn action(self);\n}\nfn soup<T: Supertrait>(x: T) {\n    x.action();\n}\nimpl<'a, 'b: 'a> Supertrait for (&'b str, &mut &'a str) {\n    fn action(self) {\n        *self.1 = self.0;\n    }\n}\nfn a() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        soup((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        (x.as_str(), &mut d).action();\n    }\n    println!(\"{}\", d);\n}\nfn ok() {\n    let x = \"Hello World\".to_string();\n    let mut d = \"hi\";\n    soup((x.as_str(), &mut d));\n    println!(\"{}\", d);\n}\nfn main() { a(); b(); ok(); }\n", &[(16, "`x` does not live long enough"), (24, "`x` does not live long enough")], "impl outlives");
 }
+
+#[test]
+fn part110_type_arguments_only_bounds_name() {
+    // (`U` of `fn subs<T, U>(x: T) where T: Subtrait<U>` is the one impl's `&'a &'b str`, with `impl<'a, 'b>
+    // Subtrait<&'a &'b str> for (&'b str, &mut &'a str)`: inferred from that impl or written (`subs::<_, &&str>`), it
+    // is well formed, so 'b: 'a, and x's borrow outlives d's type: E0597 where d is used after x is dropped
+    // (implied-bounds/implied-bounds-on-trait-hierarchy-1.rs), as rustc 1.97 reports at lines 8 and 16; none where x
+    // outlives d)
+    errors_at("trait Subtrait<T> {}\nfn subs<T, U>(_x: T) where T: Subtrait<U> {}\nimpl<'a, 'b> Subtrait<&'a &'b str> for (&'b str, &mut &'a str) {}\nfn a() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        subs((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        subs::<_, &&str>((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn ok() {\n    let x = \"Hello World\".to_string();\n    let mut d = \"hi\";\n    subs((x.as_str(), &mut d));\n    println!(\"{}\", d);\n}\nfn main() { a(); b(); ok(); }\n", &[(8, "`x` does not live long enough"), (16, "`x` does not live long enough")], "bound-only");
+}
+
+#[test]
+fn part110_struct_bounds_of_parameter_types() {
+    // (a parameter's type `Bar<(&'a str,)>` of `struct Bar<T: Trait>` is well formed only if `(&'a str,): Trait`
+    // holds, and its impl `impl<X: 'static> Trait for (X,)` asks 'a: 'static, which the fn's implied bounds do not
+    // give (they are the type's own declarations, not an impl's): E0477 at the signature, as rustc 1.97 reports at
+    // line 7 (implied-bounds/from-trait-impl.rs); none for `(&'static str,)` or an impl that asks nothing)
+    errors_at("trait Trait {}\nimpl<X: 'static> Trait for (X,) {}\nimpl<'a> Trait for &'a u8 {}\nstruct Bar<T: Trait>(T);\nfn ok1(_bar: Bar<(&'static str,)>) {}\nfn ok2(_bar: Bar<&u8>) {}\nfn bad<'a>(_x: &'a u8, _bar: Bar<(&'a str,)>) {}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "struct bounds");
+}
+
+#[test]
+fn part111_associated_type_bounds() {
+    // (`A: Iterator<Item: Copy>` is `A: Iterator` and `A::Item: Copy`, in a fn's generics and where clauses and in a
+    // trait's (for<'a> bounds too), and an impl's or a trait's where clause on its parameter's associated type is its
+    // members' environment: no error but the last fn's, where Item is only Clone, E0277 at line 15 as rustc 1.97
+    // (associated-type-bounds/trait-params.rs))
+    errors_at("pub fn assert_copy<T: Copy>() {}\npub fn assert_forall_into<T: for<'a> Into<&'a u8>>() {}\nfn f<A: Iterator<Item: Copy>>() { assert_copy::<A::Item>(); }\nfn g<A>() where A: Iterator<Item: Copy> { assert_copy::<A::Item>(); }\ntrait Case1<A> where A: Iterator<Item: Copy> {\n    fn _a() { assert_copy::<A::Item>(); }\n}\ntrait Case2<D> where D: Iterator<Item: for<'a> Into<&'a u8>> {\n    fn _d() { assert_forall_into::<D::Item>(); }\n}\nstruct S<A>(A);\nimpl<A: Iterator> S<A> where A::Item: Copy {\n    fn _a() { assert_copy::<A::Item>(); }\n}\nfn bad<A: Iterator<Item: Clone>>() { assert_copy::<A::Item>(); }\nfn main() {}\n", &[(15, "the trait bound")], "atb");
+}
+
+#[test]
+fn part111_trait_object_bindings_against_their_traits_bounds() {
+    // (a trait object for a parameter's bound: its bindings meet the bounds its trait declares on them, with
+    // bindings too (`type U: Is<T = Self::V>`, E0271), a supertrait's associated types' (E0277), and its supertraits'
+    // bindings (`trait Trait: SuperTrait<A = <Self as SuperTrait>::B>`, E0271), each as rustc 1.97
+    // (traits/associated_type_bound/check-trait-object-bounds-4.rs to -6.rs, traits/object/enforce-supertrait-projection.rs))
+    let is = "trait Is {\n    type T;\n}\nimpl<U> Is for U {\n    type T = U;\n}\n";
+    errors_at(&format!("{is}trait Obj {{\n    type U: Is<T = Self::V>;\n    type V;\n}}\nfn is_obj<T: ?Sized + Obj>(_: &T) {{}}\nfn f(x: &dyn Obj<U = i32, V = i64>) {{\n    is_obj(x)\n}}\nfn main() {{}}\n"), &[(13, "(E0271)")], "binding of a bound");
+    errors_at(&format!("{is}trait Obj {{\n    type U: Is<T = Self::V>;\n    type V;\n}}\nfn is_obj<T: ?Sized + Obj>(_: &T) {{}}\nfn f(x: &dyn Obj<U = i64, V = i64>) {{\n    is_obj(x)\n}}\nfn main() {{}}\n"), &[], "binding of a bound met");
+    errors_at("trait Super {\n    type Y: Clone;\n}\ntrait X: Super {}\nfn f<T: X + ?Sized>() {}\nfn main() {\n    f::<dyn X<Y = str>>();\n}\n", &[(7, "(E0277)")], "a supertrait's associated type");
+    let sup = "trait SuperTrait {\n    type A;\n    type B;\n}\ntrait Trait: SuperTrait<A = <Self as SuperTrait>::B> {}\nfn foo<A, B, T: ?Sized>(_: A) where T: Trait<B = B> {}\n";
+    errors_at(&format!("{sup}fn main() {{\n    foo::<u8, u16, dyn Trait<A = u8, B = u16>>(1u8);\n}}\n"), &[(8, "(E0271)")], "a supertrait's binding");
+    errors_at(&format!("{sup}fn main() {{\n    foo::<u16, u16, dyn Trait<A = u16, B = u16>>(1u16);\n}}\n"), &[], "a supertrait's binding met");
+}
+
+#[test]
+fn part111_bindings_to_impl_trait_and_late_bound_method_arguments() {
+    // (`Output = impl IntoIterator<..>` in a trait object is a binding, not an associated type bound
+    // (impl-trait/in-trait/late-bound-in-object-assocty.rs); a method's `&self` lifetime is late-bound, so `b.a::<'_>()`
+    // is the late_bound_lifetime_arguments lint, not E0107, and a type argument for it is E0107 (in a generic fn
+    // nothing calls too, lifetimes/late-bound-lifetime-parameters-60622.rs), each as rustc 1.97)
+    errors_at("trait Test {\n    fn foo<'a>(&'a self) -> Box<dyn Iterator<Item = impl Copy>> {\n        Box::new([1u8].into_iter())\n    }\n}\nfn main() {}\n", &[], "binding to impl Trait in dyn");
+    let b = "struct B;\nimpl B {\n    fn a(&self) {}\n}\n";
+    errors_at(&format!("{b}fn main() {{\n    B.a::<'_>();\n}}\n"), &[], "late-bound lifetime argument");
+    errors_at(&format!("{b}fn main() {{\n    B.a::<u8>();\n}}\n"), &[(6, "(E0107)")], "type argument");
+    errors_at(&format!("{b}fn f<T>(b: &B) {{\n    b.a::<'_, T>();\n}}\nfn main() {{}}\n"), &[(6, "(E0107)")], "type argument in an uncalled generic fn");
+}
+
+#[test]
+fn part111_review_object_bindings_of_other_traits_and_qualified_where_clauses() {
+    // (CodeRabbit on #628, each as rustc 1.97: an impl of another trait for an object gives that trait's A, not the
+    // object's binding; a where clause on a projection that is an object checks its bindings (E0271); a where clause
+    // `<A as Iterator>::Item: Copy` of a fn or an impl is as `A::Item: Copy`; and the other arguments of a bound with an
+    // associated type bound keep their text, `(u8,)` and `3`)
+    errors_at("trait Obj { type A; }\ntrait Other { type A; }\nimpl Other for dyn Obj<A = u8> { type A = u16; }\nfn f<T: Other<A = u16> + ?Sized>() {}\nfn main() { f::<dyn Obj<A = u8>>(); }\n", &[], "another trait's impl for the object");
+    errors_at("trait Is { type T; }\nimpl<U> Is for U { type T = U; }\ntrait Obj { type U: Is<T = Self::V>; type V; }\ntrait Carrier { type A: ?Sized; }\nstruct C;\nimpl Carrier for C { type A = dyn Obj<U = i32, V = i64>; }\nfn need<T: Carrier>() where T::A: Obj {}\nfn main() { need::<C>(); }\n", &[(8, "(E0271)")], "a projection that is an object");
+    errors_at("pub fn assert_copy<T: Copy>() {}\nstruct S<A>(A);\nimpl<A: Iterator> S<A> where <A as Iterator>::Item: Copy {\n    fn _a() { assert_copy::<A::Item>(); }\n}\nfn f<A: Iterator>() where <A as Iterator>::Item: Copy { assert_copy::<A::Item>(); }\nfn main() {}\n", &[], "qualified where clauses");
+    errors_at("trait Tr<X> { type Item; }\nimpl Tr<(u8,)> for u32 { type Item = u8; }\nfn g<T: Tr<(u8,), Item: Copy>>() {}\ntrait Tc<const N: usize> { type Item; }\nimpl Tc<3> for u32 { type Item = u8; }\nfn h<T: Tc<3, Item: Copy>>() {}\nfn main() { g::<u32>(); h::<u32>(); }\n", &[], "other arguments as written");
+}
+
+#[test]
+fn part111_shorthand_of_a_bound_with_bindings() {
+    // (`T::G` in a signature with `T: for<'r> X<'r, G = u8>`: the binding does not say which 'r the trait's argument
+    // is, E0212 as without it; a binder that the trait's arguments do not name is no error, each as rustc 1.97)
+    errors_at("trait X<'a> {\n    type G;\n}\nfn a<T: for<'r> X<'r, G = u8>>(g: T::G) {}\nfn main() {}\n", &[(4, "(E0212)")], "binding");
+    errors_at("trait X<'a> {\n    type G;\n}\nfn b<T: for<'r> X<'r, G = &'r u8>>(g: T::G) {}\nfn main() {}\n", &[(4, "(E0212)")], "binding with the binder's lifetime");
+    errors_at("trait X<'a> {\n    type G;\n}\nfn c<'a, T: for<'r> X<'a, G = u8>>(g: T::G) -> u8 { g }\nfn main() {}\n", &[], "binder not in the arguments");
+}
+
+#[test]
+fn part112_implied_bounds_of_a_projection_result() {
+    // (`fn extend_inner<'a, 'b>(x: &'a str) -> <&'b &'a () as ToArg<&'b str>>::Arg`: the result's projection's self type
+    // implies 'a: 'b in the body, and a caller must prove it, called directly, through a fn pointer annotation or a cast
+    // with holes (implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs); one whose own
+    // bounds give it is no error, each as rustc 1.97)
+    let p = "trait ToArg<T> {\n    type Arg;\n}\nimpl<T, U> ToArg<T> for U {\n    type Arg = T;\n}\nfn extend_inner<'a, 'b>(x: &'a str) -> <&'b &'a () as ToArg<&'b str>>::Arg { x }\n";
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "direct call");
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    let f: fn(&'a str) -> &'b str = extend_inner;\n    f(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "fn pointer");
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "cast with holes");
+    errors_at(&format!("{p}fn ok<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn ok2<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[], "bounds that give it");
+    // (CodeRabbit on #629: the result's regions are the part the impl's value is, not one whose type is alike (`type
+    // Out = &'static str;` of `impl<'a> Ret for &'a str`), and a part that names a type alias is not taken (its regions
+    // are in another order expanded))
+    errors_at("trait Ret { type Out; }\nimpl<'a> Ret for &'a str {\n    type Out = &'static str;\n}\nfn projected<'a>(_: &'a str) -> <&'a str as Ret>::Out {\n    \"ok\"\n}\nfn keep<'a>(x: &'a str) -> &'static str {\n    projected(x)\n}\nfn main() {}\n", &[], "a value of the impl's own");
+    errors_at("type Flip<'a, 'b> = (&'b str, &'a str);\ntrait Identity { type Out; }\nimpl<T> Identity for T { type Out = T; }\nfn projected<'a, 'b>(x: &'b str, y: &'a str) -> <Flip<'a, 'b> as Identity>::Out {\n    (x, y)\n}\nfn use_it<'a, 'b>(x: &'b str, y: &'a str) -> (&'b str, &'a str) {\n    projected(x, y)\n}\nfn main() {}\n", &[], "a part that names an alias");
+}

@@ -3022,6 +3022,13 @@ impl Cx<'_> {
             if let Some(id) = self.prog.self_method_of(ts, m).or_else(|| self.prog.self_default_method(ts, m)) {
                 return matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
             }
+            // (`drain`, a Vec's or a String's: `__drain(&mut self, ..)` once lowered, so `g.drain(..)` of a RefMut's
+            // is through `&mut *g` (mir/mir_drop_order.rs))
+            if m == "drain" {
+                if let Some(id) = self.prog.method(ts, "__drain") {
+                    return matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
+                }
+            }
         }
         // (a trait's method of a primitive type's (`impl Inc for i32 { fn inc(&mut self) }`): through `&mut *g`,
         // or it changes a copy)
@@ -5517,6 +5524,15 @@ impl Cx<'_> {
         let sig0 = self.prog.sigs[id as usize].clone();
         if let Some(tf) = turbofish.filter(|tf| tf.iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
             self.lifetime_args(&sig0, tf, recv.is_some())?;
+        }
+        // (E0107: type arguments for a method of the program's without generic parameters, of its own or its impl's:
+        // `b.a::<'_, T>()` of `fn a(&self)` (lifetimes/late-bound-lifetime-parameters-60622.rs))
+        if let (Some(tf), Some(_), true, true) = (turbofish, recv, self.user_code, sig0.generics.is_empty()) {
+            let n = tf.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).count();
+            if n > 0 && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
+                let (a, was) = if n == 1 { ("argument", "was") } else { ("arguments", "were") };
+                return err(span, format!("method takes 0 generic arguments but {n} generic {a} {was} supplied (E0107)"));
+            }
         }
         // (a callee that requires 'static (`fn f<T: 'static>`, `&'static T`): checked from its arguments on
         // (`f(&g())`: the temporary))
@@ -8176,7 +8192,7 @@ fn tail_only(e: &Expr) -> &Expr {
 }
 
 /// t names the type parameter k (an associated type or a `dyn` with parameters may: counted as naming it)
-fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+pub(crate) fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
     match t {
         Ty::Param(p) => p == k,
         _ if depth >= 8 => prog.has_param(t),
