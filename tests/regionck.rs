@@ -8580,6 +8580,17 @@ fn trait_objects_in_legacy_methods_use_impl_header_regions() {
 }
 
 #[test]
+fn trait_object_method_regions_agree_with_ordinary_references() {
+    let header = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a, 'b>(&self, x: &dyn Obj<'t, 'a>, y: &'b u8); }\nstruct S;\n";
+    let implementation = "impl<'x> Tr<'x> for S { fn f<'b, 'a>(&self, x: &dyn Obj<'x, 'b>, y: &'a u8) {} }";
+    let errors = check_ed(&format!("{header}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let narrower = implementation.replace("y: &'a u8", "y: &'b u8");
+    let errors = check_ed(&format!("{header}{narrower}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+}
+
+#[test]
 fn trait_object_call_results_preserve_nested_lifetime_binders() {
     let source = "trait Plain<'a> {}\ntrait Outer<'a, F> {}\nstruct S;\nimpl<'a, F> Outer<'a, F> for S {}\nfn g<'a>(_: Box<dyn Plain<'a>>) -> Box<dyn Outer<'a, for<'b> fn(&'b u8, &'a u8)>> { Box::new(S) }\nfn call<'b>(x: Box<dyn Plain<'b>>) -> Box<dyn Outer<'b, for<'c> fn(&'c u8, &'b u8)>> { g(x) }\nfn main() {}";
     let errors = check(source);

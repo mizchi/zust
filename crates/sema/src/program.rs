@@ -11723,6 +11723,31 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         h.trait_lts.len() == r.outer as usize
     });
     let mut method_regions = Vec::new();
+    let mut pair_method_region = |i, j| {
+        if let Some(&(di, mi)) = method_regions.iter().find(|&&(di, mi)| di == i || mi == j) {
+            return di == i && mi == j;
+        }
+        method_regions.push((i, j));
+        true
+    };
+    if let Some((_, dr)) = header && let Some(mr) = ms.regions.as_deref()
+        && dr.slots.iter().any(|slots| slots.contains(&R_DYN_ARGS))
+    {
+        // References in the signature can share a method lifetime with a trait-object argument.
+        let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
+        for (i, ((mut dt, mut mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
+            for (&d, &m) in dslots.iter().zip(mslots) {
+                let (Ty::Ref(_, di), Ty::Ref(_, mi)) = (dt, mt) else { break; };
+                if d >= dr.outer && (d as usize) < dr.lts.len() && m >= mr.outer && (m as usize) < mr.lts.len()
+                    && !pair_method_region(d as usize, m as usize)
+                {
+                    return Some(if i < ds.params.len() { format!("p{i}") } else { "r".into() });
+                }
+                dt = *di;
+                mt = *mi;
+            }
+        }
+    }
     let mut differ = |i| {
         let a = ds.params.get(i).copied().unwrap_or(ds.ret);
         let b = ms.params.get(i).copied().unwrap_or(ms.ret);
@@ -11757,13 +11782,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                     let Some(j) = ms.regions.as_deref().and_then(|r| {
                         r.lts.iter().enumerate().skip(r.outer as usize).find_map(|(j, name)| (*name == b.text).then_some(j))
                     }) else { return false; };
-                    // The same method-bound region must correspond throughout the signature, and
-                    // independent method regions must remain independent.
-                    if let Some(&(di, mi)) = method_regions.iter().find(|&&(di, mi)| di == i || mi == j) {
-                        return di == i && mi == j;
-                    }
-                    method_regions.push((i, j));
-                    true
+                    pair_method_region(i, j)
                 });
                 return !same && !an.contains("Self") && !bn.contains("Self");
             }
