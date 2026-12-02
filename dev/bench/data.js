@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796216357901,
+  "lastUpdate": 1796216362286,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -139924,6 +139924,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 187.105,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "00a2c17d4ebea41cd7635e8520a996b0abfda0dc",
+          "message": "typenum: impls past u32 lengths, operators by a bound's right side, IndexMut's Self::Output (#639)\n\n- An impl whose self type has a const argument or array length past what zustc's\n  u32 lengths hold (typenum's `impl ToUInt for Const<4294967296>` on 64-bit targets)\n  is left out of the trait clauses and associated types, instead of wrapping onto\n  `Const<0>` and conflicting with it (E0119). Such a length elsewhere keeps its\n  wrapped value, as before (zmij's `AArch64Mem<1_000_000_000_000_000>`).\n- `a + b` with `a: A` and a bound `A: Add<B>` (inline or a where clause) is the\n  bound's `a.add(b)`, in a crate with an `impl Add` of its own too, not the numeric\n  path's `A + A` (typenum's `self.msb + rhs.msb` of `Ul: Add<Ur>`).\n- `Self::Output` in an `impl IndexMut<X>` (and `Self::Target` in a `DerefMut`) is\n  the same type's `Index<X>` impl's, not another `Index<Y>`'s (typenum's tuples).\n\ntypenum checks to 4 errors (was an E0119 at its first impl past u32, then 93).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T12:52:55Z",
+          "tree_id": "49bd4a4652e2c6bf9a74959ffde5c71961f0db57",
+          "url": "https://github.com/mizchi/zust/commit/00a2c17d4ebea41cd7635e8520a996b0abfda0dc"
+        },
+        "date": 1796216361649,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.195,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.898,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.649,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 7.855,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 0.937,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.169,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 2.519,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 227.738,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 187.109,
             "unit": "MiB"
           }
         ]
