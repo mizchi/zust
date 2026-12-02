@@ -6169,6 +6169,14 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
+            // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
+            // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
+            if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
+                if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) {
+                    t = want;
+                }
+            }
             // `set.get(&t)` (要素が `&T` の HashSet / HashMap: std の Borrow 相当): `&T` を `&&T` にする
             if let (Ty::Ref(_, Ty::Ref(wm, wx)), Ty::Ref(tm, tx), Some(val)) = (want, t, v) {
                 if **wx == *tx && !tx.is_fat() && !self.prog.has_param(want) && (!*wm || tm) {

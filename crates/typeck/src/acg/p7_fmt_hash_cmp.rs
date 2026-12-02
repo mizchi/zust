@@ -1094,6 +1094,34 @@ impl Cx<'_> {
         Ok(v.unwrap())
     }
 
+    /// The hash of n elements of type et from p: by the length and the elements, a Vec's and a slice's alike
+    pub(crate) fn hash_seq(&mut self, p: Value, n: Value, et: Ty) -> R<Value> {
+        let (es, _) = self.prog.size_align(et);
+        let z = self.b.ins().iconst(types::I64, 0);
+        let h0 = self.mix(z, n);
+        let (i, h) = (self.b.declare_var(types::I64), self.b.declare_var(types::I64));
+        self.b.def_var(i, z);
+        self.b.def_var(h, h0);
+        let (head, body, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let iv = self.b.use_var(i);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, iv, n);
+        self.b.ins().brif(more, body, &[], done, &[]);
+        self.b.switch_to_block(body);
+        let off = self.b.ins().imul_imm_s(iv, es as i64);
+        let a = self.b.ins().iadd(p, off);
+        let v = self.hash_call(a, et)?;
+        let hv = self.b.use_var(h);
+        let h2 = self.mix(hv, v);
+        self.b.def_var(h, h2);
+        let i2 = self.b.ins().iadd_imm_s(iv, 1);
+        self.b.def_var(i, i2);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(done);
+        Ok(self.b.use_var(h))
+    }
+
     pub(crate) fn hash_at(&mut self, x: Value, t: Ty) -> R<Value> {
         let span = SP;
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
@@ -1116,6 +1144,17 @@ impl Cx<'_> {
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
                 let p = self.b.ins().load(PTR, mf(), x, 0);
                 self.hash_call(p, *i)?
+            }
+            // (`&[T]` / `Box<[T]>`: by its length and elements, as a Vec's)
+            Ty::Ref(_, Ty::Slice(e)) | Ty::Box(Ty::Slice(e)) => {
+                let p = self.b.ins().load(PTR, mf(), x, 0);
+                let n = self.b.ins().load(types::I64, mf(), x, 8);
+                self.hash_seq(p, n, **e)?
+            }
+            // (the prelude's Rc / Arc by their values, as std's: the pointer field is laid out as a `&T`)
+            Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                let inner = self.prog.structs[sid as usize].args.first().copied().unwrap_or(Ty::Unit);
+                return self.hash_at(x, Ty::Ref(false, intern(inner)));
             }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
@@ -1143,32 +1182,9 @@ impl Cx<'_> {
                 }
                 // A Vec by its length and elements (not by the buffer's address)
                 if let Some((po, lo, et)) = self.vec_fields(sid) {
-                    let (es, _) = self.prog.size_align(et);
                     let p = self.b.ins().load(PTR, mf(), x, po as i32);
                     let n = self.b.ins().load(types::I64, mf(), x, lo as i32);
-                    let z = self.b.ins().iconst(types::I64, 0);
-                    let h0 = self.mix(z, n);
-                    let (i, h) = (self.b.declare_var(types::I64), self.b.declare_var(types::I64));
-                    self.b.def_var(i, z);
-                    self.b.def_var(h, h0);
-                    let (head, body, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                    self.b.ins().jump(head, &[]);
-                    self.b.switch_to_block(head);
-                    let iv = self.b.use_var(i);
-                    let more = self.b.ins().icmp(IntCC::UnsignedLessThan, iv, n);
-                    self.b.ins().brif(more, body, &[], done, &[]);
-                    self.b.switch_to_block(body);
-                    let off = self.b.ins().imul_imm_s(iv, es as i64);
-                    let a = self.b.ins().iadd(p, off);
-                    let v = self.hash_call(a, et)?;
-                    let hv = self.b.use_var(h);
-                    let h2 = self.mix(hv, v);
-                    self.b.def_var(h, h2);
-                    let i2 = self.b.ins().iadd_imm_s(iv, 1);
-                    self.b.def_var(i, i2);
-                    self.b.ins().jump(head, &[]);
-                    self.b.switch_to_block(done);
-                    return Ok(self.b.use_var(h));
+                    return self.hash_seq(p, n, et);
                 }
                 let is_enum = sd.is_enum;
                 let tag_ty = sd.tag;
@@ -1401,6 +1417,11 @@ impl Cx<'_> {
             Ty::Array(e, n) => {
                 let l = self.b.ins().iconst(types::I64, n as i64);
                 self.cmp_seq(a, l, b, l, *e)?
+            }
+            // (the prelude's Rc / Arc by their values: the pointer field is laid out as a `&T`)
+            Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                let inner = self.prog.structs[sid as usize].args.first().copied().unwrap_or(Ty::Unit);
+                self.cmp_at(a, b, Ty::Ref(false, intern(inner)))?
             }
             Ty::Struct(sid) => {
                 // (a `Cow<str>` by its text, as it compares and hashes, Owned or Borrowed)

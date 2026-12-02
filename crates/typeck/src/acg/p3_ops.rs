@@ -1168,6 +1168,18 @@ impl Cx<'_> {
                 }
                 Ok(acc)
             }
+            // (the prelude's Rc / Arc by their values, as std's `impl<T: ?Sized + PartialEq> PartialEq for Rc<T>`: the
+            // pointer field is laid out as a `&T`, thin or a pair)
+            Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                let inner = self.prog.structs[sid as usize].args.first().copied().unwrap_or(Ty::Unit);
+                let r = Ty::Ref(false, intern(inner));
+                if r.is_fat() {
+                    self.eq_at(a, b, r, span)
+                } else {
+                    let (pa, pb) = (self.b.ins().load(PTR, mf(), a, 0), self.b.ins().load(PTR, mf(), b, 0));
+                    self.eq_at(pa, pb, r, span)
+                }
+            }
             Ty::Struct(sid) => {
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {

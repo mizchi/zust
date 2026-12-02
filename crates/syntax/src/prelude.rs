@@ -2515,8 +2515,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
-    // `==` on a type recursive through Box goes through a glue function (expanding it in place never stops)
-    if (need.contains("Box") || sc.has("&'")) && sc.has("PartialEq") {
+    // `==` on a type recursive through Box (or an Rc / Arc, which compare by their values) goes through a glue
+    // function (expanding it in place never stops)
+    if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
     }
     if need.contains("BTreeMap") && sc.has(".range(") {
@@ -2894,7 +2895,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__into_iter_mark", "Iterator", "next", "iter"]);
     }
     // (recursive types go through Box / Vec, so those add the glue; codegen expands other comparisons inline)
-    if ["Box", "Vec", "vec", "String"].iter().any(|n| need.contains(n)) {
+    if ["Box", "Vec", "vec", "String", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_cmp");
     }
     if cmp_impl {
