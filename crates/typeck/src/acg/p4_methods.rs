@@ -1162,6 +1162,16 @@ impl Cx<'_> {
                 };
                 (Some(v), Ty::Usize)
             }
+            // (`p.len()` / `p.is_empty()` of a `*const [T]` / `*mut [T]`: the length its fat pointer carries, as std's
+            // since 1.79 (zerocopy's `pointer_to_metadata`))
+            "len" | "is_empty" if args.is_empty() && matches!(elem, Ty::Slice(_)) && pt.is_fat() => {
+                let n = self.b.ins().load(PTR, mf(), p, 8);
+                if name == "len" {
+                    (Some(n), Ty::Usize)
+                } else {
+                    (Some(self.b.ins().icmp_imm(IntCC::Equal, n, 0)), Ty::Bool)
+                }
+            }
             // (`p.addr()`: the address as a usize; `p.is_aligned()`: whether it is a multiple of the pointee's alignment)
             "addr" if args.is_empty() => (Some(p), Ty::Usize),
             "is_aligned" if args.is_empty() => {

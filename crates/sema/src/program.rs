@@ -317,9 +317,9 @@ fn anon_const(n: &str) -> bool {
 /// may use for it
 pub fn vector_names(t: Ty) -> &'static [&'static str] {
     match t {
-        Ty::Vec(128) => &["__m128i", "__m128", "__m128d", "v128"],
-        Ty::Vec(256) => &["__m256i", "__m256", "__m256d"],
-        Ty::Vec(512) => &["__m512i", "__m512", "__m512d"],
+        Ty::Vec(128) => &["__m128i", "__m128", "__m128d", "v128", "__m128bh"],
+        Ty::Vec(256) => &["__m256i", "__m256", "__m256d", "__m256bh"],
+        Ty::Vec(512) => &["__m512i", "__m512", "__m512d", "__m512bh"],
         _ => &[],
     }
 }
@@ -4433,7 +4433,11 @@ impl Program {
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.structs[sid as usize].placeholder {
                 let name = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
-                return matches!(tr, "Sized" | "Send" | "Sync" | "Unpin") || bs.iter().any(|b| b == tr || name(b) == name(tr));
+                // (and those their supertraits give: `O: ByteOrder` with `trait ByteOrder: Copy + ..` is Copy, as
+                // zerocopy's `self.get()` of a `&U16<O>` with `#[derive(Copy)] struct U16<O>` needs)
+                return matches!(tr, "Sized" | "Send" | "Sync" | "Unpin")
+                    || bs.iter().any(|b| b == tr || name(b) == name(tr))
+                    || (!tr.contains('<') && bs.iter().any(|b| self.bound_implies(b, &[tr], false, 0)));
             }
         }
         // (std's Pointer of references, raw pointers and Box, whose address the compiler writes itself; `__p_Pointer`
@@ -12192,6 +12196,8 @@ impl Program {
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),
                 ("Ref", "clone") if !self.index.contains_key("Ref::clone") => Some("__exr_ref_clone"),
+                ("Ref", "map_split") if !self.index.contains_key("Ref::map_split") => Some("__exr_ref_map_split"),
+                ("RefMut", "map_split") if !self.index.contains_key("RefMut::map_split") => Some("__exr_refmut_map_split"),
                 ("Vec", "from_raw_parts") if !self.index.contains_key("Vec::from_raw_parts") => Some("__exr_vec_from_raw_parts"),
                 ("String", "from_utf8_unchecked") if !self.index.contains_key("String::from_utf8_unchecked") => Some("__exr_string_from_utf8_unchecked"),
                 _ => None,

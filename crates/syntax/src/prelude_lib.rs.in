@@ -13607,8 +13607,9 @@ impl<T> RefMut<T> {
 
 impl<T> Drop for RefMut<T> {
     fn drop(&mut self) {
+        // (one mutable borrow is -1, each guard of `RefMut::map_split` one more below 0: back to 0 with the last)
         unsafe {
-            *self.__b = 0;
+            *self.__b += 1;
         }
     }
 }
@@ -13627,6 +13628,29 @@ pub fn __exr_refmut_map<T, U, F: FnOnce(&mut T) -> &mut U>(orig: RefMut<T>, f: F
     let b = orig.__b;
     __core_forget(orig);
     RefMut { __v: v, __b: b }
+}
+
+// `Ref::map_split(r, |v| v.split_at(1))` / `RefMut::map_split(..)`: two guards of the old one's borrow, each counted
+pub fn __exr_ref_map_split<T, U, V, F: FnOnce(&T) -> (&U, &V)>(orig: Ref<T>, f: F) -> (Ref<U>, Ref<V>) {
+    let (a, b) = f(unsafe { &*orig.__v });
+    let (a, b) = (a as *const U, b as *const V);
+    let fl = orig.__b;
+    __core_forget(orig);
+    unsafe {
+        *fl += 1;
+    }
+    (Ref { __v: a, __b: fl }, Ref { __v: b, __b: fl })
+}
+
+pub fn __exr_refmut_map_split<T, U, V, F: FnOnce(&mut T) -> (&mut U, &mut V)>(orig: RefMut<T>, f: F) -> (RefMut<U>, RefMut<V>) {
+    let (a, b) = f(unsafe { &mut *orig.__v });
+    let (a, b) = (a as *mut U, b as *mut V);
+    let fl = orig.__b;
+    __core_forget(orig);
+    unsafe {
+        *fl -= 1;
+    }
+    (RefMut { __v: a, __b: fl }, RefMut { __v: b, __b: fl })
 }
 
 pub fn __exr_ref_clone<T>(orig: &Ref<T>) -> Ref<T> {

@@ -4539,7 +4539,17 @@ impl Inf<'_> {
                     let k = self.known(Ty::Usize);
                     self.unify(a, k);
                 }
-                self.var()
+                // (the two halves, `(&[T], &[T])` / `(&mut [T], &mut [T])`: a closure returning them types its own
+                // return, `Ref::map_split(r, |s| s.split_at(1))`)
+                let m = n == "split_at_mut";
+                let halves: Vec<u32> = (0..2)
+                    .map(|_| {
+                        let sl = self.with(Shape::Slc(el));
+                        self.with(Shape::Ref(m, sl))
+                    })
+                    .collect();
+                let base = self.prog.tuple_base(2);
+                self.adt(base, halves)
             }
             "iter" | "iter_mut" => {
                 let name = if n == "iter" { "Iter" } else { "IterMut" };
