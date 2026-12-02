@@ -11224,7 +11224,9 @@ pub fn ty_code(t: Ty) -> u8 {
 
 /// std's modules whose fns the prelude has as `__core_*` (`mem::swap`, `mpsc::channel`, `sync::mpsc::channel`): the
 /// module path of a call names std's fn, also where the program has a fn of that name (Program::fn_by_p)
-const STD_FN_MODS: &[&str] = &["mem", "ptr", "cmp", "sync", "mpsc", "thread", "hint", "convert", "iter", "process", "alloc"];
+fn std_fn_mod(m: &str) -> bool {
+    matches!(m, "mem" | "ptr" | "cmp" | "sync" | "mpsc" | "thread" | "hint" | "convert" | "iter" | "process" | "alloc")
+}
 
 /// std's traits that the lowering takes in a path call without a declaration of theirs (`Clone::clone(&x)`,
 /// `Add::add(a, b)`, `Ord::cmp(&a, &b)`): the same names its two-segment `Trait::method(x, ..)` rule knows
@@ -11584,7 +11586,7 @@ impl Program {
         // (`mpsc::channel()` / `mem::swap(..)` in a program with a fn of that name of its own: std's, the prelude's
         // `__core_*`, as rustc resolves the module's path. Not in a program with modules: their paths are its own)
         let n = p.segs.len();
-        if n >= 2 && !p.global && !self.has_mods && p.segs[..n - 1].iter().all(|s| !s.args && STD_FN_MODS.contains(&s.name.as_str())) {
+        if n >= 2 && !self.has_mods && !p.global && p.segs[..n - 1].iter().all(|s| !s.args && std_fn_mod(&s.name)) {
             if let Some(&id) = self.index.get(&format!("__core_{}", p.segs[n - 1].name)) {
                 return Some(id);
             }
