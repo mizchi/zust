@@ -100,12 +100,67 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
+    /// The key type K of `r`, a prelude `HashMap<K, _>` (through references) whose K is a program's type with an
+    /// `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q (#304)
+    fn borrow_key_fns(&self, r: &Expr) -> Option<(Ty, Vec<(u32, Ty)>)> {
+        let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
+        let base = self.prog.base_of(ms);
+        if self.prog.structs[base as usize].name != "HashMap" || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
+            return None;
+        }
+        let kt @ Ty::Struct(ks) = *self.prog.structs[ms as usize].args.first()? else { return None };
+        if self.prog.struct_item.get(self.prog.base_of(ks) as usize).is_none_or(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        let fs: Vec<(u32, Ty)> = (self.prog.sigs.iter().enumerate())
+            .filter(|(i, s)| {
+                s.impl_trait.as_deref().is_some_and(|t| t.rsplit("::").next() == Some("Borrow"))
+                    && s.self_ty == Some(kt)
+                    && self.prog.names[*i].rsplit("::").next() == Some("borrow")
+            })
+            .filter_map(|(i, s)| match s.ret {
+                Ty::Ref(_, q) if *q != kt && !self.prog.has_param(*q) => Some((i as u32, *q)),
+                _ => None,
+            })
+            .collect();
+        (!fs.is_empty()).then_some((kt, fs))
+    }
+
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
                 if let Some(nr) = self.range_value_index(strip_paren(r)) {
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
+                    if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.method_call(ne, expected);
+                }
+            }
+        }
+        // (`m.get(q)` with `q: &Q` of a prelude HashMap keyed by a program's K with `impl Borrow<Q> for K` (#304): the
+        // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
+        // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`)
+        if let Expr::MethodCall(r, m, g, a, sp) = e {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) {
+                if let Some((kt, fs)) = self.borrow_key_fns(r) {
+                    let (av, at) = self.expr(&a[0], None)?;
+                    let name = format!("__bk_arg{}", self.keep.len());
+                    self.bind(name.clone(), at, av);
+                    let arg = Expr::Path(None, path_of(&name));
+                    let f = match at {
+                        Ty::Ref(_, q) if *q != kt => fs.iter().find(|(_, x)| *x == *q).map(|(f, _)| *f),
+                        _ => None,
+                    };
+                    let ne = match f {
+                        Some(f) => {
+                            let fp = Expr::Path(None, path_of(&self.prog.names[f as usize].clone()));
+                            Expr::MethodCall(r.clone(), format!("__{m}_by_borrow"), vec![], vec![arg, fp], *sp)
+                        }
+                        None => Expr::MethodCall(r.clone(), m.clone(), g.clone(), vec![arg], *sp),
+                    };
+                    let ne: &Expr = self.keep_expr(ne);
                     if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
                         self.lets.insert(ne as *const Expr as usize, t);
                     }

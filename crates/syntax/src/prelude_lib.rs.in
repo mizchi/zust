@@ -16339,6 +16339,34 @@ impl<K, V> HashMap<K, V> {
         let (_, found) = self.find(k);
         found
     }
+    // (`m.get(q)` with `q: &Q` of a map keyed by a program's type K with `impl Borrow<Q> for K` (regex-automata's
+    // `HashMap<State, _>` looked up by `&[u8]`, #304): acg passes the impl's `borrow` as f. The keys are compared
+    // through it one by one: the hash of a `&Q` is not known to be the key's)
+    fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
+        let mut i = 0;
+        while i < self.cap {
+            if unsafe { *self.st.add(i) } == 1 && unsafe { f(&*self.ks.add(i)) == q } {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<&V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => unsafe { Some(&*self.vs.add(i)) },
+            None => None,
+        }
+    }
+    pub fn __get_mut_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<&mut V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => unsafe { Some(&mut *self.vs.add(i)) },
+            None => None,
+        }
+    }
+    pub fn __contains_key_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> bool {
+        self.__find_by_borrow(q, f).is_some()
+    }
     pub fn remove(&mut self, k: &K) -> Option<V> {
         if self.len == 0 {
             return None;
