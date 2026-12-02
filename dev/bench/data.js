@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796232643199,
+  "lastUpdate": 1796232646629,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -230522,6 +230522,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6eb39291753570c6996458295d8f93df9a2cebbd"
         },
         "date": 1796229902873,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2038,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2cff7299c725464aadf9cd48fe1fc5f617efd499",
+          "message": "Merge pull request #621 from mizchi/fix/atomic-hint-scopes\n\nPreserve lexical scope for atomic spin_loop_hint",
+          "timestamp": "2026-12-03T02:25:24+09:00",
+          "tree_id": "161c37da40eba985315d4f8ded8b679023b257bc",
+          "url": "https://github.com/mizchi/zust/commit/2cff7299c725464aadf9cd48fe1fc5f617efd499"
+        },
+        "date": 1796232646131,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
