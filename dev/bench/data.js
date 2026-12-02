@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796216366280,
+  "lastUpdate": 1796216370351,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -227183,6 +227183,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/65263bbe9ed09c4484250e9e2998ab0ebd19bb84"
         },
         "date": 1796215584829,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2034,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5708,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "00a2c17d4ebea41cd7635e8520a996b0abfda0dc",
+          "message": "typenum: impls past u32 lengths, operators by a bound's right side, IndexMut's Self::Output (#639)\n\n- An impl whose self type has a const argument or array length past what zustc's\n  u32 lengths hold (typenum's `impl ToUInt for Const<4294967296>` on 64-bit targets)\n  is left out of the trait clauses and associated types, instead of wrapping onto\n  `Const<0>` and conflicting with it (E0119). Such a length elsewhere keeps its\n  wrapped value, as before (zmij's `AArch64Mem<1_000_000_000_000_000>`).\n- `a + b` with `a: A` and a bound `A: Add<B>` (inline or a where clause) is the\n  bound's `a.add(b)`, in a crate with an `impl Add` of its own too, not the numeric\n  path's `A + A` (typenum's `self.msb + rhs.msb` of `Ul: Add<Ur>`).\n- `Self::Output` in an `impl IndexMut<X>` (and `Self::Target` in a `DerefMut`) is\n  the same type's `Index<X>` impl's, not another `Index<Y>`'s (typenum's tuples).\n\ntypenum checks to 4 errors (was an E0119 at its first impl past u32, then 93).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T12:52:55Z",
+          "tree_id": "49bd4a4652e2c6bf9a74959ffde5c71961f0db57",
+          "url": "https://github.com/mizchi/zust/commit/00a2c17d4ebea41cd7635e8520a996b0abfda0dc"
+        },
+        "date": 1796216369714,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
