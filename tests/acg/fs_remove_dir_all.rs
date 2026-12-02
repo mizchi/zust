@@ -27,9 +27,13 @@ fn main() {
     symlink(&keep, &tree.join("a").join("link")).unwrap();
     fs::remove_dir_all(&tree).unwrap();
     println!("{} {}", fs::metadata(&tree).is_err(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
-    // (a symlink given as the path: the link goes, the directory it names stays)
     let root_link = base.join("root_link");
     symlink(&keep, &root_link).unwrap();
+    // A trailing separator requires a directory. The link and its target stay.
+    let with_separator = format!("{}/", root_link.display());
+    let rejected = fs::remove_dir_all(&with_separator).is_err();
+    println!("{} {} {}", rejected, fs::symlink_metadata(&root_link).is_ok(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
+    // A plain root symlink can be removed while leaving its target intact.
     fs::remove_dir_all(&root_link).unwrap();
     println!("{} {}", fs::symlink_metadata(&root_link).is_err(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
     // (a path with a NUL is refused, by both)

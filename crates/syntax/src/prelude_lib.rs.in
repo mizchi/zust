@@ -20644,8 +20644,11 @@ pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
     if unsafe { __exr_lstat(c.as_ptr(), root.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
-    // A root symlink can be unlinked. A regular file at the root is an error.
+    // A root symlink can be unlinked unless the path requires a directory.
     if root.file_type().is_symlink() {
+        if end != bytes.len() {
+            return Err(IoError::from_raw_os_error(20)); // ENOTDIR
+        }
         if unsafe { __exr_unlinkat(-100, c.as_ptr(), 0) } != 0 {
             return Err(IoError::last_os_error());
         }
