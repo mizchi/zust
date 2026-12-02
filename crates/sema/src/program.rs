@@ -2007,6 +2007,10 @@ impl Program {
                     where_assoc.push((tr.clone(), n.clone(), bs[1..].to_vec()));
                     continue;
                 }
+                // (a header's where clause on its parameter's associated type: its members' (Owner::preds))
+                if bs.first().is_some_and(|b| b == "#hdr") {
+                    continue;
+                }
                 p.assoc_bounds.insert((tr.clone(), n.clone()), bs.clone());
             }
             for (n, t) in &sm.reprs {

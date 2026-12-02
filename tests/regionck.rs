@@ -8726,3 +8726,12 @@ fn part110_struct_bounds_of_parameter_types() {
     // line 7 (implied-bounds/from-trait-impl.rs); none for `(&'static str,)` or an impl that asks nothing)
     errors_at("trait Trait {}\nimpl<X: 'static> Trait for (X,) {}\nimpl<'a> Trait for &'a u8 {}\nstruct Bar<T: Trait>(T);\nfn ok1(_bar: Bar<(&'static str,)>) {}\nfn ok2(_bar: Bar<&u8>) {}\nfn bad<'a>(_x: &'a u8, _bar: Bar<(&'a str,)>) {}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "struct bounds");
 }
+
+#[test]
+fn part111_associated_type_bounds() {
+    // (`A: Iterator<Item: Copy>` is `A: Iterator` and `A::Item: Copy`, in a fn's generics and where clauses and in a
+    // trait's (for<'a> bounds too), and an impl's or a trait's where clause on its parameter's associated type is its
+    // members' environment: no error but the last fn's, where Item is only Clone, E0277 at line 15 as rustc 1.97
+    // (associated-type-bounds/trait-params.rs))
+    errors_at("pub fn assert_copy<T: Copy>() {}\npub fn assert_forall_into<T: for<'a> Into<&'a u8>>() {}\nfn f<A: Iterator<Item: Copy>>() { assert_copy::<A::Item>(); }\nfn g<A>() where A: Iterator<Item: Copy> { assert_copy::<A::Item>(); }\ntrait Case1<A> where A: Iterator<Item: Copy> {\n    fn _a() { assert_copy::<A::Item>(); }\n}\ntrait Case2<D> where D: Iterator<Item: for<'a> Into<&'a u8>> {\n    fn _d() { assert_forall_into::<D::Item>(); }\n}\nstruct S<A>(A);\nimpl<A: Iterator> S<A> where A::Item: Copy {\n    fn _a() { assert_copy::<A::Item>(); }\n}\nfn bad<A: Iterator<Item: Clone>>() { assert_copy::<A::Item>(); }\nfn main() {}\n", &[(15, "the trait bound")], "atb");
+}

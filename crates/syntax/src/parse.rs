@@ -3459,6 +3459,12 @@ impl Parser {
     }
 
     fn where_clause(&mut self, g: &mut Generics) -> R<()> {
+        let r = self.where_clause_inner(g);
+        desugar_assoc_type_bounds(g);
+        r
+    }
+
+    fn where_clause_inner(&mut self, g: &mut Generics) -> R<()> {
         if !self.eat_ident("where") {
             return Ok(());
         }
@@ -4213,6 +4219,76 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
     }
     let t = crate::types::Ty::from_suffix(&t.name).filter(|t| t.is_int())?;
     Some((t, c))
+}
+
+/// Associated type bounds of a generic parameter's or a where clause's trait bound (`A: Iterator<Item: Copy>`): the
+/// bound without them (`A: Iterator`) and a predicate of each on its projection (`<A as Iterator>::Item: Copy`), as
+/// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
+/// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
+fn desugar_assoc_type_bounds(g: &mut Generics) {
+    let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))))));
+    if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs))) && !g.preds.iter().any(|(_, bs)| atb(bs)) {
+        return;
+    }
+    // (the predicates a bound's associated type bounds make, the bound left without them)
+    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32) {
+        for b in bs.iter_mut() {
+            let Bound::Trait(_, p) = b else { continue };
+            let Some(last) = p.segs.last_mut() else { continue };
+            if !last.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))) {
+                continue;
+            }
+            let mut moved = vec![];
+            last.args.retain(|a| match a {
+                GArg::Bind(n, Ty::Impl(ibs)) => {
+                    moved.push((n.clone(), ibs.clone()));
+                    false
+                }
+                _ => true,
+            });
+            // (the segment's text, what the summaries read, without them)
+            let mut t = last.name.clone();
+            if !last.args.is_empty() {
+                let v: Vec<String> = last.args.iter().map(|a| match a {
+                    GArg::Ty(x) => ty_text(x),
+                    GArg::Lifetime(l) => l.clone(),
+                    GArg::Bind(n, x) => format!("{n} = {}", ty_text(x)),
+                    GArg::Const(_) => "{const}".to_string(),
+                }).collect();
+                t = format!("{t}<{}>", v.join(", "));
+            }
+            last.text = t;
+            for (n, mut ibs) in moved {
+                let assoc = Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n };
+                // (`A::Item` of a type parameter, as a where clause would write it; else `<T as Tr>::Item`)
+                let q = match subject {
+                    Ty::Path(None, sp) if !sp.global && sp.segs.len() == 1 && sp.segs[0].args.is_empty() => {
+                        Ty::Path(None, Path { global: false, segs: vec![sp.segs[0].clone(), assoc], pos: Default::default() })
+                    }
+                    _ => {
+                        let mut qp = p.clone();
+                        qp.segs.push(assoc);
+                        Ty::Path(Some(Box::new(subject.clone())), qp)
+                    }
+                };
+                if depth < 4 {
+                    split(&q, &mut ibs, out, depth + 1);
+                }
+                out.push((q, ibs));
+            }
+        }
+    }
+    let mut extra = vec![];
+    for gp in g.params.iter_mut() {
+        if let GParam::Ty(n, bs, _) = gp {
+            let subject = Ty::Path(None, Path { global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
+            split(&subject, bs, &mut extra, 0);
+        }
+    }
+    for (t, bs) in g.preds.iter_mut() {
+        split(t, bs, &mut extra, 0);
+    }
+    g.preds.extend(extra);
 }
 
 pub fn path_text(p: &Path) -> String {
