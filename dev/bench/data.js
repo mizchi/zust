@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796232639475,
+  "lastUpdate": 1796232643199,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -191130,6 +191130,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6eb39291753570c6996458295d8f93df9a2cebbd"
         },
         "date": 1796229899329,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 79.412,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.611,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2cff7299c725464aadf9cd48fe1fc5f617efd499",
+          "message": "Merge pull request #621 from mizchi/fix/atomic-hint-scopes\n\nPreserve lexical scope for atomic spin_loop_hint",
+          "timestamp": "2026-12-03T02:25:24+09:00",
+          "tree_id": "161c37da40eba985315d4f8ded8b679023b257bc",
+          "url": "https://github.com/mizchi/zust/commit/2cff7299c725464aadf9cd48fe1fc5f617efd499"
+        },
+        "date": 1796232642636,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
