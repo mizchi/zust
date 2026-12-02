@@ -5621,7 +5621,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut import_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
     let final_globs = globs.clone();
-    let use_names = names_with!(&final_globs, &no_imports);
+    let sync_names = names_with!(&final_globs, &no_imports);
     // Follow module imports through other imports of std/core sync and atomic.
     let module_block = |sc: usize| if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
     let resolve_sync = |at: usize, path: &[Vec<u8>], leading: bool, names: &Names<'_>, aliases: &LMap<(usize, Vec<u8>), Vec<Vec<u8>>>| -> Option<Vec<Vec<u8>>> {
@@ -5657,7 +5657,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         for (at, path, local) in &sync_uses {
             let key = (block_of[*at], local.clone());
             if sync_aliases.contains_key(&key) { continue; }
-            let Some(full) = resolve_sync(*at, path, use_lead(*at), &use_names, &sync_aliases) else { continue; };
+            let Some(full) = resolve_sync(*at, path, use_lead(*at), &sync_names, &sync_aliases) else { continue; };
             if full.len() == 2 || full.len() == 3 && full[2] == b"atomic" {
                 sync_aliases.insert(key, full);
             }
@@ -5668,12 +5668,12 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut atomic_import_ns = LMap::default();
     for (at, path, local, self_item) in explicit_atomic_imports {
         let sc = scope_of(at);
-        let path = resolve_sync(at, &path, use_lead(at), &use_names, &sync_aliases).unwrap_or(path);
+        let path = resolve_sync(at, &path, use_lead(at), &sync_names, &sync_aliases).unwrap_or(path);
         let Some((name, parent)) = path.split_last() else { continue; };
         let lead = use_lead(at);
-        let ns = if self_item || resolve_path(sc, &path, at, &use_names, lead).is_some() {
+        let ns = if self_item || resolve_path(sc, &path, at, &sync_names, lead).is_some() {
             NS_TYPE
-        } else if let Some(m) = resolve_path(sc, parent, at, &use_names, lead) {
+        } else if let Some(m) = resolve_path(sc, parent, at, &sync_names, lead) {
             def_ns.get(&(m, name.clone())).copied().unwrap_or(NS_ANY)
         } else if parent.first().is_some_and(|p| matches!(p.as_slice(), b"std" | b"core" | b"alloc")) {
             match parent.last().map(Vec::as_slice).map(|p| std_shadows(p, name)) {
@@ -5685,6 +5685,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         };
         *atomic_import_ns.entry((block_of[at], local)).or_insert(0) |= ns;
     }
+    drop(sync_names);
+    let use_names = names_with!(&final_globs, &no_imports);
     let mut k = 0;
     while k < toks.len() {
         if !is_id(k, b"use") {
@@ -5747,7 +5749,23 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             //  module alias) or a type, not a fn m of a beside it)
             let want = if selfs.contains(&ix) { NS_TYPE } else { NS_ANY };
             if local.as_slice() == b"*" {
-                // (resolved before this loop, to a fixed point)
+                // A local glob can shadow the hint brought in by an enclosing std glob.
+                let name = b"spin_loop_hint";
+                let key = (block_of[k], name.to_vec());
+                if uses_spin_hint && in_block.is_some()
+                    && !named_atomic_imports.contains(&key)
+                    && !atomic_import_ns.get(&key).is_some_and(|ns| ns & NS_VALUE != 0)
+                    && let Some(m) = resolve_path(sc, &path, k, &use_names, use_lead(k))
+                {
+                    let resolved = match use_names.item_at(sc, m, name, NS_VALUE) {
+                        GlobHit::Own(_) => Some(name.to_vec()),
+                        GlobHit::Item(name, _) => Some(name),
+                        _ => None,
+                    };
+                    if let Some(resolved) = resolved {
+                        add(name.to_vec(), resolved, NS_VALUE);
+                    }
+                }
                 continue;
             }
             // (`use crate::fallback::{self, FromStr2 as _};` binds no name: it brings the trait's methods into scope,
@@ -5828,8 +5846,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 } else if !def_set.contains(&(m, name[0].clone())) {
                     // (`pub use` で取り込み直した名前かもしれない: 後で解く)
                     pending.push((sc, local, m, name[0].clone(), in_block, want));
-                } else if local.as_slice() != name[0].as_slice() && def_set.contains(&(m, name[0].clone())) {
-                    // (`use crate::parse::{FnSig as PSig}`: 別名はそのモジュールの中で元の名前に)
+                } else if local != name[0] || in_block.is_some() && local == b"spin_loop_hint" && ns & NS_VALUE != 0 {
+                    // Keep an explicit inner import ahead of any enclosing standard glob.
                     add(local, name[0].clone(), ns);
                 }
             }
