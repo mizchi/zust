@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796244106427,
+  "lastUpdate": 1796244111342,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -232748,6 +232748,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3690b74585f9bb7fdcd0576f127625d916444d83"
         },
         "date": 1796243178133,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2042,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 109,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7fe7da2be5a3890be652b92e750049fe5858108",
+          "message": "Merge pull request #669 from mizchi/fix/stdout-flush-stream\n\nIsolate stdout flush errors and avoid unnecessary fmt import scans",
+          "timestamp": "2026-12-03T05:33:59+09:00",
+          "tree_id": "2be6dcb5693077fd6f73f32aef1f60c3cca1fb93",
+          "url": "https://github.com/mizchi/zust/commit/f7fe7da2be5a3890be652b92e750049fe5858108"
+        },
+        "date": 1796244110586,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
