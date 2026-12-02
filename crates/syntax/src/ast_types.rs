@@ -563,6 +563,59 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("OptIter".into(), vec![item]));
     }
+    // `hash_map::Iter<'a, K, V>` / `btree_map::Keys<'a, K, V>` / `hash_set::Iter<'a, T>` / `vec_deque::IntoIter<T>`
+    // (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`): what the collections' methods give, the prelude's types of
+    // them. Not a type of the program's own `mod hash_map` (std's path, or the module's own two segments)
+    if n >= 2 && (n == 2 || std_root(n - 3) || p.segs[n - 3].name == "collections") {
+        let tys = || -> R<Vec<TySyn>> { last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(tysyn(t, self_ty)) } else { None }).collect() };
+        let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
+            ("hash_map", "Iter") => Some("HmIter"),
+            ("hash_map", "IterMut") => Some("HmIterMut"),
+            ("hash_map", "IntoIter") => Some("HmIntoIter"),
+            ("hash_map", "Keys") => Some("HmKeys"),
+            ("hash_map", "Values") => Some("HmValues"),
+            ("hash_map", "ValuesMut") => Some("HmValuesMut"),
+            ("btree_map", "Iter") => Some("BtIter"),
+            ("btree_map", "IterMut") => Some("BtIterMut"),
+            ("btree_map", "IntoIter") => Some("BtIntoIter"),
+            ("hash_set", "IntoIter") => Some("SetIntoIter"),
+            ("vec_deque", "Iter") => Some("DqIter"),
+            ("vec_deque", "IntoIter") => Some("DqIntoIter"),
+            _ => None,
+        };
+        if let Some(nm) = named {
+            return Ok(TySyn::App(nm.into(), tys()?));
+        }
+        match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
+            // (a HashSet's `iter()` is its map's keys)
+            ("hash_set", "Iter") => {
+                let a = tys()?;
+                return Ok(TySyn::App("HmKeys".into(), a.into_iter().chain([TySyn::Prim(Ty::Unit)]).collect()));
+            }
+            // (a BTreeMap's keys / values are its sorted keys' / values' slice iterators, as the prelude gives them)
+            ("btree_map", "Keys" | "Values" | "ValuesMut") => {
+                let a = tys()?;
+                let (k, it) = match last.name.as_str() {
+                    "Keys" => (0, "Iter"),
+                    "Values" => (1, "Iter"),
+                    _ => (1, "IterMut"),
+                };
+                let Some(t) = a.into_iter().nth(k) else {
+                    return Err(format!("`btree_map::{}` needs two type arguments", last.name));
+                };
+                return Ok(TySyn::App(it.into(), vec![t]));
+            }
+            // (a HashMap's drain: its pairs moved out)
+            ("hash_map", "Drain") => {
+                let a = tys()?;
+                if a.len() != 2 {
+                    return Err("`hash_map::Drain` needs two type arguments".to_string());
+                }
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Tuple(a)]));
+            }
+            _ => {}
+        }
+    }
     // `thread::Result<T>` (a join's result: Err is the panic's payload, the prelude's __ThreadPanic)
     if n >= 2 && p.segs[n - 2].name == "thread" && last.name == "Result" {
         let Some(GArg::Ty(a)) = last.args.first() else {

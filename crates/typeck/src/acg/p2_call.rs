@@ -3262,7 +3262,11 @@ impl Cx<'_> {
             return Some(x);
         }
         Some(if target == "str" {
-            if is_string { mcall(r, "as_str", vec![]) } else { Expr::Ref(false, Box::new(Expr::Index(Box::new(r), Box::new(Expr::Range(None, None, false)), Default::default()))) }
+            if is_string {
+                mcall(r, "as_str", vec![])
+            } else if self.is_path_buf(t) {
+                mcall(r, "as_path", vec![])
+            } else { Expr::Ref(false, Box::new(Expr::Index(Box::new(r), Box::new(Expr::Range(None, None, false)), Default::default()))) }
         } else if !seq {
             mcall(r, "as_bytes", vec![])
         } else {
@@ -3545,12 +3549,22 @@ impl Cx<'_> {
     }
 
     /// (先 ("str" / "[u8]" / "[T]"), 受け手が String か, 受け手が Vec・配列・スライスか)
+    /// Whether t is std's PathBuf (the prelude's, not a program's own type of the name)
+    fn is_path_buf(&self, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "PathBuf"
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+    }
+
     fn as_ref_target(&self, recv: &Expr, expected: Option<Ty>) -> Option<(String, bool, bool)> {
         let t = self.peek(recv)?;
         let base = self.strip_refs(t);
         let is_string = matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
         let seq = matches!(base, Ty::Array(..) | Ty::Slice(_))
             || matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+        // (std's PathBuf, whose AsRef<Path> / AsRef<OsStr> is its path, a str in the prelude)
+        if self.is_path_buf(base) {
+            return Some(("str".into(), false, false));
+        }
         if !(base == Ty::Str || is_string || seq) {
             return None;
         }
@@ -3580,6 +3594,8 @@ impl Cx<'_> {
                 .map(|c| c.1.clone());
         }
         let target = target.unwrap_or_else(|| if seq { "[T]".into() } else { "str".into() });
+        // (`AsRef<Path>` / `AsRef<OsStr>`: std's, which the prelude has as str)
+        let target = if self.prog.std_text_alias(&target) { "str".into() } else { target };
         Some((target, is_string, seq))
     }
 
@@ -5657,8 +5673,13 @@ impl Cx<'_> {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
+        // (a C variadic fn's arguments past the named ones, `syscall(SYS_futex, &FD, op, ..)`: passed as they are, after
+        // the named ones)
+        let named = sig0.params.len().saturating_sub(skip);
+        let (args, va_args) = if sig0.variadic && args.len() > named { args.split_at(named) } else { (args, &[][..]) };
         if sig0.params.len() != args.len() + skip {
-            return err(span, format!("expected {} arguments, found {}", sig0.params.len().saturating_sub(skip), args.len()));
+            let at_least = if sig0.variadic { "at least " } else { "" };
+            return err(span, format!("expected {at_least}{} arguments, found {}", named, args.len()));
         }
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
@@ -6714,6 +6735,36 @@ impl Cx<'_> {
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
+        for a in va_args {
+            let sp = value_pos(a);
+            if matches!(strip_paren(a), Expr::Path(..)) && self.fn_item(strip_paren(a)).is_some() {
+                return Err(self.at(sp, "can't pass a function item to a variadic function (E0617)".to_string()));
+            }
+            // (the loan of a `&x` / `&mut x` lasts until the call, as a named argument's: `f(0, &mut x, &mut x)`
+            // conflicts. The result borrows from none of them)
+            let top_ref = self.bk_on() && matches!(strip_paren(a), Expr::Ref(..));
+            if top_ref {
+                self.bk_frame();
+            }
+            let r = self.expr(a, None);
+            if top_ref {
+                let srcs = self.bk_frame_end_quiet();
+                for &s in &srcs {
+                    if matches!(s, borrowck::Src::Local(_)) {
+                        self.bk.src(s);
+                    }
+                }
+                self.bk_call_temp(&srcs, true);
+            }
+            let (v, t) = r?;
+            let Some(v) = v else { return Ok(self.dead()) };
+            // (C's default promotions are rustc's to ask for: a value C would promote is E0617)
+            if matches!(t, Ty::F32 | Ty::Bool | Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16) || t.is_agg() || t.is_fat() {
+                let shown = crate::traits::display_ty(self.prog, t);
+                return Err(self.at(sp, format!("can't pass `{shown}` to variadic function (E0617)")));
+            }
+            self.push_arg(&mut cv, v, t);
+        }
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(target, &sig, cv, sret, span);
@@ -6872,12 +6923,16 @@ impl Cx<'_> {
                 args.push(self.b.ins().load(ct, mf(), tmp, 8 * k as i32));
             }
         }
+        // (a variadic fn's arguments past its named ones, in their order: scalars, as E0617 leaves them)
+        args.extend(it);
         let rets: Vec<Type> = match &ret_regs {
             Some(c) => c.clone(),
             None if !sig.ret.is_agg() => clif_ty(sig.ret).into_iter().collect(),
             None => vec![],
         };
-        let f = self.b.import_function(&sym_name('f', target), rets);
+        // (a variadic fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
+        let name = if sig.variadic { format!("\u{2}{}", sym_name('f', target)) } else { sym_name('f', target) };
+        let f = self.b.import_function(&name, rets);
         let call = self.b.ins().call(f, &args);
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));

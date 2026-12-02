@@ -31,6 +31,8 @@ pub struct FnSig {
     /// The symbol name in the object file
     pub symbol: String,
     pub is_extern: bool,
+    /// SigSyn::variadic
+    pub variadic: bool,
     pub is_main: bool,
     /// For a fn in an impl, the self type (struct id)
     pub impl_of: Option<u32>,
@@ -524,7 +526,7 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
 pub const MUT_SLICE_METHODS: &[&str] = &[
     "sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "sort_by_cached_key", "swap", "reverse",
     "fill", "fill_with", "rotate_left", "rotate_right", "copy_from_slice", "clone_from_slice", "copy_within", "swap_with_slice", "iter_mut",
-    "as_mut_slice", "as_mut_ptr", "as_mut_ptr_range", "get_mut", "get_unchecked_mut", "first_mut", "last_mut", "split_at_mut",
+    "as_mut_slice", "as_mut_ptr", "as_mut_ptr_range", "get_mut", "get_unchecked_mut", "first_mut", "last_mut", "split_at_mut", "split_at_mut_checked",
     "split_first_mut", "split_last_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "rchunks_exact_mut", "split_mut", "splitn_mut",
     "rsplit_mut", "rsplitn_mut", "select_nth_unstable", "select_nth_unstable_by", "select_nth_unstable_by_key", "each_mut",
     "make_ascii_uppercase", "make_ascii_lowercase", "partition_dedup",
@@ -1441,7 +1443,8 @@ impl Insts {
                 if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| prog.tdb.holds_in(prog, t, tr, &gn, &args)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
-                        prog.tn(t),
+                        // (without zustc's mark of std's types: `String`, not `__u_String`)
+                        prog.tn(t).replace("__u_", ""),
                         crate::traits::bound_text(tr)
                     ));
                 }
@@ -1479,6 +1482,7 @@ impl Insts {
             ret: prog.subst(b.ret, &args),
             symbol: format!("{}<{}>", b.symbol, names.join(",")),
             is_extern: false,
+            variadic: false,
             is_main: false,
             impl_of,
             has_self: b.has_self,
@@ -2914,6 +2918,7 @@ impl Program {
                     ret,
                     symbol: format!("{}{sym_suffix}", ss.symbol),
                     is_extern: ss.is_extern,
+                    variadic: ss.variadic,
                     is_main: ss.is_main,
                     impl_of,
                     has_self: ss.has_self,
@@ -4212,6 +4217,13 @@ impl Program {
         }
     }
 
+    /// Whether a type's text names std's Path or OsStr (`Path`, `std::path::Path`, `OsStr`), which the prelude has as
+    /// str: not a program's own type of the name
+    pub fn std_text_alias(&self, x: &str) -> bool {
+        let last = x.rsplit("::").next().unwrap_or(x);
+        matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
+    }
+
     pub fn implements(&self, t: Ty, tr: &str) -> bool {
         self.evaluate(t, tr) != Certainty::No
     }
@@ -4447,13 +4459,23 @@ impl Program {
             while let Ty::Ref(_, i) = b {
                 b = *i;
             }
+            // (std's String / Vec / PathBuf, not a program's type of the name)
             let name = match b {
-                Ty::Struct(sid) => self.structs[self.base_of(sid) as usize].name.as_str(),
+                Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
+                    self.structs[self.base_of(sid) as usize].name.as_str()
+                }
                 _ => "",
             };
             let text = b == Ty::Str || name == "String";
             let seq = matches!(b, Ty::Array(..) | Ty::Slice(_)) || name == "Vec";
             if (text && (inner == "<str>" || inner == "<[u8]>")) || (seq && inner.starts_with("<[")) {
+                return true;
+            }
+            // (std's AsRef<Path> / AsRef<OsStr> of str, String and PathBuf: the prelude's Path and OsStr are str, a
+            // PathBuf its String)
+            let os = inner.strip_prefix('<').and_then(|r| r.strip_suffix('>')).is_some_and(|i| self.std_text_alias(i));
+            let path_buf = name == "PathBuf";
+            if os && (text || path_buf) {
                 return true;
             }
             if let Ty::Struct(sid) = b {
@@ -5939,7 +5961,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -6007,7 +6029,7 @@ impl Program {
         matches!(
             name,
             "first_mut" | "last_mut" | "split_first_mut" | "split_last_mut" | "get_mut" | "get_unchecked_mut" | "as_mut_ptr" | "swap"
-                | "reverse" | "iter_mut" | "chunks_mut" | "chunks_exact_mut" | "split_at_mut" | "split_mut" | "sort" | "sort_by"
+                | "reverse" | "iter_mut" | "chunks_mut" | "chunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_mut" | "sort" | "sort_by"
                 | "sort_by_key" | "sort_by_cached_key" | "sort_unstable" | "sort_unstable_by" | "sort_unstable_by_key"
                 | "rotate_left" | "rotate_right" | "fill" | "fill_with" | "clone_from_slice" | "copy_from_slice" | "copy_within"
                 | "swap_with_slice"
@@ -10801,6 +10823,10 @@ impl Program {
             s.has_self,
             s.params.len(),
         ));
+        // (a C variadic fn takes more arguments than it names: a call's arity check depends on it)
+        if s.variadic {
+            h.add(&("variadic", true));
+        }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !s.generics.is_empty() || s.trait_of.is_some() || !s.has_body || s.impl_trait.is_some() {
             h.add(&(&s.generics, &s.trait_of, s.has_body, &s.impl_trait));
@@ -11108,6 +11134,9 @@ fn impl_overlaps<'a>(seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[S
         let (t, gs) = key(&sums[ii]);
         list.iter().any(|&k| {
             let (u, g) = key(&sums[k]);
+            if crate::types::fn_quals_differ(&sums[ii], &sums[k]) {
+                return false;
+            }
             let mut sub = vec![];
             // (not when a parameter meets a type its bound cannot hold for: `impl<T: Into<J>, E> Tr for Result<T, E>`
             // beside `impl<E> Tr for Result<(), E>`, with no `impl From<()> for J`)
@@ -11148,8 +11177,9 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
-    // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for)
-    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..)) {
+    // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for, or a fn pointer
+    // type: zerocopy's `impl<T: Immutable> Immutable for Option<T>` beside `.. for Option<fn() -> M>`)
+    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_)) {
         return false;
     }
     let user = user.min(sums.len());
@@ -11223,6 +11253,26 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             if var(b, sb).as_ref() == Some(&n) && sa == sb {
                 return true;
             }
+            // (the occurs check: `T` is no `Wrapping<T>`, so `impl<T> Tr<T> for M<T>` beside `impl<T> Tr<Wrapping<T>>
+            // for M<T>` (zerocopy's SizeEq) do not overlap)
+            // (b through the bindings first: a variable bound to n itself is n)
+            let (mut rb, mut rs) = (b.clone(), sb);
+            for _ in 0..32 {
+                let Some(m) = var(&rb, rs) else { break };
+                if rs == sa && m == n {
+                    return true;
+                }
+                match sub.iter().find(|x| x.0 == (rs, m.clone())) {
+                    Some((_, (s2, t2))) => {
+                        rb = t2.clone();
+                        rs = *s2;
+                    }
+                    None => break,
+                }
+            }
+            if occurs(&n, sa, &rb, rs, g, sub, 0) {
+                return false;
+            }
             sub.push(((sa, n), (sb, b.clone())));
             return true;
         }
@@ -11239,6 +11289,26 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, sa, y, sb, g, sub, d + 1))
             }
             (x, y) => x == y,
+        }
+    }
+    /// Whether the variable n of side sn is in t (of side st), through the bindings so far
+    fn occurs(n: &str, sn: bool, t: &TySyn, st: bool, g: [&[String]; 2], sub: &[((bool, String), (bool, TySyn))], d: u32) -> bool {
+        if d > 32 {
+            return false;
+        }
+        match t {
+            TySyn::Named(m) if g[st as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m) => {
+                if st == sn && m == n {
+                    return true;
+                }
+                match sub.iter().find(|x| x.0 .0 == st && x.0 .1 == *m) {
+                    Some((_, (s2, t2))) => occurs(n, sn, t2, *s2, g, sub, d + 1),
+                    None => false,
+                }
+            }
+            TySyn::Ref(_, x) | TySyn::Ptr(_, x) | TySyn::Slice(x) | TySyn::Array(x, _) => occurs(n, sn, x, st, g, sub, d + 1),
+            TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs) => xs.iter().any(|x| occurs(n, sn, x, st, g, sub, d + 1)),
+            _ => false,
         }
     }
     go(a, false, b, true, [ga, gb], sub, 0)

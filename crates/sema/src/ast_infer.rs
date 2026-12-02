@@ -257,6 +257,9 @@ struct Inf<'p> {
     asref: Vec<String>,
     /// the same of the `AsMut<X>` bounds
     asmut: Vec<String>,
+    /// root's type parameters' instances that have an `AsRef<X>` bound, with X: the bound a receiver of that type
+    /// asks of, as the code generator's as_ref_target (`fn f<P: AsRef<Path>, B: AsRef<[u8]>>`, `b.as_ref()`)
+    asref_of: Vec<(Ty, String)>,
     /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
     /// `iter::once(token.into())` with `U: Into<TokenTree>`)
     into_of: Vec<(u32, Ty)>,
@@ -390,7 +393,8 @@ fn infer_block(
             };
             let b: String = b[5..].chars().filter(|c| !c.is_whitespace()).collect();
             if let Some(x) = b.strip_prefix('<').and_then(|x| x.strip_suffix('>')) {
-                into.push(x.to_string());
+                // (`AsRef<Path>` / `AsRef<OsStr>`: std's, which the prelude has as str)
+                into.push(if prog.std_text_alias(x) { "str".to_string() } else { x.to_string() });
             }
         }
     };
@@ -417,6 +421,16 @@ fn infer_block(
         mbase: Default::default(),
         asref,
         asmut,
+        asref_of: generics
+            .iter()
+            .chain(root.and_then(|r| prog.sigs.get(r.0 as usize)).map_or(&[][..], |sig| &sig.generics[..]))
+            .flat_map(|(pn, bs)| bs.iter().map(move |b| (pn, b)))
+            .filter_map(|(pn, b)| {
+                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                let x = b.strip_prefix("AsRef<")?.strip_suffix('>')?.to_string();
+                Some((env.params.iter().chain(gen_params).find(|(n, _)| n == pn)?.1, x))
+            })
+            .collect(),
         into_of: vec![],
         box_try_into: vec![],
         char_try_into: vec![],
@@ -3666,7 +3680,13 @@ impl Inf<'_> {
                 _ => false,
             };
             if text {
-                let bytes = self.asref.iter().any(|t| t == "[u8]") && !self.asref.iter().any(|t| t == "str");
+                // (the bound of the parameter of the receiver's type, where one is; else the bounds in scope)
+                let rt = self.resolve(r);
+                let own = rt.and_then(|t| self.asref_of.iter().find(|(p, _)| *p == t || Self::strip_refs_ty(*p) == Self::strip_refs_ty(t)));
+                let bytes = match own {
+                    Some((_, x)) => x == "[u8]",
+                    None => self.asref.iter().any(|t| t == "[u8]") && !self.asref.iter().any(|t| t == "str"),
+                };
                 let t = if bytes { Ty::Slice(intern(Ty::U8)) } else { Ty::Str };
                 return self.known(Ty::Ref(false, intern(t)));
             }
@@ -4449,7 +4469,7 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

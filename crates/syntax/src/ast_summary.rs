@@ -1007,6 +1007,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret: ret,
         symbol: symbol,
         is_extern: is_extern,
+        variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
@@ -4780,9 +4781,53 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
         }
     }
     let mut sm = summarize(item, owner)?;
+    if matches!(it.kind, LexKind::ImplHeader) && text.contains("fn") {
+        sm.impl_fn_quals = fn_quals(&text);
+    }
     mark_track_caller(item, &mut sm);
     where_types(item, owner, &mut sm.where_types);
     Ok(sm)
+}
+
+/// Summary::impl_fn_quals of an impl header's text
+fn fn_quals(text: &str) -> String {
+    let s = text.as_bytes();
+    let toks = crate::lexer::tokenize(s);
+    let word = |q: usize| if toks[q].0 == 0 { &s[toks[q].1..toks[q].2] } else { &b""[..] };
+    let mut out = vec![];
+    for q in 0..toks.len() {
+        if word(q) != b"fn" {
+            continue;
+        }
+        let mut b = q;
+        let mut abi = None;
+        let mut unsafe_ = false;
+        while b > 0 {
+            if word(b - 1) == b"unsafe" {
+                unsafe_ = true;
+            } else if word(b - 1) == b"extern" {
+                abi.get_or_insert("\"C\"");
+            } else if toks[b - 1].0 == 2 && b > 1 && word(b - 2) == b"extern" {
+                abi = std::str::from_utf8(&s[toks[b - 1].1..toks[b - 1].2]).ok();
+            } else {
+                break;
+            }
+            b -= 1;
+        }
+        let mut k = String::new();
+        if unsafe_ {
+            k.push('u');
+        }
+        if let Some(a) = abi {
+            k.push('e');
+            k.push_str(a.trim_matches('"'));
+        }
+        if k.is_empty() {
+            k.push('p');
+        }
+        out.push(k);
+    }
+    out.join(",")
 }
 
 /// A fn's `#[track_caller]` (not its closures', which are lifted into sm.closures)

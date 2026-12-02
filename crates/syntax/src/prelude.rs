@@ -348,6 +348,8 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
+                    ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
                     // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
                     // as_deref: only for a program that names Rc / Arc with those)
                     _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"From") => Some("__rc_from"),
@@ -1863,7 +1865,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn", "split_at_checked",
+            "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
             "abort",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
@@ -2499,6 +2501,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first", "__exr_slice_split_first"),
         ("split_last", "__exr_slice_split_last"),
         ("split_at_checked", "__exr_slice_split_at_checked"),
+        ("split_at_mut_checked", "__exr_slice_split_at_mut_checked"),
         ("to_owned", "__exr_slice_to_vec"),
         ("eq_ignore_ascii_case", "__exr_slice_eq_ignore_ascii_case"),
     ] {
@@ -2918,6 +2921,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
         need.extend(["__cstring_from", "from"]);
+    }
+    // (the program's own text naming ErrorKind: the prelude's IoError names it too, for every program that prints)
+    // (a `?` converts through From too, `Err(ErrorKind::Other)?` in a fn of io::Result)
+    if sc.has("ErrorKind") && (need.contains("from") || need.contains("into") || need.contains("From") || sc.has("?")) {
+        op_impls.push("From");
+        need.extend(["__io_from_kind", "from"]);
     }
     if need.contains("Mutex") {
         need.extend(["MutexGuard", "Deref", "deref", "Result"]);

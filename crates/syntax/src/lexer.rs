@@ -2059,7 +2059,16 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
 }
 
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    if !src.contains("::*") || src.matches("enum").nth(1).is_none() {
+    // (a glob, or a list through a type's name, `use Item::{Literal, Space};`: a module's list, `std::io::{..}`, has
+    // a lowercase segment before it)
+    let type_list = || src.match_indices("::{").any(|(i, _)| {
+        let head = &src.as_bytes()[..i];
+        let start = head.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+        head.get(start).is_some_and(|c| c.is_ascii_uppercase())
+    });
+    // (the cheap tests first: most sources have neither)
+    let glob = src.contains("::*");
+    if !(glob || src.contains("::{")) || src.matches("enum").nth(1).is_none() || !glob && !type_list() {
         return None;
     }
     let s = src.as_bytes();
@@ -2156,6 +2165,8 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             q += 3;
         }
         let direct = last.filter(|_| q + 1 < toks.len() && is_sym(q + 1, b';'));
+        // (or a list, `use Item::{Literal, Space};` (chrono's strftime): each of its names as `use Item::Space;`)
+        let list = last.filter(|_| q < toks.len() && is_sym(q, b'{') && close[q] != usize::MAX && close[q] + 1 < toks.len() && is_sym(close[q] + 1, b';'));
         let decl = if in_module {
             let decl = direct.filter(|&e| start == k + 1 && is_id(start, b"self") && e == start + 3 && is_sym(q, b'*'))
                 .and_then(|e| {
@@ -2176,7 +2187,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             }
             None
         };
-        let Some(e) = direct else { continue };
+        let Some(e) = direct.or(list) else { continue };
         let sdecl = decl.or_else(|| {
             if !(start == k + 1 && is_id(start, b"self") && e == start + 3) {
                 return None;
@@ -2191,6 +2202,18 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
         });
         if is_sym(q, b'*') {
             globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None, sdecl));
+        } else if list.is_some() {
+            // (the list's own names, at its top: not a nested `B::{C}`'s, nor a `self` or a renaming `X as Y`)
+            let mut d = 0;
+            for r in q + 1..close[q] {
+                if is_sym(r, b'{') {
+                    d += 1;
+                } else if is_sym(r, b'}') {
+                    d -= 1;
+                } else if d == 0 && toks[r].0 == 0 && !is_id(r, b"self") && (is_sym(r - 1, b'{') || is_sym(r - 1, b',')) && (is_sym(r + 1, b',') || is_sym(r + 1, b'}')) && shared(tok(r), tok(e), sdecl) {
+                    globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(r)), sdecl));
+                }
+            }
         } else if toks[q].0 == 0 && shared(tok(q), tok(e), sdecl) {
             globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q)), sdecl));
         }
@@ -2323,8 +2346,9 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
                 path_of.remove(&k);
                 continue;
             }
-            // (an explicit import of the name in the glob's block or one inside it around k: that one's)
-            if only.is_none() && explicit.iter().any(|&(o2, n)| n == tok(k) && o <= o2 && o2 < k && k < close[o2]) {
+            // (an explicit import of the name in the glob's block or one inside it around k: that one's. For a list's
+            // name, `use E::{X};`, which is such an import itself, a block inside its own: `{ const X: u8 = 7; X }`)
+            if explicit.iter().any(|&(o2, n)| n == tok(k) && (o < o2 || only.is_none() && o == o2) && o2 < k && k < close[o2]) {
                 path_of.remove(&k);
                 continue;
             }
@@ -3770,10 +3794,13 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                         _ => HOIST_NS_BOTH,
                     };
                     let block = block_of(k);
-                    if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
-                        pattern_items.push((tok(nk), block));
+                    // (`const _` names nothing: lifted as it is, as any number of them may be at the top)
+                    if tok(nk) != b"_" {
+                        if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
+                            pattern_items.push((tok(nk), block));
+                        }
+                        nested_names.push((tok(nk).to_vec(), block, ns));
                     }
-                    nested_names.push((tok(nk).to_vec(), block, ns));
                 }
                 // Foreign items retain their link symbol if their Rust name changes.
                 if extern_block {
@@ -3805,7 +3832,16 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                     } else {
                         // (an anonymous const a macro wrote on one line (a proc macro's output, a `macro_rules!`
                         // expansion): its own rules, anon_body_types)
-                        let anon = if k >= 5 && is_sym(k - 1, b"=") && anon_const_head(s, &toks, k) { anon_body_types(s, &toks, k) } else { None };
+                        // (`const _: () = unsafe { .. };` too, zerocopy's impls of its unsafe traits)
+                        let eq_at = |k: usize| k >= 5 && (is_sym(k - 1, b"=") || toks[k - 1].0 == 0 && &s[toks[k - 1].1..toks[k - 1].2] == b"unsafe" && is_sym(k - 2, b"="));
+                        let eq = eq_at(k);
+                        // (a body that is one block, a macro's `{{ .. }}`, `const _: () = unsafe { { pub enum
+                        // CastToWrapper {} impl .. for CastToWrapper {} } };` in zerocopy: the inner block is the body)
+                        let wraps = |k: usize| is_sym(k + 1, b"{") && brace_close(s, &toks, k + 1) + 1 == brace_close(s, &toks, k);
+                        let head = eq && anon_const_head(s, &toks, k);
+                        let outer = head && wraps(k);
+                        let inner = !head && k >= 6 && is_sym(k - 1, b"{") && eq_at(k - 1) && anon_const_head(s, &toks, k - 1) && wraps(k - 1);
+                        let anon = if head && !outer || inner { anon_body_types(s, &toks, k) } else { None };
                         match anon {
                             Some(AnonBody::HoistTogether) => {
                                 fn_bodies.push((depth, k));
@@ -3825,7 +3861,7 @@ fn hoist_parts_at(src: &str, redo: u32) -> Option<(String, Vec<(usize, String)>)
                             // (another top-level const's or static's initializer block, `const F: fn() = { fn broken()
                             // {..} broken };`, a hand-written anonymous const's too: its items go out as a fn body's do)
                             None => {
-                                if init_item && depth == 0 && k >= 1 && is_sym(k - 1, b"=") {
+                                if init_item && depth == 0 && eq && !outer {
                                     fn_bodies.push((depth, k));
                                 }
                             }
@@ -5889,6 +5925,48 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let names = names_with!(&final_globs, &imp_map);
     let mut k = 0;
     while k < toks.len() {
+        // (a format string's inline capture of a renamed const or static, `format!("{TZ}/{n}")` in a crate's module:
+        // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
+        // a local, which this pass does not see inside the string)
+        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && format_string_arg(&toks, s, k) {
+            let lit = tok(k);
+            let mut out: Vec<u8> = Vec::with_capacity(lit.len());
+            let (mut i, mut changed) = (0, false);
+            while i < lit.len() {
+                if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
+                    out.extend_from_slice(b"{{");
+                    i += 2;
+                    continue;
+                }
+                if lit[i] == b'{' && lit.get(i + 1).is_some_and(|c| c.is_ascii_uppercase()) {
+                    let st = i + 1;
+                    let mut e = st;
+                    while e < lit.len() && is_ident_cont(lit[e]) {
+                        e += 1;
+                    }
+                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
+                        // (a block's import of the name first, the nearest, as for a name written as a path)
+                        let (sc, name) = (scope_of(k), &lit[st..e]);
+                        let blk = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
+                        let nn = blk.or_else(|| names.lookup(sc, name, NS_VALUE)).filter(|nn| !nn.contains(&b':'));
+                        if let Some(nn) = nn {
+                            out.push(b'{');
+                            out.extend_from_slice(&nn);
+                            changed = true;
+                            i = e;
+                            continue;
+                        }
+                    }
+                }
+                out.push(lit[i]);
+                i += 1;
+            }
+            if changed {
+                repl.push((k, k, out));
+            }
+            k += 1;
+            continue;
+        }
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
         if toks[k].0 != 0 || skip[k] || local_tok[k] || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
             k += 1;
@@ -6983,6 +7061,45 @@ impl<'a> Names<'a> {
             _ => None,
         }
     }
+}
+
+/// Whether the string literal at token k is the format string of a std format macro (or log's, anyhow's), the argument
+/// it reads captures from: `format!("{X}")`, `write!(f, "{X}")`, `assert_eq!(a, b, "{X}")`; not another argument,
+/// `println!("{}", "{X}")`, nor a string of another macro, `concat!("{X}")`
+fn format_string_arg(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    let sym = |j: usize| (toks[j].0 == 1 && toks[j].2 == toks[j].1 + 1).then(|| s[toks[j].1]);
+    // (the argument alone: after the bracket or a comma, before a comma or the closing bracket)
+    if k == 0 || k + 1 >= toks.len() || !matches!(sym(k - 1), Some(b'(' | b'[' | b'{' | b',')) || !matches!(sym(k + 1), Some(b')' | b']' | b'}' | b',')) {
+        return false;
+    }
+    let (mut j, mut d, mut commas, mut steps) = (k, 0i32, 0usize, 0);
+    while j > 0 && steps < 256 {
+        j -= 1;
+        steps += 1;
+        match sym(j) {
+            Some(b')' | b']' | b'}') => d += 1,
+            Some(b'(' | b'[' | b'{') => {
+                if d == 0 {
+                    if !(j >= 2 && sym(j - 1) == Some(b'!') && toks[j - 2].0 == 0) {
+                        return false;
+                    }
+                    let want = match &s[toks[j - 2].1..toks[j - 2].2] {
+                        b"format" | b"format_args" | b"print" | b"println" | b"eprint" | b"eprintln" | b"panic" | b"unreachable" | b"todo"
+                        | b"unimplemented" | b"anyhow" | b"bail" | b"trace" | b"debug" | b"info" | b"warn" | b"error" => 0,
+                        b"write" | b"writeln" | b"assert" | b"debug_assert" | b"ensure" => 1,
+                        b"assert_eq" | b"assert_ne" | b"debug_assert_eq" | b"debug_assert_ne" => 2,
+                        _ => return false,
+                    };
+                    return commas == want;
+                }
+                d -= 1;
+            }
+            Some(b',') if d == 0 => commas += 1,
+            Some(b';') if d == 0 => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The tokens (lexer tokens, s their text) that name no item, which renaming an item leaves as they are: an
