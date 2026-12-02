@@ -5310,6 +5310,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
     let uses_spin_hint = src.contains("spin_loop_hint");
+    let uses_atomic = src.contains("atomic") || uses_spin_hint;
     let mut k = 0;
     while k < toks.len() {
         if !is_id(k, b"use") {
@@ -5744,20 +5745,28 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 imports.push((sc, local, nn));
             }
         };
-        // A local glob can shadow the hint brought in by an enclosing std glob.
-        if uses_spin_hint && in_block.is_some() && items.iter().any(|(_, name)| name == b"*") {
-            let name = b"spin_loop_hint";
-            let key = (block_of[k], name.to_vec());
-            if !named_atomic_imports.contains(&key) && !atomic_import_ns.get(&key).is_some_and(|ns| ns & NS_VALUE != 0) {
+        // Inner globs can shadow either name brought in by an enclosing standard glob.
+        if in_block.is_some() && uses_atomic && items.iter().any(|(_, name)| name == b"*") {
+            for (name, ns) in [(b"atomic".as_slice(), NS_TYPE), (b"spin_loop_hint", NS_VALUE)] {
+                let key = (block_of[k], name.to_vec());
+                if named_atomic_imports.contains(&key) || atomic_import_ns.get(&key).is_some_and(|&explicit| explicit & ns != 0) {
+                    continue;
+                }
                 for (path, _) in items.iter().filter(|(_, local)| local == b"*") {
                     let Some(m) = resolve_path(sc, path, k, &use_names, use_lead(k)) else { continue; };
-                    let resolved = match use_names.item_at(sc, m, name, NS_VALUE) {
-                        GlobHit::Own(_) => Some(name.to_vec()),
-                        GlobHit::Item(name, _) => Some(name),
-                        _ => None,
+                    let resolved = if ns == NS_TYPE && (use_names.child(sc, m, name).is_some()
+                        || matches!(use_names.module_via_globs(sc, m, name), ModHit::One(_)))
+                    {
+                        Some(name.to_vec())
+                    } else {
+                        match use_names.item_at(sc, m, name, ns) {
+                            GlobHit::Own(_) => Some(name.to_vec()),
+                            GlobHit::Item(name, _) => Some(name),
+                            _ => None,
+                        }
                     };
                     if let Some(resolved) = resolved {
-                        add(name.to_vec(), resolved, NS_VALUE);
+                        add(name.to_vec(), resolved, ns);
                     }
                 }
             }
@@ -5780,6 +5789,10 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 continue;
             }
             let (mpath, name) = path.split_at(path.len() - 1);
+            if in_block.is_some() && local == b"atomic" && resolve_path(sc, &path, k, &use_names, use_lead(k)).is_some() {
+                add(local, name[0].clone(), NS_TYPE);
+                continue;
+            }
             // (an item of std under another name, `use std::cell::LazyCell as Lazy;`: the name is its path. A macro
             // too, `pub use std::println as say;`: what `m::say!(..)` names, a macro only beside the module's own
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)

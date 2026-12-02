@@ -26,6 +26,7 @@ fn main() {
     chained_standard_imports::run();
     imported_module_shadowed_by_a_type::run();
     glob_shadowed_by_inner_imports::run();
+    module_glob_shadowed_by_inner_imports::run();
 }
 
 fn imported() {
@@ -134,6 +135,27 @@ mod glob_shadowed_by_inner_imports {
         {
             use own::*;
             assert_eq!(spin_loop_hint(), 29);
+        }
+    }
+}
+
+mod module_glob_shadowed_by_inner_imports {
+    use std::sync::*;
+    mod own {
+        pub mod atomic {
+            pub fn value() -> u32 { 31 }
+        }
+    }
+
+    pub fn run() {
+        atomic::spin_loop_hint();
+        {
+            use own::atomic;
+            assert_eq!(atomic::value(), 31);
+        }
+        {
+            use own::*;
+            assert_eq!(atomic::value(), 31);
         }
     }
 }
