@@ -269,6 +269,27 @@ impl Cx<'_> {
     /// Method id is inherent and every method of its name is in an impl for another instance of sid's type than sid,
     /// which has no `deref` to look further in
     #[cold]
+    /// Whether method id is of a trait's impl for an instance of sid's type that sid is not (`impl Tr for
+    /// Arc<dyn X>` and an `Arc<P>`), none of the impls of the name fitting sid either, and sid's type derefs: the
+    /// probe goes on to the target
+    fn trait_impl_of_other_instance(&self, id: u32, sid: u32) -> bool {
+        let sg = &self.prog.sigs[id as usize];
+        let Some(st @ Ty::Struct(ss)) = sg.self_ty else { return false };
+        if sg.impl_trait.is_none() || !sg.has_self || ss == sid || self.prog.structs[sid as usize].base.is_none() {
+            return false;
+        }
+        let t = Ty::Struct(sid);
+        if self.prog.has_param(t) || has_hole(self.prog, t) || self.prog.method(sid, "deref").is_none() {
+            return false;
+        }
+        let fits = |c: u32| {
+            let sg = &self.prog.sigs[c as usize];
+            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]))
+        };
+        !self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)])
+            && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
+    }
+
     fn other_instances_only(&self, id: u32, sid: u32) -> bool {
         let t = Ty::Struct(sid);
         let sg = &self.prog.sigs[id as usize];
@@ -2355,6 +2376,10 @@ impl Cx<'_> {
                 let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
                 bounds.is_none_or(|bs| blanket_impls_hold(self.prog, Ty::Struct(sid), bs, &mut vec![], &mut vec![]))
             });
+            // (a trait's method implemented for another instance of a type that derefs, `impl Automaton for
+            // Arc<dyn AcAutomaton>` on an `Arc<Patterns>`: none of this receiver's, as rustc's probe; it goes on to what
+            // the type derefs to (aho-corasick's `self.patterns.match_kind()`))
+            let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid));
             if let Some(id) = found {
                 // (inherent overloads, in impls for other instances of the type: the one for this receiver's, before its
                 // receiver is borrowed (or not) as that method takes self)
