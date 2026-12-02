@@ -4896,16 +4896,14 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 /// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`), or brings one whose name another std fn
 /// has too (`use core::slice::from_ref;`): the name it brings in is that path
 fn renames_std(src: &str) -> bool {
+    // Most sources have no imports. One quick scan also covers `use/* ... */`.
+    if !src.contains("use") {
+        return false;
+    }
     // Atomic names can arrive through aliases, grouped uses, or paths with
     // comments between segments. Leave their import resolution to the token pass.
-    if src.contains("sync") && (src.contains("spin_loop_hint") || src.contains("atomic")) && src.contains("use") {
+    if src.contains("sync") && (src.contains("spin_loop_hint") || src.contains("atomic")) {
         return true;
-    }
-    // (the source can be large and most have none: `contains` first (it is much faster than `match_indices` over a
-    // large text), then the lines that have a `use`. The keyword is followed by any whitespace, a line's end too:
-    // `use\n    core::fmt::Result;` / `use\tstd::..`)
-    if !["use ", "use\n", "use\t", "use\r", "use\x0c"].iter().any(|kw| src.contains(kw)) {
-        return false;
     }
     let b = src.as_bytes();
     let mut off = 0;
@@ -5985,7 +5983,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 } else if !def_set.contains(&(m, name[0].clone())) {
                     // (`pub use` で取り込み直した名前かもしれない: 後で解く)
                     pending.push((sc, local, m, name[0].clone(), in_block, want));
-                } else if local != name[0] || in_block.is_some() && local == b"spin_loop_hint" && ns & NS_VALUE != 0 {
+                } else if local != name[0] || in_block.is_some() && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
                     // Keep an explicit inner import ahead of any enclosing standard glob.
                     add(local, name[0].clone(), ns);
                 }
@@ -6466,7 +6464,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     return None;
                 }
                 let find = |ns: u8| block_imports.iter().filter(|b| of(b) && b.5 & ns != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
-                if prim {
+                if prim || w == NS_TYPE && matches!(n, b"atomic" | b"spin_loop_hint") {
                     find(NS_TYPE)
                 } else if w == NS_TYPE {
                     find(NS_TYPE).or_else(|| find(NS_ANY))

@@ -28,6 +28,7 @@ fn main() {
     glob_shadowed_by_inner_imports::run();
     module_glob_shadowed_by_inner_imports::run();
     unrelated_const_parameter::run();
+    type_only_hint::run();
 }
 
 fn imported() {
@@ -56,6 +57,19 @@ fn through_glob() {
 fn local_items() {
     use std::sync::*;
     use std::sync::atomic::*;
+    mod local {
+        pub type atomic = u32;
+    }
+    {
+        use local::atomic;
+        let n: atomic = 31;
+        assert_eq!(n, 31);
+    }
+    {
+        fn atomic() -> u32 { 30 }
+        atomic::spin_loop_hint();
+        assert_eq!(atomic(), 30);
+    }
     {
         mod atomic { pub fn spin_loop_hint() -> u32 { 11 } }
         struct spin_loop_hint;
@@ -171,5 +185,18 @@ mod unrelated_const_parameter {
         }
         assert_eq!(generic::<3>(), 3);
         assert_eq!(spin_loop_hint(), 37);
+    }
+}
+
+mod type_only_hint {
+    use std::sync::atomic::*;
+    mod own {
+        pub type spin_loop_hint = u32;
+    }
+    pub fn run() {
+        use own::spin_loop_hint;
+        spin_loop_hint();
+        let n: spin_loop_hint = 7;
+        assert_eq!(n, 7);
     }
 }
