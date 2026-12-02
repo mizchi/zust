@@ -2232,6 +2232,32 @@ impl Cx<'_> {
         let Some(head) = clause.head.as_ref() else { return None };
         if !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
         if head.trait_lts.is_empty() && head.trait_args.iter().all(Vec::is_empty) { return None; }
+        let expanded: Vec<_> = types.iter().enumerate().map(|(i, ty)| {
+            if head.trait_args.get(i).is_some_and(|slots| !slots.is_empty()) {
+                expand_omitted_adt_lifetimes(self.prog, ty)
+            } else {
+                None
+            }
+        }).collect();
+        let types: Vec<_> = types.iter().zip(&expanded).map(|(&ty, written)| written.as_deref().unwrap_or(ty)).collect();
+        let mut flexible = Vec::new();
+        if self.rg_on() && !matches!(target, Ty::Ref(true, _) | Ty::Ptr(true, _))
+            && let Ty::Struct(sid) = concrete
+            && self.prog.structs[sid as usize].args.is_empty()
+        {
+            let base = self.prog.base_of(sid);
+            let count = crate::program::adt_region_count(self.prog, base);
+            if count == head.self_slots.len() && count != 0 {
+                let variances = self.rg.variance(self.prog, base);
+                for (i, &code) in head.self_slots.iter().enumerate() {
+                    if (code as usize) < head.lts.len() && variances[i] == regionck::Var::Co
+                        && head.self_slots.iter().filter(|&&other| other == code).count() == 1
+                    {
+                        flexible.push(code);
+                    }
+                }
+            }
+        }
         let source_regions = local.and_then(|(loc, _, offset)| self.rg.locals.get(&loc)?.get(offset..))
             .or_else(|| projected.as_ref().and_then(|(_, regions, offset)| regions.get(*offset..)));
         let source_slots = source_regions.filter(|slots| slots.len() == head.self_slots.len());
@@ -2239,8 +2265,10 @@ impl Cx<'_> {
             if region == regionck::STATIC { return Some("'static"); }
             self.rg.lts.iter().position(|&lt| lt == region).and_then(|i| self.rg.lt_names.get(i)).map(String::as_str)
         };
+        let can_shorten = |code| source_slots.is_some() && flexible.contains(&code);
         let fixed_region = |code| {
             if code == crate::types::R_STATIC { return Some("'static"); }
+            if can_shorten(code) { return None; }
             let position = head.self_slots.iter().position(|&l| l == code)?;
             let source = source_slots?;
             let region = source[position];
@@ -2263,11 +2291,11 @@ impl Cx<'_> {
             }
             written_regions.push((code, name));
         }
-        let mut changed = false;
+        let mut changed = expanded.iter().any(Option::is_some);
         let mut bind = |code| {
             let actual = match fixed_region(code) {
                 Some(actual) => actual,
-                None if head.self_slots.contains(&code) && !(call && source_slots.is_some()) => return None,
+                None if head.self_slots.contains(&code) && !can_shorten(code) && !(call && source_slots.is_some()) => return None,
                 None => written_regions.iter().find_map(|&(c, name)| (c == code).then_some(name)).unwrap_or("'_"),
             };
             let group = if actual == "'_" {
@@ -2321,14 +2349,16 @@ impl Cx<'_> {
         };
         let mut bounds = head.outlives.iter().map(|&(long, short)| Some((bound_region(long)?, bound_region(short)?)))
             .collect::<Option<Vec<_>>>()?;
-        if call && let Some(source) = source_slots {
-            // A call's inferred regions may have no name in this signature. The
-            // trait arguments must still equal the corresponding concrete slots.
+        if let Some(source) = source_slots {
             for (&code, &actual) in head.self_slots.iter().zip(source) {
-                if code > crate::types::R_STATIC { continue; }
+                if code > crate::types::R_STATIC || !call && !can_shorten(code) { continue; }
                 let Some(selected) = bound_region(code) else { continue; };
                 let actual = DynBoundRegion::Known(actual);
-                bounds.extend([(selected, actual), (actual, selected)]);
+                // A shared coercion can shorten a covariant concrete slot.
+                // A call's other slots still constrain the selected impl even
+                // when their inferred regions have no name in this signature.
+                bounds.push((actual, selected));
+                if !can_shorten(code) { bounds.push((selected, actual)); }
             }
         }
         for &(parameter, code) in &head.ty_outlives {
@@ -2381,14 +2411,40 @@ impl Cx<'_> {
         Some((loc, Ty::Ref(*mutable, intern(ty)), offset))
     }
 
+    fn fixed_dyn_lifetimes_match(&self, actual: Ty, want: Ty) -> bool {
+        if !self.rg_on() { return false; }
+        let Some((want, actual)) = dyn_lifetime_texts(self.prog, want, actual) else { return false };
+        let Some(pairs) = dyn_reference_lifetime_pairs(want, actual) else { return false };
+        if pairs.is_empty() { return false; }
+        let outlives = |long, short| {
+            if long == short || long == regionck::STATIC { return true; }
+            let mut seen = vec![long];
+            let mut at = 0;
+            while let Some(&current) = seen.get(at) {
+                for &(a, b) in &self.rg.known {
+                    if a != current { continue; }
+                    if b == short { return true; }
+                    if !seen.contains(&b) { seen.push(b); }
+                }
+                at += 1;
+            }
+            false
+        };
+        pairs.into_iter().all(|(want, actual)| {
+            self.rg_named_dyn_region(want).zip(self.rg_named_dyn_region(actual)).is_some_and(|(a, b)| {
+                outlives(a, b) && outlives(b, a)
+            })
+        })
+    }
+
     fn inferred_dyn_coercion_matches(&mut self, e: &Expr, t: Ty, want: Ty) -> bool {
-        if !self.elided_dyn_instance(t, want) { return false; }
+        if self.fixed_dyn_lifetimes_match(t, want) { return true; }
         let Some(DynCoercion { ty: actual, groups, bounds }) = self.dyn_coercion_lifetimes(e, t) else { return false; };
         let mut desired = Vec::new();
         if let Some(groups) = groups {
             let Some(names) = self.match_dyn_slots(actual, want, &groups, value_pos(e)) else { return false; };
             desired = names;
-        } else if actual != want {
+        } else if actual != want && !self.fixed_dyn_lifetimes_match(actual, want) {
             return false;
         }
         self.rg_dyn_coercion_bounds(&bounds, None, &desired, value_pos(e));
@@ -5323,6 +5379,45 @@ fn type_lifetime_spans(x: &str, elide_references: bool) -> impl Iterator<Item = 
         }
         None
     })
+}
+
+/// Insert `'_` for named ADT lifetime parameters omitted from a trait's type argument.
+fn expand_omitted_adt_lifetimes(prog: &crate::program::Program, text: &str) -> Option<String> {
+    use crate::parse::TokKind;
+    let tokens = crate::parse::tokenize(text).ok()?;
+    if tokens.iter().any(|tok| matches!(tok.text.as_str(), "dyn" | "for" | "fn")) { return None; }
+    let mut expanded = String::new();
+    let mut start = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.kind != TokKind::Ident { continue; }
+        let Some(regions) = prog.struct_index.get(&token.text).and_then(|base| prog.adt_regions.get(base)) else { continue };
+        let count = regions.lts.len();
+        if count == 0 { continue; }
+        let next = tokens.get(i + 1);
+        if next.is_some_and(|tok| matches!(tok.text.as_str(), ":" | "=")) { continue; }
+        let holes = vec!["'_"; count].join(", ");
+        if let Some(open) = next.filter(|tok| tok.text == "<") {
+            let first = tokens.get(i + 2)?;
+            if first.kind == TokKind::Lifetime { continue; }
+            let at = open.lo as usize + 1;
+            expanded.push_str(&text[start..at]);
+            expanded.push_str(&holes);
+            if first.text != ">" { expanded.push_str(", "); }
+            start = at;
+        } else {
+            let lo = token.lo as usize;
+            let raw_prefix = 2 * usize::from(text[lo..].starts_with("r#"));
+            let at = lo + raw_prefix + token.text.len();
+            expanded.push_str(&text[start..at]);
+            expanded.push('<');
+            expanded.push_str(&holes);
+            expanded.push('>');
+            start = at;
+        }
+    }
+    if start == 0 { return None; }
+    expanded.push_str(&text[start..]);
+    Some(expanded)
 }
 
 /// Pair corresponding references and written lifetime arguments inside a trait's type argument.

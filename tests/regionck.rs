@@ -8550,7 +8550,26 @@ fn trait_object_coercions_keep_concrete_reborrow_regions() {
     let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
     errors_at(&format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[], "a reborrow keeps the concrete source lifetime");
     errors_at(&format!("{header}fn f<'o, 'a>(s: &'o &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = &**s; x }}\nfn main() {{}}"), &[], "a nested reborrow finds the same concrete source lifetime");
-    errors_at(&format!("{header}fn f<'o, 'a, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a reborrow cannot change the concrete source lifetime");
+    errors_at(&format!("{header}fn f<'o, 'a, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "a reborrow cannot choose an unrelated source lifetime");
+}
+
+#[test]
+fn trait_object_coercions_respect_concrete_slot_variance() {
+    let src = "trait T<'a> {}\nstruct S<'a>(&'a u8);\nimpl<'a> T<'a> for S<'a> {}\nfn f<'o, 'a: 'b, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> { let x: &dyn T = s; x }\nfn main() {}";
+    errors_at(src, &[], "a covariant source lifetime can shorten to a proven lower bound");
+    let invariant = src.replace("S<'a>(&'a u8)", "S<'a>(std::cell::Cell<&'a u8>)");
+    errors_at(&invariant, &[(4, "mismatched types")], "a one-directional bound cannot vary an invariant slot");
+    let equivalent = invariant.replace("'a: 'b, 'b>", "'a: 'b, 'b: 'a>");
+    errors_at(&equivalent, &[], "reciprocal outlives bounds prove an invariant source lifetime equivalent");
+}
+
+#[test]
+fn trait_object_coercions_infer_omitted_adt_lifetime_arguments() {
+    let src = "trait T<U> {}\nstruct W<'a>(&'a u8);\nstruct S;\nimpl<'a> T<W<'a>> for S {}\nfn f<'a>(s: &'a S) -> &'a dyn T<W<'a>> { let x: &dyn T<W> = s; x }\nfn main() {}";
+    errors_at(src, &[], "an omitted lifetime on a named trait argument remains selectable");
+    let generic = src.replace("struct W<'a>(&'a u8)", "struct W<'a, U>(&'a U)");
+    let generic = generic.replace("T<W<'a>>", "T<W<'a, u8>>").replace("T<W> =", "T<W<u8>> =");
+    errors_at(&generic, &[], "insert the lifetime before an already-written type argument");
 }
 
 #[test]
@@ -8817,7 +8836,7 @@ fn trait_object_coercions_preserve_projected_source_regions() {
     let borrowed = "fn f<'o, 'a, 'b>(w: &'o W<'a, 'b>) -> &'o dyn T<'b> { let x: &dyn T = &w.first; x }";
     errors_at(&format!("{types}{borrowed}\nfn main() {{}}"), &[], "the first field uses the second lifetime of the structure");
     let other = borrowed.replace("dyn T<'b>", "dyn T<'a>");
-    errors_at(&format!("{types}{other}\nfn main() {{}}"), &[(5, "mismatched types")], "the other field's lifetime is independent");
+    errors_at(&format!("{types}{other}\nfn main() {{}}"), &[(5, "`'b` must outlive `'a`")], "the other field's lifetime is independent");
 
     let reference = "struct WRef<'a, 'b> { field: &'a S<'b> }\nfn f<'a, 'b>(w: WRef<'a, 'b>) -> &'a dyn T<'b> { let x: &dyn T = w.field; x }";
     errors_at(&format!("{types}{reference}\nfn main() {{}}"), &[], "a projected reference keeps the field's pointee region");
@@ -8878,7 +8897,7 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
 
     let source = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
     errors_at(&format!("{source}fn f<'a>(s: &'a S<'a>) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the trait slot of a concrete source's lifetime");
-    errors_at(&format!("{source}fn f<'a, 'b>(s: &'b S<'a>) -> &'b dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the source lifetime cannot be rebound");
+    errors_at(&format!("{source}fn f<'a, 'b>(s: &'b S<'a>) -> &'b dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "the source lifetime cannot become static");
 
     let nested = "trait T<U> {} struct S; impl<'a> T<(&'a u8, &'a u8)> for S {}\n";
     errors_at(&format!("{nested}fn f<'a>(s: &'a S) -> &'a dyn T<(&'a u8, &'a u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[], "equal inferred lifetimes in a tuple argument");
