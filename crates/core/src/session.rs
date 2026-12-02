@@ -19457,6 +19457,16 @@ fn header_text(text: &str) -> &str {
 
 /// E0277, Sized: the program's definitions and signatures that put a maybe-unsized type where only a sized one may be
 fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    // (a type that names a projection of a type other than the fn's parameters: `Big::Bytes`, `Vec<Big::Item>`)
+    fn named_proj(t: &crate::types::TySyn, gn: &[&str]) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::Assoc(b, _) => matches!(&**b, TySyn::Named(n) if !gn.contains(&n.as_str())) || named_proj(b, gn),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => named_proj(i, gn),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| named_proj(x, gn)),
+            _ => false,
+        }
+    }
     let user_sm = |ii: usize| ii < user;
     // (a parameter declared `?Sized` whose other bounds imply Sized is sized: `T: Clone + ?Sized`)
     let implies_sized = |bs: &[String]| bs.iter().any(|b| {
@@ -19572,6 +19582,12 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             for (k, t) in sig.params.iter().chain([&sig.ret]).enumerate() {
                 // (a primitive type is sized)
                 if matches!(t, crate::types::TySyn::Prim(_)) {
+                    continue;
+                }
+                // (a projection of a type by its name, as an impl's `-> Self::Bytes` is summarized (`Big::Bytes`): resolved
+                // by name here, it may be another impl's `type Bytes = [u8]` (num-bigint's `FromBytes` beside `ToBytes`).
+                // Not a parameter's, `T::Item`)
+                if named_proj(t, &gn) {
                     continue;
                 }
                 let Ok(t) = prog.resolve_g(t, &gn) else { continue };

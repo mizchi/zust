@@ -4768,3 +4768,28 @@ fn main() {}
     let d = s.check(src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+/// A std iterator type named by its module's path only in a macro's argument (itertools' `peeking_next_impl!
+/// (alloc::collections::btree_map::Iter<'a, K, V>)`): the prelude's type for it is brought in by the module's name
+#[test]
+fn btree_map_iter_by_its_path_in_a_macro() {
+    let src = r#"extern crate alloc;
+pub trait Peeking: Iterator {
+    fn peek_count(&self) -> usize;
+}
+macro_rules! peeking_impl {
+    ($t:ty) => {
+        impl<'a, K, V> Peeking for $t {
+            fn peek_count(&self) -> usize {
+                self.len()
+            }
+        }
+    };
+}
+peeking_impl!(alloc::collections::btree_map::Iter<'a, K, V>);
+fn main() {}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}

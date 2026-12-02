@@ -4889,7 +4889,7 @@ fn renames_std(src: &str) -> bool {
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
-            if !(r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::")) {
+            if !(r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::") || r.starts_with("Option::") || r.starts_with("Result::")) {
                 continue;
             }
             let stmt = &r[..r.find(';').unwrap_or(r.len())];
@@ -5627,6 +5627,15 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             if local.as_slice() == b"_" {
                 continue;
             }
+            // (a path from std's prelude enum under its bare name, `use Option::{self as State, None as Ended};`
+            //  (itertools'): `std::option::Option::..`, where the program defines no item of the name)
+            let path = match path.first().map(|p| p.as_slice()) {
+                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|(_, n)| n.as_slice() == r) => {
+                    let m: &[u8] = if r == b"Option" { b"option" } else { b"result" };
+                    [vec![b"std".to_vec(), m.to_vec()], path].concat()
+                }
+                _ => path,
+            };
             if path.len() < 2 {
                 continue;
             }
