@@ -348,6 +348,8 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
+                    ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
                     // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
                     // as_deref: only for a program that names Rc / Arc with those)
                     _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"From") => Some("__rc_from"),
@@ -2918,6 +2920,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
         need.extend(["__cstring_from", "from"]);
+    }
+    if need.contains("ErrorKind") && (need.contains("from") || need.contains("into") || need.contains("From")) {
+        op_impls.push("From");
+        need.extend(["__io_from_kind", "from"]);
     }
     if need.contains("Mutex") {
         need.extend(["MutexGuard", "Deref", "deref", "Result"]);

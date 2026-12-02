@@ -390,7 +390,8 @@ fn infer_block(
             };
             let b: String = b[5..].chars().filter(|c| !c.is_whitespace()).collect();
             if let Some(x) = b.strip_prefix('<').and_then(|x| x.strip_suffix('>')) {
-                into.push(x.to_string());
+                // (`AsRef<Path>` / `AsRef<OsStr>`: std's, which the prelude has as str)
+                into.push(if prog.std_text_alias(x) { "str".to_string() } else { x.to_string() });
             }
         }
     };

@@ -4212,6 +4212,13 @@ impl Program {
         }
     }
 
+    /// Whether a type's text names std's Path or OsStr (`Path`, `std::path::Path`, `OsStr`), which the prelude has as
+    /// str: not a program's own type of the name
+    pub fn std_text_alias(&self, x: &str) -> bool {
+        let last = x.rsplit("::").next().unwrap_or(x);
+        matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
+    }
+
     pub fn implements(&self, t: Ty, tr: &str) -> bool {
         self.evaluate(t, tr) != Certainty::No
     }
@@ -4454,6 +4461,13 @@ impl Program {
             let text = b == Ty::Str || name == "String";
             let seq = matches!(b, Ty::Array(..) | Ty::Slice(_)) || name == "Vec";
             if (text && (inner == "<str>" || inner == "<[u8]>")) || (seq && inner.starts_with("<[")) {
+                return true;
+            }
+            // (std's AsRef<Path> / AsRef<OsStr> of str, String and PathBuf: the prelude's Path and OsStr are str, a
+            // PathBuf its String)
+            let os = inner.strip_prefix('<').and_then(|r| r.strip_suffix('>')).is_some_and(|i| self.std_text_alias(i));
+            let path_buf = matches!(b, Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)) && name == "PathBuf";
+            if os && (text || path_buf) {
                 return true;
             }
             if let Ty::Struct(sid) = b {

@@ -7139,6 +7139,8 @@ struct __IoCustom {
     kind: String,
     msg: String,
     dbg: String,
+    // (`io::Error::from(kind)`'s: std's `Kind(..)`, whose message is the kind's description)
+    simple: bool,
 }
 
 unsafe extern "C" {
@@ -7320,7 +7322,7 @@ impl IoError {
     pub fn new<E: Display + Debug>(kind: ErrorKind, error: E) -> IoError {
         let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
         unsafe {
-            p.write(__IoCustom { kind: format!("{:?}", kind), msg: format!("{}", error), dbg: format!("{:?}", error) });
+            p.write(__IoCustom { kind: format!("{:?}", kind), msg: format!("{}", error), dbg: format!("{:?}", error), simple: false });
         }
         // (code 4 marks a custom Interrupted, which a read loop retries as std's does by kind: the rest of a custom
         // error is its payload's)
@@ -7394,6 +7396,10 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, ", message: ");
             __exr_fmt_str_debug::<()>(f, self.__message());
             __exr_fmt_str::<()>(f, " }");
+        } else if self.cx != 0 && self.__custom().simple {
+            __exr_fmt_str::<()>(f, "Kind(");
+            __exr_fmt_str::<()>(f, self.__custom().kind.as_str());
+            __exr_fmt_str::<()>(f, ")");
         } else if self.cx != 0 {
             __exr_fmt_str::<()>(f, "Custom { kind: ");
             __exr_fmt_str::<()>(f, self.__custom().kind.as_str());
@@ -7410,6 +7416,68 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, " }");
         }
         Ok(())
+    }
+}
+
+// (`io::Error::from(ErrorKind::UnexpectedEof)`: an error of the kind alone, std's `Kind(UnexpectedEof)`, shown as the
+// kind's description)
+impl From<ErrorKind> for IoError {
+    fn from(kind: ErrorKind) -> IoError {
+        let p = unsafe { __exr_malloc(core::mem::size_of::<__IoCustom>()) } as *mut __IoCustom;
+        let name = format!("{:?}", kind);
+        let msg = __exr_io_kind_desc::<()>(name.as_str()).to_string();
+        unsafe {
+            p.write(__IoCustom { kind: name, msg: msg, dbg: String::new(), simple: true });
+        }
+        IoError { code: if matches!(kind, ErrorKind::Interrupted) { 4 } else { 0 }, os: false, cx: p as usize }
+    }
+}
+
+// (std's `ErrorKind::as_str`: a kind's description by its name)
+fn __exr_io_kind_desc<G>(name: &str) -> &str {
+    match name {
+        "AddrInUse" => "address in use",
+        "AddrNotAvailable" => "address not available",
+        "AlreadyExists" => "entity already exists",
+        "ArgumentListTooLong" => "argument list too long",
+        "BrokenPipe" => "broken pipe",
+        "ConnectionAborted" => "connection aborted",
+        "ConnectionRefused" => "connection refused",
+        "ConnectionReset" => "connection reset",
+        "CrossesDevices" => "cross-device link or rename",
+        "Deadlock" => "deadlock",
+        "DirectoryNotEmpty" => "directory not empty",
+        "ExecutableFileBusy" => "executable file busy",
+        "FileTooLarge" => "file too large",
+        "FilesystemLoop" => "filesystem loop or indirection limit (e.g. symlink loop)",
+        "HostUnreachable" => "host unreachable",
+        "Interrupted" => "operation interrupted",
+        "InProgress" => "in progress",
+        "InvalidData" => "invalid data",
+        "InvalidFilename" => "invalid filename",
+        "InvalidInput" => "invalid input parameter",
+        "IsADirectory" => "is a directory",
+        "NetworkDown" => "network down",
+        "NetworkUnreachable" => "network unreachable",
+        "NotADirectory" => "not a directory",
+        "NotConnected" => "not connected",
+        "NotFound" => "entity not found",
+        "NotSeekable" => "seek on unseekable file",
+        "Other" => "other error",
+        "OutOfMemory" => "out of memory",
+        "PermissionDenied" => "permission denied",
+        "QuotaExceeded" => "quota exceeded",
+        "ReadOnlyFilesystem" => "read-only filesystem or storage medium",
+        "ResourceBusy" => "resource busy",
+        "StaleNetworkFileHandle" => "stale network file handle",
+        "StorageFull" => "no storage space",
+        "TimedOut" => "timed out",
+        "TooManyLinks" => "too many links",
+        "UnexpectedEof" => "unexpected end of file",
+        "Unsupported" => "unsupported",
+        "WouldBlock" => "operation would block",
+        "WriteZero" => "write zero",
+        _ => "uncategorized error",
     }
 }
 
@@ -12432,6 +12500,21 @@ impl Display for SystemTimeError {
 
 impl SystemTime {
     pub const UNIX_EPOCH: SystemTime = SystemTime { __since_min: Duration { secs: 1u64 << 63, nanos: 0 } };
+    // (CLOCK_REALTIME's time; std panics when the clock cannot be read)
+    pub fn now() -> SystemTime {
+        let mut ts = [0i64, 0i64];
+        if unsafe { __exr_clock_gettime(0, &mut ts) } != 0 {
+            panic!("clock_gettime(CLOCK_REALTIME) failed");
+        }
+        UNIX_EPOCH.__shifted(ts[0], ts[1] as u32)
+    }
+    pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
+        SystemTime::now().duration_since(*self)
+    }
+    // (the time `secs` seconds (signed) and `nanos` after the epoch, as a timespec reads)
+    fn __shifted(&self, secs: i64, nanos: u32) -> SystemTime {
+        SystemTime { __since_min: Duration::new((secs as u64) ^ (1u64 << 63), nanos) }
+    }
     pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
         match self.__since_min.checked_sub(earlier.__since_min) {
             Some(d) => Ok(d),
@@ -20010,6 +20093,13 @@ impl Metadata {
     pub fn permissions(&self) -> Permissions {
         Permissions { __pm_mode: self.__mode() }
     }
+    // (st_mtim / st_atim: seconds and nanoseconds since the epoch, as a SystemTime)
+    pub fn modified(&self) -> Result<SystemTime, IoError> {
+        Ok(UNIX_EPOCH.__shifted(self.__md[11] as i64, self.__md[12] as u32))
+    }
+    pub fn accessed(&self) -> Result<SystemTime, IoError> {
+        Ok(UNIX_EPOCH.__shifted(self.__md[9] as i64, self.__md[10] as u32))
+    }
 }
 
 impl Debug for Metadata {
@@ -20142,6 +20232,24 @@ pub fn __core_metadata<P>(path: P) -> Result<Metadata, IoError> {
     let c = __exr_c_path::<()>(path.__as_bytes());
     let mut m = Metadata { __md: [0u64; 18] };
     if unsafe { __exr_stat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(m)
+}
+
+unsafe extern "C" {
+    #[link_name = "lstat"]
+    fn __exr_lstat(path: *const u8, buf: *mut u8) -> i32;
+}
+
+// `fs::symlink_metadata(p)`: lstat(2), the link's own
+pub fn __core_symlink_metadata<P>(path: P) -> Result<Metadata, IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    let mut m = Metadata { __md: [0u64; 18] };
+    if unsafe { __exr_lstat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
     Ok(m)

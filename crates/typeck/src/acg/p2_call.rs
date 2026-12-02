@@ -3262,7 +3262,11 @@ impl Cx<'_> {
             return Some(x);
         }
         Some(if target == "str" {
-            if is_string { mcall(r, "as_str", vec![]) } else { Expr::Ref(false, Box::new(Expr::Index(Box::new(r), Box::new(Expr::Range(None, None, false)), Default::default()))) }
+            if is_string {
+                mcall(r, "as_str", vec![])
+            } else if self.is_path_buf(t) {
+                mcall(r, "as_path", vec![])
+            } else { Expr::Ref(false, Box::new(Expr::Index(Box::new(r), Box::new(Expr::Range(None, None, false)), Default::default()))) }
         } else if !seq {
             mcall(r, "as_bytes", vec![])
         } else {
@@ -3545,12 +3549,22 @@ impl Cx<'_> {
     }
 
     /// (先 ("str" / "[u8]" / "[T]"), 受け手が String か, 受け手が Vec・配列・スライスか)
+    /// Whether t is std's PathBuf (the prelude's, not a program's own type of the name)
+    fn is_path_buf(&self, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "PathBuf"
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+    }
+
     fn as_ref_target(&self, recv: &Expr, expected: Option<Ty>) -> Option<(String, bool, bool)> {
         let t = self.peek(recv)?;
         let base = self.strip_refs(t);
         let is_string = matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
         let seq = matches!(base, Ty::Array(..) | Ty::Slice(_))
             || matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+        // (std's PathBuf, whose AsRef<Path> / AsRef<OsStr> is its path, a str in the prelude)
+        if self.is_path_buf(base) {
+            return Some(("str".into(), false, false));
+        }
         if !(base == Ty::Str || is_string || seq) {
             return None;
         }
@@ -3580,6 +3594,8 @@ impl Cx<'_> {
                 .map(|c| c.1.clone());
         }
         let target = target.unwrap_or_else(|| if seq { "[T]".into() } else { "str".into() });
+        // (`AsRef<Path>` / `AsRef<OsStr>`: std's, which the prelude has as str)
+        let target = if self.prog.std_text_alias(&target) { "str".into() } else { target };
         Some((target, is_string, seq))
     }
 

@@ -2059,7 +2059,7 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
 }
 
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    if !src.contains("::*") || src.matches("enum").nth(1).is_none() {
+    if !(src.contains("::*") || src.contains("::{")) || src.matches("enum").nth(1).is_none() {
         return None;
     }
     let s = src.as_bytes();
@@ -2156,6 +2156,8 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             q += 3;
         }
         let direct = last.filter(|_| q + 1 < toks.len() && is_sym(q + 1, b';'));
+        // (or a list, `use Item::{Literal, Space};` (chrono's strftime): each of its names as `use Item::Space;`)
+        let list = last.filter(|_| q < toks.len() && is_sym(q, b'{') && close[q] != usize::MAX && close[q] + 1 < toks.len() && is_sym(close[q] + 1, b';'));
         let decl = if in_module {
             let decl = direct.filter(|&e| start == k + 1 && is_id(start, b"self") && e == start + 3 && is_sym(q, b'*'))
                 .and_then(|e| {
@@ -2176,7 +2178,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
             }
             None
         };
-        let Some(e) = direct else { continue };
+        let Some(e) = direct.or(list) else { continue };
         let sdecl = decl.or_else(|| {
             if !(start == k + 1 && is_id(start, b"self") && e == start + 3) {
                 return None;
@@ -2191,6 +2193,18 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
         });
         if is_sym(q, b'*') {
             globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, None, sdecl));
+        } else if list.is_some() {
+            // (the list's own names, at its top: not a nested `B::{C}`'s, nor a `self` or a renaming `X as Y`)
+            let mut d = 0;
+            for r in q + 1..close[q] {
+                if is_sym(r, b'{') {
+                    d += 1;
+                } else if is_sym(r, b'}') {
+                    d -= 1;
+                } else if d == 0 && toks[r].0 == 0 && !is_id(r, b"self") && (is_sym(r - 1, b'{') || is_sym(r - 1, b',')) && (is_sym(r + 1, b',') || is_sym(r + 1, b'}')) && shared(tok(r), tok(e), sdecl) {
+                    globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(r)), sdecl));
+                }
+            }
         } else if toks[q].0 == 0 && shared(tok(q), tok(e), sdecl) {
             globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q)), sdecl));
         }
