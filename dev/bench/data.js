@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796181795528,
+  "lastUpdate": 1796181799777,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -223513,6 +223513,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5698,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bc244bf82507d8da5a441805917816a7d48a6e67",
+          "message": "Region check part 109: borrows tied to their own places, impl outlives at prelude receivers, `Self` in closures (higher-ranked bounds, 67) (#626)\n\nRegion check part 109: borrows tied to their own places, impl outlives at prelude receivers, `Self` in closures (higher-ranked bounds, 67)",
+          "timestamp": "2026-12-02T12:15:40+09:00",
+          "tree_id": "73d2bca433e3c63c45fd1d419ea0bb62ae7d8e77",
+          "url": "https://github.com/mizchi/zust/commit/bc244bf82507d8da5a441805917816a7d48a6e67"
+        },
+        "date": 1796181799151,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2031,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1623,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.16,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5699,
             "unit": "tests"
           }
         ]
