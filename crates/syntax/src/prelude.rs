@@ -2802,6 +2802,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (a generic fn's `I: IntoIterator` with `iter.into_iter()`: fastrand's `choice`, #313. The trait's name is no
     // name the prelude defines, so it is looked for in the text)
+    // (a fn of an `I: IntoIterator` that only a `for` loop iterates still has the collections' `into_iter` called:
+    // the Item a Vec gives solves `Item = P`, and a slice's `iter()` passed to it is the slice's Iter (regex-syntax's
+    // `Properties::union(v.iter())`))
+    if sc.has("IntoIterator") {
+        need.insert("into_iter");
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")

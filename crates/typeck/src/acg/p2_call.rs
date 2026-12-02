@@ -3196,7 +3196,15 @@ impl Cx<'_> {
                 (tr.rsplit("::").next() == Some("Borrow")).then(|| rest.strip_suffix('>').map(str::to_string)).flatten()
             })
         });
-        if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() {
+        // (or any of the fn's parameters bounded by Borrow, written as a path (`P: core::borrow::Borrow<Properties>`),
+        // which puts the trait's method in scope for its values: `for p in props { p.borrow() }` of `I:
+        // IntoIterator<Item = P>` (regex-syntax's `Properties::union`))
+        let any_bound = || {
+            self.prog.sigs.get(self.root as usize).is_some_and(|sg| {
+                sg.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Borrow"))))
+            })
+        };
+        if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() && !any_bound() {
             return None;
         }
         let t = name.and_then(|n| self.lookup(n)).map(|x| x.1).or_else(|| self.peek(recv))?;
