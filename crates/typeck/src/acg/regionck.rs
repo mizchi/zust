@@ -4446,6 +4446,53 @@ impl Cx<'_> {
         let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
         let scope: Vec<(String, u32)> = names.into_iter().zip(lts.iter().copied()).collect();
         let gn: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+        // (a type parameter that only a bound's trait arguments name and the call leaves unknown (`U` of `fn f<T,
+        // U>(x: T) where T: Subtrait<U>`): the one impl for the bound's self type gives it, as rustc's selection
+        // does, with the impl's regions (rg_obligation relates them); it is well formed, as a call's type arguments
+        // are (implied-bounds/implied-bounds-on-trait-hierarchy-1.rs))
+        let mut sol_own;
+        let mut targs_own;
+        let mut inferred: Vec<usize> = vec![];
+        let (sol, targs) = if sol.iter().any(|t| t.is_none()) && !ph && self.rg.inst_args.is_empty() {
+            sol_own = sol.to_vec();
+            targs_own = targs.to_vec();
+            for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
+                let Some(&Some(t)) = sol.get(gi) else { continue };
+                if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+                    continue;
+                }
+                for b in bounds {
+                    let tr = bound_trait(b);
+                    if !prog.tdb.lt_traits.contains(tr) {
+                        continue;
+                    }
+                    let Some(pr) = crate::traits::preds_of(prog, t, &[b.as_str()], &gn).pop() else { continue };
+                    let Some(pa) = pr.args.as_ref() else { continue };
+                    let open: Vec<(usize, u8)> = pa.iter().enumerate().filter_map(|(k, &x)| match x {
+                        Ty::Param(u) if sol_own.get(u as usize) == Some(&None) => Some((k, u)),
+                        _ => None,
+                    }).collect();
+                    if open.is_empty() {
+                        continue;
+                    }
+                    let Some((c, isol)) = prog.tdb.select_by_self(prog, t, tr) else { continue };
+                    let Some(ha) = c.args.as_ref().filter(|ha| ha.len() == pa.len()) else { continue };
+                    let Some(isol) = isol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };
+                    for (k, u) in open {
+                        let ut = prog.subst(ha[k], &isol);
+                        if prog.has_param(ut) || prog.holds_placeholder(ut, 0) {
+                            continue;
+                        }
+                        sol_own[u as usize] = Some(ut);
+                        targs_own[u as usize] = self.rg.fresh(prog, ut);
+                        inferred.push(u as usize);
+                    }
+                }
+            }
+            (&sol_own[..], &targs_own[..])
+        } else {
+            (sol, targs)
+        };
         let all: Option<Vec<Ty>> = sol.iter().copied().collect();
         for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
             let (Some(&Some(t)), Some(Some(tree))) = (sol.get(gi), targs.get(gi)) else { continue };
@@ -4472,6 +4519,13 @@ impl Cx<'_> {
                     continue;
                 }
                 self.rg_obligation(t, tree, b, pr.args.as_deref(), conc.as_deref(), &gn, targs, &scope, sp, 0);
+            }
+        }
+        for &u in &inferred {
+            if let (Some(&Some(ut)), Some(Some(tr))) = (sol.get(u), targs.get(u)) {
+                if tr.len() > 1 {
+                    self.rg.wf(prog, ut, tr, sp);
+                }
             }
         }
         // (its where clauses on what is not a parameter under a binder of their own (Program::fn_where_hr): their
@@ -5582,6 +5636,19 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+        }
+        // (a type argument that only the callee's bounds name (`U` of `fn f<T, U>(x: T) where T: Tr<U>`) is well
+        // formed, as each of a call's type arguments is: the parameters' trees make sure of the others. With the
+        // regions the obligation's impl gave it (`impl<'a, 'b> Tr<&'a &'b str> for (&'b str, &mut &'a str)`: 'b: 'a,
+        // implied-bounds/implied-bounds-on-trait-hierarchy-1.rs))
+        if !prelude && !through_trait && !prog.tdb.lt_traits.is_empty() {
+            for (gi, t) in sol.iter().enumerate() {
+                let (Some(t), Some(Some(at))) = (*t, targs.get(gi)) else { continue };
+                if at.len() < 2 || sig0.params.iter().chain(std::iter::once(&sig0.ret)).any(|&p| super::p2_call::names_param(prog, p, gi as u8, 0)) {
+                    continue;
+                }
+                rg.wf(prog, t, at, sp);
             }
         }
         // (a callee's trait bound on a type parameter filled by a type that only the caller's where clause makes

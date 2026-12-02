@@ -8707,3 +8707,13 @@ fn part109_impl_outlives_at_prelude_receivers() {
     // at lines 16 and 24; none where x outlives d)
     errors_at("trait Supertrait {\n    fn action(self);\n}\nfn soup<T: Supertrait>(x: T) {\n    x.action();\n}\nimpl<'a, 'b: 'a> Supertrait for (&'b str, &mut &'a str) {\n    fn action(self) {\n        *self.1 = self.0;\n    }\n}\nfn a() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        soup((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        (x.as_str(), &mut d).action();\n    }\n    println!(\"{}\", d);\n}\nfn ok() {\n    let x = \"Hello World\".to_string();\n    let mut d = \"hi\";\n    soup((x.as_str(), &mut d));\n    println!(\"{}\", d);\n}\nfn main() { a(); b(); ok(); }\n", &[(16, "`x` does not live long enough"), (24, "`x` does not live long enough")], "impl outlives");
 }
+
+#[test]
+fn part110_type_arguments_only_bounds_name() {
+    // (`U` of `fn subs<T, U>(x: T) where T: Subtrait<U>` is the one impl's `&'a &'b str`, with `impl<'a, 'b>
+    // Subtrait<&'a &'b str> for (&'b str, &mut &'a str)`: inferred from that impl or written (`subs::<_, &&str>`), it
+    // is well formed, so 'b: 'a, and x's borrow outlives d's type: E0597 where d is used after x is dropped
+    // (implied-bounds/implied-bounds-on-trait-hierarchy-1.rs), as rustc 1.97 reports at lines 8 and 16; none where x
+    // outlives d)
+    errors_at("trait Subtrait<T> {}\nfn subs<T, U>(_x: T) where T: Subtrait<U> {}\nimpl<'a, 'b> Subtrait<&'a &'b str> for (&'b str, &mut &'a str) {}\nfn a() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        subs((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        subs::<_, &&str>((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn ok() {\n    let x = \"Hello World\".to_string();\n    let mut d = \"hi\";\n    subs((x.as_str(), &mut d));\n    println!(\"{}\", d);\n}\nfn main() { a(); b(); ok(); }\n", &[(8, "`x` does not live long enough"), (16, "`x` does not live long enough")], "bound-only");
+}
