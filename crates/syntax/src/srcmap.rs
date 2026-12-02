@@ -521,7 +521,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
                     } else if st >= 1 && toks[st - 1].0 == 0 && tk(st - 1) == b"pub" {
                         st -= 1;
                     }
-                    let (b0, _, pa) = attrs_before(&text, b, &toks, st);
+                    let (b0, _, pa) = attrs_before(&text, b, &toks, st, cfg);
                     decls.push((name.clone(), String::from_utf8_lossy(tk(m + 1)).into_owned(), pa, toks[b0].1, toks[m + 2].2));
                     m += 3;
                     continue;
@@ -673,8 +673,9 @@ fn join_disp(dir: &str, rest: &str) -> String {
 /// directories of the modules around it, outermost first (Ok: the module's name, Err: its `#[path]`)
 type Nested = Option<(usize, Vec<Result<String, String>>)>;
 
-/// The `#[path = ".."]` among the attributes that end just before token b, and the first token of those attributes
-fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize) -> (usize, bool, Option<String>) {
+/// The `#[path = ".."]` among the attributes that end just before token b, the first token of those attributes, and
+/// whether one of them is `#[cfg(test)]` or another `#[cfg(..)]` that does not hold
+fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, cfg: &crate::cfg::CfgSet) -> (usize, bool, Option<String>) {
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut cfg_test = false;
     let mut path_attr: Option<String> = None;
@@ -690,6 +691,12 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize) 
             }
             // (`#[path = "bool.rs"]`: the file to read, relative to this file's directory)
             let a = attr.trim_start_matches('[').trim();
+            // (a false cfg the cfg pass left: in a macro call's arguments, beside the cfg the macro adds. tokio's
+            //  `cfg_not_sync! { #[cfg(any(feature = "rt", ..))] pub(crate) mod notify; }`)
+            let pred = a.strip_prefix("cfg").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.trim_end().strip_suffix(']')).and_then(|r| r.trim_end().strip_suffix(')'));
+            if pred.is_some_and(|p| !crate::cfg::cfg_holds(p, cfg)) {
+                cfg_test = true;
+            }
             if let Some(r) = a.strip_prefix("path") {
                 if let (Some(i), Some(j)) = (r.find('"'), r.rfind('"')) {
                     if j > i {
@@ -777,7 +784,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
             }
             depth -= 1;
         } else if toks[k].0 == 0 && tok(k) == b"mod" && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
-            let (_, _, mut pa) = attrs_before(src, s, &toks, k);
+            let (_, _, mut pa) = attrs_before(src, s, &toks, k, cfg);
             // (an inner `#![path = "d"]` right inside the braces)
             if let Some(r) = src[toks[k + 2].2..].trim_start().strip_prefix("#![") {
                 if let Some(r) = r.trim_start().strip_prefix("path").map(str::trim_start).and_then(|r| r.strip_prefix('=')) {
@@ -807,7 +814,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
             //  does not bring it (libc's unix/linux_like `mod linux;` beside new's `pub(crate) mod linux;`))
             // (`pub(self)` is private too)
             let private = b == k || src[toks[b].1..toks[k].1].split_whitespace().collect::<String>() == "pub(self)";
-            let (b2, cfg_test, path_attr) = attrs_before(src, s, &toks, b);
+            let (b2, cfg_test, path_attr) = attrs_before(src, s, &toks, b, cfg);
             b = b2;
             // (`#[macro_use] mod m;`: m's macros are usable right after the declaration, so its file goes in at that
             // place, not after the file's end: serde_core's `#[macro_use] mod crate_root; crate_root!();`)
@@ -922,6 +929,18 @@ mod circular_tests {
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
         assert!(src.contains("plain_fn"), "{src}");
         assert!(!src.contains("fancy_fn"), "{src}");
+    }
+
+    /// A `mod x;` in a macro call's arguments under a cfg that does not hold is not read, when the macro adds a cfg
+    /// of its own in front (tokio's `cfg_not_sync! { #[cfg(any(feature = "rt", ..))] pub(crate) mod notify; }`)
+    #[test]
+    fn false_cfg_in_macro_args_is_not_read() {
+        let main = "macro_rules! wrap { ($($i:item)*) => { $( #[cfg(not(nothing_set))] $i )* } }\nwrap! {\n    #[cfg(any(nothing_set, all(unix, also_not)))]\n    mod fancy;\n    mod plain;\n}\nfn main() {}\n";
+        let dir = tmp_crate("cfg_macro_args", &[("main.rs", main), ("plain.rs", "pub fn plain_fn() {}\n"), ("fancy.rs", "pub fn fancy_fn() {}\n")]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        assert!(src.contains("plain_fn"), "{src}");
+        assert!(!src.contains("fancy_fn"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A file module keeps its privacy where its file goes in: `mod a;` and `pub(self) mod b;` are `pub(self) mod`,

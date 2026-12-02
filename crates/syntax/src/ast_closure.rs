@@ -718,6 +718,9 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         }
         Expr::MethodCall(..) if takes(e, caps, None) => return true,
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
+        // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
+        Expr::Tuple(xs) | Expr::Array(xs) if xs.iter().any(|x| takes(x, caps, None)) => return true,
+        Expr::Struct(_, fs, _) if fs.iter().any(|(_, x)| takes(x, caps, None)) => return true,
         Expr::Macro(path, args, pos) if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln" | "assert" | "assert_eq" | "assert_ne")) => {
             return macro_args_at(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
         }

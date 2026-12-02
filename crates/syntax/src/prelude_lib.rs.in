@@ -13679,6 +13679,38 @@ pub trait Future {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
 }
 
+// (`std::future::Ready<T>` / `ready(v)`: a future that is ready at its first poll)
+pub struct __FutReady<T> {
+    v: Option<T>,
+}
+impl<T> __FutReady<T> {
+    pub fn into_inner(self) -> T {
+        self.v.expect("`Ready` polled after completion")
+    }
+}
+impl<T> Future for __FutReady<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+        Poll::Ready(self.get_mut().v.take().expect("`Ready` polled after completion"))
+    }
+}
+pub fn __exr_future_ready<T>(t: T) -> __FutReady<T> {
+    __FutReady { v: Some(t) }
+}
+// (`std::future::Pending<T>` / `pending()`: a future that is never ready)
+pub struct __FutPending<T> {
+    _t: Option<T>,
+}
+impl<T> Future for __FutPending<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+        Poll::Pending
+    }
+}
+pub fn __exr_future_pending<T>() -> __FutPending<T> {
+    __FutPending { _t: None }
+}
+
 impl<P> Pin<P> {
     pub fn new(pointer: P) -> Pin<P> {
         Pin { pointer }

@@ -679,6 +679,14 @@ impl Inf<'_> {
                 }
             }
             Some(id) => self.gen_fn_value(id, p),
+            // (`Box::new` as a value, `.map(Box::new)` (syn): the prelude's fn that calls it, Box's own being the
+            // compiler's, as acg takes it (path_value))
+            None if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
+                match self.prog.index.get("__exr_box_new") {
+                    Some(&id) => self.gen_fn_value(id, p),
+                    None => self.var(),
+                }
+            }
             None => self.var(),
         }
     }

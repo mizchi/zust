@@ -2705,6 +2705,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_iter_from_fn");
         }
     }
+    // (`future::ready(v)` / `future::Ready<T>`, and `pending`)
+    if sc.has("future") && (sc.has("ready") || sc.has("Ready")) {
+        need.extend(["__FutReady", "__exr_future_ready", "Future"]);
+    }
+    if sc.has("future") && (sc.has("pending") || sc.has("Pending")) {
+        need.extend(["__FutPending", "__exr_future_pending", "Future"]);
+    }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
     if sc.has("Range<") && sc.has(".len()") {
         need.insert("ExactSizeIterator");

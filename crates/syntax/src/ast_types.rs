@@ -583,6 +583,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("hash_set", "IntoIter") => Some("SetIntoIter"),
             ("vec_deque", "Iter") => Some("DqIter"),
             ("vec_deque", "IntoIter") => Some("DqIntoIter"),
+            ("future", "Ready") => Some("__FutReady"),
+            ("future", "Pending") => Some("__FutPending"),
             _ => None,
         };
         if let Some(nm) = named {
