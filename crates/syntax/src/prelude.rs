@@ -3241,6 +3241,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))
+                    // A selected prelude impl can add Deref after op_impls is computed.
+                    && !(name.as_deref() == Some("deref") && need.contains("Deref"))
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
                     // (and its `source`, std's default of None, where the program calls or defines one)
