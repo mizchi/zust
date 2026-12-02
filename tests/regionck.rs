@@ -8563,6 +8563,8 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
     let fresh = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); take(y, x); }}\nfn main() {{}}"), &[], "named and inferred arguments in either order");
     errors_at(&format!("{fresh}fn f<'b>(x: &dyn T, y: &dyn T<'b>) {{ take(x, y); }}\nfn main() {{}}"), &[(3, "mismatched types")], "an unnamed input stays fixed");
+    errors_at(&format!("{fresh}fn f<'s, 'b>(s: &'s S, y: &dyn T<'b>) -> &'s dyn T<'b> {{ let x: &dyn T = s; take(x, y); x }}\nfn main() {{}}"), &[], "the return agrees with the call's lifetime");
+    errors_at(&format!("{fresh}fn f<'s, 'b>(s: &'s S, y: &dyn T<'b>) -> &'s dyn T<'static> {{ let x: &dyn T = s; take(x, y); x }}\nfn main() {{}}"), &[(3, "may not live long enough")], "returning a local cannot undo an earlier call constraint");
 
     let mixed = "trait T<'a, 'b> {} struct S; impl<'a> T<'static, 'a> for S {}\n";
     errors_at(&format!("{mixed}fn f<'a>(s: &'a S) -> &'a dyn T<'static, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "a fixed static slot beside a selectable slot");
@@ -8571,6 +8573,22 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
     let source = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
     errors_at(&format!("{source}fn f<'a>(s: &'a S<'a>) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the trait slot of a concrete source's lifetime");
     errors_at(&format!("{source}fn f<'a, 'b>(s: &'b S<'a>) -> &'b dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the source lifetime cannot be rebound");
+
+    let nested = "trait T<U> {} struct S; impl<'a> T<(&'a u8, &'a u8)> for S {}\n";
+    errors_at(&format!("{nested}fn f<'a>(s: &'a S) -> &'a dyn T<(&'a u8, &'a u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[], "equal inferred lifetimes in a tuple argument");
+    errors_at(&format!("{nested}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<(&'a u8, &'b u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the impl equates lifetimes within the tuple argument");
+
+    let static_arg = "trait T<U> {} struct S; impl T<&'static u8> for S {}\n";
+    errors_at(&format!("{static_arg}fn f(s: &S) -> &dyn T<&'static u8> {{ let x: &dyn T<&u8> = s; x }}\nfn main() {{}}"), &[], "a fixed lifetime inside a trait type argument");
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a mut S) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "a mutable concrete reference unsizes to a shared object reference");
+
+    for (module, owner) in [("rc", "Rc"), ("sync", "Arc")] {
+        let prefix = format!("use std::{module}::{owner}; trait T<'a> {{}} struct S; impl<'a> T<'a> for S {{}}\n");
+        errors_at(&format!("{prefix}fn f<'a>() -> {owner}<dyn T<'a>> {{ let x: {owner}<dyn T> = {owner}::new(S); x }}\nfn main() {{}}"), &[], owner);
+        errors_at(&format!("{prefix}fn f(x: {owner}<dyn T>) -> {owner}<dyn T<'static>> {{ x }}\nfn main() {{}}"), &[(2, "mismatched types")], owner);
+        let id = format!("{prefix}fn id<'a>(x: {owner}<dyn T<'a>>) -> {owner}<dyn T<'a>> {{ x }}\n");
+        errors_at(&format!("{id}fn f<'b>(x: {owner}<dyn T<'b>>) -> {owner}<dyn T<'b>> {{ id(x) }}\nfn main() {{}}"), &[], owner);
+    }
 }
 
 #[test]

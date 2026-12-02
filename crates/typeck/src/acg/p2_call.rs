@@ -6830,7 +6830,7 @@ impl Cx<'_> {
             }
             self.push_arg(&mut cv, v, t);
         }
-        let result = super::dyn_call_result(sig.ret, &dyn_bindings);
+        let result = super::dyn_call_result(self.prog, sig.ret, &dyn_bindings);
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(target, &sig, cv, sret, span).map(|(v, _)| (v, result));

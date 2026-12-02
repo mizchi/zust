@@ -1900,7 +1900,7 @@ impl Cx<'_> {
     /// fn's, `'static` or `'_`: the binder's, which the text keeps) and want the same with lifetimes written: one of
     /// its instances, as `dyn for<'a> Tr<&'a ()>` is a `dyn Tr<&'static ()>`
     pub fn hr_dyn_instance(&mut self, t: Ty, want: Ty, sp: Sp) -> bool {
-        let Some((pattern, actual)) = dyn_lifetime_texts(t, want) else { return false };
+        let Some((pattern, actual)) = dyn_lifetime_texts(self.prog, t, want) else { return false };
         if !self.apart_in_lifetimes(t, want) { return false; }
         let caller = self.prog.sigs.get(self.rg.base as usize).and_then(|sig| sig.regions.as_deref());
         let bound = |l: &str| l != "'static" && l != "'_" && !caller.is_some_and(|sig| sig.lts.iter().any(|s| s == l));
@@ -1935,11 +1935,8 @@ impl Cx<'_> {
             Stmt::Expr(..) => false,
         })) { return None; }
         let (loc, ty) = self.lookup(name)?;
-        let ty = match ty {
-            Ty::Ref(_, inner @ Ty::Dyn(_)) | Ty::Box(inner @ Ty::Dyn(_)) if reborrow => Ty::Ref(false, inner),
-            Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => ty,
-            _ => return None,
-        };
+        let inner @ Ty::Dyn(_) = dyn_owner_inner(self.prog, ty)? else { return None };
+        let ty = if reborrow { Ty::Ref(false, intern(inner)) } else { ty };
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
     }
@@ -1951,7 +1948,7 @@ impl Cx<'_> {
     /// All arguments must agree on a single instantiation of the callee's lifetimes.
     fn callee_dyn_instance(&mut self, id: u32, t: Ty, want: Ty, bindings: &mut Vec<(&'static str, &'static str)>, sp: Sp, args: &[&Expr], slot: usize, skip: usize) -> bool {
         let t = match (want, t) { (Ty::Ref(false, _), Ty::Ref(true, inner)) => Ty::Ref(false, inner), _ => t };
-        let Some((pattern, actual)) = dyn_lifetime_texts(want, t) else { return false };
+        let Some((pattern, actual)) = dyn_lifetime_texts(self.prog, want, t) else { return false };
         let prog = self.prog;
         let Some(regions) = prog.sigs[id as usize].regions.as_deref() else { return false };
         let bound = |l: &str| regions.lts.iter().any(|n| n == l);
@@ -2053,10 +2050,7 @@ impl Cx<'_> {
     /// selected impl accepts every choice. An argument already passed as a trait
     /// object has a fixed (possibly unnamed) lifetime.
     fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<(Ty, Option<Vec<Option<usize>>>)> {
-        let obj = match target {
-            Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) => s,
-            _ => return None,
-        };
+        let Ty::Dyn(obj) = dyn_owner_inner(self.prog, target)? else { return None };
         let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return None };
         let (lifetimes, types) = args.split_at(args.iter().take_while(|l| l.starts_with('\'')).count());
         if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) { return None; }
@@ -2072,10 +2066,22 @@ impl Cx<'_> {
         if lifetimes.iter().any(|&l| l != "'_") { return None; }
         // The inferred expression type may already include the destination coercion.
         let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
-        let concrete = match (target, source_ty) {
-            (Ty::Ref(_, _), Some(Ty::Ref(_, t))) | (Ty::Box(_), Some(Ty::Box(t))) if !matches!(t, Ty::Dyn(_)) => *t,
-            _ => return None,
-        };
+        let concrete = source_ty.filter(|&ty| same_dyn_owner(self.prog, target, ty)
+                || matches!((target, ty), (Ty::Ref(false, _), Ty::Ref(true, _))))
+            .and_then(|ty| dyn_owner_inner(self.prog, ty)).filter(|ty| !matches!(ty, Ty::Dyn(_)))
+            .or_else(|| {
+                // The annotation can erase the argument of Rc::new or Arc::new
+                // in inference. Their sole argument is the original concrete value.
+                let Expr::Call(path, args) = source else { return None; };
+                let [value] = args.as_slice() else { return None; };
+                let (callee, _) = self.callee(path)?;
+                let prog = self.prog;
+                let item = prog.item_of.get(callee as usize).copied().flatten()?;
+                let sig = prog.sigs.get(callee as usize)?;
+                (item >= prog.prelude_from
+                    && prog.names[callee as usize].rsplit("::").next() == Some("new")
+                    && same_dyn_owner(prog, target, sig.ret)).then(|| self.peek(value)).flatten()
+            })?;
         let mut type_args = Vec::with_capacity(types.len());
         for arg in types {
             let Ok(Expr::Cast(_, ty)) = crate::parse::parse_expr(&format!("0 as {arg}")) else { return None };
@@ -2084,7 +2090,8 @@ impl Cx<'_> {
         }
         let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, name, (!types.is_empty()).then_some(type_args.as_slice())) else { return None };
         let Some(head) = clause.head.as_ref() else { return None };
-        if head.trait_lts.is_empty() || !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
+        if !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
+        if head.trait_lts.is_empty() && head.trait_args.iter().all(Vec::is_empty) { return None; }
         let source_slots = local.and_then(|(loc, ty)| {
             let offset = usize::from(matches!(ty, Ty::Ref(..)));
             let slots = self.rg.locals.get(&loc)?.get(offset..)?;
@@ -2094,35 +2101,80 @@ impl Cx<'_> {
             if region == regionck::STATIC { return Some("'static"); }
             self.rg.lts.iter().position(|&lt| lt == region).and_then(|i| self.rg.lt_names.get(i)).map(String::as_str)
         };
+        let fixed_region = |code| {
+            if code == crate::types::R_STATIC { return Some("'static"); }
+            let position = head.self_slots.iter().position(|&l| l == code)?;
+            let source = source_slots?;
+            let region = source[position];
+            if head.self_slots.iter().zip(source).any(|(&lt, &actual)| lt == code && actual != region) { return None; }
+            names(region)
+        };
         let mut params = Vec::with_capacity(head.trait_lts.len() + types.len());
         let mut groups = Vec::with_capacity(head.trait_lts.len());
-        for (slot, &code) in head.trait_lts.iter().enumerate() {
-            if code == crate::types::R_STATIC {
-                params.push("'static");
-                groups.push(None);
-            } else if let Some(position) = head.self_slots.iter().position(|&l| l == code) {
-                let source = source_slots?;
-                let region = source[position];
-                if head.self_slots.iter().zip(source).any(|(&lt, &actual)| lt == code && actual != region) { return None; }
-                params.push(names(region)?);
-                groups.push(None);
+        let mut selected = Vec::<(u8, usize)>::new();
+        let mut fixed = Vec::new();
+        let mut changed = false;
+        let mut bind = |name, code| {
+            let actual = match fixed_region(code) {
+                Some(actual) => actual,
+                None if head.self_slots.contains(&code) => return None,
+                None => name,
+            };
+            if name != "'_" && actual != name { return None; }
+            let group = if actual == "'_" {
+                if code as usize >= head.lts.len()
+                    || head.outlives.iter().any(|&(a, b)| a == code || b == code)
+                    || head.ty_outlives.iter().any(|&(_, b)| b == code)
+                    || fixed.iter().any(|&(c, _)| c == code)
+                {
+                    return None;
+                }
+                let slot = groups.len();
+                Some(selected.iter().find(|&&(c, _)| c == code).map_or(slot, |&(_, group)| group))
             } else {
-                let selectable = (code as usize) < head.lts.len()
-                    && !head.outlives.iter().any(|&(a, b)| a == code || b == code)
-                    && !head.ty_outlives.iter().any(|&(_, b)| b == code)
-                    && !head.trait_args.iter().flatten().any(|&lt| lt == code);
-                if !selectable { return None; }
-                params.push("'_");
-                groups.push(Some(head.trait_lts[..slot].iter().position(|&x| x == code).unwrap_or(slot)));
+                if selected.iter().any(|&(c, _)| c == code)
+                    || fixed.iter().any(|&(c, expected)| c == code && expected != actual)
+                {
+                    return None;
+                }
+                fixed.push((code, actual));
+                None
+            };
+            if group == Some(groups.len()) { selected.push((code, groups.len())); }
+            groups.push(group);
+            Some(actual)
+        };
+        for &code in &head.trait_lts {
+            let actual = bind("'_", code)?;
+            changed |= actual != "'_";
+            params.push(actual.to_string());
+        }
+        for (i, ty) in types.iter().enumerate() {
+            let spans: Vec<_> = type_lifetime_spans(ty, true).collect();
+            if spans.is_empty() { params.push((*ty).to_string()); continue; }
+            let codes = head.trait_args.get(i)?;
+            if spans.len() != codes.len() || dyn_reference_lifetime_pairs(ty, ty).is_none() { return None; }
+            let mut written = String::new();
+            let mut from = 0;
+            for ((_, range, name), &code) in spans.into_iter().zip(codes) {
+                let actual = bind(name, code)?;
+                if actual == name { continue; }
+                written.push_str(&ty[from..range.start]);
+                written.push(' ');
+                written.push_str(actual);
+                written.push(' ');
+                from = range.end;
+                changed = true;
             }
+            written.push_str(&ty[from..]);
+            params.push(written);
         }
         let inferred = groups.iter().any(Option::is_some).then_some(groups);
-        if params.iter().all(|&p| p == "'_") { return Some((target, inferred)); }
-        params.extend(types.iter().copied());
+        if !changed { return Some((target, inferred)); }
         let suffix = &obj[crate::types::dyn_autos(obj).0.len()..];
         let text = crate::parse::norm_tokens(&format!("{name}<{}>{suffix}", params.join(",")))?;
-        let inner = intern(Ty::Dyn(crate::types::intern_str(&text)));
-        let written = match target { Ty::Ref(m, _) => Ty::Ref(m, inner), Ty::Box(_) => Ty::Box(inner), _ => return None };
+        let inner = Ty::Dyn(crate::types::intern_str(&text));
+        let written = replace_dyn_owner_inner(self.prog, target, inner)?;
         Some((written, inferred))
     }
 
@@ -2131,10 +2183,10 @@ impl Cx<'_> {
         let Some((actual, groups)) = self.dyn_coercion_lifetimes(e, t) else { return false; };
         let Some(groups) = groups else { return actual == want; };
         if !self.elided_dyn_instance(actual, want) { return false; }
-        let Some((pattern, _)) = dyn_lifetime_texts(want, actual) else { return false; };
+        let Some((pattern, _)) = dyn_lifetime_texts(self.prog, want, actual) else { return false; };
         let Some((_, args)) = dyn_type_arguments(pattern) else { return false; };
-        let slots = args.iter().take_while(|arg| arg.starts_with('\'')).count();
-        slots == groups.len() && groups.iter().enumerate().all(|(slot, group)| group.is_none_or(|group| args[slot] == args[group]))
+        let desired: Vec<_> = dyn_argument_regions(&args, &args).into_iter().map(|(_, expected, _)| expected).collect();
+        desired.len() == groups.len() && groups.iter().enumerate().all(|(slot, group)| group.is_none_or(|group| desired[slot] == desired[group]))
     }
 
     /// Whether got is a trait object type that elides the lifetimes want names, and want's are the fn's own (its or
@@ -2142,14 +2194,21 @@ impl Cx<'_> {
     /// body is one inference picks). Not a binder's of want's own (`dyn for<'b> Fn(&'b u8, &'b u8)`)
     #[cold]
     pub fn elided_dyn_instance(&self, got: Ty, want: Ty) -> bool {
-        let Some((want, got)) = dyn_lifetime_texts(want, got) else { return false };
+        let Some((want, got)) = dyn_lifetime_texts(self.prog, want, got) else { return false };
         let Some((wanted_name, wanted)) = dyn_type_arguments(want) else { return false };
         let Some((given_name, given)) = dyn_type_arguments(got) else { return false };
         let (wl, wt) = wanted.split_at(wanted.iter().take_while(|s| s.starts_with('\'')).count());
         let (gl, gt) = given.split_at(given.iter().take_while(|s| s.starts_with('\'')).count());
-        if wanted_name != given_name || wt != gt || wl.is_empty() || (!gl.is_empty() && gl.len() != wl.len()) || gl.iter().zip(wl).any(|(&given, &want)| given != "'_" && given != want) { return false; }
+        if wanted_name != given_name || wt.len() != gt.len() || (!gl.is_empty() && gl.len() != wl.len())
+            || wt.iter().zip(gt).any(|(expected, given)| expected != given && dyn_reference_lifetime_pairs(expected, given).is_none())
+        {
+            return false;
+        }
         let own = self.prog.sigs.get(self.rg.base as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[]);
-        wl.iter().all(|&l| l == "'static" || own.iter().any(|n| n == l))
+        let pairs = dyn_argument_regions(&wanted, &given);
+        !pairs.is_empty() && pairs.into_iter().all(|(_, expected, given)| {
+            expected == given || given == "'_" && (expected == "'static" || own.iter().any(|n| n == expected))
+        })
     }
 
     /// Whether two types differ only in the lifetimes their names show (`dyn Foo<Bar = &'a u32>` and `.. &'static u32>`)
@@ -3693,7 +3752,7 @@ impl Cx<'_> {
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
                     let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
-                    let stable_dyn = matches!(ty, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
+                    let stable_dyn = matches!(dyn_owner_inner(self.prog, ty), Some(Ty::Dyn(_)))
                         && match pat_mut(pat) {
                             Some(false) => true,
                             Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
@@ -4870,8 +4929,41 @@ fn dyn_local_may_change(statements: &[Stmt], name: &str) -> bool {
     })
 }
 
+fn dyn_owner_inner(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Ref(_, inner) | Ty::Box(inner) => Some(*inner),
+        Ty::Struct(s) if prog.is_prelude_rc(prog.base_of(s)) => prog.structs[s as usize].args.first().copied(),
+        _ => None,
+    }
+}
+
+fn same_dyn_owner(prog: &crate::program::Program, a: Ty, b: Ty) -> bool {
+    match (a, b) {
+        (Ty::Ref(m, _), Ty::Ref(n, _)) => m == n,
+        (Ty::Box(_), Ty::Box(_)) => true,
+        (Ty::Struct(a), Ty::Struct(b)) => {
+            let base = prog.base_of(a);
+            base == prog.base_of(b) && prog.is_prelude_rc(base)
+        }
+        _ => false,
+    }
+}
+
+fn replace_dyn_owner_inner(prog: &crate::program::Program, owner: Ty, inner: Ty) -> Option<Ty> {
+    match owner {
+        Ty::Ref(m, _) => Some(Ty::Ref(m, intern(inner))),
+        Ty::Box(_) => Some(Ty::Box(intern(inner))),
+        Ty::Struct(s) if prog.is_prelude_rc(prog.base_of(s)) => {
+            let mut args = prog.structs[s as usize].args.clone();
+            *args.first_mut()? = inner;
+            prog.instantiate(prog.base_of(s), args).ok().map(Ty::Struct)
+        }
+        _ => None,
+    }
+}
+
 /// Pair the represented trait-object types without allocating formatted names for ordinary calls.
-fn dyn_lifetime_texts(mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
+fn dyn_lifetime_texts(prog: &crate::program::Program, mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
     loop {
         match (pat, value) {
             (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => {
@@ -4879,8 +4971,11 @@ fn dyn_lifetime_texts(mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'sta
                 let (value, actual_send, actual_sync) = crate::types::dyn_autos(v);
                 return ((!send || actual_send) && (!sync || actual_sync)).then_some((pattern, value));
             }
-            (Ty::Ref(m, p), Ty::Ref(n, v)) | (Ty::Ptr(m, p), Ty::Ptr(n, v)) if m == n => { pat = *p; value = *v; }
-            (Ty::Box(p), Ty::Box(v)) => { pat = *p; value = *v; }
+            (Ty::Ptr(m, p), Ty::Ptr(n, v)) if m == n => { pat = *p; value = *v; }
+            (a, b) if same_dyn_owner(prog, a, b) => {
+                pat = dyn_owner_inner(prog, a)?;
+                value = dyn_owner_inner(prog, b)?;
+            }
             _ => return None,
         }
     }
@@ -4908,6 +5003,10 @@ fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
 /// A lifetime's position in the type with whitespace and lifetimes removed distinguishes
 /// a written lifetime at one reference from an elided lifetime at another.
 fn lifetime_positions(x: &str, elide_references: bool) -> impl Iterator<Item = (usize, &str)> {
+    type_lifetime_spans(x, elide_references).map(|(position, _, name)| (position, name))
+}
+
+fn type_lifetime_spans(x: &str, elide_references: bool) -> impl Iterator<Item = (usize, std::ops::Range<usize>, &str)> {
     let mut it = x.char_indices().peekable();
     let mut position = 0;
     std::iter::from_fn(move || {
@@ -4919,13 +5018,13 @@ fn lifetime_positions(x: &str, elide_references: bool) -> impl Iterator<Item = (
                     it.next();
                     end = at + d.len_utf8();
                 }
-                return Some((position, &x[i..end]));
+                return Some((position, i..end, &x[i..end]));
             }
             if !c.is_whitespace() { position += 1; }
             if elide_references && c == '&' {
                 while it.peek().is_some_and(|&(_, c)| c.is_whitespace()) { it.next(); }
                 if !it.peek().is_some_and(|&(_, c)| c == '\'') {
-                    return Some((position, "'_"));
+                    return Some((position, i + 1..i + 1, "'_"));
                 }
             }
         }
@@ -5003,7 +5102,7 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
                 // the position of static, inferred and repeated trait arguments.
                 if ls.contains(&code) {
                     let Some(&ty) = sig.params.get(idx) else { return false };
-                    let Some((pat, _)) = dyn_lifetime_texts(ty, ty) else { return false };
+                    let Some((pat, _)) = dyn_lifetime_texts(cx.prog, ty, ty) else { return false };
                     let name = r.lts[code as usize].as_str();
                     let Some((_, params)) = dyn_type_arguments(pat) else { return false };
                     let positions = dyn_argument_regions(&params, &params).into_iter()
@@ -5027,12 +5126,10 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
 }
 
 /// Instantiate the trait lifetimes in the call's output with the same arguments as its inputs.
-fn dyn_call_result(t: Ty, bindings: &[(&str, &str)]) -> Ty {
+fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &str)]) -> Ty {
     if bindings.is_empty() { return t; }
     match t {
-        Ty::Ref(m, p) => Ty::Ref(m, intern(dyn_call_result(*p, bindings))),
-        Ty::Ptr(m, p) => Ty::Ptr(m, intern(dyn_call_result(*p, bindings))),
-        Ty::Box(p) => Ty::Box(intern(dyn_call_result(*p, bindings))),
+        Ty::Ptr(m, p) => Ty::Ptr(m, intern(dyn_call_result(prog, *p, bindings))),
         Ty::Dyn(s) => {
             let mut text = String::new();
             let mut start = 0;
@@ -5047,6 +5144,11 @@ fn dyn_call_result(t: Ty, bindings: &[(&str, &str)]) -> Ty {
             text.push_str(&s[start..]);
             Ty::Dyn(crate::types::intern_str(&text))
         }
-        _ => t,
+        _ => {
+            let Some(inner) = dyn_owner_inner(prog, t) else { return t };
+            let replacement = dyn_call_result(prog, inner, bindings);
+            if replacement == inner { return t; }
+            replace_dyn_owner_inner(prog, t, replacement).unwrap_or(t)
+        },
     }
 }

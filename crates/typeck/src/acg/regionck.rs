@@ -3640,6 +3640,9 @@ impl Cx<'_> {
             return;
         }
         let Some((loc, t)) = self.lookup(name) else { return };
+        if ann.is_some() {
+            self.rg_constrain_dyn_local(init, t, epos(init));
+        }
         let prog = self.prog;
         let fn_item_init = self.fn_item(super::strip_paren(init)).is_some();
         let mut ann_codes: Option<Vec<u8>> = None;
@@ -5234,10 +5237,38 @@ impl Cx<'_> {
             self.rg.ret_sps.push(sp);
         }
         let e0 = self.rg.edges.len();
+        self.rg_constrain_dyn_local(e, t, sp);
         self.rg.flow(prog, et, t, &tr, &rt, sp);
         let e1 = self.rg.edges.len();
         if e1 > e0 {
             self.rg.ret_edges.push((e0, e1));
+        }
+    }
+
+    /// An annotation or return type constrains the same trait argument region
+    /// that a generic call uses. The object bound's region is tracked separately.
+    fn rg_constrain_dyn_local(&mut self, e: &Expr, want: Ty, sp: Sp) {
+        if self.rg.dyn_inference_groups.is_empty() { return; }
+        let Some((loc, ty)) = self.dyn_input(e) else { return };
+        let Some(groups) = self.dyn_inference_groups(loc).map(<[_]>::to_vec) else { return };
+        let Some((expected, _)) = super::dyn_lifetime_texts(self.prog, want, ty) else { return };
+        let Some((_, args)) = super::dyn_type_arguments(expected) else { return };
+        for (position, name, _) in super::dyn_argument_regions(&args, &args) {
+            let Some(slot) = groups.get(position).copied().flatten() else { continue };
+            let named = match name {
+                "'static" => Some(STATIC),
+                "'_" => None,
+                _ => self.rg.lt_names.iter().position(|l| l == name).and_then(|i| self.rg.lts.get(i).copied()),
+            };
+            let Some(named) = named else { continue };
+            let actual = self.rg.dyn_lifetimes.iter().find(|&&(bound, pos, _)| bound == loc && pos == slot)
+                .map(|&(_, _, region)| region).unwrap_or_else(|| {
+                    let region = self.rg.var();
+                    self.rg.dyn_lifetimes.push((loc, slot, region));
+                    region
+                });
+            self.rg.edge(named, actual, sp);
+            self.rg.edge(actual, named, sp);
         }
     }
 
@@ -5254,7 +5285,7 @@ impl Cx<'_> {
             let Some(ty) = local.map(|l| l.1).or_else(|| tree.and_then(|t| t.0)).or_else(|| self.peek(arg)) else { continue };
             let formal = sig.params[index];
             let ty = match (formal, ty) { (Ty::Ref(false, _), Ty::Ref(true, t)) => Ty::Ref(false, t), _ => ty };
-            let Some((pat, actual)) = super::dyn_lifetime_texts(formal, ty) else { continue };
+            let Some((pat, actual)) = super::dyn_lifetime_texts(self.prog, formal, ty) else { continue };
             let Some((tr, pattern)) = super::dyn_type_arguments(pat) else { continue };
             let Some((other, values)) = super::dyn_type_arguments(actual) else { continue };
             if tr != other { continue; }

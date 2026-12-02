@@ -1177,8 +1177,9 @@ impl Cx<'_> {
             };
             self.at(err_pos(e), m)
         })?;
-        if let Some(want @ (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))) = expected
-            && t != want && matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
+        if let Some(want) = expected && t != want
+            && matches!(super::dyn_owner_inner(self.prog, want), Some(Ty::Dyn(_)))
+            && matches!(super::dyn_owner_inner(self.prog, t), Some(Ty::Dyn(_)))
             && self.inferred_dyn_coercion_matches(e, t, want)
         {
             return Ok((v, want));
