@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796238351517,
+  "lastUpdate": 1796238356511,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -231635,6 +231635,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b68da5bbef6f9fe76230763159acb2c0aff98429"
         },
         "date": 1796236767421,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2038,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 109,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b54fcc21596009c2b0e17c252f1a355cbd9862f2",
+          "message": "serde_core checks clean: HRTB closures, V::Value inference, crate-prefixed trait paths (#259) (#654)\n\n* serde_core checks clean: HRTB bounds of closures, V::Value of a method generic, crate-prefixed trait paths (#259)\n\n- Insts::request: a closure's instance does not re-ask its enclosing fn's\n  higher-ranked bounds (`.map(Wrapping)` in `impl<'de, T> Deserialize<'de>`)\n- ast_infer: a bound method on a placeholder solves the method's own\n  generics from its arguments, so `Result<V::Value, _>` resolves through\n  the impl instead of defaulting to `()` (`Range<()>`)\n- strip_mods_p: a crate-prefixed trait name (`serde_core__de__Expected`)\n  is not a module, so `Expected::fmt(self, f)` on `dyn Expected` keeps\n  its vtable route\n- `{}`/`{:?}` of `dyn Tr` call the user's `impl Display/Debug for dyn Tr`\n- prelude: `Cow::clone` keeping the variant (inherent: Clone is gated)\n- tests: zago fixture serde-shapes, acg dyn_display_impl / cow_clone\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Match dynamic formatters to the full receiver type\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T18:57:32Z",
+          "tree_id": "3e669768707b5b1d7b1a697dd5d855a5069ba99f",
+          "url": "https://github.com/mizchi/zust/commit/b54fcc21596009c2b0e17c252f1a355cbd9862f2"
+        },
+        "date": 1796238355743,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
