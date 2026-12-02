@@ -321,7 +321,9 @@ fn unused_parens_in_a_library_and_not_in_dependencies() {
     let e = s.build_workspace(&[spec("lib", true, &[])], &out).err().unwrap_or_default();
     assert!(e.contains("lib.rs:3:13: unnecessary parentheses around assigned value"), "{e}");
     s.build_workspace(&[spec("dep", true, &[]), spec("main", false, &["dep"])], &out).unwrap();
-    assert_eq!(run(&out.join("main"), &dir, 0).0, "2\n");
+    let (stdout, stderr, code) = run(&out.join("main"), &dir, 0);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "2\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

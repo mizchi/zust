@@ -176,6 +176,29 @@ impl Cx<'_> {
                         return Ok(Some((v, t)));
                     }
                 }
+                if let (Ty::Struct(es), "join", [separator]) = (elem, name.as_str(), &mc_args[..])
+                    && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es))
+                    && let Some(&inner) = self.prog.structs[es as usize].args.first()
+                {
+                    let contents = self.make_fat_v(base, len);
+                    let contents_ty = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    let one_ty = Ty::Ref(false, intern(inner));
+                    let slice_ty = Ty::Ref(false, intern(Ty::Slice(intern(inner))));
+                    let expected = match self.peek(separator) {
+                        Some(Ty::Ref(true, _)) => None,
+                        Some(Ty::Ref(false, Ty::Slice(i))) if **i == inner => Some(slice_ty),
+                        _ if matches!(strip_paren(separator), Expr::Ref(true, _)) => None,
+                        _ => Some(one_ty),
+                    };
+                    let (value, ty) = self.expr(separator, expected)?;
+                    let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
+                    let value = match ty {
+                        Ty::Ref(false, i) if *i == inner => self.make_fat(value, 1),
+                        Ty::Ref(false, Ty::Slice(i)) if **i == inner => value,
+                        _ => return err(SP, format!("invalid separator type for slice join: `{}`", self.prog.tn(ty))),
+                    };
+                    return self.call_named("__exr_join_cow", vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
+                }
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
                     Ty::Struct(es) if self.prog.structs[es as usize].name == "String" => "__exr_join_string",
@@ -959,9 +982,38 @@ impl Cx<'_> {
 
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
-        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
+        let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
+        let mutable = mc_name == "as_mut";
+        if mc_name == "as_ref" || mutable && matches!(pt, Ty::Ptr(true, _)) {
+            let lifetimes = mc_tf.iter().filter(|arg| matches!(arg, GArg::Lifetime(_))).count();
+            let extra = mc_tf.len() - lifetimes;
+            if extra > 0 {
+                let args = if extra == 1 { "argument was" } else { "arguments were" };
+                return err(span.at, format!("method takes 0 generic arguments but {extra} generic {args} supplied (E0107)"));
+            }
+            if lifetimes > 1 {
+                return err(span.at, format!("method takes 1 lifetime argument but {lifetimes} lifetime arguments were supplied (E0107)"));
+            }
+            if !mc_args.is_empty() {
+                return err(SP, format!("`{mc_name}` takes no arguments"));
+            }
+            self.check_unsafe_op(mc_name, span.at)?;
+            let (value, mut ty) = self.expr(mc_recv, Some(pt))?;
+            let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
+            while let Ty::Ref(_, inner) = ty {
+                ty = *inner;
+                if !ty.is_fat() {
+                    value = self.b.ins().load(PTR, mf(), value, 0);
+                }
+            }
+            // Only the data pointer determines nullness of a pointer to a DST.
+            let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
+            let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
+            let referent = Ty::Ref(mutable, intern(elem));
+            return self.option_if(value, referent, null).map(Some);
+        }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
         if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
