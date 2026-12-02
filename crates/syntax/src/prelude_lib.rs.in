@@ -4983,7 +4983,14 @@ impl Formatter {
             s.push_str(prefix);
         }
         if self.zero {
-            let mut n = s.len() + buf.len();
+            let mut n = buf.len() + usize::from(!is_nonnegative || self.plus);
+            if self.alt {
+                for &byte in prefix.as_bytes() {
+                    if byte & 0xC0 != 0x80 {
+                        n += 1;
+                    }
+                }
+            }
             while n < self.width {
                 s.push('0');
                 n += 1;
