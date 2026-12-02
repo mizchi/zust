@@ -318,6 +318,109 @@ impl Cx<'_> {
             && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
     }
 
+    /// `a.eq(&r)` / `a.ne(&r)` / `a.partial_cmp(&r)` of a struct of the program with `impl PartialEq<R> for S` /
+    /// `impl PartialOrd<R> for S` beside its own (bytes' `other.partial_cmp(self)` of `impl PartialOrd<BytesMut> for
+    /// Vec<u8>`): that impl's function, `S::<PartialOrd<R>>::partial_cmp`, which `==` / `<` pick (peq / pord) and the
+    /// method's name alone does not. The argument is `&R` as it is (no autoref, unlike an operand's), so of `impl
+    /// PartialOrd<str>` and `impl<T: ?Sized> PartialOrd<&T>` an `&str` picks the first
+    fn rhs_cmp_method(&mut self, e: &Expr) -> R<Option<V>> {
+        let Expr::MethodCall(recv, method, gargs, margs, _) = e else { return Ok(None) };
+        let tr = match method.as_str() {
+            "eq" | "ne" => "PartialEq",
+            "partial_cmp" => "PartialOrd",
+            _ => return Ok(None),
+        };
+        let fs = if tr == "PartialEq" { &self.prog.peq } else { &self.prog.pord };
+        if fs.is_empty() || margs.len() != 1 || !gargs.is_empty() {
+            return Ok(None);
+        }
+        let Some(rt0) = self.peek(recv) else { return Ok(None) };
+        let st = match rt0 {
+            Ty::Ref(_, Ty::Ref(..)) => return Ok(None),
+            Ty::Ref(_, i) => *i,
+            t => t,
+        };
+        let Ty::Struct(sid) = st else { return Ok(None) };
+        let comparison_trait = |name: &str| {
+            name.split('<').next().and_then(|base| base.trim().rsplit("::").next()) == Some(tr)
+        };
+        if let Some(explicit) = self.explicit_traits.get(&(e as *const Expr as usize)) {
+            if !comparison_trait(explicit) { return Ok(None); }
+        } else if let Some(id) = self.prog.method(sid, method)
+            && !self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(comparison_trait)
+        {
+            return Ok(None);
+        }
+        // (of `&x`, x's own type: the inference unified the argument with the plain impl's `&S`)
+        // (and of a local, its binding's: `other.partial_cmp(self)` in `impl PartialOrd<BytesMut> for Vec<u8>`)
+        // (and through `*`: `self.partial_cmp(*other)` / `(&**other)` of `other: &&T`)
+        fn own_ty(this: &Cx<'_>, x: &Expr, depth: u32) -> Option<Ty> {
+            match strip_paren(x) {
+                Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => this.lookup(&p.segs[0].name).map(|l| l.1).or_else(|| this.peek(x)),
+                Expr::Ref(mutable, i) if depth < 8 => own_ty(this, i, depth + 1).map(|t| Ty::Ref(*mutable, intern(t))),
+                Expr::Unary(op, i, _) if op == "*" && depth < 8 => match own_ty(this, i, depth + 1)? {
+                    Ty::Ref(_, t) | Ty::Box(t) => Some(*t),
+                    _ => this.peek(x),
+                },
+                x => this.peek(x),
+            }
+        }
+        let at = own_ty(self, &margs[0], 0);
+        let Some(Ty::Ref(_, rhs)) = at else { return Ok(None) };
+        if *rhs == st || self.prog.has_param(*rhs) || self.prog.has_param(st) {
+            return Ok(None);
+        }
+        // (a type parameter's placeholder on the right that a bound gives (`impl<'a, T: ?Sized> PartialOrd<&'a T> for
+        // Bytes where Bytes: PartialOrd<T>`'s `self.partial_cmp(&**other)`): it holds whatever T is, and the instance
+        // is not called, as `==`'s ph_cmp_bound)
+        if self.ph_cmp_bound(Ty::Ref(false, intern(st)), Ty::Ref(false, rhs), tr) {
+            if tr == "PartialEq" {
+                return Ok(Some((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool)));
+            }
+            if let Some(own) = self.prog.method(sid, "partial_cmp") {
+                let ret = self.prog.sigs[own as usize].ret;
+                let none = self.keep_expr(crate::parse::parse_expr("None")?);
+                return self.expr(none, Some(ret)).map(Some);
+            }
+        }
+        let prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let m = if tr == "PartialEq" { "eq" } else { "partial_cmp" };
+        let concrete = |f: &&u32| !self.prog.sigs[**f as usize].is_generic();
+        let pick = fs.iter().filter(concrete).chain(fs.iter().filter(|f| !concrete(f))).copied().find_map(|f| {
+            let n = &self.prog.names[f as usize];
+            if !n.starts_with(&prefix) || n.rsplit("::").next() != Some(m) {
+                return None;
+            }
+            let sig = &self.prog.sigs[f as usize];
+            let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { return None };
+            let mut sol = vec![None; sig.generics.len()];
+            if !(self.prog.match_ty(*ps, st, &mut sol) && self.prog.match_ty(*pr, *rhs, &mut sol)
+                && self.prog.refs_agree(*ps, st, 0) && self.prog.refs_agree(*pr, *rhs, 0))
+            {
+                return None;
+            }
+            sol.into_iter().collect::<Option<Vec<Ty>>>().map(|targs| (n.clone(), targs))
+        });
+        let Some((name, targs)) = pick else { return Ok(None) };
+        let custom_ne = if method == "ne" {
+            name.strip_suffix("::eq").and_then(|impl_name| {
+                self.prog.index.get(&format!("{impl_name}::ne")).map(|&id| self.prog.names[id as usize].clone())
+            })
+        } else { None };
+        // (the receiver borrowed, as the method's autoref does: a value is not moved)
+        let r = if matches!(rt0, Ty::Ref(..)) { &**recv } else { self.keep_expr(Expr::Ref(false, recv.clone())) };
+        let (la, _) = self.expr(r, None)?;
+        let Some(la) = la else { return Ok(Some((None, Ty::Never))) };
+        let (av, _) = self.expr(&margs[0], Some(Ty::Ref(false, rhs)))?;
+        let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
+        let (v, t) = self.call_named(custom_ne.as_deref().unwrap_or(&name), targs, &[(la, Ty::Ref(false, intern(st))), (av, Ty::Ref(false, rhs))], SP)?;
+        if method == "ne" && custom_ne.is_none() {
+            let Some(v) = v else { return Ok(Some((None, t))) };
+            return Ok(Some((Some(self.b.ins().bxor_imm_u(v, 1)), Ty::Bool)));
+        }
+        Ok(Some((v, t)))
+    }
+
     /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
     /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
     pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
@@ -731,6 +834,9 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if let Some(r) = self.rhs_cmp_method(e)? {
+            return Ok(r);
+        }
         // A receiver's autoref selects Index or IndexMut before the indexed place
         // is evaluated. Unsized outputs also need their reference representation.
         let mut root = strip_paren(recv);

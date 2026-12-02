@@ -1,0 +1,10 @@
+Some(Greater) Some(Greater) Some(Greater)
+false true true false
+Some(Less) Some(Equal)
+true false
+Some(Less) true
+2
+19 false
+false true
+5
+6 9
