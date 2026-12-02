@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796212164840,
+  "lastUpdate": 1796212170381,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -226481,6 +226481,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5707,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "16ebf32c274650524c00f7b09cc9dddb1654ab5c",
+          "message": "T0: chrono and getrandom check clean (C variadic calls, SystemTime::now, io::Error::from, AsRef<Path>, format-string captures) (#632)\n\n* Rename a format string's inline capture of a renamed const or static (`format!(\"{TZ}/{n}\")` in a crate's module)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* chrono: SystemTime::now, io::Error::from(ErrorKind), fs::symlink_metadata, Metadata::modified, AsRef<Path>, a block's use list of a shared variant\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* C variadic calls (getrandom's `libc::syscall`), slice::split_at_mut_checked, only #[macro_export] macros across crates\n\n- An extern fn declared with `...` takes arguments past its named ones. They are passed as they are, with rustc's\n  E0617 for a value C would promote (f32, bool, i8/i16/u8/u16) and for a fn item. Cranelift has no way to set al\n  (the number of xmm registers a variadic callee reads), so its calls go through a trampoline after the fn's code\n  (`mov al, 8; jmp f`); minclif already sets al on every call to a fn not its own.\n- A crate's macro_rules! reach other crates only with #[macro_export] (libc's own `cfg_if!` no longer shadows the\n  one getrandom imports).\n- `<[T]>::split_at_mut_checked`.\n\nProbes: getrandom 2 -> 0 errors, ahash 5 -> 3, jobserver 11 -> 8, parking_lot 12 -> 11. Two more rustc UI tests\npass.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Anonymous consts in fn bodies, std collection iterator types by path, KPI: the costs of the batch's gates\n\n- `const _` items in a fn body (a macro's size assertions, zerocopy's and ahash's) are lifted as they are: they name\n  nothing, and any number of them may be at the top. Before, each was renamed `___h<N>` by the first of the block's\n  name and two collided (\"duplicate definition of `___h41`\").\n- `hash_map::Iter<'a, K, V>`, `hash_map::{IterMut, IntoIter, Keys, Values, ValuesMut, Drain}`, `hash_set::{Iter,\n  IntoIter}`, `btree_map::{Iter, IterMut, IntoIter, Keys, Values, ValuesMut}`, `vec_deque::{Iter, IntoIter}`: the\n  prelude's types that the collections' methods give (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`).\n- `vec_deque::IntoIter::next_back` (`.rev()` of a VecDeque's `into_iter()`).\n- KPI: `From<ErrorKind> for io::Error` only for a program whose text names ErrorKind (the prelude's IoError names it\n  for every program that prints). The glob-variant pass reads a `use` list only after a type's name\n  (`use Item::{A, B}`), and tests the cheap substrings first.\n\nProbes: ahash 3 -> 1 error (zerocopy's), half 3 -> 1, ppv-lite86 3 -> 2, rand_chacha 4 -> 2.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* zerocopy impl headers check (anon const bodies, fn pointer qualifiers, occurs check); review round 1\n\nzerocopy:\n- `const _: () = unsafe { .. }` impls, and a body that is one block (a macro's `{{ .. }}`): its items are the\n  anonymous const's (`CastToWrapper` of unsafe_impl_for_transparent_wrapper!)\n- coherence: an occurs check in the impl-header unifier (`SizeEq<T>` beside `SizeEq<Wrapping<T>>`)\n- impls for fn pointer types that differ in `unsafe` or their ABI do not overlap (the header's qualifiers, which\n  the types do not keep); a bound no fn pointer type meets keeps a blanket impl apart from one for a fn pointer\n- first_env_capture without quadratic scans: the check of zerocopy went from 8 minutes to 3 seconds\n\nReview (PR #632):\n- a format string's capture is renamed only in a std format macro's format-string argument, and through a\n  block's import of the name first\n- a list import's name is shadowed by an item of a block inside its own\n- C variadic calls: the arguments past the named ones reach a call with struct arguments, and their `&mut` loans\n  last until the call; hash_sig keys the variadic flag\n- E0596 for a `&mut self` slice helper through a `&[T]`\n- `as_ref()` takes the bound of the parameter of the receiver's type; a program's own `String` is no std String\n  for AsRef\n- io::Error from a kind: one payload per kind; `?` brings the From impl\n- the AsRef<Path> and SystemTime tests no longer depend on /etc/hosts or the scheduler\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Trait bound message without zustc's mark of std types; no destructuring assignment in program.rs (parse test)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T11:43:13Z",
+          "tree_id": "4475c8c391687ddb3fd997e79d8f5a5f7f2ba13a",
+          "url": "https://github.com/mizchi/zust/commit/16ebf32c274650524c00f7b09cc9dddb1654ab5c"
+        },
+        "date": 1796212169391,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2034,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5708,
             "unit": "tests"
           }
         ]
