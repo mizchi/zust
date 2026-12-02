@@ -208,6 +208,7 @@ compile-fail	associated-type-bounds/suggest-removing-impl.rs
 check-pass	associated-type-bounds/supertrait-referencing-self.rs
 check-pass	associated-type-bounds/supertrait-referencing.rs
 check-pass	associated-type-bounds/supertrait-where-referencing-self.rs
+check-pass	associated-type-bounds/trait-params.rs
 check-pass	associated-type-bounds/traits-assoc-anonymized.rs
 check-pass	associated-type-bounds/traits-assoc-type-macros.rs
 check-pass	associated-type-bounds/type-alias.rs
@@ -1749,6 +1750,7 @@ compile-fail	compare-method/region-unrelated.rs
 compile-fail	compare-method/trait-bound-on-type-parameter.rs
 compile-fail	compare-method/traits-misc-mismatch-1.rs
 check-pass	compiletest-self-test/dir.with.dots/test.rs
+compile-fail	comptime/feature-gate-test.rs
 compile-fail	conditional-compilation/cfg-attr-invalid-predicate.rs
 check-pass	conditional-compilation/cfg-attr-multi-false.rs
 check-pass	conditional-compilation/cfg-attr-multi-true.rs
@@ -2135,6 +2137,7 @@ build-pass	consts/enclosing-scope-rule.rs
 compile-fail	consts/erroneous_type_in_const_return_value.rs
 compile-fail	consts/erroneous_type_in_promoted.rs
 compile-fail	consts/error-is-freeze.rs
+compile-fail	consts/gate-do-not-const-check.rs
 run-pass	consts/ice-48279.rs
 compile-fail	consts/ice-extra-args-fn-abi-issue-127423.rs
 check-pass	consts/ice-zst-static-access.rs
@@ -3079,12 +3082,14 @@ compile-fail	feature-gates/feature-gate-repr-simd.rs
 compile-fail	feature-gates/feature-gate-rust-preserve-none-cc.rs
 compile-fail	feature-gates/feature-gate-rust-tail-cc.rs
 compile-fail	feature-gates/feature-gate-rust_cold_cc.rs
+compile-fail	feature-gates/feature-gate-rustc-allow-const-fn-unstable.rs
 compile-fail	feature-gates/feature-gate-rustc-attrs-1.rs
 compile-fail	feature-gates/feature-gate-rustc_const_unstable.rs
 compile-fail	feature-gates/feature-gate-rustdoc_internals.rs
 compile-fail	feature-gates/feature-gate-shorter_tail_lifetimes.rs
 compile-fail	feature-gates/feature-gate-simd.rs
 compile-fail	feature-gates/feature-gate-staged_api.rs
+compile-fail	feature-gates/feature-gate-static_align.rs
 compile-fail	feature-gates/feature-gate-stmt_expr_attributes.rs
 check-pass	feature-gates/feature-gate-strict_provenance_lints.rs
 compile-fail	feature-gates/feature-gate-super-let.rs
@@ -3398,6 +3403,7 @@ compile-fail	generic-associated-types/parse/trait-path-type-error-once-implement
 compile-fail	generic-associated-types/parse/trait-path-types.rs
 check-pass	generic-associated-types/pointer_family.rs
 compile-fail	generic-associated-types/projection-bound-cycle-generic.rs
+compile-fail	generic-associated-types/projection-type-lifetime-mismatch.rs
 compile-fail	generic-associated-types/shadowing.rs
 compile-fail	generic-associated-types/static-lifetime-tip-with-default-type.rs
 run-pass	generic-associated-types/streaming_iterator.rs
@@ -3679,6 +3685,7 @@ check-pass	impl-trait/in-trait/early.rs
 compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
 check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
+check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
 check-pass	impl-trait/in-trait/lifetime-in-associated-trait-bound.rs
 compile-fail	impl-trait/in-trait/mismatched-where-clauses.rs
 compile-fail	impl-trait/in-trait/missing-lt-outlives-in-rpitit-114274.rs
@@ -3819,6 +3826,7 @@ check-pass	implied-bounds/implied-bounds-entailment-wf-vars-issue-114783-1.rs
 check-pass	implied-bounds/implied-bounds-entailment-wf-vars-issue-114783-2.rs
 check-pass	implied-bounds/implied-bounds-on-nested-references-plus-variance-2.rs
 compile-fail	implied-bounds/implied-bounds-on-nested-references-plus-variance-early-bound.rs
+compile-fail	implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs
 compile-fail	implied-bounds/implied-bounds-on-nested-references-plus-variance.rs
 compile-fail	implied-bounds/implied-bounds-on-trait-hierarchy-1.rs
 check-pass	implied-bounds/implied-bounds-on-trait-hierarchy-2.rs
@@ -7533,6 +7541,7 @@ compile-fail	rustdoc/cfg-rustdoc.rs
 compile-fail	rustdoc/check-doc-alias-attr-location.rs
 check-pass	rustdoc/doc-alias-use-item-list-stem.rs
 check-pass	rustdoc/doc-test-attr-pass.rs
+compile-fail	rustdoc/feature-gate-doc_primitive.rs
 check-pass	rustdoc/hidden-doc-associated-item.rs
 compile-fail	rustdoc/unterminated-doc-comment.rs
 compile-fail	self/arbitrary-self-types-dyn-incompatible.rs
@@ -8144,6 +8153,7 @@ compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
+compile-fail	suggestions/move-generic-to-trait-in-method-with-params.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_discontinuous_arities.rs
 compile-fail	suggestions/mut-ref-reassignment.rs
@@ -8372,6 +8382,7 @@ run-pass	threads-sendsync/trivial-message.rs
 run-pass	threads-sendsync/yield.rs
 run-pass	threads-sendsync/yield1.rs
 run-pass	threads-sendsync/yield2.rs
+compile-fail	tool-attributes/diagnostic_item.rs
 check-pass	tool-attributes/diagnostic_item2.rs
 compile-fail	tool-attributes/tool-attributes-misplaced-1.rs
 compile-fail	tool-attributes/tool-attributes-misplaced-2.rs
@@ -8411,7 +8422,11 @@ compile-fail	traits/associated_type_bound/116464-invalid-assoc-type-suggestion-i
 compile-fail	traits/associated_type_bound/assoc-type-bounds-with-the-same-name-with-lacking-generic-arg-148121.rs
 check-pass	traits/associated_type_bound/assoc-type-via-another-trait-issue-19479.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-1.rs
+run-pass	traits/associated_type_bound/check-trait-object-bounds-2-ok.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-2.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-4.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-5.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-6.rs
 check-pass	traits/associated_type_bound/hrtb-associated.rs
 check-pass	traits/associated_type_bound/impl-is-shadowed.rs
 check-pass	traits/associated_type_bound/issue-51446.rs
@@ -8479,6 +8494,7 @@ run-pass	traits/default-method/bound.rs
 run-pass	traits/default-method/macro.rs
 check-pass	traits/default-method/mut.rs
 check-pass	traits/default-method/nested-supertrait-method-in-default-body.rs
+compile-fail	traits/default-method/rustc_must_implement_one_of_gated.rs
 run-pass	traits/default-method/self.rs
 run-pass	traits/default-method/skip-default-method-if-normalization-fails.rs
 run-pass	traits/default-method/supertrait-method-in-default-body.rs

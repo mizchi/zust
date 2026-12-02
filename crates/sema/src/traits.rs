@@ -1628,7 +1628,7 @@ impl Cx<'_> {
                 }
                 for (n, x) in crate::ast_summary::assoc_bindings(part) {
                     let Ok(x) = self.p.resolve_g(&x, &[]) else { continue };
-                    for b in self.p.assoc_bounds.get(&(tr.to_string(), n.clone())).cloned().unwrap_or_default() {
+                    for b in self.p.assoc_bounds_of(tr, &n).cloned().unwrap_or_default() {
                         if let Some(pr) = pred_of(self.p, x, &b, &[]) {
                             if self.solve_pred(fuel - 1, &pr) == Ans::No {
                                 return Ans::No;
