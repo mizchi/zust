@@ -5245,6 +5245,48 @@ impl Cx<'_> {
         }
     }
 
+    pub(super) fn rg_named_dyn_region(&self, name: &str) -> Option<u32> {
+        match name {
+            "'static" => Some(STATIC),
+            "'_" => None,
+            _ => self.rg.lt_names.iter().position(|l| l == name).and_then(|i| self.rg.lts.get(i).copied()),
+        }
+    }
+
+    fn rg_dyn_inferred_slot(&mut self, loc: Loc, slot: usize) -> u32 {
+        if let Some(&(_, _, region)) = self.rg.dyn_lifetimes.iter().find(|&&(bound, pos, _)| bound == loc && pos == slot) {
+            return region;
+        }
+        let region = self.rg.var();
+        self.rg.dyn_lifetimes.push((loc, slot, region));
+        region
+    }
+
+    pub(super) fn rg_dyn_coercion_bounds(&mut self, bounds: &[(super::DynBoundRegion, super::DynBoundRegion)], loc: Option<Loc>, desired: &[&str], sp: Sp) {
+        use super::DynBoundRegion;
+        if bounds.is_empty() || !self.rg_on() { return; }
+        let mut implicit = Vec::new();
+        let mut resolve = |cx: &mut Self, region| {
+            match region {
+                DynBoundRegion::Known(region) => return region,
+                DynBoundRegion::Slot(slot) => {
+                    if let Some(loc) = loc { return cx.rg_dyn_inferred_slot(loc, slot); }
+                    if let Some(region) = desired.get(slot).and_then(|name| cx.rg_named_dyn_region(name)) { return region; }
+                }
+                DynBoundRegion::Hidden(_) => {}
+            }
+            if let Some(&(_, r)) = implicit.iter().find(|&&(other, _)| other == region) { return r; }
+            let r = cx.rg.var();
+            implicit.push((region, r));
+            r
+        };
+        for &(long, short) in bounds {
+            let a = resolve(self, long);
+            let b = resolve(self, short);
+            self.rg.edge(a, b, sp);
+        }
+    }
+
     /// An annotation or return type constrains the same trait argument region
     /// that a generic call uses. The object bound's region is tracked separately.
     fn rg_constrain_dyn_local(&mut self, e: &Expr, want: Ty, sp: Sp) {
@@ -5255,18 +5297,8 @@ impl Cx<'_> {
         let Some((_, args)) = super::dyn_type_arguments(expected) else { return };
         for (position, name, _) in super::dyn_argument_regions(&args, &args) {
             let Some(slot) = groups.get(position).copied().flatten() else { continue };
-            let named = match name {
-                "'static" => Some(STATIC),
-                "'_" => None,
-                _ => self.rg.lt_names.iter().position(|l| l == name).and_then(|i| self.rg.lts.get(i).copied()),
-            };
-            let Some(named) = named else { continue };
-            let actual = self.rg.dyn_lifetimes.iter().find(|&&(bound, pos, _)| bound == loc && pos == slot)
-                .map(|&(_, _, region)| region).unwrap_or_else(|| {
-                    let region = self.rg.var();
-                    self.rg.dyn_lifetimes.push((loc, slot, region));
-                    region
-                });
+            let Some(named) = self.rg_named_dyn_region(name) else { continue };
+            let actual = self.rg_dyn_inferred_slot(loc, slot);
             self.rg.edge(named, actual, sp);
             self.rg.edge(actual, named, sp);
         }

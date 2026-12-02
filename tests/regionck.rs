@@ -8547,6 +8547,10 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
     errors_at(&format!("{repeated}fn f(s: &S) {{ let x: &dyn T = s; take(x); }}\nfn main() {{}}"), &[], "fresh slots may unify");
     errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "fixed input slots remain independent");
 
+    let forwarded = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{forwarded}fn f(x: &dyn T) {{ let y = id(x); take(x, y); take(id(y), x); }}\nfn main() {{}}"), &[], "call results can forward an unnamed input lifetime");
+    errors_at(&format!("{forwarded}fn f(x: &dyn T, y: &dyn T) {{ let z = id(y); take(x, z); }}\nfn main() {{}}"), &[(4, "mismatched types")], "unrelated inputs keep distinct lifetimes across calls");
+
     let nested = "trait T<U> {}\nfn take<'a>(_: &dyn T<&'a u8>) {}\n";
     errors_at(&format!("{nested}fn f(x: &dyn T<&u8>) {{ take(x); }}\nfn main() {{}}"), &[], "a reference lifetime inside a trait argument");
     let static_nested = "trait T<U> {}\nfn take(_: &dyn T<&'static u8>) {}\n";
@@ -8577,6 +8581,12 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
     let nested = "trait T<U> {} struct S; impl<'a> T<(&'a u8, &'a u8)> for S {}\n";
     errors_at(&format!("{nested}fn f<'a>(s: &'a S) -> &'a dyn T<(&'a u8, &'a u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[], "equal inferred lifetimes in a tuple argument");
     errors_at(&format!("{nested}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<(&'a u8, &'b u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the impl equates lifetimes within the tuple argument");
+
+    let bounded = "trait T<'a, 'b> {} struct S; impl<'a: 'b, 'b> T<'a, 'b> for S {}\n";
+    errors_at(&format!("{bounded}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "equal lifetime arguments satisfy an impl's outlives bound");
+    errors_at(&format!("{bounded}fn f<'o, 'a: 'b, 'b>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the caller proves the impl's bound");
+    errors_at(&format!("{bounded}fn f<'o, 'a, 'b>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "may not live long enough")], "independent lifetimes do not prove the bound");
+    errors_at(&format!("{bounded}fn f<'a, 'b>() -> Box<dyn T<'a, 'b>> {{ Box::new(S) as Box<dyn T> }}\nfn main() {{}}"), &[(2, "may not live long enough")], "a direct unsizing proves the same bound");
 
     let static_arg = "trait T<U> {} struct S; impl T<&'static u8> for S {}\n";
     errors_at(&format!("{static_arg}fn f(s: &S) -> &dyn T<&'static u8> {{ let x: &dyn T<&u8> = s; x }}\nfn main() {{}}"), &[], "a fixed lifetime inside a trait type argument");

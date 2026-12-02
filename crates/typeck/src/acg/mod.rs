@@ -1927,6 +1927,11 @@ impl Cx<'_> {
                 _ => break,
             }
         }
+        if let Expr::Call(callee, args) = e && blocks.is_empty() {
+            let (origin, ty) = self.dyn_call_origin(callee, args)?;
+            let ty = if reborrow { Ty::Ref(false, intern(dyn_owner_inner(self.prog, ty)?)) } else { ty };
+            return Some((origin, ty));
+        }
         let Expr::Path(None, path) = e else { return None };
         let name = ident_of(path)?;
         if blocks.iter().any(|b| b.stmts.iter().any(|stmt| match stmt {
@@ -1939,6 +1944,35 @@ impl Cx<'_> {
         let ty = if reborrow { Ty::Ref(false, intern(inner)) } else { ty };
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
+    }
+
+    /// A returned trait argument can share its input's origin when every slot
+    /// has the same meaning in both types.
+    fn dyn_call_origin(&self, callee: &Expr, args: &[Expr]) -> Option<(Loc, Ty)> {
+        let (_, sig) = self.callee(callee)?;
+        let regions = sig.regions.as_deref()?;
+        let (output, _) = dyn_lifetime_texts(self.prog, sig.ret, sig.ret)?;
+        let (tr, out) = dyn_type_arguments(output)?;
+        let out_slots = dyn_argument_regions(&out, &out);
+        let named = |name: &str| regions.lts.iter().any(|lt| lt == name);
+        if !out_slots.iter().any(|&(_, name, _)| named(name))
+            || out_slots.iter().any(|&(_, name, _)| name != "'static" && !named(name))
+        {
+            return None;
+        }
+        for (param, arg) in sig.params.iter().zip(args) {
+            let Some((input, _)) = dyn_lifetime_texts(self.prog, *param, *param) else { continue };
+            let Some((input_tr, params)) = dyn_type_arguments(input) else { continue };
+            if tr != input_tr || params != out { continue; }
+            let Some((origin, arg_ty)) = self.dyn_input(arg) else { continue };
+            let arg_ty = match (*param, arg_ty) { (Ty::Ref(false, _), Ty::Ref(true, inner)) => Ty::Ref(false, inner), _ => arg_ty };
+            let Some((_, actual)) = dyn_lifetime_texts(self.prog, *param, arg_ty) else { continue };
+            let Some((_, actual)) = dyn_type_arguments(actual) else { continue };
+            let bindings = dyn_argument_regions(&out, &actual).into_iter().map(|(_, name, actual)| (name, actual)).collect::<Vec<_>>();
+            if bindings.len() != out_slots.len() { continue; }
+            return Some((origin, dyn_call_result(self.prog, sig.ret, &bindings)));
+        }
+        None
     }
 
     fn dyn_inference_groups(&self, root: Loc) -> Option<&[Option<usize>]> {
@@ -2046,10 +2080,9 @@ impl Cx<'_> {
         instantiated
     }
 
-    /// An elided trait argument can be chosen at a concrete unsizing site if the
-    /// selected impl accepts every choice. An argument already passed as a trait
-    /// object has a fixed (possibly unnamed) lifetime.
-    fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<(Ty, Option<Vec<Option<usize>>>)> {
+    /// Determine which trait arguments a concrete coercion can infer and record
+    /// the selected impl's requirements on those choices.
+    fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<DynCoercion> {
         let Ty::Dyn(obj) = dyn_owner_inner(self.prog, target)? else { return None };
         let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return None };
         let (lifetimes, types) = args.split_at(args.iter().take_while(|l| l.starts_with('\'')).count());
@@ -2061,7 +2094,7 @@ impl Cx<'_> {
             _ => None,
         };
         if let Some((root, _)) = self.dyn_input(source) && let Some(groups) = self.dyn_inference_groups(root) {
-            return Some((target, Some(groups.to_vec())));
+            return Some(DynCoercion { ty: target, groups: Some(groups.to_vec()), bounds: vec![] });
         }
         if lifetimes.iter().any(|&l| l != "'_") { return None; }
         // The inferred expression type may already include the destination coercion.
@@ -2123,7 +2156,6 @@ impl Cx<'_> {
             if name != "'_" && actual != name { return None; }
             let group = if actual == "'_" {
                 if code as usize >= head.lts.len()
-                    || head.outlives.iter().any(|&(a, b)| a == code || b == code)
                     || head.ty_outlives.iter().any(|&(_, b)| b == code)
                     || fixed.iter().any(|&(c, _)| c == code)
                 {
@@ -2169,24 +2201,49 @@ impl Cx<'_> {
             written.push_str(&ty[from..]);
             params.push(written);
         }
-        let inferred = groups.iter().any(Option::is_some).then_some(groups);
-        if !changed { return Some((target, inferred)); }
-        let suffix = &obj[crate::types::dyn_autos(obj).0.len()..];
-        let text = crate::parse::norm_tokens(&format!("{name}<{}>{suffix}", params.join(",")))?;
-        let inner = Ty::Dyn(crate::types::intern_str(&text));
-        let written = replace_dyn_owner_inner(self.prog, target, inner)?;
-        Some((written, inferred))
+        let bound_region = |code| {
+            if code == crate::types::R_STATIC { return Some(DynBoundRegion::Known(regionck::STATIC)); }
+            if let Some(&(_, group)) = selected.iter().find(|&&(c, _)| c == code) {
+                return Some(DynBoundRegion::Slot(group));
+            }
+            if let Some(&(_, name)) = fixed.iter().find(|&&(c, _)| c == code) {
+                return self.rg_named_dyn_region(name).map(DynBoundRegion::Known);
+            }
+            if let Some(position) = head.self_slots.iter().position(|&l| l == code) {
+                return source_slots?.get(position).copied().map(DynBoundRegion::Known);
+            }
+            ((code as usize) < head.lts.len()).then_some(DynBoundRegion::Hidden(code))
+        };
+        let bounds = head.outlives.iter().map(|&(long, short)| Some((bound_region(long)?, bound_region(short)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let groups = groups.iter().any(Option::is_some).then_some(groups);
+        let ty = if changed {
+            let suffix = &obj[crate::types::dyn_autos(obj).0.len()..];
+            let text = crate::parse::norm_tokens(&format!("{name}<{}>{suffix}", params.join(",")))?;
+            replace_dyn_owner_inner(self.prog, target, Ty::Dyn(crate::types::intern_str(&text)))?
+        } else {
+            target
+        };
+        Some(DynCoercion { ty, groups, bounds })
     }
 
-    fn inferred_dyn_coercion_matches(&self, e: &Expr, t: Ty, want: Ty) -> bool {
+    fn inferred_dyn_coercion_matches(&mut self, e: &Expr, t: Ty, want: Ty) -> bool {
         if !self.elided_dyn_instance(t, want) { return false; }
-        let Some((actual, groups)) = self.dyn_coercion_lifetimes(e, t) else { return false; };
-        let Some(groups) = groups else { return actual == want; };
-        if !self.elided_dyn_instance(actual, want) { return false; }
-        let Some((pattern, _)) = dyn_lifetime_texts(self.prog, want, actual) else { return false; };
-        let Some((_, args)) = dyn_type_arguments(pattern) else { return false; };
-        let desired: Vec<_> = dyn_argument_regions(&args, &args).into_iter().map(|(_, expected, _)| expected).collect();
-        desired.len() == groups.len() && groups.iter().enumerate().all(|(slot, group)| group.is_none_or(|group| desired[slot] == desired[group]))
+        let Some(DynCoercion { ty: actual, groups, bounds }) = self.dyn_coercion_lifetimes(e, t) else { return false; };
+        let mut desired = Vec::new();
+        if let Some(groups) = groups {
+            if !self.elided_dyn_instance(actual, want) { return false; }
+            let Some((pattern, _)) = dyn_lifetime_texts(self.prog, want, actual) else { return false; };
+            let Some((_, args)) = dyn_type_arguments(pattern) else { return false; };
+            desired = dyn_argument_regions(&args, &args).into_iter().map(|(_, expected, _)| expected).collect();
+            if desired.len() != groups.len() || groups.iter().enumerate().any(|(slot, group)| group.is_some_and(|group| desired[slot] != desired[group])) {
+                return false;
+            }
+        } else if actual != want {
+            return false;
+        }
+        self.rg_dyn_coercion_bounds(&bounds, None, &desired, value_pos(e));
+        true
     }
 
     /// Whether got is a trait object type that elides the lifetimes want names, and want's are the fn's own (its or
@@ -3758,9 +3815,8 @@ impl Cx<'_> {
                             Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
                             None => false,
                         };
-                    let (ty, dyn_groups) = if stable_dyn {
-                        self.dyn_coercion_lifetimes(init, ty).unwrap_or((ty, None))
-                    } else { (ty, None) };
+                    let coercion = stable_dyn.then(|| self.dyn_coercion_lifetimes(init, ty)).flatten();
+                    let ty = coercion.as_ref().map_or(ty, |c| c.ty);
                     let origin = if stable_dyn {
                         self.dyn_input(init)
                     } else { None };
@@ -3768,8 +3824,11 @@ impl Cx<'_> {
                     if let Some((source, _)) = origin && let Some((loc, _)) = self.lookup(&name) {
                         self.rg.dyn_origins.push((loc, source));
                     }
-                    if let Some(groups) = dyn_groups && origin.is_none() && let Some((loc, _)) = self.lookup(&name) {
-                        self.rg.dyn_inference_groups.push((loc, groups));
+                    if let Some(coercion) = coercion && origin.is_none() && let Some((loc, _)) = self.lookup(&name) {
+                        if let Some(groups) = coercion.groups {
+                            self.rg.dyn_inference_groups.push((loc, groups));
+                        }
+                        self.rg_dyn_coercion_bounds(&coercion.bounds, Some(loc), &[], value_pos(init));
                     }
                     if opaque_once {
                         if let Some((loc, _)) = self.lookup(&name) { self.bk.opaque_once.push(loc); }
@@ -4927,6 +4986,19 @@ fn dyn_local_may_change(statements: &[Stmt], name: &str) -> bool {
         Stmt::Expr(e, _) => writes(e, name),
         Stmt::Item(_) => false,
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DynBoundRegion {
+    Known(u32),
+    Slot(usize),
+    Hidden(u8),
+}
+
+struct DynCoercion {
+    ty: Ty,
+    groups: Option<Vec<Option<usize>>>,
+    bounds: Vec<(DynBoundRegion, DynBoundRegion)>,
 }
 
 fn dyn_owner_inner(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
