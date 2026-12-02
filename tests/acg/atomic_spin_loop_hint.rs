@@ -21,6 +21,8 @@ fn main() {
     imported();
     through_glob();
     local_items();
+    value_and_module_imports::run();
+    same_named_associated_item::run();
 }
 
 fn imported() {
@@ -54,5 +56,31 @@ fn local_items() {
         struct spin_loop_hint;
         let _: spin_loop_hint = spin_loop_hint;
         assert_eq!(atomic::spin_loop_hint(), 11);
+    }
+}
+
+mod value_and_module_imports {
+    mod own {
+        pub fn atomic() -> u32 { 17 }
+    }
+    use own::atomic;
+    use std::sync::*;
+
+    pub fn run() {
+        atomic::spin_loop_hint();
+        assert_eq!(atomic(), 17);
+    }
+}
+
+mod same_named_associated_item {
+    fn spin_loop_hint() -> u32 { 19 }
+    struct S;
+    impl S {
+        fn spin_loop_hint() -> u32 { 23 }
+        fn run() -> u32 { spin_loop_hint() }
+    }
+    pub fn run() {
+        assert_eq!(S::run(), 19);
+        assert_eq!(S::spin_loop_hint(), 23);
     }
 }
