@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796243173727,
+  "lastUpdate": 1796243178862,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -232387,6 +232387,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2040,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 109,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3690b74585f9bb7fdcd0576f127625d916444d83",
+          "message": "prelude std io: io::Write for Stdout, Stderr / StderrLock, IsTerminal, std::fmt::write (anstream, is_terminal_polyfill) (#656)\n\n* prelude std io: io::Write for Stdout and its lock, Stderr / StderrLock, IsTerminal, std::fmt::write\n\n- `impl Write for Stdout / StdoutLock` (bytes through stdio's buffer, in order with print!)\n- `Stderr` / `StderrLock` / `io::stderr()`: unbuffered fd 2, with write_str for write! and io::Write\n- `std::io::IsTerminal` (isatty) for File, Stdin(Lock), Stdout(Lock), Stderr(Lock)\n- `std::fmt::write(out, args)`: prep::std_renames names the `fmt::write` path `__fwr`, apart from ptr::write\n- fixture io-shapes (is_terminal_polyfill / anstream shapes), acg tests std_io_write_stderr, std_fmt_write_fn\n\nanstream 1.0.0 and is_terminal_polyfill 1.70.2 check clean; bytes 7 -> 6.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Resolve fmt write by its path and report stdout I/O errors\n\n* Select fmt write for grouped imports\n\n* Protect stderr writes with a reentrant stream lock\n\n* Match the platform open ABI in the stdout error fixture\n\n* Resolve formatting imports in scope and keep stderr guards thread-local\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T20:18:27Z",
+          "tree_id": "c7f7b291ad9b8c6dbadf6c7c19a51d41fedcc61f",
+          "url": "https://github.com/mizchi/zust/commit/3690b74585f9bb7fdcd0576f127625d916444d83"
+        },
+        "date": 1796243178133,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2042,
             "unit": "tests"
           },
           {
