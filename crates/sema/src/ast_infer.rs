@@ -3237,6 +3237,44 @@ impl Inf<'_> {
     /// IpSub<u32> for Ipv4Addr`, `impl TryFrom<&str> for N` / `impl TryFrom<&[u8]> for N`), the one whose parameters
     /// after the first `skip` (a method call's receiver) take the arguments' types `avs`, when only one does; `id`
     /// otherwise. Not the group's first, whose result type the lowering would then expect
+    /// `a.eq(&r)` / `a.ne(&r)` / `a.partial_cmp(&r)` of a struct with `impl PartialEq<R> for S` / `impl PartialOrd<R>
+    /// for S` beside its own (`S::<PartialOrd<R>>::partial_cmp`, Program's peq / pord, not overloads of `S::eq`): the
+    /// impl the argument's type `&R` picks, before the argument is unified with the plain impl's `&S` (bytes' BytesMut)
+    fn pick_cmp_rhs_impl(&mut self, id: u32, n: &str, avs: &[u32]) -> u32 {
+        let prog = self.prog;
+        let (tr, m) = match n {
+            "eq" | "ne" => ("PartialEq", "eq"),
+            "partial_cmp" => ("PartialOrd", "partial_cmp"),
+            _ => return id,
+        };
+        let fs = if tr == "PartialEq" { &prog.peq } else { &prog.pord };
+        let s0 = &prog.sigs[id as usize];
+        let (Some(st @ Ty::Struct(sid)), [a]) = (s0.self_ty, avs) else { return id };
+        if fs.is_empty() || s0.impl_trait.as_deref() != Some(tr) {
+            return id;
+        }
+        let Some(Ty::Ref(_, rhs)) = self.resolve(*a) else { return id };
+        if *rhs == st || prog.has_param(*rhs) || prog.has_param(st) {
+            return id;
+        }
+        let prefix = format!("{}::<{tr}<", prog.structs[prog.base_of(sid) as usize].name);
+        let concrete = |f: &&u32| !prog.sigs[**f as usize].is_generic();
+        fs.iter()
+            .filter(concrete)
+            .chain(fs.iter().filter(|f| !concrete(f)))
+            .copied()
+            .find(|&f| {
+                let nm = &prog.names[f as usize];
+                let sig = &prog.sigs[f as usize];
+                let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                nm.starts_with(&prefix) && nm.rsplit("::").next() == Some(m)
+                    && prog.match_ty(*ps, st, &mut sol) && prog.match_ty(*pr, *rhs, &mut sol)
+                    && prog.refs_agree(*ps, st, 0) && prog.refs_agree(*pr, *rhs, 0)
+            })
+            .unwrap_or(id)
+    }
+
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
         let prog = self.prog;
         let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
@@ -4192,18 +4230,20 @@ impl Inf<'_> {
                 if let Some((d, sol)) = self.placeholder_decl(ps, n) {
                     let sig = &self.prog.sigs[d as usize];
                     let (ps, ret) = (sig.params[1..].to_vec(), sig.ret);
+                    // (the method's own type parameters are variables, which its arguments decide: so is a result that
+                    // names them (`fn deserialize_struct<V: Visitor<'de>>(self, .., v: V) -> Result<V::Value, Self::Error>`
+                    // with `v` a `RangeVisitor<Idx>`: `(Idx, Idx)`, by the impl of Visitor for it))
+                    let mut pv: Vec<Option<u32>> = sol.iter().map(|s| s.map(|t| self.known(t))).collect();
                     for (a, p) in avs.into_iter().zip(ps) {
                         let p = self.prog.partial_subst(p, &sol);
-                        if !self.prog.has_param(p) {
-                            let k = self.known(p);
-                            self.unify(a, k);
-                        }
+                        let k = if self.prog.has_param(p) { self.known_g(p, &mut pv) } else { self.known(p) };
+                        self.unify(a, k);
                     }
                     let ret = self.prog.partial_subst(ret, &sol);
                     if !self.prog.has_param(ret) {
                         return self.known(ret);
                     }
-                    return self.var();
+                    return self.known_g(ret, &mut pv);
                 }
             }
         }
@@ -4413,6 +4453,7 @@ impl Inf<'_> {
             }
         }
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
+        let callee = callee.map(|id| self.pick_cmp_rhs_impl(id, n, &avs));
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;

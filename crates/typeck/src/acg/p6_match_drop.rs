@@ -2613,6 +2613,12 @@ impl Cx<'_> {
                 let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
                 return self.expr(r, Some(Ty::Ref(false, i)));
             }
+            // (and `**self` of a Deref type whose target is unsized, `(**self).partial_cmp(other)` of bytes' BytesMut:
+            // borrowed through its place, `*self.deref()`)
+            if op == "*" && self.unsized_deref_method(x).is_some() {
+                let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
+                return self.expr(r, None);
+            }
         }
         // (`None` などローカル変数でない名前は値として評価する)
         let non_local = matches!(strip_paren(e), Expr::Path(_, p)

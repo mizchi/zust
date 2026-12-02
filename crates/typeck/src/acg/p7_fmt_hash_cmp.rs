@@ -257,7 +257,36 @@ impl Cx<'_> {
     fn dyn_has_fmt(&self, s: &str, debug: bool) -> bool {
         let want = if debug { "Debug" } else { "Display" };
         let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
-        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some()
+        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some() || self.dyn_impl_fmt(s, debug).is_some()
+    }
+
+    /// Calls the program's impl of Display / Debug for a trait object with dv, the address of a `&dyn ..` pair (its
+    /// `self` as the impl's signature writes the object, `+ '_` and all)
+    fn call_dyn_impl_fmt(&mut self, id: u32, dv: Value, f: Value) -> R<()> {
+        let name = self.prog.names[id as usize].clone();
+        let ps = self.prog.sigs[id as usize].params.clone();
+        let (Some(&st), Some(&ft)) = (ps.first(), ps.get(1)) else { return err(SP, format!("internal: `{name}` takes self and a Formatter")) };
+        self.call_named(&name, vec![], &[(dv, st), (f, ft)], SP)?;
+        Ok(())
+    }
+
+    /// The program's own impl of Display / Debug for the trait object (`impl Display for dyn Expected + '_`): its fmt
+    fn dyn_impl_fmt(&self, s: &str, debug: bool) -> Option<(u32, bool)> {
+        let want = if debug { "Debug" } else { "Display" };
+        let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
+        let name = obj.rsplit("::").next().unwrap_or(obj);
+        let key = format!("__dyn_{name}::<{want}>::fmt");
+        let ids = self.prog.overloads.get(&key).into_iter().flatten().chain(self.prog.index.get(&key));
+        for &id in ids {
+            let sig = &self.prog.sigs[id as usize];
+            let Some(&Ty::Ref(false, Ty::Dyn(receiver))) = sig.params.first() else { continue };
+            if receiver.as_str() != s || sig.is_generic() { continue; }
+            let regions = sig.regions.as_deref();
+            if regions.is_some_and(|r| !r.outlives.is_empty() || !r.ty_outlives.is_empty()) { continue; }
+            let need_static = regions.and_then(|r| r.self_slots.first()) == Some(&crate::types::R_STATIC);
+            return Some((id, need_static));
+        }
+        None
     }
 
     /// Whether it can be written as a value (whether it implements Display for `{}`, Debug for `{:?}`)
@@ -690,6 +719,20 @@ impl Cx<'_> {
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
                             continue;
                         }
+                        if let Some((id, need_static)) = self.dyn_impl_fmt(s, *debug) {
+                            if need_static {
+                                if self.inline_depth == 0 { self.rg_late_on(); }
+                                let region = self.rg_on().then(|| self.rt_expr(all[*arg])).flatten()
+                                    .and_then(|(_, tree)| tree.last().copied());
+                                if let Some(region) = region {
+                                    self.rg.edge(region, super::regionck::STATIC, asp);
+                                } else if !self.rg.rerun {
+                                    return err(asp, "the formatter requires a `'static` trait object");
+                                }
+                            }
+                            self.call_dyn_impl_fmt(id, dv, f)?;
+                            continue;
+                        }
                         if self.dyn_has_fmt(s, *debug) {
                             self.scopes.push(vec![]);
                             // (seen as `&dyn ..`: a Box is not dropped here)
@@ -886,6 +929,13 @@ impl Cx<'_> {
             Ty::Dyn(s) if debug && self.prog.dyn_any_debug(s) => {
                 let l = self.str_const("Any { .. }");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
+            }
+            Ty::Dyn(s) if self.dyn_impl_fmt(s, debug).is_some() => {
+                let (id, need_static) = self.dyn_impl_fmt(s, debug).unwrap();
+                if need_static {
+                    return err(SP, "the formatter requires a `'static` trait object");
+                }
+                self.call_dyn_impl_fmt(id, x, f)?;
             }
             Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
                 self.scopes.push(vec![]);

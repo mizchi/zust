@@ -1468,7 +1468,13 @@ impl Insts {
                 // (a higher-ranked bound of a trait of the program's (`F: for<'tcx> Foo<'tcx>`) of a type parameter's
                 // placeholder that has the trait by its bounds for some lifetime only (`F: Foo<'x>`): it holds whatever
                 // the caller's parameters are, so it is reported from a placeholder instance)
-                if own && tr.contains('\'') && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) {
+                // (not of a closure's call: its bounds are the fn's it is in, whose lifetimes (an impl's `'de`) it does not
+                // list as its own, and were asked when that fn was)
+                if own
+                    && tr.contains('\'')
+                    && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some())
+                    && !prog.names[base as usize].contains("::{closure#")
+                {
                     let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
                     if let Some(goal) = prog.tdb.hr_env_lacks(prog, t, tr, lts) {
                         return Err(format!("the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
@@ -11209,7 +11215,7 @@ impl Program {
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
-            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_path_new", "__exr_ptr_eq",
+            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_ptr_eq",
             "__core_ptr_swap",
         ] {
             stack.extend(self.index.get(n).copied());
@@ -12153,6 +12159,8 @@ impl Program {
                     && Ty::prim(s).is_none()
                     && !self.struct_index.contains_key(s)
                     && !self.aliases.contains_key(s)
+                    // (nor a crate's trait, whose name its crate's prefix starts: `serde_core__de__Expected::fmt`)
+                    && !self.traits.contains_key(s)
                     && !p.segs[k].args);
             if !module {
                 break;
@@ -12520,6 +12528,8 @@ impl Program {
                 ("env", "var_os") => Some("__exr_env_var_os"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
+                ("fs", "rename") => Some("__exr_fs_rename"),
+                ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
                 ("Path", "new") => Some("__exr_path_new"),
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
@@ -12588,6 +12598,9 @@ impl Program {
                 }
                 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`: the prelude's `__exr_char_*`
                 if ty == "char" {
+                    if m == "decode_utf16" {
+                        return self.index.get("__core_decode_utf16").copied();
+                    }
                     let m = match m {
                         "from_u32" => "from_u32_checked",
                         "from" => "from_u8",

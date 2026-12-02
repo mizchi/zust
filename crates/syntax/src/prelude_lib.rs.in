@@ -7882,6 +7882,17 @@ impl<T> From<Vec<T>> for Cow<T> {
     }
 }
 
+// (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
+// declares Clone only for a program's own impls)
+impl<T: Clone> Cow<T> {
+    pub fn clone(&self) -> Cow<T> {
+        match self {
+            Cow::Borrowed(s) => Cow::Borrowed(*s),
+            Cow::Owned(v) => Cow::Owned(v.clone()),
+        }
+    }
+}
+
 impl From<&str> for __CowStr {
     fn from(s: &str) -> __CowStr {
         __CowStr::Borrowed(s)
@@ -7977,6 +7988,16 @@ impl Debug for __CowStr {
             __CowStr::Owned(v) => v.as_str(),
         };
         write!(f, "{:?}", s)
+    }
+}
+
+// (`cow.clone()`: a Cow, Borrowed the same text or Owned a copy of it, not the `&str` it derefs to. Inherent, as Cow's)
+impl __CowStr {
+    pub fn clone(&self) -> __CowStr {
+        match self {
+            __CowStr::Borrowed(s) => __CowStr::Borrowed(*s),
+            __CowStr::Owned(v) => __CowStr::Owned(v.clone()),
+        }
     }
 }
 
@@ -9253,6 +9274,24 @@ pub fn __exr_fs_read_link<P>(path: P) -> Result<PathBuf, IoError> {
 pub fn __exr_fs_remove_file<P>(path: P) -> Result<(), IoError> {
     let c = __exr_c_path::<()>(path.__as_bytes());
     if unsafe { __exr_unlink(c.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    #[link_name = "rename"]
+    fn __exr_rename(from: *const u8, to: *const u8) -> i32;
+}
+
+// `fs::rename(from, to)`: rename(2)
+pub fn __exr_fs_rename<P, Q>(from: P, to: Q) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(from.__as_bytes()) || __exr_has_nul::<()>(to.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let f = __exr_c_path::<()>(from.__as_bytes());
+    let t = __exr_c_path::<()>(to.__as_bytes());
+    if unsafe { __exr_rename(f.as_ptr(), t.as_ptr()) } != 0 {
         return Err(IoError::last_os_error());
     }
     Ok(())
@@ -19277,6 +19316,76 @@ fn __exr_char_from_u32_checked<G>(u: u32) -> Option<char> {
     }
 }
 
+// `char::decode_utf16(units)`: the chars of UTF-16 code units, an unpaired surrogate as an error
+pub struct DecodeUtf16<I> {
+    __du_iter: I,
+    __du_buf: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeUtf16Error {
+    code: u16,
+}
+
+impl DecodeUtf16Error {
+    pub fn unpaired_surrogate(&self) -> u16 {
+        self.code
+    }
+}
+
+impl Display for DecodeUtf16Error {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        // (the hex digits by hand: a `{:x}` here leaves the hex flag on the caller's next argument)
+        let digits = b"0123456789abcdef";
+        let mut s = String::new();
+        let mut i = 4;
+        while i > 0 {
+            i -= 1;
+            let d = (self.code >> (i * 4)) & 0xf;
+            if d != 0 || !s.is_empty() || i == 0 {
+                s.push(digits[d as usize] as char);
+            }
+        }
+        f.write_str("unpaired surrogate found: ")?;
+        f.write_str(s.as_str())
+    }
+}
+
+impl Error for DecodeUtf16Error {
+    fn __err_mark(&self) {}
+}
+
+pub fn __core_decode_utf16<I: IntoIterator<Item = u16>>(iter: I) -> DecodeUtf16<I::IntoIter> {
+    DecodeUtf16 { __du_iter: iter.into_iter(), __du_buf: None }
+}
+
+impl<I: Iterator<Item = u16>> Iterator for DecodeUtf16<I> {
+    type Item = Result<char, DecodeUtf16Error>;
+    fn next(&mut self) -> Option<Result<char, DecodeUtf16Error>> {
+        let u = match self.__du_buf.take() {
+            Some(b) => b,
+            None => self.__du_iter.next()?,
+        };
+        if u < 0xD800 || u > 0xDFFF {
+            return Some(Ok(unsafe { __exr_char_from_u32(u as u32) }));
+        }
+        // (a trailing surrogate first, or a leading one with no trailing one after it)
+        if u >= 0xDC00 {
+            return Some(Err(DecodeUtf16Error { code: u }));
+        }
+        let u2 = match self.__du_iter.next() {
+            Some(u2) => u2,
+            None => return Some(Err(DecodeUtf16Error { code: u })),
+        };
+        if u2 < 0xDC00 || u2 > 0xDFFF {
+            self.__du_buf = Some(u2);
+            return Some(Err(DecodeUtf16Error { code: u }));
+        }
+        let c = (((u as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)) + 0x10000;
+        Some(Ok(unsafe { __exr_char_from_u32(c) }))
+    }
+}
+
 // `char::try_from(x)` of a u8 or a u32: the char of that code point, or std's CharTryFromError (a u8's never fails)
 pub struct CharTryFromError(());
 
@@ -20367,6 +20476,324 @@ pub fn __core_symlink_metadata<P>(path: P) -> Result<Metadata, IoError> {
         return Err(IoError::last_os_error());
     }
     Ok(m)
+}
+
+unsafe extern "C" {
+    #[link_name = "opendir"]
+    fn __exr_opendir(path: *const u8) -> *mut u8;
+    #[link_name = "readdir"]
+    fn __exr_readdir(dir: *mut u8) -> *const u8;
+    #[link_name = "closedir"]
+    fn __exr_closedir(dir: *mut u8) -> i32;
+}
+
+unsafe fn __exr_read_dir_entry<G>(dir: *mut u8) -> Result<*const u8, IoError> {
+    // readdir returns null both at the end of the stream and on error.
+    unsafe { *__exr_errno_location() = 0; }
+    let entry = unsafe { __exr_readdir(dir) };
+    if entry.is_null() {
+        let error = IoError::last_os_error();
+        if error.code != 0 {
+            return Err(error);
+        }
+    }
+    Ok(entry)
+}
+
+// `fs::read_dir(p)`: the entries of a directory (opendir(3)), without `.` and `..`
+pub struct ReadDir {
+    __rd_dir: *mut u8,
+    __rd_root: String,
+    __rd_done: bool,
+}
+
+// (the directory's path and the entry's name; d_type, DT_UNKNOWN (0) when the file system does not say)
+pub struct DirEntry {
+    __de_root: String,
+    __de_name: String,
+    __de_type: u8,
+}
+
+// (a file name's bytes as text: a byte of no UTF-8 as U+FFFD)
+fn __exr_name_string<G>(b: &[u8]) -> String {
+    match core::str::from_utf8(b) {
+        Ok(t) => String::from(t),
+        Err(_) => {
+            let mut out = String::new();
+            for &c in b {
+                out.push(if c < 0x80 { c as char } else { '\u{FFFD}' });
+            }
+            out
+        }
+    }
+}
+
+pub fn __core_read_dir<P>(path: P) -> Result<ReadDir, IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    let d = unsafe { __exr_opendir(c.as_ptr()) };
+    if d.is_null() {
+        return Err(IoError::last_os_error());
+    }
+    Ok(ReadDir { __rd_dir: d, __rd_root: __exr_name_string::<()>(path.__as_bytes()), __rd_done: false })
+}
+
+impl Iterator for ReadDir {
+    type Item = Result<DirEntry, IoError>;
+    // (struct dirent of x86-64 Linux: d_type at 18, d_name at 19)
+    fn next(&mut self) -> Option<Result<DirEntry, IoError>> {
+        if self.__rd_done {
+            return None;
+        }
+        loop {
+            let e = match unsafe { __exr_read_dir_entry::<()>(self.__rd_dir) } {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.__rd_done = true;
+                    return Some(Err(error));
+                }
+            };
+            if e.is_null() {
+                self.__rd_done = true;
+                return None;
+            }
+            let (t, name) = unsafe {
+                let p = e.add(19);
+                (*e.add(18), core::slice::from_raw_parts(p, __exr_strlen(p)))
+            };
+            if name == b"." || name == b".." {
+                continue;
+            }
+            return Some(Ok(DirEntry { __de_root: self.__rd_root.clone(), __de_name: __exr_name_string::<()>(name), __de_type: t }));
+        }
+    }
+}
+
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        if !self.__rd_dir.is_null() {
+            unsafe {
+                __exr_closedir(self.__rd_dir);
+            }
+            self.__rd_dir = core::ptr::null_mut();
+        }
+    }
+}
+
+impl DirEntry {
+    pub fn path(&self) -> PathBuf {
+        let mut b = PathBuf { s: self.__de_root.clone() };
+        b.push(self.__de_name.as_str());
+        b
+    }
+    pub fn file_name(&self) -> String {
+        self.__de_name.clone()
+    }
+    // (the link's own, as std's: lstat(2))
+    pub fn metadata(&self) -> Result<Metadata, IoError> {
+        __core_symlink_metadata(self.path())
+    }
+    // (from d_type: DT_FIFO 1, DT_CHR 2, DT_DIR 4, DT_BLK 6, DT_REG 8, DT_LNK 10, DT_SOCK 12; else lstat(2))
+    pub fn file_type(&self) -> Result<FileType, IoError> {
+        let m = match self.__de_type {
+            1 => 0o010000,
+            2 => 0o020000,
+            4 => 0o040000,
+            6 => 0o060000,
+            8 => 0o100000,
+            10 => 0o120000,
+            12 => 0o140000,
+            _ => return Ok(self.metadata()?.file_type()),
+        };
+        Ok(FileType { __ft_mode: m })
+    }
+}
+
+impl Debug for DirEntry {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x44irEntry").field(&self.path()).finish()
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "mkdir"]
+    fn __exr_mkdir(path: *const u8, mode: u32) -> i32;
+    #[link_name = "rmdir"]
+    fn __exr_rmdir(path: *const u8) -> i32;
+}
+
+// `fs::create_dir(p)`: mkdir(2)
+pub fn __core_create_dir<P>(path: P) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    if unsafe { __exr_mkdir(c.as_ptr(), 0o777) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+// `fs::create_dir_all(p)`: its parents first; a directory there already is no error
+pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
+    let t = __exr_name_string::<()>(path.__as_bytes());
+    let p = t.trim_end_matches('/');
+    if p.is_empty() || p == "." {
+        return Ok(());
+    }
+    if let Ok(m) = __core_metadata(p) {
+        if m.is_dir() {
+            return Ok(());
+        }
+    }
+    if let Some(i) = p.rfind('/') {
+        __core_create_dir_all(&p[..i])?;
+    }
+    match __core_create_dir(p) {
+        Ok(()) => Ok(()),
+        Err(e) => match __core_metadata(p) {
+            Ok(m) if m.is_dir() => Ok(()),
+            _ => Err(e),
+        },
+    }
+}
+
+// `fs::remove_dir(p)`: rmdir(2), an empty directory
+pub fn __core_remove_dir<P>(path: P) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    if unsafe { __exr_rmdir(c.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    #[link_name = "openat"]
+    fn __exr_openat(dirfd: i32, path: *const u8, flags: i32, mode: u32) -> i32;
+    #[link_name = "fdopendir"]
+    fn __exr_fdopendir(fd: i32) -> *mut u8;
+    #[link_name = "dirfd"]
+    fn __exr_dirfd(dir: *mut u8) -> i32;
+    #[link_name = "unlinkat"]
+    fn __exr_unlinkat(dirfd: i32, path: *const u8, flags: i32) -> i32;
+}
+
+// `fs::remove_dir_all(p)`: its entries, then itself, never through a symlink. Each directory is opened relative to its
+// parent's descriptor with O_NOFOLLOW | O_DIRECTORY, by the entry's own name bytes, so an entry that is (or has become) a
+// symlink or a file is unlinked, not descended into. The root: its trailing separators dropped first, so its last
+// component is what lstat and the no-follow open look at (with "link/", Linux follows the link even under O_NOFOLLOW:
+// std does, deleting what it names, then fails); a symlink there removed itself, as std's, or, named with a trailing
+// separator, ENOTDIR with nothing removed; anything else opened with the same no-follow open, whose failure (a file)
+// is returned with nothing removed
+pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
+    let b = path.__as_bytes();
+    if __exr_has_nul::<()>(b) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let mut n = b.len();
+    while n > 1 && b[n - 1] == b'/' {
+        n -= 1;
+    }
+    let c = __exr_c_path::<()>(&b[..n]);
+    let mut m = Metadata { __md: [0u64; 18] };
+    if unsafe { __exr_lstat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    if m.file_type().is_symlink() {
+        // (a trailing separator asks for a directory: the link and what it names both kept)
+        if n != b.len() {
+            return Err(IoError::from_raw_os_error(20));
+        }
+        if unsafe { __exr_unlinkat(-100, c.as_ptr(), 0) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        return Ok(());
+    }
+    // (AT_FDCWD)
+    __exr_remove_at::<()>(-100, &c, true)
+}
+
+// (name: NUL-terminated, relative to parent. O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; ENOTDIR (20) / ELOOP (40):
+// a child that is not a directory, unlinked; the root, an error. AT_REMOVEDIR 0x200)
+fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>, root: bool) -> Result<(), IoError> {
+    let fd = unsafe { __exr_openat(parent, name.as_ptr(), 0o200000 | 0o400000 | 0o2000000, 0) };
+    if fd < 0 {
+        let e = IoError::last_os_error();
+        if !root && (e.code == 20 || e.code == 40) {
+            if unsafe { __exr_unlinkat(parent, name.as_ptr(), 0) } != 0 {
+                return Err(IoError::last_os_error());
+            }
+            return Ok(());
+        }
+        return Err(e);
+    }
+    let d = unsafe { __exr_fdopendir(fd) };
+    if d.is_null() {
+        let e = IoError::last_os_error();
+        unsafe {
+            __exr_close(fd);
+        }
+        return Err(e);
+    }
+    let dfd = unsafe { __exr_dirfd(d) };
+    let mut r: Result<(), IoError> = Ok(());
+    loop {
+        let e = match unsafe { __exr_read_dir_entry::<()>(d) } {
+            Ok(entry) => entry,
+            Err(error) => {
+                r = Err(error);
+                break;
+            }
+        };
+        if e.is_null() {
+            break;
+        }
+        // (the entry's name bytes, copied with their NUL before the next readdir)
+        let n = unsafe {
+            let p = e.add(19);
+            core::slice::from_raw_parts(p, __exr_strlen(p) + 1)
+        };
+        if n == b".\0" || n == b"..\0" {
+            continue;
+        }
+        let mut child: Vec<u8> = Vec::new();
+        child.extend_from_slice(n);
+        if let Err(x) = __exr_remove_at::<()>(dfd, &child, false) {
+            r = Err(x);
+            break;
+        }
+    }
+    unsafe {
+        __exr_closedir(d);
+    }
+    r?;
+    if unsafe { __exr_unlinkat(parent, name.as_ptr(), 0x200) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    #[link_name = "getpid"]
+    fn __exr_getpid() -> i32;
+}
+
+// `process::id()`: getpid(2)
+pub fn __exr_process_id() -> u32 {
+    unsafe { __exr_getpid() as u32 }
+}
+
+// `env::temp_dir()`: $TMPDIR, else /tmp
+pub fn __core_temp_dir() -> PathBuf {
+    match __exr_env_var_os("TMPDIR") {
+        Some(t) if !t.is_empty() => PathBuf { s: t },
+        _ => PathBuf { s: String::from("/tmp") },
+    }
 }
 
 fn __exr_buf_read_line<B: BufRead + ?Sized>(reader: &mut B, line: &mut String) -> Result<usize, IoError> {

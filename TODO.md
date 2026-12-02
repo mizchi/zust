@@ -17,18 +17,18 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-02 16:45 UTC on `6eb3929`: 102 of 273 crates build (40.1% of their downloads); 945 errors in 127 packages.
+Survey of 2026-12-02 19:04 UTC on `b54fcc2`: 103 of 273 crates build (40.7% of their downloads); 949 errors in 127 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 2 |
-| 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 6 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.4% | 0 |
-| 4 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 2.4% | 0 |
-| 5 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 2 |
-| 6 | `…` is only allowed in impls | none yet | 2.0% | 2 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.3% | 3 |
+| 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 5.5% | 9 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 0 |
+| 4 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 2 |
+| 5 | `…` is only allowed in impls | none yet | 2.0% | 2 |
+| 6 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 1.8% | 0 |
 | 7 | conflicting implementations of trait `…` for type `…` | none yet | 1.6% | 4 |
-| 8 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 3 |
+| 8 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.6% | 3 |
 | 9 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 1.4% | 1 |
 | 10 | cannot infer type parameter `…` | none yet | 1.3% | 0 |
 | 11 | conflicting implementations of trait `…` for `…` | none yet | 1.3% | 3 |
@@ -38,22 +38,22 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.6% | 33 | prelude: type `Weak` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 1 | mismatched types (to sort by cause) |
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.4% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.0% | 31 | prelude: type `Weak` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.3% | 1 | mismatched types (to sort by cause) |
+| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 5.5% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 1 | parser: syntax zustc does not parse |
 | T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.4% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 | value paths zustc cannot resolve |
-| T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.8% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
+| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.1% | 1 | value paths zustc cannot resolve |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#266](https://github.com/mizchi/zust/issues/266) | 0.1% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
+| T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.0% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.0% | 1 | deref coercion through a program's own `Deref` impl |
 
-No issue yet, the next to file: the trait bound `…` is not satisfied (for `…`) (E0277) (2.4%); `…` is only allowed in impls (2.0%); conflicting implementations of trait `…` for type `…` (1.6%); cannot infer type parameter `…` (1.3%); conflicting implementations of trait `…` for `…` (1.3%).
+No issue yet, the next to file: `…` is only allowed in impls (2.0%); the trait bound `…` is not satisfied (for `…`) (E0277) (1.8%); conflicting implementations of trait `…` for type `…` (1.6%); cannot infer type parameter `…` (1.3%); conflicting implementations of trait `…` for `…` (1.3%).
 
 <!-- /crate-priorities -->
 
@@ -159,8 +159,8 @@ obligations, dyn coercions and auto traits (reports: [part 1](docs/reports/2026-
 
 These cannot happen today. Each case fails as soon as zustc gets the API, and must then become a test of the CVE's
 behavior: `cve_2020_36323_join_borrow` (join over a `Borrow<str>` of the program's), `cve_2021_28875_read_to_end`
-(a `Read` impl of the program's), `cve_2021_28876_28878_zip_both_ends` (`Zip::next_back`), `cve_2021_29922_ip_octal`
-(`std::net`) and `cve_2022_21658_remove_dir_all`. The full table is
+(a `Read` impl of the program's), `cve_2021_28876_28878_zip_both_ends` (`Zip::next_back`) and `cve_2021_29922_ip_octal`
+(`std::net`). The full table is
 [tests/security/cves.txt](tests/security/cves.txt).
 
 ## wasm32-unknown-unknown (`crates/wasm`, `tests/wasm/`)
