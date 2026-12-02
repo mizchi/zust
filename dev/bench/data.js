@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796219085883,
+  "lastUpdate": 1796220743249,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -97784,6 +97784,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 61.693,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74d98596813192d6dfd172b5d0d5d0b3490533ce",
+          "message": "itertools / num-bigint: btree_map iterators by path, `use Option::{self as X}`, `-> Self::Bytes` beside another impl's, Formatter::pad_integral (#643)\n\n- prelude: a std iterator type named by its module's path only (`alloc::collections::btree_map::Iter<'a, K, V>`, in\n  a macro's argument as itertools writes it) brings in the prelude's type for it, by the module's name\n- lexer: `use Option::{self as State, None as Ended}` (std's prelude enum under its bare name) is imported from\n  `std::option::Option`, where the program defines no item of that name\n- sized check: a fn's projection of a named type (`-> Self::Bytes`, summarized `Big::Bytes`) is not resolved by name\n  there: it could be another impl's `type Bytes = [u8]` (num-bigint's FromBytes beside ToBytes), a false E0277\n- prelude: `Formatter::pad_integral` (sign, `{:#}` prefix, `{:0N}`, right-aligned by default)\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T14:04:30Z",
+          "tree_id": "d3504f1b8c0068830d9b081c877be9e688ee31f3",
+          "url": "https://github.com/mizchi/zust/commit/74d98596813192d6dfd172b5d0d5d0b3490533ce"
+        },
+        "date": 1796220741954,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 179.562,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.049,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 25.893,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 59.987,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 25.859,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 150.43,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 808.794,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 820.537,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.963,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 87.561,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 266.941,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 59.734,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 640.32,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3980.795,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 68.177,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 113.393,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 51.611,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 65.802,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 126.242,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 192.107,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 50.08,
             "unit": "ms"
           }
         ]
