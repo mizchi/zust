@@ -1518,6 +1518,18 @@ impl Session {
         let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
         if !binding_levels.is_empty() {
             let inherited = hoisted_binding_levels(written, &src, &items[..user_src], &item_cols, &binding_levels);
+            // Written scopes delimit the original tokens. Alias expansion and module
+            // renaming can move a pattern past a scope boundary on the same line.
+            let lowered = |(line, col): (u32, u32)| {
+                let shift = self.ctx.map.colfix.iter().rev().find_map(|&(row, end, delta)| {
+                    (row == line && i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
+                }).unwrap_or(0);
+                (line, col.saturating_add_signed(shift))
+            };
+            for (lo, hi, _) in &mut binding_levels {
+                *lo = lowered(*lo);
+                *hi = lowered(*hi);
+            }
             binding_levels.extend(inherited);
         }
         // Generated item attributes have the coordinates of their expanded AST. Use the
