@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796215581289,
+  "lastUpdate": 1796215585747,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -226812,6 +226812,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/16ebf32c274650524c00f7b09cc9dddb1654ab5c"
         },
         "date": 1796212169391,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2034,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5708,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "65263bbe9ed09c4484250e9e2998ab0ebd19bb84",
+          "message": "T0: overloaded fn paths by closure bound, Self consts in array lengths, prim consts before trait consts (#635)\n\n* typeck/sema: overloaded fn paths by closure bound, Self consts in array lengths, prim consts before trait consts\n\n- A fn item passed where a closure-trait bound gives its parameters\n  (`.map(P::from)` with several `From` impls) picks the overload those\n  parameters fit.\n- `Self::N` in an array length (a struct field's type or an impl fn's\n  repeat `[0; if Self::C { .. } else { .. }]`) is read as the impl's type.\n- `if` / `else` in a const expression's text; a trait's default const\n  reached through the type (`f64::EXP_MASK` of `impl FloatTraits for f64`).\n- A primitive's own const (`f64::MANTISSA_DIGITS`, RADIX, DIGITS, MIN_EXP,\n  ...) wins over a trait impl's const of the same name, so zmij's\n  `const MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS;` is no cycle.\n\nopenssl-probe checks clean; zmij goes from 1 early error to 8 later ones.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* syntax: keep the existing if/else arm of const_expr_text (multi-statement else blocks)\n\nThe new arm duplicated the one below it and rejected `[u8; if F { 3 } else { let n = 2; n + 1 }]`, which\nthe older arm serializes whole.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T12:39:22Z",
+          "tree_id": "b8a2278bf7473d45f0a90c11e9c7e0bca0707111",
+          "url": "https://github.com/mizchi/zust/commit/65263bbe9ed09c4484250e9e2998ab0ebd19bb84"
+        },
+        "date": 1796215584829,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
