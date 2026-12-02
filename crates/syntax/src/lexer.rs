@@ -1414,6 +1414,10 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
 
     #[test]
     fn atomic_globs_respect_namespaces_and_associated_items() {
+        let src = "use {std::sync::atomic}; fn main() { atomic::spin_loop_hint(); }";
+        let out = super::rename_module_collisions_in(src, &[]).unwrap();
+        assert!(out.contains("fn main() { std::sync::atomic::spin_loop_hint(); }"), "{out}");
+
         let src = "mod own { pub fn atomic() {} } use own::atomic; use std::sync::*; fn main() { atomic::spin_loop_hint(); atomic(); }";
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
         assert!(out.contains("std::sync::atomic::spin_loop_hint(); atomic();"), "{out}");
@@ -4911,18 +4915,24 @@ fn renames_std(src: &str) -> bool {
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
+            let stmt = &r[..r.find(';').unwrap_or(r.len())];
+            let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            // A root use tree can contain several independent paths.
+            if r.starts_with('{') && words().any(|w| matches!(w, "std" | "core")) && words().any(|w| w == "sync")
+                && (stmt.contains('*') || words().any(|w| w == "atomic") || src.contains("spin_loop_hint"))
+            {
+                return true;
+            }
             if !(r.starts_with("Option::") || r.starts_with("Result::")
                 || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::"))))
             {
                 continue;
             }
-            let stmt = &r[..r.find(';').unwrap_or(r.len())];
             if stmt.match_indices(" as ").any(|(j, _)| stmt[j + 4..].trim_start().starts_with(|c: char| c.is_alphabetic())) {
                 return true;
             }
             // (or brings in, under its own name, an item std_shadows names: by the words of its text, which the
             // pass then reads exactly)
-            let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
@@ -5486,42 +5496,47 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // (a name a `use` in a block (a fn body) imports, seen in that block only: (its `{`, its `}`, the name used, the new
     // name). The innermost block's wins over the module's items and imports)
     let mut block_imports: Vec<(usize, usize, Vec<u8>, Vec<u8>, usize, u8)> = vec![];
-    let is_assoc_body = |k: usize| {
-        // (the item's head: back to the last `;` / `{` / `}`)
-        let mut j = k;
-        let (mut assoc, mut is_fn) = (false, false);
-        // (inside `<..>` of the head, a brace group is a const argument (`impl T for S<{ 1 }> {`): skipped)
+    #[inline]
+    fn is_assoc_body(toks: &[(u8, usize, usize)], s: &[u8], open: usize) -> bool {
+        let mut j = open;
+        let mut assoc = false;
         let mut angle = 0i32;
         while j > 0 {
             j -= 1;
-            // (the `>` of `->` / `=>` is none)
-            let arrow = j > 0 && (is_sym(j - 1, b'-') || is_sym(j - 1, b'=')) && toks[j - 1].2 == toks[j].1;
-            if is_sym(j, b'>') && !arrow {
-                angle += 1;
-            } else if is_sym(j, b'<') {
-                angle -= 1;
-            } else if angle > 0 && is_sym(j, b'}') {
-                let mut d = 1;
-                while j > 0 && d > 0 {
-                    j -= 1;
-                    if is_sym(j, b'}') {
-                        d += 1;
-                    } else if is_sym(j, b'{') {
-                        d -= 1;
-                    }
+            let (kind, start, end) = toks[j];
+            if kind == 0 {
+                match &s[start..end] {
+                    // `fn f() -> impl Trait` is a function, while `impl Trait for fn()` is an impl.
+                    b"fn" if j + 1 < open && toks[j + 1].0 == 0 => return false,
+                    b"impl" | b"trait" => assoc = true,
+                    _ => {}
                 }
                 continue;
             }
-            if is_sym(j, b';') || is_sym(j, b'{') || is_sym(j, b'}') {
-                break;
+            if kind != 1 || end != start + 1 { continue; }
+            match s[start] {
+                b'>' => {
+                    let arrow = j > 0 && toks[j - 1].2 == start
+                        && matches!(&s[toks[j - 1].1..start], b"-" | b"=");
+                    if !arrow { angle += 1; }
+                }
+                b'<' => angle -= 1,
+                // Skip brace groups in a const generic argument in the impl header.
+                b'}' if angle > 0 => {
+                    let mut depth = 1;
+                    while j > 0 && depth != 0 {
+                        j -= 1;
+                        let (kind, start, end) = toks[j];
+                        if kind != 1 || end != start + 1 { continue; }
+                        depth += i32::from(s[start] == b'}') - i32::from(s[start] == b'{');
+                    }
+                }
+                b';' | b'{' | b'}' => break,
+                _ => {}
             }
-            // (`fn f() -> impl Iterator {` is a fn's body, not an impl's; a fn pointer type (`impl T for fn() {`)
-            // is no fn: a declaration names one, `fn f`)
-            is_fn |= is_id(j, b"fn") && j + 1 < k && toks[j + 1].0 == 0;
-            assoc |= is_id(j, b"impl") || is_id(j, b"trait");
         }
-        assoc && !is_fn
-    };
+        assoc
+    }
     // A block's own item takes precedence over a standard glob in its namespace.
     if uses_atomic {
         for at in 1..toks.len() {
@@ -5563,7 +5578,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 _ => NS_TYPE,
             };
             let block = block_of[at];
-            if block != usize::MAX && is_assoc_body(block) { continue; }
+            if block != usize::MAX && is_assoc_body(&toks, s, block) { continue; }
             if ns & imported_ns != 0 { named_atomic_imports.insert((block, tok(at).to_vec())); }
             let sc = scope_of(at);
             if let Some(&end) = close_at.get(&block) && (sc == usize::MAX || mods[sc].1 != block) {
@@ -6141,7 +6156,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         let mut stack: Vec<bool> = vec![];
         for k in 0..toks.len() {
             if is_sym(k, b'{') {
-                stack.push(is_assoc_body(k));
+                stack.push(is_assoc_body(&toks, s, k));
             } else if is_sym(k, b'}') {
                 stack.pop();
             } else {
