@@ -3404,6 +3404,16 @@ impl Cx<'_> {
             || r.derived.iter().any(|d| d.2 == R_STATIC && d.0.starts_with("#proj:"))
     }
 
+    /// A parameter borrowed for a lifetime its referent's type names too (`x: &'a mut &'a str`, `&'a mut Vec<&'a T>`):
+    /// the borrow of the argument may last as long as the borrowed place's own type does, which only the region
+    /// check follows
+    /// (or one that declares a lifetime to outlive another (`impl<'a, 'b: 'a>`): what it relates of its arguments'
+    /// types may make one's borrow last as long as another's place)
+    pub(crate) fn callee_ties_place(r: &RSigSyn) -> bool {
+        let n = r.slots.len().saturating_sub(1);
+        !r.outlives.is_empty() || r.slots[..n].iter().any(|cs| cs.first().is_some_and(|&c| (c as usize) < r.lts.len() && cs[1..].contains(&c)))
+    }
+
     pub(crate) fn needs_static(r: &RSigSyn) -> bool {
         r.slots.iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
     }
@@ -5656,7 +5666,7 @@ impl Cx<'_> {
         }
     }
 
-    pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>) {
+    pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>, holders_only: bool) {
         self.rg.recv = None;
         if !self.rg_on() {
             return;
@@ -5686,7 +5696,11 @@ impl Cx<'_> {
                 }
                 // (the borrow of the receiver, by the call (the borrow check's loan of it): see Rg::holders)
                 if let (None, Some(c)) = (&self.rg.closure, call) {
-                    self.rg.reborrows.push((c as *const Expr as usize, r));
+                    if holders_only {
+                        self.rg.owned_borrows.push((c as *const Expr as usize, r));
+                    } else {
+                        self.rg.reborrows.push((c as *const Expr as usize, r));
+                    }
                 }
                 let mut v = vec![r];
                 v.extend(tr);
@@ -5930,7 +5944,7 @@ impl Cx<'_> {
         let Expr::Closure(_, inputs, ret_ann, body, _) = c else { return };
         let prog = self.prog;
         // (its captures' regions that are universal here: the function's own, related as it knows)
-        let (caps, known, lts) = self.rg_capture_codes(cid);
+        let (caps, known, lts, self_tree) = self.rg_capture_codes(cid);
         let any_cap = caps.iter().flatten().flatten().any(|&c| c >= CLO_U || c < CAP_BOUND_END);
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
@@ -6017,7 +6031,7 @@ impl Cx<'_> {
             }
         }
         let mut g = self.insts.lock().unwrap();
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts, self_tree }));
         g.fx_log.push(cid);
     }
 
@@ -6137,11 +6151,11 @@ impl Cx<'_> {
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
-    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>) {
+    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>) {
         let prog = self.prog;
-        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![]) };
+        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None) };
         if !self.rg_on() {
-            return (vec![None; cd.captures.len()], vec![], vec![]);
+            return (vec![None; cd.captures.len()], vec![], vec![], None);
         }
         let mut us: Vec<u32> = vec![];
         let code = |us: &mut Vec<u32>, v: u32| -> u8 {
@@ -6174,6 +6188,11 @@ impl Cx<'_> {
         for (name, &v) in self.rg.lt_names.clone().iter().zip(self.rg.lts.clone().iter()) {
             lts.push((name.clone(), code(&mut us, v)));
         }
+        // (the impl's self type's tree, of the function's regions: `Self { .. }` in the closure)
+        let self_tree = self.rg.self_tree.clone().and_then(|(t, tr)| {
+            let cs: Option<Vec<u8>> = tr.iter().map(|&v| if v == STATIC { Some(R_STATIC) } else if univ.contains(&v) { Some(code(&mut us, v)) } else { None }).collect();
+            cs.map(|cs| (t, cs))
+        });
         let known = self
             .rg
             .known
@@ -6183,7 +6202,7 @@ impl Cx<'_> {
                 Some((CLO_U + i as u8, CLO_U + j as u8))
             })
             .collect();
-        (caps, known, lts)
+        (caps, known, lts, self_tree)
     }
 
     /// A closure's body begins: its parameters' trees and its result's from its region signature; what it
@@ -6310,6 +6329,11 @@ impl Cx<'_> {
             if let Some(u) = rg.univ.iter_mut().find(|u| u.0 == v) {
                 u.1 = n.clone();
             }
+        }
+        // (the function's impl's self type: `Self { .. }` in the closure is of its regions)
+        if let Some((t, cs)) = &clo.self_tree {
+            let tr: RT = cs.iter().map(|&c| reg(&mut rg, c)).collect();
+            rg.self_tree = Some((*t, tr));
         }
         let mut trees = vec![];
         for (i, &(loc, t)) in params.iter().enumerate() {
@@ -6736,14 +6760,17 @@ impl Cx<'_> {
             return;
         }
         let Some(r) = self.prog.adt_regions.get(&base) else { return };
-        if r.lts.len() < 2 {
+        // (or a field borrowed for a lifetime its referent's type names too (`struct P<'a>(&'a mut &'a str)`): the
+        // borrow given it may last as long as the borrowed place's own type does, as a call's (callee_ties_place))
+        let ties = || r.fields.iter().any(|f| f.first().is_some_and(|&c| c < R_STATIC && f[1..].contains(&c)));
+        if r.lts.is_empty() || (r.lts.len() < 2 && !ties()) {
             return;
         }
         let nests = r.fields.iter().any(|f| {
             let mut first = None;
             f.iter().any(|&c| c < R_STATIC && *first.get_or_insert(c) != c)
         });
-        if nests {
+        if nests || ties() {
             self.rg_late_on();
         }
     }
