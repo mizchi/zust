@@ -1446,6 +1446,10 @@ impl Insts {
                 if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &names, &args)).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
+                // (a trait object for the bound: its bindings against its trait's bounds on them)
+                if let Some((proj, want, got)) = own.then(|| prog.dyn_assoc_binding_mismatch(t, tr)).flatten() {
+                    return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
+                }
             }
         }
         if let Some(e) = prog.fn_pred_error(base, &args) {
@@ -4751,6 +4755,72 @@ impl Program {
         }
     }
 
+    /// The bounds trait tr declares on its associated type name, or the supertrait that declares it (`trait X: Super
+    /// {}` with `trait Super { type Y: Clone; }`: X's Y is Super's)
+    pub fn assoc_bounds_of(&self, tr: &str, name: &str) -> Option<&Vec<String>> {
+        fn find<'p>(p: &'p Program, tr: &str, name: &str, depth: u32) -> Option<&'p Vec<String>> {
+            if let Some(bs) = p.assoc_bounds.get(&(tr.to_string(), name.to_string())) {
+                return Some(bs);
+            }
+            if depth > 4 {
+                return None;
+            }
+            p.trait_supers.get(tr)?.iter().find_map(|sup| {
+                let sup = sup.split('<').next().unwrap_or(sup).trim();
+                find(p, sup.rsplit("::").next().unwrap_or(sup), name, depth + 1)
+            })
+        }
+        find(self, tr, name, 0)
+    }
+
+    /// The type a trait object binds its associated type name to (`dyn Y<F = u8>`'s F), of its trait's or a
+    /// supertrait's
+    fn dyn_binding(&self, t: Ty, name: &str) -> Option<Ty> {
+        let Ty::Dyn(s) = t else { return None };
+        if !s.contains('=') {
+            return None;
+        }
+        self.dyn_parts(s)?.1.into_iter().find(|(n, _)| n.as_deref() == Some(name)).map(|(_, v)| v)
+    }
+
+    /// A trait object's bindings against the bounds with bindings its trait declares on them: `dyn Obj<U = i32, V =
+    /// i64>` with `trait Obj { type U: Is<T = Self::V>; }` asks `<i32 as Is>::T == i64`, what proving `dyn Obj<..>:
+    /// Obj` at a call takes (E0271, traits/associated_type_bound/check-trait-object-bounds-5.rs). The first binding
+    /// that does not normalize to the type the object gives, with that type
+    pub fn dyn_assoc_binding_mismatch(&self, t: Ty, tr: &str) -> Option<(String, Ty, Ty)> {
+        let Ty::Dyn(s) = t else { return None };
+        if !s.contains('=') || (self.assoc_bounds.is_empty() && self.trait_super_binds.is_empty()) {
+            return None;
+        }
+        let (dtr, parts) = self.dyn_parts(s)?;
+        if dtr != tr.split('<').next().unwrap_or(tr).trim() {
+            return None;
+        }
+        // (a projection either side that did not normalize is not known to differ)
+        let known = |m: &(String, Ty, Ty)| !self.mentions_assoc(m.1) && !self.mentions_assoc(m.2);
+        for (name, v) in parts.iter().filter_map(|(n, v)| Some((n.as_deref()?, *v))) {
+            let Some(bs) = self.assoc_bounds_of(&dtr, name) else { continue };
+            for b in bs.iter().filter(|b| b.contains('=')) {
+                if let Some(m) = self.binding_mismatch(v, &self_qualified_plain(b), &["Self"], &[t]).filter(known) {
+                    return Some(m);
+                }
+            }
+        }
+        // (and the bindings of its trait's supertraits: `trait Trait: SuperTrait<A = <Self as SuperTrait>::B>` asks
+        // `<dyn Trait<A = A, B = B> as SuperTrait>::A == B` (traits/object/enforce-supertrait-projection.rs))
+        if let Some((tps, sups)) = self.trait_super_binds.get(&dtr) {
+            if tps.is_empty() {
+                for sup in sups {
+                    let sup = self_qualified_plain(sup);
+                    if let Some(m) = self.binding_mismatch(t, &sup, &["Self"], &[t]).filter(known) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// `Y = str, Z = S` (the arguments of `dyn Tr<..>`): each binding's type meets the bounds the trait declares
     /// for it (types other than a primitive, `str` or a struct name are not checked)
     fn dyn_bindings_ok(&self, tr: &str, args: &str) -> bool {
@@ -4760,7 +4830,7 @@ impl Program {
         args.split(',').all(|a| {
             let Some((n, t)) = a.split_once('=') else { return true };
             let (n, t) = (n.trim(), t.trim());
-            let Some(bs) = self.assoc_bounds.get(&(tr.to_string(), n.to_string())) else { return true };
+            let Some(bs) = self.assoc_bounds_of(tr, n) else { return true };
             let ty = match Ty::prim(t) {
                 Some(p) => p,
                 None if t == "str" => Ty::Str,
@@ -8611,6 +8681,10 @@ impl Program {
     }
 
     fn normalize0(&self, t: Ty, tr: &str, name: &str) -> Option<Ty> {
+        // (a trait object's binding, of its trait or a supertrait's associated type)
+        if let Some(v) = self.dyn_binding(t, name) {
+            return Some(v);
+        }
         // (by name and the struct the self type is of: u32::MAX for a self type of another kind, a parameter's
         // too, which any t may match)
         let head = |p: &Program, t: Ty| match t {
@@ -8701,6 +8775,10 @@ impl Program {
                 // (its bindings too, `where W<T>: Tr<A = u32>`, as for a parameter's bounds: of the program's fns)
                 let own = self.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < self.prelude_from);
                 if let Some((proj, want, got)) = own.then(|| self.binding_mismatch(st, tr, &names, args)).flatten() {
+                    return Some(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", self.tn(want), self.tn(got)));
+                }
+                // (a trait object for the bound: its bindings against its trait's bounds on them)
+                if let Some((proj, want, got)) = own.then(|| self.dyn_assoc_binding_mismatch(st, tr)).flatten() {
                     return Some(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", self.tn(want), self.tn(got)));
                 }
                 let tname = tr.split('<').next().unwrap_or(tr).trim();
@@ -9126,6 +9204,11 @@ impl Program {
                 }
             }
             return None;
+        }
+        // (a trait object's own binding: `<dyn Y<F = u8> as Y>::F` is u8, and `dyn for<'x> X<'x, G = fn(&i32) -> &'x
+        // i32>`'s G that fn pointer)
+        if let Some(v) = self.dyn_binding(t, name) {
+            return Some(v);
         }
         // (an impl for the type itself before a blanket one, `impl WasmAbi for WasmSlice` before `impl<T: WasmPrimitive>
         // WasmAbi for T`: when both are written, the blanket impl's bounds leave the type out, or they would overlap)
@@ -11027,6 +11110,45 @@ fn dyn_struct_mark(n: &str) -> Option<u32> {
 }
 
 /// The type parameters a `dyn` type's text marks
+/// A bound's text with each `<Self as Tr>::X` written `Self::X`, which a binding's text resolves with (Self given as
+/// a parameter): `SuperTrait<A = <Self as SuperTrait>::B>` against the type it is of
+fn self_qualified_plain(b: &str) -> String {
+    let mut out = b.to_string();
+    // (from the last, so the earlier positions stay)
+    let starts: Vec<usize> = out.match_indices('<').map(|(i, _)| i).collect();
+    for &i in starts.iter().rev() {
+        let rest = out[i + 1..].trim_start();
+        let Some(r) = rest.strip_prefix("Self") else { continue };
+        if !r.starts_with(char::is_whitespace) || !r.trim_start().starts_with("as ") {
+            continue;
+        }
+        // (the `>` that closes it, then `::`)
+        let mut depth = 0;
+        let mut close = None;
+        for (j, c) in out[i..].char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i + j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(c) = close else { continue };
+        let after = out[c + 1..].trim_start();
+        if !after.starts_with("::") {
+            continue;
+        }
+        let tail = after[2..].trim_start().to_string();
+        out = format!("{}Self::{tail}", &out[..i]);
+    }
+    out
+}
+
 fn dyn_marks(s: &str) -> impl Iterator<Item = u8> + '_ {
     s.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter_map(|w| dyn_param_mark(w).map(|x| x.0))
 }
