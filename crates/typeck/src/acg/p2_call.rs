@@ -719,7 +719,15 @@ impl Cx<'_> {
         };
         if indexed && let Some(rt) = self.peek(recv)
         {
-            let mutable = self.takes_mut_self(rt, method) || crate::program::Program::mut_self_inherent(rt, method) || self.deref_mut_recv(rt, method).is_some();
+            let mut_of = |this: &Self, t: Ty| this.takes_mut_self(t, method) || crate::program::Program::mut_self_inherent(t, method) || this.deref_mut_recv(t, method).is_some();
+            // (through Boxes too, which the receiver's walk dereferences: `items[k].update()` of a `Box<Counter>`
+            // output and `Counter::update(&mut self)`)
+            let mut mutable = mut_of(self, rt);
+            let mut bt = rt;
+            while let (false, Ty::Box(i)) = (mutable, bt) {
+                bt = *i;
+                mutable = mut_of(self, bt);
+            }
             if mutable || matches!(rt, Ty::Slice(_) | Ty::Str) {
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(mutable, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
