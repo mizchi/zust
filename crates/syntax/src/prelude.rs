@@ -2489,6 +2489,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_last", "__exr_slice_split_last"),
         ("split_at_checked", "__exr_slice_split_at_checked"),
         ("to_owned", "__exr_slice_to_vec"),
+        ("eq_ignore_ascii_case", "__exr_slice_eq_ignore_ascii_case"),
     ] {
         if need.contains(m) {
             need.insert(f);
@@ -3194,6 +3195,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
+            // (vec::IntoIter's clone: only for a program that writes `Clone`, a bound of an iterator it is given (every
+            // program clones something; few clone an IntoIter))
+            if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
+                if owner(h as usize) == Some("IntoIter") && !sc.has("Clone") {
+                    continue;
+                }
+            }
             if let (ItemKind::ImplMember(h), Some(n @ ("reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
                 let user_only = match n {
                     "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),

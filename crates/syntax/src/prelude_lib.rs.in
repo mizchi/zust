@@ -4523,6 +4523,20 @@ impl<T> IntoIter<T> {
     pub fn len(&self) -> usize {
         self.v.len - self.i
     }
+    // (std's `impl<T: Clone> Clone for vec::IntoIter<T>`: the elements not taken yet, cloned into a Vec of their own;
+    // an inherent method, as the prelude's other Clones are the code generator's)
+    pub fn clone(&self) -> IntoIter<T>
+    where
+        T: Clone,
+    {
+        let mut v: Vec<T> = Vec::new();
+        let mut k = self.i;
+        while k < self.v.len {
+            v.push(unsafe { (*self.v.ptr.add(k)).clone() });
+            k += 1;
+        }
+        IntoIter { v, i: 0 }
+    }
     pub fn next_back(&mut self) -> Option<T> {
         if self.i < self.v.len {
             self.v.len -= 1;
@@ -17384,6 +17398,21 @@ fn __exr_str_to_ascii_lowercase<G>(s: &str) -> String {
 fn __exr_str_eq_ignore_ascii_case<G>(s: &str, t: &str) -> bool {
     let a = s.as_bytes();
     let b = t.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// `[u8]::eq_ignore_ascii_case`: the byte strings equal but for ASCII case
+fn __exr_slice_eq_ignore_ascii_case<G>(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
