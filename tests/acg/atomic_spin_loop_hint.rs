@@ -29,6 +29,7 @@ fn main() {
     module_glob_shadowed_by_inner_imports::run();
     unrelated_const_parameter::run();
     type_only_hint::run();
+    globbed_standard_alias::run();
 }
 
 fn imported() {
@@ -198,5 +199,25 @@ mod type_only_hint {
         spin_loop_hint();
         let n: spin_loop_hint = 7;
         assert_eq!(n, 7);
+    }
+}
+
+mod globbed_standard_alias {
+    mod source {
+        pub use std::sync;
+    }
+    mod layer {
+        pub use super::source::*;
+    }
+    use layer::*;
+    use sync::atomic;
+
+    pub fn run() {
+        atomic::spin_loop_hint();
+        {
+            use source::*;
+            use sync::atomic as local_atomic;
+            local_atomic::spin_loop_hint();
+        }
     }
 }
