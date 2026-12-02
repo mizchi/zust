@@ -3632,6 +3632,14 @@ impl Program {
                 }
             }
         }
+        let header = |ii: usize| match items.get(ii).map(|it| it.kind) {
+            Some(crate::lexer::ItemKind::ImplMember(h)) => Some(h as usize),
+            _ => None,
+        };
+        let impl_regions = |ii: u32| {
+            let i = ii as usize;
+            sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
+        };
         // Whether the required methods are implemented (codegen makes the bodies of derived ones)
         let derived: HashSet<(u32, String)> = sums
             .iter()
@@ -3660,7 +3668,7 @@ impl Program {
                 if let Some(e) = early_mismatch(ds, ms, m) {
                     return Err(format!("{}:1: {e}", items[ii as usize].line));
                 }
-                if let Some(at) = sig_incompatible(&p, ds, ms, tr) {
+                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii)) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii as usize].line));
                 }
             }
@@ -3706,7 +3714,7 @@ impl Program {
                         };
                         // (at the receiver, or the part sig_incompatible names)
                         let at = (ds.has_self && ms.has_self && kind(&p, ds.params[0]) != kind(&p, ms.params[0])).then(|| "p0".to_string());
-                        if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr)) {
+                        if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions))) {
                             return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
@@ -3885,10 +3893,6 @@ impl Program {
         if !p.struct_defaults.is_empty() {
             p.const_default_errs(items, user)?;
         }
-        let header = |ii: usize| match items.get(ii).map(|it| it.kind) {
-            Some(crate::lexer::ItemKind::ImplMember(h)) => Some(h as usize),
-            _ => None,
-        };
         p.tdb = crate::traits::TraitDb::build(&p, sums, user, &header);
         // (a static's type is well-formed: the bounds of its struct's parameters hold, `static S: W<u8>` with
         // `struct W<T: Tr>` and no `impl Tr for u8` (E0277))
@@ -11667,7 +11671,7 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
 /// trait's, where both are concrete (no type parameter, `Self` or projection) and neither the trait nor the methods
 /// have parameters of their own. The part rustc points at, for name_line: `f` the signature, `p{i}` the `i`th
 /// parameter's type, `r` the result's
-fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<String> {
+fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: Option<&RImplSyn>) -> Option<String> {
     if ds.has_self != ms.has_self || ds.params.len() != ms.params.len() {
         return None;
     }
@@ -11684,18 +11688,33 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
         let b = ms.params.get(i).copied().unwrap_or(ms.ret);
         if a == b || p.has_param(a) || p.has_param(b) { return false; }
         let (an, bn) = (p.tn(a), p.tn(b));
-        // Trait-object arguments retain the spelling of their lifetimes in Ty.
-        // Check their type structure here and compare the regions with the
-        // ordinary reference regions in the method signature checker.
-        if [&an, &bn].into_iter().all(|name| name.contains("dyn ") && name.contains('\''))
-            && ds.comparable_method_regions() && ms.comparable_method_regions()
-            && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
-            && at.len() == bt.len()
-            && at.iter().zip(&bt).all(|(a, b)| {
-                a.text == b.text || a.kind == crate::parse::TokKind::Lifetime && b.kind == crate::parse::TokKind::Lifetime
-            })
-        {
-            return false;
+        // Trait-object arguments retain their region spelling. The region
+        // checker compares method lifetimes. Header lifetimes correspond to
+        // the arguments of the implemented trait, in the header's order.
+        if [&an, &bn].into_iter().all(|name| name.contains("dyn ") && name.contains('\'')) {
+            let comparable = ds.comparable_method_regions() && ms.comparable_method_regions();
+            let header = imp_header.zip(ds.regions.as_deref()).filter(|(h, r)| {
+                r.outer > 0 && h.trait_lts.len() == r.outer as usize
+            });
+            if (comparable || header.is_some())
+                && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
+                && at.len() == bt.len()
+                && at.iter().zip(&bt).all(|(a, b)| {
+                    if a.kind != crate::parse::TokKind::Lifetime || b.kind != crate::parse::TokKind::Lifetime {
+                        return a.text == b.text;
+                    }
+                    if comparable { return true; }
+                    let (h, r) = header.unwrap();
+                    let Some(i) = r.lts[..r.outer as usize].iter().position(|name| *name == a.text) else {
+                        return a.text == b.text;
+                    };
+                    let code = h.trait_lts[i];
+                    if code == R_STATIC { return b.text == "'static"; }
+                    h.lts.get(code as usize).is_some_and(|name| *name == b.text)
+                })
+            {
+                return false;
+            }
         }
         !an.contains("Self") && !bn.contains("Self")
     };

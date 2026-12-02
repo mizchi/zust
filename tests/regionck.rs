@@ -8539,6 +8539,23 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
 }
 
 #[test]
+fn trait_objects_in_legacy_methods_use_impl_header_regions() {
+    let src = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'q, 'p> Tr<'p, 'q> for S { fn f(&self, _: &Obj<'p>) {} }\nfn main() {}";
+    let errors = check_ed(src, 2018);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check_ed(&src.replace("_: &Obj<'p>", "_: &Obj<'q>"), 2018);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+}
+
+#[test]
+fn trait_object_pointer_mutability_weakens_only_at_the_outer_pointer() {
+    let src = "trait T<'a> {}\nfn take<'a>(_: *const dyn T<'a>) {}\nfn pass<'b>(x: *mut dyn T<'b>) { take(x); }\nfn main() {}";
+    errors_at(src, &[], "an outer mutable pointer can become const");
+    let boxed = src.replace("_: *const dyn T<'a>", "_: Box<*const dyn T<'a>>").replace("x: *mut dyn T<'b>", "x: Box<*mut dyn T<'b>>");
+    errors_at(&boxed, &[(3, "mismatched types")], "a mutable pointer inside a box cannot become const");
+}
+
+#[test]
 fn inferred_dyn_argument_groups_use_outlives_equivalence() {
     let header = "trait T<'a, 'b> {} struct S; impl<'a> T<'a, 'a> for S {}\n";
     let source = |bounds| format!("{header}fn f<'o, {bounds}>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}");

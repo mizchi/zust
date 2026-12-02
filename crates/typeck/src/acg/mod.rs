@@ -5185,6 +5185,10 @@ fn replace_dyn_owner_inner(prog: &crate::program::Program, owner: Ty, inner: Ty)
 
 /// Pair the represented trait-object types without allocating formatted names for ordinary calls.
 fn dyn_lifetime_texts(prog: &crate::program::Program, mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'static str)> {
+    if let (Ty::Ptr(false, p), Ty::Ptr(true, v)) = (pat, value) {
+        pat = *p;
+        value = *v;
+    }
     loop {
         match (pat, value) {
             (Ty::Dyn(p), Ty::Dyn(v)) if p.contains('\'') => {
@@ -5192,7 +5196,6 @@ fn dyn_lifetime_texts(prog: &crate::program::Program, mut pat: Ty, mut value: Ty
                 let (value, actual_send, actual_sync) = crate::types::dyn_autos(v);
                 return ((!send || actual_send) && (!sync || actual_sync)).then_some((pattern, value));
             }
-            (Ty::Ptr(false, p), Ty::Ptr(true, v)) => { pat = *p; value = *v; }
             (a, b) if same_dyn_owner(prog, a, b) => {
                 pat = dyn_owner_inner(prog, a)?;
                 value = dyn_owner_inner(prog, b)?;
