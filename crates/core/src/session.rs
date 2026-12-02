@@ -6071,13 +6071,37 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
         for &(n, inp) in &inner {
             if matches!(n, "deny" | "forbid" | "warn" | "allow" | "expect") {
                 let list = inp.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or("");
-                if attr_entries(list).iter().any(|e| names.contains(&e.trim())) {
+                if level != Some("forbid") && attr_entries(list).iter().any(|e| names.contains(&e.trim())) {
                     level = Some(n);
                 }
             }
         }
         level
     };
+    let unknown_crate_types_denied = match crate_level(&["unknown_crate_types"]) {
+        Some("allow" | "expect") => false,
+        Some("warn") => matches!(crate_level(&["warnings"]), Some("deny" | "forbid")),
+        _ => true,
+    };
+    for &(_, name, input) in &inner_at {
+        if name != "crate_name" && !(name == "crate_type" && unknown_crate_types_denied) {
+            continue;
+        }
+        let clean = crate::cfg::blank_comments(input);
+        let Some(rhs) = clean.trim_start().strip_prefix('=') else { continue };
+        let rhs = rhs.trim_start();
+        let Some(value) = str_value(rhs) else { continue };
+        let msg = match name {
+            "crate_name" if value.is_empty() => "crate name must not be empty",
+            "crate_type" if !matches!(value.as_str(), "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro") => {
+                "invalid `crate_type` value"
+            }
+            _ => continue,
+        };
+        let offset = input.as_ptr() as usize - head.as_ptr() as usize + clean.len() - rhs.len();
+        let pos = crate::parse::pos_at(head, offset, crate::parse::Pos { line: 1, col: 0 });
+        return Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+    }
     // (before 2024 a lint: denied at the crate, and not allowed again on an item, `#[allow(unsafe_attr_outside_unsafe)]
     // mod generated { .. }`)
     // (any `allow(..)` / `expect(..)` list that names it, among other lints or not: `allow(dead_code,
