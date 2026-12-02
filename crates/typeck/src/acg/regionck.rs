@@ -90,6 +90,8 @@ pub struct Rg {
     /// lifetime (rg_opaque_obligations)
     pub opaque_hr: Vec<String>,
     pub began_late: bool,
+    /// An error of the signature's well-formedness found at the start (rg_adt_bounds): reported at the fn
+    pub early_err: Option<String>,
     pub rerun: bool,
     /// Nesting of call_fn (this and what follows: where lowering is, written whether the check is on or not)
     pub depth: u32,
@@ -1099,6 +1101,31 @@ fn written_lts(t: &str) -> Option<Vec<String>> {
 }
 
 /// The number of region slots of t (None: not followed)
+/// A parameter's type names a struct of the program's bounding a parameter by such a trait (adt_bound_regions)
+pub(crate) fn params_adt_bounded(prog: &Program, mut ps: impl Iterator<Item = Ty>) -> bool {
+    !prog.adt_trait_bounds.is_empty() && !prog.tdb.lt_traits.is_empty() && ps.any(|t| adt_bound_regions(prog, t, 0))
+}
+
+/// t names a struct of the program's that bounds a parameter by a trait whose impls relate regions (TraitDb::lt_traits),
+/// giving it a type with regions (rg_adt_bounds)
+fn adt_bound_regions(prog: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match t {
+        Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => adt_bound_regions(prog, *i, depth + 1),
+        Ty::Struct(sid) => {
+            let sd = &prog.structs[sid as usize];
+            let Some(base) = sd.base else { return false };
+            let own = prog.adt_trait_bounds.get(&base).is_some_and(|bs| {
+                bs.iter().any(|(k, tr)| prog.tdb.lt_traits.contains(tr.as_str()) && sd.args.get(*k).is_some_and(|&a| count(prog, a, 0).is_some_and(|n| n > 0)))
+            });
+            own || sd.args.iter().any(|&a| adt_bound_regions(prog, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     if depth > 24 {
         return None;
@@ -2975,7 +3002,10 @@ impl Cx<'_> {
         // (or one whose fn pointer type names a lifetime it binds more than once: `x: for<'a> fn(Inv<&'a u8>, Inv<&'a
         // u8>)`, whose binder a flow may not split (rel_fn_binders))
         let names_bound_twice = |r: &RSigSyn| r.slots.iter().any(|cs| cs.iter().enumerate().any(|(i, &c)| c >= R_BOUND_N && cs[i + 1..].contains(&c)));
-        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
+        // (or a parameter's type that names a struct of the program's bounding its parameter by a trait whose impls
+        // relate regions, given a type with regions: rg_adt_bounds)
+        let adt_bounded = || params_adt_bounded(prog, params.iter().map(|p| p.1));
+        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {
@@ -3019,6 +3049,68 @@ impl Cx<'_> {
             }
         }
         self.rg = rg;
+        // (the parameters' types are well formed: a struct of the program's that bounds its parameter by a trait
+        // (`struct Bar<T: Trait>`) needs the bound of what the type gives it, and the impl that proves it may ask of
+        // its regions (`impl<X: 'static> Trait for (X,)` of `Bar<(&str,)>`: E0477, implied-bounds/from-trait-impl.rs);
+        // implied bounds come from the type's own declarations, not an impl's)
+        if self.rg.on && self.rg.inst_args.is_empty() && !prog.adt_trait_bounds.is_empty() && !prog.tdb.lt_traits.is_empty() {
+            let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+            for &(loc, t) in params {
+                if let Some(tr) = self.rg.locals.get(&loc).cloned() {
+                    self.rg_adt_bounds(t, &tr, &scope, 0);
+                }
+            }
+        }
+    }
+
+    /// rg_begin: the trait bounds of the program's structs in a parameter's type t (tree: its regions), as obligations
+    fn rg_adt_bounds(&mut self, t: Ty, tree: &[u32], scope: &[(String, u32)], depth: u32) {
+        let prog = self.prog;
+        if depth > 8 {
+            return;
+        }
+        match t {
+            Ty::Ref(_, i) if !tree.is_empty() => self.rg_adt_bounds(*i, &tree[1..], scope, depth + 1),
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.rg_adt_bounds(*i, tree, scope, depth + 1),
+            Ty::Struct(sid) => {
+                let sd = &prog.structs[sid as usize];
+                let Some(base) = sd.base else { return };
+                if prog.closure_of_struct.contains_key(&base) {
+                    return;
+                }
+                let mut at = lts_of(prog, base);
+                let mut subs = vec![];
+                for &a in &sd.args {
+                    let Some(n) = count(prog, a, 0) else { return };
+                    subs.push((a, at, n));
+                    at += n;
+                }
+                if at != tree.len() {
+                    return;
+                }
+                if let Some(bs) = prog.adt_trait_bounds.get(&base) {
+                    for (k, tr) in bs {
+                        let Some(&(a, o, n)) = subs.get(*k) else { continue };
+                        if n == 0 || !prog.tdb.lt_traits.contains(tr.as_str()) || prog.has_param(a) || prog.holds_placeholder(a, 0) {
+                            continue;
+                        }
+                        let sub = tree[o..o + n].to_vec();
+                        let ok = self.rg.early_err.is_some() || self.rg.check().is_none();
+                        self.rg_obligation(a, &sub, tr, None, None, &[], &[], scope, Sp::default(), 0);
+                        // (an obligation the regions cannot meet: rustc's E0477 at the signature, apart from what
+                        // the body does)
+                        if ok && self.rg.early_err.is_none() && self.rg.check().is_some() {
+                            self.rg.early_err = Some(format!("the type `{}` does not fulfill the required lifetime (E0477)", prog.tn(a)));
+                        }
+                    }
+                }
+                for (a, o, n) in subs {
+                    let sub = tree[o..o + n].to_vec();
+                    self.rg_adt_bounds(a, &sub, scope, depth + 1);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The tree of a value (None: not followed)
@@ -6932,6 +7024,9 @@ impl Cx<'_> {
         }
         if !self.rg.on {
             return Ok(());
+        }
+        if let Some(m) = self.rg.early_err.take() {
+            return Err(self.at(Sp::default(), m));
         }
         match self.rg.check() {
             // (a placeholder's type by its parameter's name: `T`, `<T as Tr>::Out`, not `T#`)

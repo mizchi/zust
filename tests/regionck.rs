@@ -8717,3 +8717,12 @@ fn part110_type_arguments_only_bounds_name() {
     // outlives d)
     errors_at("trait Subtrait<T> {}\nfn subs<T, U>(_x: T) where T: Subtrait<U> {}\nimpl<'a, 'b> Subtrait<&'a &'b str> for (&'b str, &mut &'a str) {}\nfn a() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        subs((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn b() {\n    let mut d = \"hi\";\n    {\n        let x = \"Hello World\".to_string();\n        subs::<_, &&str>((x.as_str(), &mut d));\n    }\n    println!(\"{}\", d);\n}\nfn ok() {\n    let x = \"Hello World\".to_string();\n    let mut d = \"hi\";\n    subs((x.as_str(), &mut d));\n    println!(\"{}\", d);\n}\nfn main() { a(); b(); ok(); }\n", &[(8, "`x` does not live long enough"), (16, "`x` does not live long enough")], "bound-only");
 }
+
+#[test]
+fn part110_struct_bounds_of_parameter_types() {
+    // (a parameter's type `Bar<(&'a str,)>` of `struct Bar<T: Trait>` is well formed only if `(&'a str,): Trait`
+    // holds, and its impl `impl<X: 'static> Trait for (X,)` asks 'a: 'static, which the fn's implied bounds do not
+    // give (they are the type's own declarations, not an impl's): E0477 at the signature, as rustc 1.97 reports at
+    // line 7 (implied-bounds/from-trait-impl.rs); none for `(&'static str,)` or an impl that asks nothing)
+    errors_at("trait Trait {}\nimpl<X: 'static> Trait for (X,) {}\nimpl<'a> Trait for &'a u8 {}\nstruct Bar<T: Trait>(T);\nfn ok1(_bar: Bar<(&'static str,)>) {}\nfn ok2(_bar: Bar<&u8>) {}\nfn bad<'a>(_x: &'a u8, _bar: Bar<(&'a str,)>) {}\nfn main() {}\n", &[(7, "does not fulfill the required lifetime")], "struct bounds");
+}
