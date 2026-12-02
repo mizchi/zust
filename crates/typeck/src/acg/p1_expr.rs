@@ -1177,7 +1177,7 @@ impl Cx<'_> {
             };
             self.at(err_pos(e), m)
         })?;
-        if let Some(want) = expected {
+        if self.prog.tdb.has_trait_arg_regions && let Some(want) = expected {
             let dyn_mismatch = match (t, want) {
                 (Ty::Struct(got), Ty::Struct(dest)) if got != dest => {
                     if !self.rg.dyn_tuples.is_empty()

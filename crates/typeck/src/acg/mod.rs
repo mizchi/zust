@@ -2167,6 +2167,7 @@ impl Cx<'_> {
     /// Determine which trait arguments a concrete coercion can infer and record
     /// the selected impl's requirements on those choices.
     fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<DynCoercion> {
+        if !self.prog.tdb.has_trait_arg_regions { return None; }
         let expr = strip_paren(e);
         let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
         if !self.rg.dyn_inference_groups.is_empty()
