@@ -3200,8 +3200,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // Vec's `reserve`): only when the program writes the name, #256)
             // (vec::IntoIter's clone: only for a program that writes `Clone`, a bound of an iterator it is given (every
             // program clones something; few clone an IntoIter))
+            // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
             if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
-                if owner(h as usize) == Some("IntoIter") && !sc.has("Clone") {
+                let hdr = &items()[h as usize].0;
+                let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
+                // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
+                if hdr.idents.iter().any(|w| word(w) == "IntoIter") && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
                     continue;
                 }
             }

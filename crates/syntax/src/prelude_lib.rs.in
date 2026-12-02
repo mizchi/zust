@@ -10173,10 +10173,8 @@ impl<T: ?Sized> Rc<T> {
     pub fn as_ref(&self) -> &T {
         unsafe { &*self.p }
     }
-}
-
-// (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
-impl<T: ?Sized> Rc<T> {
+    // (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す; in this impl, one header
+    // fewer to parse)
     pub fn deref(&self) -> &T {
         unsafe { &*self.p }
     }
@@ -10352,10 +10350,7 @@ impl<T: ?Sized> Arc<T> {
     pub fn as_ptr(this: &Arc<T>) -> *const T {
         this.p as *const T
     }
-}
-
-// (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
-impl<T: ?Sized> Arc<T> {
+    // (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
     pub fn deref(&self) -> &T {
         unsafe { &*self.p }
     }
