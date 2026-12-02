@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796219072189,
+  "lastUpdate": 1796219076505,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -140152,6 +140152,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 187.109,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8fbf4272a10a498f113b60604ff427bb245ed92f",
+          "message": "Bound methods on a clone of a type parameter's value, AsRef/AsMut targets of a placeholder's bound (#640)\n\n- `let mut acc = base.clone();` of `base: T` (a T or `&T`, T bounded Clone or Copy)\n  is a value of T for the bound-method lookup, so `acc.checked_mul(&base)` is the\n  bound's `CheckedMul::checked_mul(&self, &Self)`, not u8's inherent one\n  (num-traits' checked_pow: num-integer 6 errors to none, num-bigint 7 to 1).\n- `inner.as_ref()` of a placeholder bounded `L: AsRef<Target>` (and `as_mut`,\n  `borrow`, `borrow_mut`) is a `&Target`, the bound's target, not the `&L` that the\n  prelude's name-only declaration gives (either's `for_both!` impls: 12 errors to\n  none; itertools 13 to 1).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T13:37:34Z",
+          "tree_id": "78819d2a1b985e51e9a73b0d5d0099e361c43e72",
+          "url": "https://github.com/mizchi/zust/commit/8fbf4272a10a498f113b60604ff427bb245ed92f"
+        },
+        "date": 1796219075802,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.509,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.078,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.181,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 10.798,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.167,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.506,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.149,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 272.238,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 187.164,
             "unit": "MiB"
           }
         ]
