@@ -34,6 +34,8 @@ fn main() {
     println!("{} {}", fs::symlink_metadata(&root_link).is_err(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
     // (a path with a NUL is refused, by both)
     println!("{} {}", fs::remove_dir("a\0b").is_err(), fs::remove_dir_all("a\0b").is_err());
+    let file = keep.join("inner").join("k.txt");
+    println!("{} {}", fs::remove_dir_all(&file).is_err(), fs::metadata(&file).is_ok());
     fs::remove_dir_all(&base).unwrap();
     println!("{}", fs::metadata(&base).is_err());
 }

@@ -20631,21 +20631,37 @@ unsafe extern "C" {
 // parent's descriptor with O_NOFOLLOW | O_DIRECTORY, by the entry's own name bytes, so a name that is (or has become) a
 // symlink or a file is unlinked, not descended into; a symlink given as the path is removed itself, as std does
 pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
-    if __exr_has_nul::<()>(path.__as_bytes()) {
+    let bytes = path.__as_bytes();
+    if __exr_has_nul::<()>(bytes) {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
-    let c = __exr_c_path::<()>(path.__as_bytes());
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    let c = __exr_c_path::<()>(&bytes[..end]);
+    let mut root = Metadata { __md: [0u64; 18] };
+    if unsafe { __exr_lstat(c.as_ptr(), root.__md.as_mut_ptr() as *mut u8) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    // A root symlink can be unlinked. A regular file at the root is an error.
+    if root.file_type().is_symlink() {
+        if unsafe { __exr_unlinkat(-100, c.as_ptr(), 0) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        return Ok(());
+    }
     // (AT_FDCWD)
-    __exr_remove_at::<()>(-100, &c)
+    __exr_remove_at::<()>(-100, &c, false)
 }
 
 // (name: NUL-terminated, relative to parent. O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; ENOTDIR (20) / ELOOP (40):
-// not a directory, unlinked; AT_REMOVEDIR 0x200)
-fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>) -> Result<(), IoError> {
+// a child that is not a directory can be unlinked; AT_REMOVEDIR 0x200)
+fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>, child: bool) -> Result<(), IoError> {
     let fd = unsafe { __exr_openat(parent, name.as_ptr(), 0o200000 | 0o400000 | 0o2000000, 0) };
     if fd < 0 {
         let e = IoError::last_os_error();
-        if e.code == 20 || e.code == 40 {
+        if child && (e.code == 20 || e.code == 40) {
             if unsafe { __exr_unlinkat(parent, name.as_ptr(), 0) } != 0 {
                 return Err(IoError::last_os_error());
             }
@@ -20678,7 +20694,7 @@ fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>) -> Result<(), IoError> {
         }
         let mut child: Vec<u8> = Vec::new();
         child.extend_from_slice(n);
-        if let Err(x) = __exr_remove_at::<()>(dfd, &child) {
+        if let Err(x) = __exr_remove_at::<()>(dfd, &child, true) {
             r = Err(x);
             break;
         }
