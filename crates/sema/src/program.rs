@@ -11568,7 +11568,8 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             for _ in 0..=sub.len() {
                 let Some(n) = param(ty, gs[side as usize]) else { return !unsized_type(ty) };
                 let Some((_, (next_side, next_ty))) = sub.iter().find(|((s, v), _)| *s == side && v == n) else { return true };
-                (side, ty) = (*next_side, next_ty);
+                side = *next_side;
+                ty = next_ty;
             }
             true
         })
