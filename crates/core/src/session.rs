@@ -15076,6 +15076,29 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             let tr = b.split('<').next().unwrap_or(b).trim();
             let tail = format!("::{tr}");
             let decls = p.traits.get(tr).or_else(|| p.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v));
+            // (std's traits the program's table leaves out when nothing needs their declarations (`T: Clone`,
+            // `T: PartialEq`, `T: Default`): by their methods' names, and the operators for the comparisons. A body
+            // that calls none of them is checked, as for a trait the table has)
+            if decls.is_none() {
+                let short = tr.rsplit("::").next().unwrap_or(tr);
+                let (ms, ops): (&[&str], bool) = match short {
+                    "Clone" => (&["clone", "clone_from"], false),
+                    "PartialEq" | "Eq" => (&["eq", "ne"], true),
+                    "PartialOrd" | "Ord" => (&["cmp", "partial_cmp", "max", "min", "clamp", "lt", "le", "gt", "ge"], true),
+                    "Default" => (&["default"], false),
+                    "ToString" => (&["to_string"], false),
+                    "Into" => (&["into"], false),
+                    "From" => (&["from"], false),
+                    "AsRef" => (&["as_ref"], false),
+                    "AsMut" => (&["as_mut"], false),
+                    _ => (&[], false),
+                };
+                if !ms.is_empty() {
+                    let called = ms.iter().any(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || body.contains(&format!("{m}::<")));
+                    let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
+                    return called || compares;
+                }
+            }
             // (a trait not known: as calling)
             // (but a method whose declaration names lifetimes (the trait's `'a`, its own): its call says something of
             // the regions. So does one that returns an associated type of its `Self` (`fn into_item(self) ->
