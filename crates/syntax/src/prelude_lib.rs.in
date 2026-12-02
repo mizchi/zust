@@ -20606,6 +20606,9 @@ pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
 
 // `fs::remove_dir(p)`: rmdir(2), an empty directory
 pub fn __core_remove_dir<P>(path: P) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
     let c = __exr_c_path::<()>(path.__as_bytes());
     if unsafe { __exr_rmdir(c.as_ptr()) } != 0 {
         return Err(IoError::last_os_error());
@@ -20613,19 +20616,81 @@ pub fn __core_remove_dir<P>(path: P) -> Result<(), IoError> {
     Ok(())
 }
 
-// `fs::remove_dir_all(p)`: its entries (not through a symlink), then itself
+unsafe extern "C" {
+    #[link_name = "openat"]
+    fn __exr_openat(dirfd: i32, path: *const u8, flags: i32, mode: u32) -> i32;
+    #[link_name = "fdopendir"]
+    fn __exr_fdopendir(fd: i32) -> *mut u8;
+    #[link_name = "dirfd"]
+    fn __exr_dirfd(dir: *mut u8) -> i32;
+    #[link_name = "unlinkat"]
+    fn __exr_unlinkat(dirfd: i32, path: *const u8, flags: i32) -> i32;
+}
+
+// `fs::remove_dir_all(p)`: its entries, then itself, never through a symlink. Each directory is opened relative to its
+// parent's descriptor with O_NOFOLLOW | O_DIRECTORY, by the entry's own name bytes, so a name that is (or has become) a
+// symlink or a file is unlinked, not descended into; a symlink given as the path is removed itself, as std does
 pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
-    let t = __exr_name_string::<()>(path.__as_bytes());
-    for e in __core_read_dir(t.as_str())? {
-        let e = e?;
-        let p = e.path();
-        if e.file_type()?.is_dir() {
-            __core_remove_dir_all(p.as_path())?;
-        } else {
-            __exr_fs_remove_file(p.as_path())?;
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    // (AT_FDCWD)
+    __exr_remove_at::<()>(-100, &c)
+}
+
+// (name: NUL-terminated, relative to parent. O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; ENOTDIR (20) / ELOOP (40):
+// not a directory, unlinked; AT_REMOVEDIR 0x200)
+fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>) -> Result<(), IoError> {
+    let fd = unsafe { __exr_openat(parent, name.as_ptr(), 0o200000 | 0o400000 | 0o2000000, 0) };
+    if fd < 0 {
+        let e = IoError::last_os_error();
+        if e.code == 20 || e.code == 40 {
+            if unsafe { __exr_unlinkat(parent, name.as_ptr(), 0) } != 0 {
+                return Err(IoError::last_os_error());
+            }
+            return Ok(());
+        }
+        return Err(e);
+    }
+    let d = unsafe { __exr_fdopendir(fd) };
+    if d.is_null() {
+        let e = IoError::last_os_error();
+        unsafe {
+            __exr_close(fd);
+        }
+        return Err(e);
+    }
+    let dfd = unsafe { __exr_dirfd(d) };
+    let mut r: Result<(), IoError> = Ok(());
+    loop {
+        let e = unsafe { __exr_readdir(d) };
+        if e.is_null() {
+            break;
+        }
+        // (the entry's name bytes, copied with their NUL before the next readdir)
+        let n = unsafe {
+            let p = e.add(19);
+            core::slice::from_raw_parts(p, __exr_strlen(p) + 1)
+        };
+        if n == b".\0" || n == b"..\0" {
+            continue;
+        }
+        let mut child: Vec<u8> = Vec::new();
+        child.extend_from_slice(n);
+        if let Err(x) = __exr_remove_at::<()>(dfd, &child) {
+            r = Err(x);
+            break;
         }
     }
-    __core_remove_dir(t.as_str())
+    unsafe {
+        __exr_closedir(d);
+    }
+    r?;
+    if unsafe { __exr_unlinkat(parent, name.as_ptr(), 0x200) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
 }
 
 unsafe extern "C" {
