@@ -4934,7 +4934,17 @@ impl Cx<'_> {
         }
         let Some(r) = s.regions.as_deref() else { return false };
         let n = s.params.len();
-        if n < 2 || r.slots.len() < n || s.params[1..].iter().any(|&t| self.prog.has_param(t)) {
+        // (an argument of a type parameter the self type does not name, whose bounds name no lifetime: what it borrows
+        // cannot be stored in self, as no field can hold a value of that type (ipnet's `self.read_atomically(|p: &mut
+        // Parser| pf(p))` with `F: FnOnce(&mut Parser) -> Option<T>`))
+        let own_param = |t: Ty| match t {
+            Ty::Param(k) => s.self_ty.is_some_and(|st| !self.prog.has_param(st)) && s.generics.get(k as usize).is_some_and(|(name, bs)| {
+                let named_lt = |b: &String| b.match_indices('\'').any(|(i, _)| !(b[i + 1..].starts_with('_') || b[i + 1..].starts_with("static")));
+                !bs.iter().any(named_lt) && !r.ty_outlives.iter().any(|(x, c)| x == name && *c != R_STATIC)
+            }),
+            _ => false,
+        };
+        if n < 2 || r.slots.len() < n || s.params[1..].iter().any(|&t| self.prog.has_param(t) && !own_param(t)) {
             return false;
         }
         let inner: &[u8] = r.slots[0].get(1..).unwrap_or(&[]);
