@@ -5647,6 +5647,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
     let mut unchanged_block_imports = Vec::new();
+    let mut block_globs: LMap<(usize, usize, usize), Vec<usize>> = LMap::default();
     let final_globs = globs.clone();
     let use_names = names_with!(&final_globs, &no_imports);
     for &(k, e) in &use_ranges {
@@ -5674,8 +5675,12 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             if local.as_slice() == b"*" {
                 // Module globs were resolved above. Enum globs in a block must be
                 // qualified while their lexical bounds are still available.
-                if !variant_names.is_empty() && in_block.is_some() && !path.is_empty() && resolve_path(sc, &path, k, &use_names, use_lead(k)).is_none() {
-                    pending_variants.push((sc, k, in_block, path, local.clone(), local));
+                if !variant_names.is_empty() && let Some((start, end)) = in_block && !path.is_empty() {
+                    if let Some(m) = resolve_path(sc, &path, k, &use_names, use_lead(k)) {
+                        block_globs.entry((start, end, sc)).or_default().push(m);
+                    } else {
+                        pending_variants.push((sc, k, in_block, path, local.clone(), local));
+                    }
                 }
                 continue;
             }
@@ -5952,6 +5957,34 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         let key = (i.0, i.1.clone());
         let ns = import_ns.get(&key).copied().unwrap_or(NS_ANY);
         imp_map.entry(key).or_insert((i.2.clone(), ns));
+    }
+    // A glob's ordinary imports may hide an alias in an enclosing scope. Resolve
+    // just the names the lexer can rewrite and respect explicit imports first.
+    if !block_globs.is_empty() && (!value_variant_aliases.is_empty() || !record_variant_paths.is_empty()) {
+        let mut aliases: LSet<(Vec<u8>, u8)> = value_variant_aliases.iter().map(|name| (name.clone(), NS_VALUE)).collect();
+        aliases.extend(imports.iter().map(|(_, name, path)| (name, path))
+            .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
+            .filter(|(_, path)| record_variant_paths.contains(path.as_slice()))
+            .map(|(name, _)| (name.clone(), NS_TYPE)));
+        let names = names_with!(&final_globs, &imp_map);
+        for ((start, end, sc), targets) in block_globs {
+            for (name, ns) in &aliases {
+                if block_imports.iter().any(|i| i.0 == start && i.2 == *name && i.5 & ns != 0) { continue; }
+                let mut found = GlobHit::None;
+                for &m in &targets {
+                    if !add_hit(&mut found, names.item_at(sc, m, name, *ns)) {
+                        found = GlobHit::Ambiguous;
+                        break;
+                    }
+                }
+                let replacement = match found {
+                    GlobHit::None => continue,
+                    GlobHit::Item(renamed, _) => renamed,
+                    GlobHit::Own(_) | GlobHit::Ambiguous => name.clone(),
+                };
+                block_imports.push((start, end, name.clone(), replacement, sc, *ns));
+            }
+        }
     }
     // (変える名前・取り込んだ名前のハッシュ: 当たらない名前は表を引かない。偶然当たっても表を引くだけ)
     let mut interest: LSet<u64> = LSet::default();

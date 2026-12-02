@@ -13,4 +13,13 @@ fn main() {
         use values::selected;
         println!("{} {}", outside, selected);
     }
+    {
+        use values::*;
+        println!("{}", selected);
+    }
+    {
+        use values::*;
+        use Choice::Hit as selected;
+        println!("{}", selected as u8);
+    }
 }
