@@ -1928,7 +1928,8 @@ impl Parser {
             if !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
             }
-            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))))));
+            // (not `Output = impl Tr`, which is parsed as `Output: Tr` is: impl-trait/in-trait/late-bound-in-object-assocty.rs)
+            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
             if atb {
                 return Err(self.err("associated type bounds are not allowed in `dyn` types"));
             }
@@ -4226,13 +4227,10 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
 /// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
 /// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
 fn desugar_assoc_type_bounds(g: &mut Generics) {
-    // (`Item = impl Copy` is parsed as `Item: Copy` is: a segment written with `impl` is not one, and stays an error
-    // in generics)
-    fn written_impl(s: &Seg) -> bool {
-        s.text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| w == "impl")
-    }
+    // (`Item = impl Copy` is parsed as `Item: Copy` is: only the one written with `:` is a bound, and the other stays
+    // an error in generics)
     fn has_atb(s: &Seg) -> bool {
-        s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))) && !written_impl(s)
+        s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n)))
     }
     let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(has_atb)));
     if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs))) && !g.preds.iter().any(|(_, bs)| atb(bs)) {
@@ -4247,12 +4245,17 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
                 continue;
             }
             let mut moved = vec![];
-            last.args.retain(|a| match a {
-                GArg::Bind(n, Ty::Impl(ibs)) => {
-                    moved.push((n.clone(), ibs.clone()));
-                    false
+            let bounds: Vec<bool> = last.args.iter().map(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n))).collect();
+            let mut k = 0;
+            last.args.retain(|a| {
+                k += 1;
+                match a {
+                    GArg::Bind(n, Ty::Impl(ibs)) if bounds[k - 1] => {
+                        moved.push((n.clone(), ibs.clone()));
+                        false
+                    }
+                    _ => true,
                 }
-                _ => true,
             });
             // (the segment's text, what the summaries read, without them)
             let mut t = last.name.clone();
@@ -4297,6 +4300,38 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
         split(t, bs, &mut extra, 0);
     }
     g.preds.extend(extra);
+}
+
+/// Whether segment s writes its argument for associated type n as a bound (`Item: Copy`), not as a binding
+/// (`Item = impl Copy`), which the parser gives alike: by its text, at the top of its arguments
+pub fn bind_is_bound(s: &Seg, n: &str) -> bool {
+    let t = s.text.as_str();
+    let Some(open) = t.find('<') else { return false };
+    let b = t.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'>' | b')' | b']' => depth -= 1,
+            _ if depth == 1 && t.get(i..).is_some_and(|r| r.starts_with(n)) && !id(b[i - 1]) && b.get(i + n.len()).is_none_or(|&c| !id(c)) => {
+                let rest = t[i + n.len()..].trim_start();
+                // (a generic associated type's arguments first, `Item<'a>: Tr`)
+                let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+                if rest.starts_with(':') && !rest.starts_with("::") {
+                    return true;
+                }
+                if rest.starts_with('=') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn path_text(p: &Path) -> String {
