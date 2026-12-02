@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796247638109,
+  "lastUpdate": 1796247642649,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -233119,6 +233119,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f7fe7da2be5a3890be652b92e750049fe5858108"
         },
         "date": 1796244110586,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2042,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 109,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.29,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5709,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3656d7951f1ff45f50a317b50cbbc7811f4ca840",
+          "message": "Merge pull request #610 from mizchi/fix/constrain-elided-dyn-lifetimes\n\nConstrain elided trait-object lifetimes at coercions and calls",
+          "timestamp": "2026-12-03T06:27:13+09:00",
+          "tree_id": "1ae183952b8940f91573481cf48d0bc3851362f8",
+          "url": "https://github.com/mizchi/zust/commit/3656d7951f1ff45f50a317b50cbbc7811f4ca840"
+        },
+        "date": 1796247641896,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
