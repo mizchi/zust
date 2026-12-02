@@ -642,8 +642,14 @@ impl Cx<'_> {
         };
         if iterator {
             // `for (k, v) in &map`: without a next, go through iter() / iter_mut() / into_iter()
+            // (a placeholder bounded by Iterator (`I: Iterator<Item = u8>`, through a supertrait too) is its own
+            // iterator: std's blanket `impl<I: Iterator> IntoIterator for I` gives it, whose `into_iter` a placeholder
+            // has not)
             let struct_has_next = |cx: &Self, t: Option<Ty>| match t {
-                Some(Ty::Struct(s)) => cx.prog.method(s, "next").is_some(),
+                Some(Ty::Struct(s)) => {
+                    cx.prog.method(s, "next").is_some()
+                        || cx.prog.structs[s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| cx.prog.bound_implies(b, &["Iterator"], false, 0)))
+                }
                 _ => true,
             };
             // (`m.iter_mut()` is judged by the type of the whole expression, not by the peeled m)
