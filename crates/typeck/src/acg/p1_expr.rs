@@ -624,7 +624,14 @@ impl Cx<'_> {
             }
             Expr::Unary(op, x, sp) if op == "*" => {
                 // `*g` (g: a type that implements Deref, such as MutexGuard): `*g.deref_mut()` / `*g.deref()`
-                if let Some(d) = self.user_deref(x) {
+                let rewritten = if let Some((method, tr)) = self.unsized_deref_method(x) {
+                    let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
+                    self.explicit_traits.insert((&*call as *const Expr) as usize, tr.to_string());
+                    Some(Expr::Unary("*".into(), call, Default::default()))
+                } else {
+                    self.user_deref(x)
+                };
+                if let Some(d) = rewritten {
                     let d = self.keep_expr(d);
                     // (the temporaries the borrow check follows in x (`*RefCell::new(1).borrow_mut()`'s receiver) are
                     // followed in its copy too)
@@ -647,11 +654,6 @@ impl Cx<'_> {
                         }
                     }
                     return r;
-                }
-                if let Some(d) = self.user_deref_unsized(x) {
-                    let d = self.keep_expr(d);
-                    self.deref_shared(d);
-                    return self.place(d);
                 }
                 // `*b` does not move b
                 let (v, t) = self.read_no_move(x)?;

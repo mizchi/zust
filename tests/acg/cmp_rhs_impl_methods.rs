@@ -2,7 +2,7 @@
 // `a.partial_cmp(&r)` call `impl PartialEq<R> for S` / `impl PartialOrd<R> for S` by the argument's type, as `==` does,
 // and `**self` of a `Deref<Target = [u8]>` type is the slice.
 use std::cmp;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 pub struct BM {
     v: Vec<u8>,
@@ -87,6 +87,36 @@ impl PartialEq<Other> for CustomNe {
     }
 }
 
+struct RefCmp;
+impl PartialEq<&u8> for RefCmp {
+    fn eq(&self, _: &&u8) -> bool {
+        false
+    }
+}
+impl PartialEq<&mut u8> for RefCmp {
+    fn eq(&self, _: &&mut u8) -> bool {
+        true
+    }
+}
+
+struct SliceDeref([u8; 1]);
+impl SliceDeref {
+    fn deref(&self) -> &[u8] {
+        &[9]
+    }
+}
+impl Deref for SliceDeref {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl DerefMut for SliceDeref {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 fn main() {
     let b = BM { v: vec![1, 2] };
     let v = vec![1u8];
@@ -100,4 +130,12 @@ fn main() {
     // (b is still usable: the method's receiver is borrowed)
     println!("{}", b.len());
     println!("{} {}", Inherent.eq(&Other), CustomNe.ne(&Other));
+    let mut n = 5u8;
+    println!("{} {}", RefCmp.eq(&&n), RefCmp.eq(&&mut n));
+    let mut slice = SliceDeref([5]);
+    let data: &[u8] = &*slice;
+    println!("{}", data[0]);
+    let data: &mut [u8] = &mut *slice;
+    data[0] += 1;
+    println!("{} {}", slice.0[0], slice.deref()[0]);
 }

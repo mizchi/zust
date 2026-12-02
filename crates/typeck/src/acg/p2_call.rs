@@ -357,7 +357,7 @@ impl Cx<'_> {
         fn own_ty(this: &Cx<'_>, x: &Expr, depth: u32) -> Option<Ty> {
             match strip_paren(x) {
                 Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => this.lookup(&p.segs[0].name).map(|l| l.1).or_else(|| this.peek(x)),
-                Expr::Ref(_, i) if depth < 8 => own_ty(this, i, depth + 1).map(|t| Ty::Ref(false, intern(t))),
+                Expr::Ref(mutable, i) if depth < 8 => own_ty(this, i, depth + 1).map(|t| Ty::Ref(*mutable, intern(t))),
                 Expr::Unary(op, i, _) if op == "*" && depth < 8 => match own_ty(this, i, depth + 1)? {
                     Ty::Ref(_, t) | Ty::Box(t) => Some(*t),
                     _ => this.peek(x),
@@ -394,7 +394,9 @@ impl Cx<'_> {
             let sig = &self.prog.sigs[f as usize];
             let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { return None };
             let mut sol = vec![None; sig.generics.len()];
-            if !(self.prog.match_ty(*ps, st, &mut sol) && self.prog.match_ty(*pr, *rhs, &mut sol)) {
+            if !(self.prog.match_ty(*ps, st, &mut sol) && self.prog.match_ty(*pr, *rhs, &mut sol)
+                && self.prog.refs_agree(*ps, st, 0) && self.prog.refs_agree(*pr, *rhs, 0))
+            {
                 return None;
             }
             sol.into_iter().collect::<Option<Vec<Ty>>>().map(|targs| (n.clone(), targs))

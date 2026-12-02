@@ -2614,8 +2614,8 @@ impl Cx<'_> {
                 return self.expr(r, Some(Ty::Ref(false, i)));
             }
             // (and `**self` of a Deref type whose target is unsized, `(**self).partial_cmp(other)` of bytes' BytesMut:
-            // borrowed through its place, user_deref_unsized's `*self.deref()`)
-            if op == "*" && self.user_deref_unsized(x).is_some() {
+            // borrowed through its place, `*self.deref()`)
+            if op == "*" && self.unsized_deref_method(x).is_some() {
                 let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
                 return self.expr(r, None);
             }

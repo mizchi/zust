@@ -3268,7 +3268,9 @@ impl Inf<'_> {
                 let sig = &prog.sigs[f as usize];
                 let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { return false };
                 let mut sol = vec![None; sig.generics.len()];
-                nm.starts_with(&prefix) && nm.rsplit("::").next() == Some(m) && prog.match_ty(*ps, st, &mut sol) && prog.match_ty(*pr, *rhs, &mut sol)
+                nm.starts_with(&prefix) && nm.rsplit("::").next() == Some(m)
+                    && prog.match_ty(*ps, st, &mut sol) && prog.match_ty(*pr, *rhs, &mut sol)
+                    && prog.refs_agree(*ps, st, 0) && prog.refs_agree(*pr, *rhs, 0)
             })
             .unwrap_or(id)
     }

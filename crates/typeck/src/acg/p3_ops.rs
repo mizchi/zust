@@ -1999,21 +1999,23 @@ impl Cx<'_> {
         Some(Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()))
     }
 
-    /// `*x` of a Deref type whose target is unsized (`impl Deref for BytesMut { type Target = [u8]; .. }`, bytes'
-    /// `(**self).partial_cmp(other)`): `*x.deref()` (or `deref_mut`, as user_deref_sid picks), whose reference is the
-    /// fat pointer the slice's / str's place is made of
-    pub(crate) fn user_deref_unsized(&self, e: &Expr) -> Option<Expr> {
-        let Ty::Struct(sid) = self.peek(e)? else { return None };
+    /// The trait method that takes `*x` to a slice or str place.
+    pub(crate) fn unsized_deref_method(&self, e: &Expr) -> Option<(&'static str, &'static str)> {
+        let t @ Ty::Struct(sid) = self.peek(e)? else { return None };
         if self.vec_fields(sid).is_some() {
             return None;
         }
-        let shared = !self.bk.place_mut && self.prog.method(sid, "deref").is_some();
-        let m = if !shared && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
-        let did = self.prog.method(sid, m)?;
-        if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_))) {
-            return None;
+        let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        let find = |name, tr| {
+            self.trait_candidate_where(&format!("{base}::{name}"), tr, |id| {
+                self.self_fits(id, t) && matches!(self.prog.sigs[id as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
+            })
+        };
+        if self.bk.place_mut && find("deref_mut", "DerefMut").is_some() {
+            Some(("deref_mut", "DerefMut"))
+        } else {
+            find("deref", "Deref").map(|_| ("deref", "Deref"))
         }
-        Some(Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()))
     }
 
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)
