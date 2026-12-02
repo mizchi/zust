@@ -8558,3 +8558,44 @@ fn part106_bounds_apart_in_lifetimes_only() {
     // (dropck/dropck_traits))
     errors_at("pub trait Lifetime<'a> {}\npub struct Foo2<T: for<'a> Lifetime<'a>>(T) where for<'x> T: Lifetime<'x>;\nfn main() {}\n", &[], "one bound under two binders");
 }
+
+#[test]
+fn part107_arguments_flow_by_callee_outlives() {
+    // (`f(&x, &mut d)` with `fn f<'a, 'b: 'a>(x: &'b str, d: &mut &'a str)`: what x's borrow is may be stored in d's
+    // referent by the callee's `'b: 'a`, as with one lifetime for both: E0597 when d is used after x goes, also with the
+    // bound in a where clause; nothing when d is not used after, as rustc 1.97)
+    let body = "fn main() { let mut d: &str = \"hi\"; { let x = String::from(\"a\"); f(&x, &mut d); } println!(\"{}\", d); }\n";
+    errors_at(&format!("fn f<'a, 'b: 'a>(x: &'b str, d: &mut &'a str) {{ *d = x; }}\n{body}"), &[(2, "does not live long enough")], "outlives bound");
+    errors_at(&format!("fn f<'a, 'b>(x: &'b str, d: &mut &'a str) where 'b: 'a {{ *d = x; }}\n{body}"), &[(2, "does not live long enough")], "where clause");
+    errors_at("fn f<'a, 'b: 'a>(x: &'b str, d: &mut &'a str) { let _ = (x, d); }\nfn main() { let mut d: &str = \"hi\"; { let x = String::from(\"a\"); f(&x, &mut d); } }\n", &[], "not used after");
+}
+
+#[test]
+fn part107_fn_pointer_subjects_under_binders() {
+    // (two where clauses on fn pointer types under binders of their own that differ in the binders' names only are
+    // not E0283; one on a fn pointer type of a declared lifetime and one under a binder are, as rustc 1.97 reports)
+    errors_at("trait Tr<'a> {}\nfn f() where for<'x> fn(&'x ()): Tr<'static>, for<'y> fn(&'y ()): Tr<'static> {}\nfn main() {}\n", &[], "alpha-equivalent");
+    errors_at("trait Tr<'a> {}\nfn g<'a>() where fn(&'a ()): Tr<'static>, for<'y> fn(&'y ()): Tr<'static> {}\nfn main() {}\n", &[(2, "cannot satisfy")], "one of a declared lifetime");
+}
+
+#[test]
+fn part107_bounds_proved_by_where_clauses() {
+    // (a callee's bound on a type parameter of the caller's, which the caller's where clause of the trait proves (`G:
+    // Get<&'a i32>`): a trait's arguments are invariant, so the bound's regions are the where clause's, and the
+    // argument's anonymous lifetime must outlive 'a (variance/variance-trait-matching, rustc's E0621), also when an
+    // instance of the caller is made (main's `get1(&c)`). Not where the where clause is under a binder of its own, names
+    // the same lifetime as the argument, or 'static; each checked against rustc 1.97)
+    let pre = "trait Get<T> { fn get(&self) -> T; }\nfn pick<'b, G>(get: &'b G, x: &'b i32) -> i32 where G: Get<&'b i32> { let _ = (get, x); 0 }\n";
+    errors_at(&format!("{pre}fn get1<'a, G>(get: &G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn main() {{}}\n"), &[(3, "lifetime may not live long enough")], "proved by a where clause");
+    errors_at(&format!("{pre}struct C;\nimpl<'x> Get<&'x i32> for C {{ fn get(&self) -> &'x i32 {{ &5 }} }}\nfn get1<'a, G>(get: &G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn main() {{ get1(&C); }}\n"), &[(5, "lifetime may not live long enough")], "with an instance");
+    errors_at(&format!("{pre}fn hr<G>(get: &G) -> i32 where G: for<'x> Get<&'x i32> {{ pick(get, &22) }}\nfn same<'a, G>(get: &'a G) -> i32 where G: Get<&'a i32> {{ pick(get, &22) }}\nfn st<G>(get: &'static G) -> i32 where G: Get<&'static i32> {{ pick(get, &22) }}\nfn main() {{}}\n"), &[], "where clauses that prove it");
+}
+
+#[test]
+fn part107_opaque_tail_not_general() {
+    // (a result `impl for<'a> MyTrait<&'a str>` whose body's tail calls a generic fn returning `impl MyTrait<Input>`,
+    // Input written by none of its parameters: the trait is implemented for one type, no type of the binder's lifetime
+    // (nll/relate_tys/opaque-hrtb): not general enough at the call, as rustc 1.97 reports)
+    let pre = "trait MyTrait<T> {}\nstruct Foo;\nimpl<T> MyTrait<T> for Foo {}\nfn bar<Input>() -> impl MyTrait<Input> { Foo }\n";
+    errors_at(&format!("{pre}fn foo() -> impl for<'a> MyTrait<&'a str> {{\n    bar()\n}}\nfn main() {{}}\n"), &[(6, "not general enough")], "binder lifetime");
+}

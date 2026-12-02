@@ -4359,6 +4359,49 @@ impl Cx<'_> {
         }
     }
 
+    /// A type parameter that only another one's bound names (`fn check<'r, I, T: Itble<'r, usize, I>>(cont: &T)` called
+    /// with a `&(usize, usize)`), when nothing else gave it: the trait's arguments of its one impl for that parameter's
+    /// type, as rustc selects the goal's only candidate (lifetimes/iterator-trait-lifetime-error-13058)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn args_from_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for gi in 0..sig.generics.len() {
+            let Some(st) = sol.get(gi).copied().flatten() else { continue };
+            if self.prog.has_param(st) || self.prog.holds_placeholder(st, 0) {
+                continue;
+            }
+            for b in &sig.generics[gi].1 {
+                let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
+                let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+                if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
+                    continue;
+                }
+                let Some(imps) = self.prog.impl_targs.get(&tr) else { continue };
+                let mut cands: Vec<Vec<Ty>> = imps
+                    .iter()
+                    .filter_map(|(ist, args, ng)| {
+                        let mut isol = vec![None; *ng];
+                        if !self.prog.match_ty(*ist, st, &mut isol) {
+                            return None;
+                        }
+                        let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
+                        a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
+                    })
+                    .collect();
+                cands.dedup();
+                if let [a] = cands.as_slice() {
+                    if a.len() == want.len() {
+                        let mut s2 = sol.to_vec();
+                        if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
+                            sol.copy_from_slice(&s2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A type parameter that only a where clause of the fn on another type names (`fn run<S>() where for<'a>
     /// SaveUser<'a>: StorageRequest<S>`), when nothing else gave it: the trait's arguments of the caller's where clause
     /// of that trait on that type, or else of the trait's one impl for it, as rustc selects the goal's only candidate,
@@ -4497,6 +4540,9 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        if sol.iter().any(|s| s.is_none()) {
+            self.args_from_bounds(&sig, &mut sol);
         }
         if sol.iter().any(|s| s.is_none()) && self.prog.fn_preds.contains_key(&id) {
             self.args_from_fn_preds(id, &sig, &mut sol);

@@ -100,6 +100,7 @@ run-pass	array-slice-vec/slice_binary_search.rs
 check-pass	array-slice-vec/slice_is_sorted_by_borrow.rs
 compile-fail	array-slice-vec/subslice-only-once-semantic-restriction.rs
 check-pass	array-slice-vec/subslice-range-return-ref.rs
+run-pass	array-slice-vec/variance-vec-covariant.rs
 run-pass	array-slice-vec/vec-dst.rs
 run-pass	array-slice-vec/vec-late-init.rs
 run-pass	array-slice-vec/vec-macro-no-std.rs
@@ -3813,7 +3814,6 @@ check-pass	implied-bounds/implied-bounds-entailment-wf-vars-issue-114783-2.rs
 check-pass	implied-bounds/implied-bounds-on-nested-references-plus-variance-2.rs
 compile-fail	implied-bounds/implied-bounds-on-nested-references-plus-variance-early-bound.rs
 compile-fail	implied-bounds/implied-bounds-on-nested-references-plus-variance.rs
-compile-fail	implied-bounds/implied-bounds-on-trait-hierarchy-1.rs
 check-pass	implied-bounds/implied-bounds-on-trait-hierarchy-2.rs
 check-pass	implied-bounds/implied-bounds-unconstrained-1.rs
 check-pass	implied-bounds/implied-bounds-unconstrained-2.rs
@@ -4042,6 +4042,7 @@ check-pass	inference/iter-ufcs-coercion-type-unification.rs
 run-pass	inference/iterator-sum-array-15673.rs
 run-pass	inference/lambda-infer-unresolved.rs
 run-pass	inference/lub-glb-with-unbound-infer-var.rs
+run-pass	inference/matcher-lifetime-inference-14919.rs
 compile-fail	inference/multiple-impl-apply.rs
 compile-fail	inference/need_type_info/channel.rs
 compile-fail	inference/need_type_info/concrete-impl.rs
@@ -5578,6 +5579,7 @@ run-pass	nll/rc-loop.rs
 compile-fail	nll/ref-suggestion.rs
 compile-fail	nll/reference-carried-through-struct-field.rs
 check-pass	nll/relate_tys/issue-48071.rs
+compile-fail	nll/relate_tys/opaque-hrtb.rs
 compile-fail	nll/relate_tys/var-appears-twice.rs
 compile-fail	nll/return-ref-mut-issue-46557.rs
 check-pass	nll/self-assign-ref-mut.rs
@@ -7980,6 +7982,7 @@ compile-fail	suggestions/call-on-unimplemented-fn-ptr.rs
 compile-fail	suggestions/call-on-unimplemented-with-autoderef.rs
 compile-fail	suggestions/case-difference-suggestions.rs
 compile-fail	suggestions/chain-method-call-mutation-in-place.rs
+compile-fail	suggestions/clone-bounds-121524.rs
 compile-fail	suggestions/clone-on-unconstrained-borrowed-type-param.rs
 compile-fail	suggestions/closure-arg-trailing-semicolon.rs
 compile-fail	suggestions/const-in-struct-pat.rs
@@ -8389,6 +8392,7 @@ compile-fail	traits/ambiguous-trait-matching-distinct-lifetimes.rs
 compile-fail	traits/ambiguous-where-bounds-differ-by-lifetime.rs
 run-pass	traits/anon-static-method.rs
 compile-fail	traits/as-struct-constructor.rs
+run-pass	traits/assignability-trait.rs
 run-pass	traits/assoc-type-in-supertrait.rs
 compile-fail	traits/associated-item-unsatisfied-trait-bounds.rs
 compile-fail	traits/associated_type_bound/116464-invalid-assoc-type-suggestion-in-trait-impl.rs
@@ -8458,6 +8462,7 @@ run-pass	traits/default-method-lifetime-params-13204.rs
 run-pass	traits/default-method/bound-subst.rs
 run-pass	traits/default-method/bound-subst2.rs
 run-pass	traits/default-method/bound-subst3.rs
+run-pass	traits/default-method/bound-subst4.rs
 run-pass	traits/default-method/bound.rs
 run-pass	traits/default-method/macro.rs
 check-pass	traits/default-method/mut.rs
@@ -8493,6 +8498,7 @@ compile-fail	traits/fn-pointer/suggest-wrap-parens-method.rs
 run-pass	traits/fnonce-repro-trait-impl-13434.rs
 compile-fail	traits/fully-qualified-syntax-cast.rs
 check-pass	traits/generic-trait-impl-aliased-array-58212.rs
+run-pass	traits/generic.rs
 check-pass	traits/hrtb-related-type-params-30867.rs
 compile-fail	traits/ice-trait-with-default-method-but-no-impl-broken-mir-109869-2.rs
 compile-fail	traits/ignore-err-impls.rs
@@ -8577,6 +8583,7 @@ compile-fail	traits/issue-43784-supertrait.rs
 run-pass	traits/issue-5008-borrowed-traitobject-method-call.rs
 compile-fail	traits/issue-50480.rs
 build-pass	traits/issue-56202.rs
+check-pass	traits/issue-58344.rs
 run-pass	traits/issue-6128.rs
 run-pass	traits/issue-6334.rs
 check-pass	traits/issue-66768.rs
@@ -9111,6 +9118,7 @@ compile-fail	unboxed-closures/unboxed-closures-infer-fnonce-call-twice.rs
 compile-fail	unboxed-closures/unboxed-closures-infer-fnonce-move-call-twice.rs
 run-pass	unboxed-closures/unboxed-closures-infer-kind.rs
 run-pass	unboxed-closures/unboxed-closures-infer-upvar.rs
+run-pass	unboxed-closures/unboxed-closures-monomorphization.rs
 run-pass	unboxed-closures/unboxed-closures-move-mutable.rs
 run-pass	unboxed-closures/unboxed-closures-move-some-upvars-in-by-ref-closure.rs
 compile-fail	unboxed-closures/unboxed-closures-mutated-upvar-from-fn-closure.rs
@@ -9303,6 +9311,7 @@ compile-fail	variance/variance-issue-20533.rs
 run-pass	variance/variance-iterators-in-libcore.rs
 compile-fail	variance/variance-regions-unused-direct.rs
 compile-fail	variance/variance-regions-unused-indirect.rs
+compile-fail	variance/variance-trait-matching.rs
 compile-fail	variance/variance-unused-region-param.rs
 compile-fail	variance/variance-unused-type-param.rs
 compile-fail	variance/variance-use-contravariant-struct-1.rs

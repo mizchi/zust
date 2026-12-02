@@ -2473,6 +2473,7 @@ impl Session {
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
         prog.note_num_trait_methods();
+        prog.note_clone_gen(&src, &items[..user]);
         if !prog.variant_shadowed.is_empty() {
             imported_prelude_variants(&mut prog, &src, &items[..user]);
         }
@@ -3578,10 +3579,76 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         }
     }
     if let Some(k) = done.iter().position(|d| !*d) {
+        if let Some(e) = opaque_tail_not_general(prog, src, items, ids[k]) {
+            return Err(e);
+        }
         let at = prog.item_of[ids[k] as usize].map(|ii| fn_name_at(src, &items[ii as usize])).unwrap_or_default();
         return Err(format!("{at}cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
     }
     Ok(())
+}
+
+/// `fn foo() -> impl for<'a> MyTrait<&'a str> { bar() }` with `fn bar<Input>() -> impl MyTrait<Input>`: the tail's
+/// opaque type implements the trait for the one type its parameter is (no argument tells it), which cannot be the
+/// result's for each lifetime of its binder (nll/relate_tys/opaque-hrtb.rs): "implementation of `MyTrait` is not
+/// general enough" at the call, as rustc reports where the bound would infer the parameter as a type of that lifetime
+fn opaque_tail_not_general(prog: &Program, src: &str, items: &[SrcItem], id: u32) -> Option<String> {
+    use crate::parse::{Bound, Expr, GArg, GParam, Stmt, Ty as P};
+    let it = items.get(prog.item_of.get(id as usize).copied().flatten()? as usize)?;
+    let f = parse_fn(src, it).ok()??;
+    let Some(P::Impl(bs)) = &f.sig.ret else { return None };
+    let Some(Stmt::Expr(Expr::Call(callee, _), false)) = f.block.stmts.last() else { return None };
+    let Expr::Path(None, p) = &**callee else { return None };
+    if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+        return None;
+    }
+    let g = *prog.index.get(&p.segs[0].name)?;
+    if prog.sigs.get(g as usize).is_none_or(|s| s.generics.is_empty()) {
+        return None;
+    }
+    let gf = parse_fn(src, items.get(prog.item_of.get(g as usize).copied().flatten()? as usize)?).ok()??;
+    let Some(P::Impl(gbs)) = &gf.sig.ret else { return None };
+    // (a type parameter of the callee's that its parameters do not write: nothing at the call gives it)
+    let params: Vec<String> = gf.sig.params.iter().map(|(_, t)| crate::parse::ty_text(t)).collect();
+    let free = |n: &str| gf.sig.generics.params.iter().any(|q| matches!(q, GParam::Ty(x, ..) if x == n)) && !params.iter().any(|t| names_word(t, n));
+    // (a lifetime the fn does not declare: the bound's binder's)
+    let declared = |l: &str| l == "'static" || l == "'_" || f.sig.generics.params.iter().any(|q| matches!(q, GParam::Lifetime(x) if x == l));
+    let binder_lt = |t: &P| {
+        let text = crate::parse::ty_text(t);
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                let j = (i + 1..b.len()).find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_')).unwrap_or(b.len());
+                if j > i + 1 && !declared(&text[i..j]) {
+                    return true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    };
+    for b in bs {
+        let Bound::Trait(false, bp) = b else { continue };
+        let Some(seg) = bp.segs.last() else { continue };
+        for gb in gbs {
+            let Bound::Trait(false, gp) = gb else { continue };
+            let Some(gseg) = gp.segs.last() else { continue };
+            if gseg.name != seg.name || gseg.args.len() != seg.args.len() {
+                continue;
+            }
+            let hit = seg.args.iter().zip(&gseg.args).any(|(a, ga)| match (a, ga) {
+                (GArg::Ty(t), GArg::Ty(P::Path(None, tp))) => tp.segs.len() == 1 && tp.segs[0].args.is_empty() && free(&tp.segs[0].name) && binder_lt(t),
+                _ => false,
+            });
+            if hit {
+                return Some(format!("{}:{}: implementation of `{}` is not general enough", it.line + (p.pos.line as usize).max(1) - 1, p.pos.col + 1, seg.name));
+            }
+        }
+    }
+    None
 }
 
 /// The first `-> impl Tr` of the program's non-generic fns whose type from the body is surely not Tr: the trait solver's
@@ -14947,7 +15014,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
-        let (recheck, recheck_static) = match made.get(&(id as u32)) {
+        let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -14963,15 +15030,21 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
                             static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                         }));
-                if !moves && !statics {
+                // (or one whose bounds' trait arguments name its lifetimes (`G: Get<&'a i32>`, not under a binder of their
+                // own): a callee's bound that one proves has its regions (variance-trait-matching), which only the
+                // placeholders tell, an instance's impl proving it for any)
+                let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
+                    b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
+                });
+                if !moves && !statics && !env {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics)
+                (moves, statics, env)
             }
-            None => (false, false),
+            None => (false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -15057,6 +15130,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             if recheck_static {
                 g.recheck_static.insert(iid);
+            }
+            if recheck_env {
+                g.recheck_env.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);

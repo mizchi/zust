@@ -4906,7 +4906,21 @@ impl Cx<'_> {
                 continue;
             }
             // (what the referent may hold: the lifetimes it names (after the reference's own), its type parameters)
-            let lts: Vec<u8> = rs.and_then(|r| r.slots.get(i)).map(|s| s.iter().skip(1).copied().filter(|&c| c < crate::types::R_STATIC).collect()).unwrap_or_default();
+            let mut lts: Vec<u8> = rs.and_then(|r| r.slots.get(i)).map(|s| s.iter().skip(1).copied().filter(|&c| c < crate::types::R_STATIC).collect()).unwrap_or_default();
+            // (and the lifetimes that outlive one of them by the callee's bounds (`fn f<'a, 'b: 'a>(x: &'b str, d: &mut
+            // &'a str)`): what an argument of such a lifetime holds may be stored there too, as `*d = x` does)
+            if let Some(r) = rs.filter(|r| !r.outlives.is_empty() && !lts.is_empty()) {
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for &(a, b) in &r.outlives {
+                        if a < crate::types::R_STATIC && lts.contains(&b) && !lts.contains(&a) {
+                            lts.push(a);
+                            changed = true;
+                        }
+                    }
+                }
+            }
             let mut tps = vec![];
             params(prog, *inner, &mut tps, 0);
             if lts.is_empty() && tps.is_empty() {

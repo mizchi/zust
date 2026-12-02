@@ -3757,6 +3757,16 @@ impl Inf<'_> {
                 return self.known(t);
             }
         }
+        // (`r.clone()` with `r: &&X`: the `&X`, a copy of the reference rustc's probe takes at the receiver as it is; in
+        // generic code what the written type's bounds choose (Program::ref_clone))
+        if n == "clone" && args.is_empty() {
+            if let Some(t @ Ty::Ref(..)) = self.resolve(r) {
+                let declared = self.gen_root.zip(self.gen_ty(recv, 0));
+                if let Some(t) = self.prog.ref_clone(t, declared) {
+                    return self.known(t);
+                }
+            }
+        }
         // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
         // String, as the code generator's; the others are str's, through the deref below)
         if args.is_empty() && matches!(n, "clone" | "to_owned" | "into_string") {
