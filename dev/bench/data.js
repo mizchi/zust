@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796244102074,
+  "lastUpdate": 1796244106427,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -192972,6 +192972,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3690b74585f9bb7fdcd0576f127625d916444d83"
         },
         "date": 1796243173112,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 79.412,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.611,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7fe7da2be5a3890be652b92e750049fe5858108",
+          "message": "Merge pull request #669 from mizchi/fix/stdout-flush-stream\n\nIsolate stdout flush errors and avoid unnecessary fmt import scans",
+          "timestamp": "2026-12-03T05:33:59+09:00",
+          "tree_id": "2be6dcb5693077fd6f73f32aef1f60c3cca1fb93",
+          "url": "https://github.com/mizchi/zust/commit/f7fe7da2be5a3890be652b92e750049fe5858108"
+        },
+        "date": 1796244105746,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
