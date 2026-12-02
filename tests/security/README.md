@@ -60,7 +60,7 @@ case. `every_std_cve_has_a_case` checks that the table and the cases agree.
 | CVE-2021-28879 | Zip | a consumed Zip used again overflowed | passes |
 | CVE-2021-29922 | Ipv4Addr::from_str | leading zeros stripped | passes (leading zeros rejected) |
 | CVE-2021-31162 | Vec::from_iter | double free when a drop panicked | passes |
-| CVE-2022-21658 | fs::remove_dir_all | a symlink swapped in during the walk was followed | unsupported (no `remove_dir_all`) |
+| CVE-2022-21658 | fs::remove_dir_all | a symlink swapped in during the walk was followed | passes (descriptor-relative, no-follow walk; a root named `link/` is not followed either, where rustc's std follows it) |
 | CVE-2024-24576 | process::Command (Windows) | batch file arguments not escaped | n/a: Windows only |
 
 rust-lang/rust#10184 (float to int casts were undefined behavior) is `rust_10184_float_to_int_cast`.

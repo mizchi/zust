@@ -9262,6 +9262,24 @@ pub fn __exr_fs_remove_file<P>(path: P) -> Result<(), IoError> {
     Ok(())
 }
 
+unsafe extern "C" {
+    #[link_name = "rename"]
+    fn __exr_rename(from: *const u8, to: *const u8) -> i32;
+}
+
+// `fs::rename(from, to)`: rename(2)
+pub fn __exr_fs_rename<P, Q>(from: P, to: Q) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(from.__as_bytes()) || __exr_has_nul::<()>(to.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let f = __exr_c_path::<()>(from.__as_bytes());
+    let t = __exr_c_path::<()>(to.__as_bytes());
+    if unsafe { __exr_rename(f.as_ptr(), t.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn __exr_env_var_os<K>(key: K) -> Option<String> {
     let c = __exr_c_path::<()>(key.__as_bytes());
     let p = unsafe { __exr_getenv(c.as_ptr()) };
@@ -20628,24 +20646,42 @@ unsafe extern "C" {
 }
 
 // `fs::remove_dir_all(p)`: its entries, then itself, never through a symlink. Each directory is opened relative to its
-// parent's descriptor with O_NOFOLLOW | O_DIRECTORY, by the entry's own name bytes, so a name that is (or has become) a
-// symlink or a file is unlinked, not descended into; a symlink given as the path is removed itself, as std does
+// parent's descriptor with O_NOFOLLOW | O_DIRECTORY, by the entry's own name bytes, so an entry that is (or has become) a
+// symlink or a file is unlinked, not descended into. The root: its trailing separators dropped first, so its last
+// component is what lstat and the no-follow open look at (with "link/", Linux follows the link even under O_NOFOLLOW:
+// std does, deleting what it names, then fails); a symlink there removed itself, as std's; anything else opened with
+// the same no-follow open, whose failure (a file) is returned with nothing removed
 pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
-    if __exr_has_nul::<()>(path.__as_bytes()) {
+    let b = path.__as_bytes();
+    if __exr_has_nul::<()>(b) {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
-    let c = __exr_c_path::<()>(path.__as_bytes());
+    let mut n = b.len();
+    while n > 1 && b[n - 1] == b'/' {
+        n -= 1;
+    }
+    let c = __exr_c_path::<()>(&b[..n]);
+    let mut m = Metadata { __md: [0u64; 18] };
+    if unsafe { __exr_lstat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    if m.file_type().is_symlink() {
+        if unsafe { __exr_unlinkat(-100, c.as_ptr(), 0) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        return Ok(());
+    }
     // (AT_FDCWD)
-    __exr_remove_at::<()>(-100, &c)
+    __exr_remove_at::<()>(-100, &c, true)
 }
 
 // (name: NUL-terminated, relative to parent. O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; ENOTDIR (20) / ELOOP (40):
-// not a directory, unlinked; AT_REMOVEDIR 0x200)
-fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>) -> Result<(), IoError> {
+// a child that is not a directory, unlinked; the root, an error. AT_REMOVEDIR 0x200)
+fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>, root: bool) -> Result<(), IoError> {
     let fd = unsafe { __exr_openat(parent, name.as_ptr(), 0o200000 | 0o400000 | 0o2000000, 0) };
     if fd < 0 {
         let e = IoError::last_os_error();
-        if e.code == 20 || e.code == 40 {
+        if !root && (e.code == 20 || e.code == 40) {
             if unsafe { __exr_unlinkat(parent, name.as_ptr(), 0) } != 0 {
                 return Err(IoError::last_os_error());
             }
@@ -20678,7 +20714,7 @@ fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>) -> Result<(), IoError> {
         }
         let mut child: Vec<u8> = Vec::new();
         child.extend_from_slice(n);
-        if let Err(x) = __exr_remove_at::<()>(dfd, &child) {
+        if let Err(x) = __exr_remove_at::<()>(dfd, &child, false) {
             r = Err(x);
             break;
         }
