@@ -17,13 +17,13 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-02 17:31 UTC on `2cff729`: 102 of 273 crates build (40.1% of their downloads); 945 errors in 127 packages.
+Survey of 2026-12-02 17:49 UTC on `ee93b46`: 102 of 273 crates build (40.1% of their downloads); 965 errors in 127 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 2 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.9% | 2 |
 | 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 6 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.4% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 0 |
 | 4 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 2.4% | 0 |
 | 5 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 2 |
 | 6 | `…` is only allowed in impls | none yet | 2.0% | 2 |
@@ -38,13 +38,13 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.6% | 33 | prelude: type `Weak` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 1 | mismatched types (to sort by cause) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.1% | 31 | prelude: type `Weak` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.9% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.4% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 1 | parser: syntax zustc does not parse |
 | T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.4% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 | value paths zustc cannot resolve |
+| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.0% | 1 | value paths zustc cannot resolve |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.8% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
