@@ -1932,8 +1932,10 @@ impl Cx<'_> {
         let prog = self.prog;
         let Some(regions) = prog.sigs[id as usize].regions.as_deref() else { return false };
         let bound = |l: &str| regions.lts.iter().any(|n| n == l);
-        if (t == want || self.apart_in_lifetimes(t, want)) && !named_lifetimes(actual).any(|(_, l)| l == "'_") {
-            return self.bind_dyn_lifetimes(pattern, actual, bindings, bound, sp);
+        if (t == want || self.apart_in_lifetimes(t, want)) && !named_lifetimes(actual).any(|(_, l)| l == "'_")
+            && self.bind_dyn_lifetimes(pattern, actual, bindings, bound, sp)
+        {
+            return true;
         }
         let Some((tr, ps)) = dyn_type_arguments(pattern) else { return false };
         let Some((atr, avs)) = dyn_type_arguments(actual) else { return false };
@@ -1948,14 +1950,31 @@ impl Cx<'_> {
                 pairs.push((name, given));
             } else {
                 let Some(code) = regions.lts.iter().position(|l| l == name) else { return false };
-                if pl.iter().filter(|&&l| l == name).count() != 1 || !elided_call_lifetime(self, &prog.sigs[id as usize], regions, code as u8, position, args, slot, skip) {
+                if !elided_call_lifetime(self, &prog.sigs[id as usize], regions, code as u8, position, args, slot, skip) {
                     return false;
                 }
                 pairs.push((name, "'_"));
                 elided = true;
             }
         }
+        let mut position = pl.len();
         for (i, (&expected, &given)) in pt.iter().zip(at).enumerate() {
+            if let Some(regions_in_arg) = dyn_reference_lifetime_pairs(expected, given) {
+                for (name, lifetime) in regions_in_arg {
+                    if name != "'_" {
+                        if lifetime == "'_" {
+                            let Some(code) = regions.lts.iter().position(|l| l == name) else { return false };
+                            if !elided_call_lifetime(self, &prog.sigs[id as usize], regions, code as u8, position, args, slot, skip) {
+                                return false;
+                            }
+                        }
+                        pairs.push((name, lifetime));
+                    }
+                    position += 1;
+                }
+                continue;
+            }
+            position += lifetime_positions(expected, true).count();
             if expected == given { continue; }
             let Some((object, lifetime)) = given.rsplit_once('+') else { return false };
             if !expected.starts_with("dyn ") || object.trim() != expected || !lifetime.trim().starts_with('\'') { return false; }
@@ -2076,22 +2095,7 @@ impl Cx<'_> {
         if !x.contains('\'') && !y.contains('\'') {
             return false;
         }
-        // (the names without their `'a`, and their spaces)
-        let plain = |s: &str| {
-            let mut out = String::new();
-            let mut it = s.chars().peekable();
-            while let Some(c) = it.next() {
-                if c == '\'' {
-                    while it.peek().is_some_and(|d| d.is_alphanumeric() || *d == '_') {
-                        it.next();
-                    }
-                } else if !c.is_whitespace() {
-                    out.push(c);
-                }
-            }
-            out
-        };
-        plain(&x) == plain(&y)
+        without_lifetimes(&x) == without_lifetimes(&y)
     }
 
     /// 書かれた型 (`Self` と型パラメータは env から)
@@ -4775,9 +4779,28 @@ fn dyn_lifetime_texts(mut pat: Ty, mut value: Ty) -> Option<(&'static str, &'sta
     }
 }
 
+fn without_lifetimes(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\'' {
+            while it.peek().is_some_and(|d| d.is_alphanumeric() || *d == '_') {
+                it.next();
+            }
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
+    lifetime_positions(x, false)
+}
+
 /// A lifetime's position in the type with whitespace and lifetimes removed distinguishes
 /// a written lifetime at one reference from an elided lifetime at another.
-fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
+fn lifetime_positions(x: &str, elide_references: bool) -> impl Iterator<Item = (usize, &str)> {
     let mut it = x.char_indices().peekable();
     let mut position = 0;
     std::iter::from_fn(move || {
@@ -4792,9 +4815,45 @@ fn named_lifetimes(x: &str) -> impl Iterator<Item = (usize, &str)> {
                 return Some((position, &x[i..end]));
             }
             if !c.is_whitespace() { position += 1; }
+            if elide_references && c == '&' {
+                while it.peek().is_some_and(|&(_, c)| c.is_whitespace()) { it.next(); }
+                if !it.peek().is_some_and(|&(_, c)| c == '\'') {
+                    return Some((position, "'_"));
+                }
+            }
         }
         None
     })
+}
+
+/// Pair corresponding references and written lifetime arguments inside a trait's type argument.
+/// Higher-ranked binders have their own lifetime variables, so leave them to the binder checks.
+fn dyn_reference_lifetime_pairs<'a, 'b>(expected: &'a str, given: &'b str) -> Option<Vec<(&'a str, &'b str)>> {
+    let expected_shape = without_lifetimes(expected);
+    if expected_shape.contains("for<") || expected_shape.contains("fn(") || expected_shape != without_lifetimes(given) {
+        return None;
+    }
+    let expected = lifetime_positions(expected, true).collect::<Vec<_>>();
+    let given = lifetime_positions(given, true).collect::<Vec<_>>();
+    if !expected.iter().map(|&(at, _)| at).eq(given.iter().map(|&(at, _)| at)) { return None; }
+    Some(expected.into_iter().zip(given).map(|((_, a), (_, b))| (a, b)).collect())
+}
+
+/// All trait lifetimes are indexed by their position before substituting the callee's names.
+fn dyn_argument_regions<'a, 'b>(formal: &[&'a str], actual: &[&'b str]) -> Vec<(usize, &'a str, &'b str)> {
+    let formal_count = formal.iter().take_while(|p| p.starts_with('\'')).count();
+    let actual_count = actual.iter().take_while(|p| p.starts_with('\'')).count();
+    let mut regions: Vec<_> = formal[..formal_count].iter().enumerate().map(|(idx, &label)| {
+        (idx, label, actual[..actual_count].get(idx).copied().unwrap_or("'_"))
+    }).collect();
+    let mut position = formal_count;
+    for (&formal, &actual) in formal[formal_count..].iter().zip(&actual[actual_count..]) {
+        if let Some(pairs) = dyn_reference_lifetime_pairs(formal, actual) {
+            regions.extend(pairs.into_iter().enumerate().map(|(idx, (label, value))| (position + idx, label, value)));
+        }
+        position += lifetime_positions(formal, true).count();
+    }
+    regions
 }
 
 /// The outer trait arguments. Groups and nested angle brackets keep their commas.
@@ -4820,11 +4879,13 @@ fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
 /// A lifetime hidden by elision at this argument may instantiate an independent
 /// callee parameter. Repeated uses must refer to the same input value.
 fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::types::RSigSyn, code: u8, position: usize, args: &[&Expr], slot: usize, skip: usize) -> bool {
-    if r.outlives.iter().any(|&(a,b)| a == code || b == code) || r.ty_outlives.iter().any(|(_, b)| *b == code)
-        || r.derived.iter().any(|(_, a,b)| *a == code || *b == code) || r.derived_ty.iter().any(|(_,_,b)| *b == code)
-        || r.self_slots.contains(&code) { return false; }
+    if r.ty_outlives.iter().any(|(_, b)| *b == code) || r.derived.iter().any(|(_, a, b)| *a == code || *b == code)
+        || r.derived_ty.iter().any(|(_, _, b)| *b == code) || r.self_slots.contains(&code) { return false; }
+    let bounded = r.outlives.iter().any(|&(a, b)| a == code || b == code);
+    if bounded && !cx.rg_on() { return false; }
     let local = |idx: usize| cx.dyn_input(args.get(idx.checked_sub(skip)?)?).map(|l| l.0);
-    let mut fixed_origin = local(slot).filter(|l| !cx.rg.fresh_dyn_locals.contains(l));
+    let is_fresh = |idx| local(idx).is_some_and(|origin| cx.rg.fresh_dyn_locals.contains(&origin));
+    let mut fixed = local(slot).filter(|_| !is_fresh(slot)).map(|origin| (origin, position));
     for (idx, slots) in r.slots.iter().take(sig.params.len()).enumerate() {
         let mut i = 0;
         while i < slots.len() {
@@ -4837,20 +4898,20 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
                     let Some(&ty) = sig.params.get(idx) else { return false };
                     let Some((pat, _)) = dyn_lifetime_texts(ty, ty) else { return false };
                     let name = r.lts[code as usize].as_str();
-                    if named_lifetimes(pat).filter(|&(_, l)| l == name).count() != 1
-                        || !dyn_type_arguments(pat).is_some_and(|(_, a)| a.get(position) == Some(&name))
-                    { return false; }
-                    if idx != slot {
-                        let Some((_, origin)) = local(slot).zip(local(idx)) else { return false };
-                        if !cx.rg.fresh_dyn_locals.contains(&origin) {
-                            if fixed_origin.is_some_and(|fixed| fixed != origin) { return false; }
-                            fixed_origin = Some(origin);
+                    let Some((_, params)) = dyn_type_arguments(pat) else { return false };
+                    let positions = dyn_argument_regions(&params, &params).into_iter()
+                        .filter_map(|(p, arg, _)| (arg == name).then_some(p));
+                    for p in positions {
+                        if !is_fresh(idx) && (idx != slot || p != position) {
+                            let Some(origin) = local(idx) else { return false };
+                            if fixed.is_some_and(|other| other != (origin, p)) { return false; }
+                            fixed = Some((origin, p));
                         }
                     }
                 }
                 i += n as usize + 2;
             } else {
-                if slots[i] == code { return false; }
+                if slots[i] == code && !cx.rg_on() { return false; }
                 i += 1;
             }
         }

@@ -8539,6 +8539,26 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
 }
 
 #[test]
+fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
+    let repeated = concat!(
+        "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n",
+        "fn take<'a>(_: &dyn T<'a, 'a>) {}\n",
+    );
+    errors_at(&format!("{repeated}fn f(s: &S) {{ let x: &dyn T = s; take(x); }}\nfn main() {{}}"), &[], "fresh slots may unify");
+    errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "fixed input slots remain independent");
+
+    let nested = "trait T<U> {}\nfn take<'a>(_: &dyn T<&'a u8>) {}\n";
+    errors_at(&format!("{nested}fn f(x: &dyn T<&u8>) {{ take(x); }}\nfn main() {{}}"), &[], "a reference lifetime inside a trait argument");
+    let static_nested = "trait T<U> {}\nfn take(_: &dyn T<&'static u8>) {}\n";
+    errors_at(&format!("{static_nested}fn f(x: &dyn T<&u8>) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "a fixed unnamed reference lifetime cannot lengthen to static");
+
+    let bounded = "trait T<'a> {}\nfn take<'a, 'b>(_: &dyn T<'a>, _: &'b u8) where 'a: 'b {}\n";
+    errors_at(&format!("{bounded}fn f(x: &dyn T) {{ let byte = 0; take(x, &byte); }}\nfn main() {{}}"), &[], "the borrow fits within the object argument's lifetime");
+    let static_bound = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>) where 'a: 'static {}\n";
+    errors_at(&format!("{static_bound}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "may not live long enough")], "the outlives bound is enforced");
+}
+
+#[test]
 fn part105_placeholders_of_the_function_in_closures_under_binders() {
     // (`takes(|x| need::<T>(x))` with `F: for<'hr> FnOnce(*mut &'hr ())` and `fn need<'a, T: 'a>(_: *mut &'a ())`:
     // T must outlive the closure's own placeholder, so 'static (E0310,

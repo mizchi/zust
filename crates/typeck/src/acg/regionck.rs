@@ -5257,13 +5257,16 @@ impl Cx<'_> {
             let Some((tr, pattern)) = super::dyn_type_arguments(pat) else { continue };
             let Some((other, values)) = super::dyn_type_arguments(actual) else { continue };
             if tr != other { continue; }
-            for (pos, name) in pattern.iter().take_while(|s| s.starts_with('\'')).enumerate() {
+            let arguments = super::dyn_argument_regions(&pattern, &values);
+            for &(pos, name, given) in &arguments {
                 let Some(code) = rs.lts.iter().position(|l| l == name) else { continue };
                 // A shared input lifetime constrains fresh object locals across calls, even when
                 // the call returns unit. The same region variable is cached for each origin.
-                if !result.contains(&(code as u8)) && !rs.slots.iter().take(sig.params.len()).enumerate()
-                    .any(|(other, slots)| other != index && slots.contains(&R_DYN_ARGS) && slots.contains(&(code as u8))) { continue; }
-                let given = values.get(pos).filter(|s| s.starts_with('\'')).copied().unwrap_or("'_");
+                let code_u8 = code as u8;
+                let reused = arguments.iter().filter(|&&(_, candidate, _)| candidate == name).count() > 1
+                    || rs.slots.iter().take(sig.params.len()).enumerate().any(|(other, slots)| other != index && slots.contains(&code_u8));
+                let bounded = rs.outlives.iter().any(|&(a, b)| a == code_u8 || b == code_u8);
+                if !result.contains(&code_u8) && !reused && !bounded { continue; }
                 let loc = local.map(|l| l.0);
                 let fixed = match given {
                     "'static" => Some(STATIC),
