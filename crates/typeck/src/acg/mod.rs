@@ -2155,7 +2155,11 @@ impl Cx<'_> {
         let Ty::Dyn(obj) = dyn_owner_inner(self.prog, target)? else { return None };
         let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return None };
         let (lifetimes, types) = args.split_at(args.iter().take_while(|l| l.starts_with('\'')).count());
-        if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) { return None; }
+        let path = name.strip_prefix("::").unwrap_or(name);
+        let segments = path.split("::").map(str::trim);
+        if segments.clone().any(|part| part.is_empty() || !part.chars().all(|c| c == '_' || c.is_alphanumeric())) { return None; }
+        // The solver indexes the last segment of the resolved (possibly flattened) trait path.
+        let trait_name = segments.last()?;
         let expr = strip_paren(e);
         let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
         let local = match source {
@@ -2189,7 +2193,7 @@ impl Cx<'_> {
             let Ok(ty) = self.parse_ty(&ty) else { return None };
             type_args.push(ty);
         }
-        let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, name, (!types.is_empty()).then_some(type_args.as_slice())) else { return None };
+        let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, trait_name, (!types.is_empty()).then_some(type_args.as_slice())) else { return None };
         let Some(head) = clause.head.as_ref() else { return None };
         if !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
         if head.trait_lts.is_empty() && head.trait_args.iter().all(Vec::is_empty) { return None; }
@@ -5260,9 +5264,16 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
         || r.derived_ty.iter().any(|(_, _, b)| *b == code) || r.self_slots.contains(&code) { return false; }
     let bounded = r.outlives.iter().any(|&(a, b)| a == code || b == code);
     if bounded && !cx.rg_on() { return false; }
-    let local = |idx: usize| cx.dyn_input(args.get(idx.checked_sub(skip)?)?).map(|l| l.0);
-    let is_fresh = |idx| local(idx).is_some_and(|origin| cx.dyn_inference_groups(origin).is_some());
-    let mut fixed = local(slot).filter(|_| !is_fresh(slot)).map(|origin| (origin, position));
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FixedSlot {
+        Named(&'static str),
+        Unnamed(Loc, usize),
+    }
+    let argument = |idx: usize| args.get(idx.checked_sub(skip)?).copied();
+    let local = |idx| cx.dyn_input(argument(idx)?);
+    let is_fresh = |idx, pos| local(idx).and_then(|(origin, _)| cx.dyn_inference_groups(origin))
+        .and_then(|groups| groups.get(pos)).copied().flatten().is_some();
+    let mut fixed = local(slot).filter(|_| !is_fresh(slot, position)).map(|(origin, _)| FixedSlot::Unnamed(origin, position));
     for (idx, slots) in r.slots.iter().take(sig.params.len()).enumerate() {
         let mut i = 0;
         while i < slots.len() {
@@ -5276,14 +5287,24 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
                     let Some((pat, _)) = dyn_lifetime_texts(cx.prog, ty, ty) else { return false };
                     let name = r.lts[code as usize].as_str();
                     let Some((_, params)) = dyn_type_arguments(pat) else { return false };
-                    let positions = dyn_argument_regions(&params, &params).into_iter()
-                        .filter_map(|(p, arg, _)| (arg == name).then_some(p));
-                    for p in positions {
-                        if !is_fresh(idx) && (idx != slot || p != position) {
-                            let Some(origin) = local(idx) else { return false };
-                            if fixed.is_some_and(|other| other != (origin, p)) { return false; }
-                            fixed = Some((origin, p));
-                        }
+                    let source = local(idx);
+                    let actual = source.map(|(_, t)| t).or_else(|| cx.peek(argument(idx)?));
+                    let actual = actual.map(|t| match (ty, t) {
+                        (Ty::Ref(false, _), Ty::Ref(true, inner)) => Ty::Ref(false, inner),
+                        _ => t,
+                    });
+                    let Some((_, given)) = actual.and_then(|t| dyn_lifetime_texts(cx.prog, ty, t)) else { return false };
+                    let Some((_, values)) = dyn_type_arguments(given) else { return false };
+                    for (p, formal, actual) in dyn_argument_regions(&params, &values) {
+                        if formal != name || is_fresh(idx, p) || idx == slot && p == position { continue; }
+                        let candidate = if actual == "'_" {
+                            let Some((origin, _)) = source else { return false; };
+                            FixedSlot::Unnamed(origin, p)
+                        } else {
+                            FixedSlot::Named(actual)
+                        };
+                        if fixed.is_some_and(|other| other != candidate) { return false; }
+                        fixed = Some(candidate);
                     }
                 }
                 i += n as usize + 2;

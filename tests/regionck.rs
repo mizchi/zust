@@ -8555,6 +8555,10 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
     errors_at(&format!("{mixed_method}impl M for S {{ fn f<'q, 'p>(&self, x: &dyn T<'p>, y: &'q u8) {{}} }}\nfn main() {{}}"), &[], "reordered lifetimes keep their relationships with ordinary references");
     errors_at(&format!("{mixed_method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a trait object cannot acquire a relationship with an independent parameter");
 
+    let many = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{many}fn f<'b>(s: &S, y: &dyn T<'b>, z: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[], "distinct sources may carry the same named lifetime");
+    errors_at(&format!("{many}fn f<'b, 'c>(s: &S, y: &dyn T<'b>, z: &dyn T<'c>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[(3, "mismatched types")], "different named lifetimes remain independent");
+
     let forwarded = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{forwarded}fn f(x: &dyn T) {{ let y = id(x); take(x, y); take(id(y), x); }}\nfn main() {{}}"), &[], "call results can forward an unnamed input lifetime");
     errors_at(&format!("{forwarded}fn f(x: &dyn T, y: &dyn T) {{ let z = id(y); take(x, z); }}\nfn main() {{}}"), &[(4, "mismatched types")], "unrelated inputs keep distinct lifetimes across calls");
@@ -8591,6 +8595,9 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
     errors_at(&format!("{fresh}fn f<'o>(s: &'o dyn T) -> (&'o dyn T<'static>,) {{ let pair = (s,); pair }}\nfn main() {{}}"), &[(3, "mismatched types")], "a tuple cannot make an unnamed input lifetime static");
 
     errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; let pair = ((x,),); (pair.0).0 }}\nfn main() {{}}"), &[], "projection retains the nested object's origin");
+
+    let qualified = "mod m { pub trait T<'a> {} pub struct S; impl<'a> T<'a> for S {} }\n";
+    errors_at(&format!("{qualified}fn f<'a>(s: &'a m::S) -> &'a dyn m::T<'a> {{ let x: &dyn m::T = s; x }}\nfn main() {{}}"), &[], "a qualified principal keeps the impl's inferred lifetimes");
 
     let partial = "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n";
     errors_at(&format!("{partial}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T<'a, '_> = s; x }}\nfn main() {{}}"), &[], "an explicit trait argument leaves other slots open");
