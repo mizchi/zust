@@ -5162,6 +5162,9 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
                 return true;
             }
+            if stmt.contains("copy") && may_have_module_function(stmt, "fs", "copy") {
+                return true;
+            }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
                 return true;
@@ -5172,6 +5175,16 @@ fn renames_std(src: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn unaliased_file_copy_import_keeps_its_module() {
+    for import in ["use std::fs::copy;", "use std::r#fs::copy;", "use std::fs::{r#copy};"] {
+        let source = format!("{import}\nfn f() {{ copy(\"a\", \"b\"); }}");
+        let renamed = rename_module_collisions(&source).unwrap();
+        assert!(renamed.contains("fn f() { std::fs::copy("), "{renamed}");
+    }
 }
 
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
@@ -5288,15 +5301,18 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     });
     // (only without modules: with them the pass runs anyway)
     let std_renames = !has_mod && renames_std(src);
-    let raw_fs_copy = !variant_aliases && src.match_indices("r#").any(|(at, _)| {
-        let name = &src[at + 2..];
-        name.starts_with("fs") || name.starts_with("copy")
-    });
-    if !has_mod && !std_renames && !variant_aliases && !raw_fs_copy {
+    if !has_mod && !std_renames && !variant_aliases {
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = raw_fs_copy || variant_aliases && src.contains("r#");
+    let raw_alias_tokens = if variant_aliases {
+        src.contains("r#")
+    } else {
+        src.match_indices("r#").any(|(at, _)| {
+            let name = &src[at + 2..];
+            name.starts_with("fs") || name.starts_with("copy")
+        })
+    };
     let mut toks = tokenize(s);
     let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -5329,7 +5345,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         k += 1;
     }
     // (no module: only for a `use` that renames an item of std)
-    if mods.is_empty() && !std_renames && !variant_aliases && !raw_fs_copy && !renames_std(src) {
+    if mods.is_empty() && !std_renames && !variant_aliases && !renames_std(src) {
         return None;
     }
     // トークン k のスコープ (いちばん内側のモジュール。なければ usize::MAX = ルート)。
