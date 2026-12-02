@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-02 14:37 UTC on `010abe2`: 101 of 273 crates build (39.9% of their downloads); 1053 errors in 126 packages.
+Survey of 2026-12-02 15:00 UTC on `885ca34`: 102 of 273 crates build (40.1% of their downloads); 949 errors in 127 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -29,22 +29,22 @@ Survey of 2026-12-02 14:37 UTC on `010abe2`: 101 of 273 crates build (39.9% of t
 | 6 | `…` is only allowed in impls | none yet | 2.0% | 2 |
 | 7 | conflicting implementations of trait `…` for type `…` | none yet | 1.6% | 4 |
 | 8 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.5% | 3 |
-| 9 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 1.5% | 2 |
-| 10 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 1.4% | 1 |
-| 11 | cannot infer type parameter `…` | none yet | 1.3% | 0 |
-| 12 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 0 |
+| 9 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 1.4% | 1 |
+| 10 | cannot infer type parameter `…` | none yet | 1.3% | 0 |
+| 11 | conflicting implementations of trait `…` for `…` | none yet | 1.3% | 3 |
+| 12 | conflicting implementations of trait `…` for type `…` (E0119) | none yet | 1.3% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.1% | 32 | prelude: type `Weak` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.6% | 33 | prelude: type `Weak` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 1 | parser: syntax zustc does not parse |
 | T1 | [#261](https://github.com/mizchi/zust/issues/261) | 1.4% | 1 | false E0277: a bound zustc does not see |
-| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 1 | value paths zustc cannot resolve |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 | value paths zustc cannot resolve |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.8% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
@@ -53,7 +53,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.0% | 1 | deref coercion through a program's own `Deref` impl |
 
-No issue yet, the next to file: the trait bound `…` is not satisfied (for `…`) (E0277) (2.4%); `…` is only allowed in impls (2.0%); conflicting implementations of trait `…` for type `…` (1.6%); conflicting implementations of trait `…` for type `…` (E0119… (1.5%); cannot infer type parameter `…` (1.3%).
+No issue yet, the next to file: the trait bound `…` is not satisfied (for `…`) (E0277) (2.4%); `…` is only allowed in impls (2.0%); conflicting implementations of trait `…` for type `…` (1.6%); cannot infer type parameter `…` (1.3%); conflicting implementations of trait `…` for `…` (1.3%).
 
 <!-- /crate-priorities -->
 
