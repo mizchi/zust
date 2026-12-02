@@ -7675,6 +7675,32 @@ impl Program {
         self.structs.placeholders.lock().unwrap().iter().find(|x| *x.1 == sid).map(|x| *x.0)
     }
 
+    /// The type a bound of placeholder sid binds name to (`I: Iterator<Item = u8>`: u8), read where the bound is written:
+    /// a type parameter's of its fn's generics, each the fn's placeholder; an associated type's of its trait, `Self` the
+    /// placeholder it is of (`type EdgesIter: Iterator<Item = Self::Edge>` gives `<Self# as G>::Edge#`). None where no
+    /// bound binds it, or two do
+    pub fn placeholder_binding(&self, sid: u32, name: &str) -> Option<Ty> {
+        let bs = self.structs[sid as usize].placeholder.as_ref()?;
+        if !bs.iter().any(|b| b.contains('=')) {
+            return None;
+        }
+        let mut found = bs.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).filter(|(n, _)| n == name);
+        let (_, syn) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        let env = match self.assoc_placeholder_of(sid) {
+            Some((base, _, _)) => TyEnv { self_sid: None, params: vec![], self_ty: Some(Ty::Struct(base)) },
+            None => {
+                let (id, _) = self.placeholder_owner(sid)?;
+                let gens = &self.sigs.get(id as usize)?.generics;
+                let params = gens.iter().enumerate().map(|(i, (n, b))| (n.clone(), Ty::Struct(self.placeholder(id, i as u32, n, b)))).collect();
+                TyEnv { self_sid: None, params, self_ty: None }
+            }
+        };
+        self.resolve_env(&syn, &env).ok().filter(|&t| !self.has_param(t))
+    }
+
     /// A placeholder's associated type (`<T# as MyTrait>::Output` with `T: MyTrait` and `trait MyTrait { type Output;
     /// }`): a placeholder of its own, made once, bounded as the trait declares it. None where no bound's trait
     /// declares it, or the bound binds it (`T: Iterator<Item = u32>`)
@@ -9090,9 +9116,16 @@ impl Program {
             }
         }
         // (a placeholder's associated type its bounds' traits declare: a placeholder of its own)
+        // (or one a bound binds, `I: Iterator<Item = u8>`, `type EdgesIter: Iterator<Item = Self::Edge>`: the binding's
+        // type, of the generics the bound is written in (placeholder_binding))
         if let Ty::Struct(sid) = t {
-            if self.is_placeholder(sid) && self.assoc_placeholder_of(sid).is_none() {
-                return self.assoc_placeholder(sid, name).map(Ty::Struct);
+            if self.is_placeholder(sid) {
+                if let Some(v) = self.placeholder_binding(sid, name) {
+                    return Some(v);
+                }
+                if self.assoc_placeholder_of(sid).is_none() {
+                    return self.assoc_placeholder(sid, name).map(Ty::Struct);
+                }
             }
         }
         // (std's impls the prelude does not write out: `<i32 as Add<T>>::Output` is i32 (the operators of a number or
