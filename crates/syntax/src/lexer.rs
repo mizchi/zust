@@ -5345,6 +5345,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // (a module imported by `use`, under its own name or another: `use util as u;` with the crate `util`, or
     // `use crate::geom::shape;`. (scope, the name used) → the module, so `u::calls()` is `util::calls()`)
     let mut mod_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
+    let mut use_ranges = Vec::new();
     // (the names each scope's `use`s bring in, by name: (scope, the name used))
     let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
     // (those written `pub use`: a glob of the module brings them)
@@ -5376,6 +5377,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         while e < toks.len() && !is_sym(e, b';') {
             e += 1;
         }
+        use_ranges.push((k, e));
         let mut items = vec![];
         use_walk(&toks, s, k + 1, e, vec![], &mut items);
         // (in the module's own braces (or at the root), or in a block inside them)
@@ -5445,7 +5447,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let renamed_in = |m: usize, n: &[u8]| -> Option<Vec<u8>> { renamed_map.get(&(m, n.to_vec())).cloned() };
     // use 文で取り込んだ名前: (スコープ, 使う名前) → 新しい名前。use 文のトークン範囲は書き換えない
     let mut imports: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
-    let mut use_ranges: Vec<(usize, usize)> = vec![];
     // `use crate::m::*;` で取り込んだモジュール: (スコープ, モジュール)
     let mut globs: Vec<(usize, usize)> = vec![];
     // (モジュール m の中で use した名前を取り込むもの: (スコープ, 使う名前, m, m の中の名前, ブロック))
@@ -5551,24 +5552,13 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     };
     // (the globs first, until no more resolve: a `use` may name a module that a later glob brings in)
     let mut glob_uses: Vec<(usize, usize, Vec<Vec<u8>>, bool, bool)> = vec![];
-    {
-        let mut k = 0;
-        while k < toks.len() {
-            if is_id(k, b"use") {
-                let mut e = k;
-                while e < toks.len() && !is_sym(e, b';') {
-                    e += 1;
-                }
-                let mut items = vec![];
-                use_walk(&toks, s, k + 1, e, vec![], &mut items);
-                for (path, local) in items {
-                    if local.as_slice() == b"*" {
-                        glob_uses.push((scope_of(k), k, path, pub_before(&toks, s, k), use_lead(k)));
-                    }
-                }
-                k = e;
+    for &(k, e) in &use_ranges {
+        let mut items = vec![];
+        use_walk(&toks, s, k + 1, e, vec![], &mut items);
+        for (path, local) in items {
+            if local.as_slice() == b"*" {
+                glob_uses.push((scope_of(k), k, path, pub_before(&toks, s, k), use_lead(k)));
             }
-            k += 1;
         }
     }
     let mut done = vec![false; glob_uses.len()];
@@ -5602,7 +5592,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     }
     // enum のバリアント名の位置 (`enum E { Ty(Ty), A }` の `Ty` / `A`) は名前ではないので変えない
     let module_brace = |sc: usize| if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
-    let mut enum_variants: LMap<(usize, Vec<u8>), LMap<Vec<u8>, bool>> = LMap::default();
+    let mut variant_owners = Vec::new();
     let mut variant_toks: Vec<usize> = vec![];
     let mut value_variant_aliases: LSet<Vec<u8>> = LSet::default();
     let mut record_variant_paths: LSet<Vec<u8>> = LSet::default();
@@ -5614,6 +5604,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 j += 1;
             }
             if j < toks.len() && is_sym(j, b'{') {
+                let first_variant = variant_toks.len();
                 let mut d = 0i32;
                 let mut expect = true;
                 let mut m = j;
@@ -5632,18 +5623,19 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                             // 属性はそのまま
                         } else if expect && toks[m].0 == 0 {
                             variant_toks.push(m);
-                            if variant_aliases {
-                                enum_variants.entry((block_of[k], tok(k + 1).to_vec())).or_default().insert(tok(m).to_vec(), is_sym(m + 1, b'{'));
-                            }
                             expect = false;
                         }
                     }
                     m += 1;
                 }
+                if variant_aliases && first_variant < variant_toks.len() {
+                    variant_owners.push((k, first_variant..variant_toks.len()));
+                }
             }
         }
         k += 1;
     }
+    let variant_names: LSet<&[u8]> = variant_toks.iter().filter(|_| variant_aliases).map(|&i| tok(i)).collect();
     // (the namespaces of the names `use` imports: (scope, name) -> namespaces)
     let mut import_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
@@ -5651,18 +5643,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut pending_variants = vec![];
     let final_globs = globs.clone();
     let use_names = names_with!(&final_globs, &no_imports);
-    let mut k = 0;
-    while k < toks.len() {
-        if !is_id(k, b"use") {
-            k += 1;
-            continue;
-        }
+    for &(k, e) in &use_ranges {
         let sc = scope_of(k);
-        let mut e = k;
-        while e < toks.len() && !is_sym(e, b';') {
-            e += 1;
-        }
-        use_ranges.push((k, e));
         let mut items = vec![];
         let mut selfs = vec![];
         use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
@@ -5686,7 +5668,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             if local.as_slice() == b"*" {
                 // Module globs were resolved above. Enum globs in a block must be
                 // qualified while their lexical bounds are still available.
-                if variant_aliases && in_block.is_some() && !path.is_empty() && resolve_path(sc, &path, k, &use_names, use_lead(k)).is_none() {
+                if !variant_names.is_empty() && in_block.is_some() && !path.is_empty() && resolve_path(sc, &path, k, &use_names, use_lead(k)).is_none() {
                     pending_variants.push((sc, k, in_block, path, local.clone(), local));
                 }
                 continue;
@@ -5749,7 +5731,7 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                     || close_at.get(&outer).is_some_and(|&end| outer < k && k < end)
             }).map(|m| (m, def_ns.get(&(m, name[0].clone())).copied().unwrap_or(NS_ANY) & want));
             // Defer variant owners until their type imports have been resolved.
-            if found.is_none() && variant_aliases {
+            if found.is_none() && variant_names.contains(name[0].as_slice()) {
                 pending_variants.push((sc, k, in_block, mpath.to_vec(), name[0].clone(), local));
                 continue;
             }
@@ -5780,7 +5762,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 }
             }
         }
-        k = e + 1;
     }
     drop(use_names);
     vis.imports.extend(import_pub.iter().cloned());
@@ -5830,6 +5811,13 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
         pending = rest;
         if found_any.is_empty() {
             if pending_variants.is_empty() { break; }
+            // Most source files have no variant imports. Index enum owners only when
+            // an import names a declared variant, or a block glob may bring it in.
+            let mut enum_variants: LMap<(usize, Vec<u8>), LMap<Vec<u8>, bool>> = LMap::default();
+            for (owner, range) in &variant_owners {
+                let variants = enum_variants.entry((block_of[*owner], tok(*owner + 1).to_vec())).or_default();
+                variants.extend(variant_toks[range.clone()].iter().map(|&i| (tok(i).to_vec(), is_sym(i + 1, b'{'))));
+            }
             let names = names_with!(&final_globs, &map);
             // Flattened type names identify module-owned enums, including ones reached through imports.
             let mut owners = LMap::default();
@@ -5975,6 +5963,8 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     // Value items are visible throughout their block, including before their declaration.
     let mut block_values: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
+    let has_value_aliases = !value_variant_aliases.is_empty();
+    let has_record_aliases = !record_variant_paths.is_empty();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -6021,12 +6011,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 out[k] = stack.last().copied().unwrap_or(false);
                 if out[k] || toks[k].0 != 0 { continue; }
                 let kw = tok(k);
+                let base_type = matches!(kw, b"enum" | b"trait" | b"type" | b"union");
+                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases);
+                let value_item = has_value_aliases && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
-                let ty = matches!(kw, b"enum" | b"trait" | b"type" | b"union")
-                    || kw == b"struct" && (!record_variant_paths.is_empty() || value_variant_aliases.contains(tok(name)));
-                let value = !value_variant_aliases.is_empty() && matches!(kw, b"fn" | b"const" | b"static" | b"struct")
-                    && value_variant_aliases.contains(tok(name))
+                let ty = base_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
+                let value = value_item && value_variant_aliases.contains(tok(name))
                     // A const generic is scoped to its own item.
                     && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
                     && item_ns(k, name) & NS_VALUE != 0;
@@ -6048,8 +6040,11 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     let mut k = 0;
     while k < toks.len() {
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
-        let shadowed = local_tok[k] != 0 && !(local_tok[k] == NS_TYPE && value_variant_aliases.contains(tok(k)));
-        if toks[k].0 != 0 || skip[k] || shadowed || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
+        if toks[k].0 != 0 || skip[k] || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
+            k += 1;
+            continue;
+        }
+        if local_tok[k] != 0 && !(has_value_aliases && local_tok[k] == NS_TYPE && value_variant_aliases.contains(tok(k))) {
             k += 1;
             continue;
         }
