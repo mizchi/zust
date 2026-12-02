@@ -1015,14 +1015,14 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
                 // (a field's trait object in a struct with no lifetime parameters, `Box<dyn PrefilterI>` / `Arc<dyn Tr>`:
                 // `'static`, as no other lifetime can be named there, which holds no reference (regex-automata's
                 // Prefilter, returned beside a borrow of a local it was made from))
-                let no_lts = prog.adt_regions.get(&prog.base_of(sid)).is_none_or(|r| r.lts.is_empty());
-                let static_dyn = |t: Ty| {
-                    no_lts
-                        && match t {
-                            Ty::Box(Ty::Dyn(_)) => true,
-                            Ty::Struct(x) => prog.is_prelude_rc(prog.base_of(x)) && matches!(prog.structs[x as usize].args.first(), Some(Ty::Dyn(_))),
-                            _ => false,
-                        }
+                // (the field's shape first: few hold a trait object)
+                let static_dyn = |t: Ty| -> bool {
+                    let shape = match t {
+                        Ty::Box(Ty::Dyn(_)) => true,
+                        Ty::Struct(x) => matches!(prog.structs[x as usize].args.first(), Some(Ty::Dyn(_))) && prog.is_prelude_rc(prog.base_of(x)),
+                        _ => false,
+                    };
+                    shape && prog.adt_regions.get(&prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
                 };
                 let r = clo
                     || sd.symbolic

@@ -744,6 +744,9 @@ pub struct Program {
     /// The methods the program's own traits declare taking self (name → (trait, how it takes self, as
     /// trait_recv_kind)), made the first time prim_probe asks (#360)
     pub user_methods: std::sync::OnceLock<FxMap<String, Vec<(String, Option<bool>)>>>,
+    /// The names of the types with a `deref` method (their `Type::deref` in the index), made the first time
+    /// has_deref asks: a method probe asks it of most calls
+    pub deref_types: std::sync::OnceLock<FxSet<String>>,
     /// What prim_probe found for a method name, a receiver type and the trait the call names
     pub prim_picks: PrimPicks,
     /// The structs that are unions
@@ -1911,6 +1914,7 @@ impl Program {
             self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
+            deref_types: Default::default(),
             prim_picks: Default::default(),
             unions: Default::default(),
             unit_structs: Default::default(),
@@ -10257,6 +10261,12 @@ impl Program {
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
     pub fn is_prelude_rc(&self, base: u32) -> bool {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
+    /// Whether sid's type has a `deref` method, as `method(sid, "deref").is_some()` without building the key
+    pub fn has_deref(&self, sid: u32) -> bool {
+        let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
+        set.contains(self.structs[self.base_of(sid) as usize].name.as_str())
     }
 
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
