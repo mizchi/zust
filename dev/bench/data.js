@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796247633704,
+  "lastUpdate": 1796247638109,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -193279,6 +193279,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f7fe7da2be5a3890be652b92e750049fe5858108"
         },
         "date": 1796244105746,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 79.412,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.611,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3656d7951f1ff45f50a317b50cbbc7811f4ca840",
+          "message": "Merge pull request #610 from mizchi/fix/constrain-elided-dyn-lifetimes\n\nConstrain elided trait-object lifetimes at coercions and calls",
+          "timestamp": "2026-12-03T06:27:13+09:00",
+          "tree_id": "1ae183952b8940f91573481cf48d0bc3851362f8",
+          "url": "https://github.com/mizchi/zust/commit/3656d7951f1ff45f50a317b50cbbc7811f4ca840"
+        },
+        "date": 1796247637413,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
