@@ -873,6 +873,7 @@ mod tests {
                 fn with_const() -> u8 { const Empty: u8 = 1; Empty }
                 fn with_generic<Empty>(value: Empty) -> Empty { value }
                 fn qualified<Empty: Has>() -> u8 { <Empty as Has>::N }
+                fn cast<Empty>() { let _ = 0usize as *const Option<Empty>; }
                 fn with_other_enum() -> crate::other::PopResult {
                     use crate::other::PopResult::ForeignOnly;
                     ForeignOnly
@@ -891,6 +892,7 @@ mod tests {
         assert!(out.contains("fn with_const() -> u8 { const Empty: u8 = 1; Empty }"));
         assert!(out.contains("fn with_generic<Empty>(value: Empty) -> Empty { value }"));
         assert!(out.contains("fn qualified<Empty: Has>() -> u8 { <Empty as Has>::N }"), "{out}");
+        assert!(out.contains("fn cast<Empty>() { let _ = 0usize as *const Option<Empty>; }"), "{out}");
         assert!(out.contains("fn pop() -> crate::other::PopResult { Empty }"));
         assert!(!out.contains("self::PopResult::ForeignOnly"));
 
@@ -3392,6 +3394,44 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             }
                             mark_type(&mut type_ctx, k, c0 + 1, j.min(be));
                         }
+                    } else if (!generic_names.is_empty() || inherited_types) && is_id(q, b"as") {
+                        // The cast consumes a type, including pointer prefixes and generic arguments.
+                        // Leave the next binary operand in its value context.
+                        let first = q + 1;
+                        let mut end = first;
+                        let mut needs_type = true;
+                        while end < be {
+                            let word = tok(end);
+                            if word == b"<" {
+                                let Some(close_angle) = turbofish_end(toks, s, end).filter(|&j| j < be) else { break; };
+                                let binder = end > first && is_id(end - 1, b"for");
+                                end = close_angle + 1;
+                                needs_type = binder;
+                                continue;
+                            }
+                            if word == b":" && is_sym(end + 1, b':') || word == b"-" && is_sym(end + 1, b'>') {
+                                end += 2;
+                                needs_type = true;
+                                continue;
+                            }
+                            if !needs_type { break; }
+                            if matches!(word, b"(" | b"[") && close[end] < be {
+                                end = close[end] + 1;
+                                needs_type = false;
+                                continue;
+                            }
+                            if matches!(word, b"&" | b"*" | b"const" | b"mut" | b"dyn" | b"unsafe" | b"extern" | b"fn" | b"for")
+                                || toks[end].1 > 0 && s[toks[end].1 - 1] == b'\''
+                                || toks[end].0 == 2 && end > first && is_id(end - 1, b"extern")
+                            {
+                                end += 1;
+                                continue;
+                            }
+                            if toks[end].0 != 0 && word != b"!" { break; }
+                            end += 1;
+                            needs_type = false;
+                        }
+                        mark_type(&mut type_ctx, k, first, end);
                     } else if is_sym(q, b'<') && q >= 2 && is_sym(q - 1, b':') && is_sym(q - 2, b':') {
                         let mut angle = 1i32;
                         let mut j = q + 1;
@@ -5055,9 +5095,11 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
 
 fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool) -> Option<String> {
     let has_mod = src.contains("mod");
-    let variant_aliases = src.contains("enum") && src.contains("use") && src.match_indices("use").any(|(i, _)| {
+    let variant_aliases = src.contains("enum") && src.match_indices('u').any(|(i, _)| {
         let b = src.as_bytes();
-        if (i != 0 && is_ident_cont(b[i - 1])) || b.get(i + 3).is_none_or(|&c| is_ident_cont(c)) {
+        if !b[i..].starts_with(b"use") || (i != 0 && is_ident_cont(b[i - 1]))
+            || b.get(i + 3).is_none_or(|&c| is_ident_cont(c))
+        {
             return false;
         }
         src[i + 3..].split_once(';').is_some_and(|(stmt, _)| stmt.contains("::"))
@@ -5971,6 +6013,12 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             k += 1;
         }
     }
+    if raw_alias_tokens {
+        for (i, token) in toks.iter().enumerate() {
+            let start = token.1;
+            if start >= 3 && s[start - 3] == b'\'' && unraw.contains(&start) { skip[i] = true; }
+        }
+    }
     let mut variant_tok: Vec<bool> = vec![false; toks.len()];
     for &v in &variant_toks {
         skip[v] = true;
@@ -6134,7 +6182,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     };
     while k < toks.len() {
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
-        if toks[k].0 != 0 || skip[k] || (source_start(k) >= 1 && s[source_start(k) - 1] == b'\'') {
+        if toks[k].0 != 0 || skip[k] || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
             k += 1;
             continue;
         }
