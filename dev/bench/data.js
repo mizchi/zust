@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796224000706,
+  "lastUpdate": 1796224005529,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -229038,6 +229038,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/010abe2c2efe26b66d7cbd044f79bd781656d8ac"
         },
         "date": 1796222422592,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2034,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5708,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "885ca34d0471cfffc452dcc0f7f7b027c9f7e347",
+          "message": "Merge pull request #647 from mizchi/claude/focused-einstein-oeko82\n\nzerocopy: SIMD bf16 vectors, no E0119 between vector types, Copy through a supertrait, slice UFCS, Ref::map_split",
+          "timestamp": "2026-12-02T23:53:36+09:00",
+          "tree_id": "8197d883e2263964db2f0790d847157f029d2424",
+          "url": "https://github.com/mizchi/zust/commit/885ca34d0471cfffc452dcc0f7f7b027c9f7e347"
+        },
+        "date": 1796224004824,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
