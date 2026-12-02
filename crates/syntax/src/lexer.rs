@@ -5744,19 +5744,13 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                 imports.push((sc, local, nn));
             }
         };
-        for (ix, (path, local)) in items.into_iter().enumerate() {
-            // (a `self` entry, `use crate::a::m::{self};`, brings m's type namespace only: the module (followed as a
-            //  module alias) or a type, not a fn m of a beside it)
-            let want = if selfs.contains(&ix) { NS_TYPE } else { NS_ANY };
-            if local.as_slice() == b"*" {
-                // A local glob can shadow the hint brought in by an enclosing std glob.
-                let name = b"spin_loop_hint";
-                let key = (block_of[k], name.to_vec());
-                if uses_spin_hint && in_block.is_some()
-                    && !named_atomic_imports.contains(&key)
-                    && !atomic_import_ns.get(&key).is_some_and(|ns| ns & NS_VALUE != 0)
-                    && let Some(m) = resolve_path(sc, &path, k, &use_names, use_lead(k))
-                {
+        // A local glob can shadow the hint brought in by an enclosing std glob.
+        if uses_spin_hint && in_block.is_some() && items.iter().any(|(_, name)| name == b"*") {
+            let name = b"spin_loop_hint";
+            let key = (block_of[k], name.to_vec());
+            if !named_atomic_imports.contains(&key) && !atomic_import_ns.get(&key).is_some_and(|ns| ns & NS_VALUE != 0) {
+                for (path, _) in items.iter().filter(|(_, local)| local == b"*") {
+                    let Some(m) = resolve_path(sc, path, k, &use_names, use_lead(k)) else { continue; };
                     let resolved = match use_names.item_at(sc, m, name, NS_VALUE) {
                         GlobHit::Own(_) => Some(name.to_vec()),
                         GlobHit::Item(name, _) => Some(name),
@@ -5766,6 +5760,14 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
                         add(name.to_vec(), resolved, NS_VALUE);
                     }
                 }
+            }
+        }
+        for (ix, (path, local)) in items.into_iter().enumerate() {
+            // (a `self` entry, `use crate::a::m::{self};`, brings m's type namespace only: the module (followed as a
+            //  module alias) or a type, not a fn m of a beside it)
+            let want = if selfs.contains(&ix) { NS_TYPE } else { NS_ANY };
+            if local.as_slice() == b"*" {
+                // (resolved before this loop, to a fixed point)
                 continue;
             }
             // (`use crate::fallback::{self, FromStr2 as _};` binds no name: it brings the trait's methods into scope,
