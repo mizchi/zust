@@ -2168,7 +2168,7 @@ impl Cx<'_> {
 
     /// Determine which trait arguments a concrete coercion can infer and record
     /// the selected impl's requirements on those choices.
-    fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<DynCoercion> {
+    fn dyn_coercion_lifetimes(&mut self, e: &Expr, target: Ty) -> Option<DynCoercion> {
         if !self.prog.tdb.has_trait_arg_regions { return None; }
         let expr = strip_paren(e);
         let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
@@ -2187,8 +2187,17 @@ impl Cx<'_> {
         // The solver indexes the last segment of the resolved (possibly flattened) trait path.
         let trait_name = segments.last()?;
         let local = self.dyn_coercion_source_local(source);
+        let projected = if local.is_none() && self.rg_on() {
+            match source {
+                Expr::Ref(mutable, referent) => self.rt_place(referent).map(|(ty, regions, _)| (Ty::Ref(*mutable, intern(ty)), regions, 0)),
+                Expr::Field(..) | Expr::Index(..) => self.rt_place(source).map(|(ty, regions, _)| {
+                    (ty, regions, usize::from(matches!(ty, Ty::Ref(..))))
+                }),
+                _ => None,
+            }
+        } else { None };
         // The inferred expression type may already include the destination coercion.
-        let source_ty = local.map(|(_, t, _)| t).or_else(|| self.peek(source));
+        let source_ty = local.map(|(_, t, _)| t).or_else(|| projected.as_ref().map(|x| x.0)).or_else(|| self.peek(source));
         let concrete = source_ty.filter(|&ty| same_dyn_owner(self.prog, target, ty)
                 || matches!((target, ty), (Ty::Ref(false, _), Ty::Ref(true, _)) | (Ty::Ptr(false, _), Ty::Ptr(true, _))))
             .and_then(|ty| dyn_owner_inner(self.prog, ty)).filter(|ty| !matches!(ty, Ty::Dyn(_)))
@@ -2219,7 +2228,8 @@ impl Cx<'_> {
         let Some(head) = clause.head.as_ref() else { return None };
         if !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
         if head.trait_lts.is_empty() && head.trait_args.iter().all(Vec::is_empty) { return None; }
-        let source_regions = local.and_then(|(loc, _, offset)| self.rg.locals.get(&loc)?.get(offset..));
+        let source_regions = local.and_then(|(loc, _, offset)| self.rg.locals.get(&loc)?.get(offset..))
+            .or_else(|| projected.as_ref().and_then(|(_, regions, offset)| regions.get(*offset..)));
         let source_slots = source_regions.filter(|slots| slots.len() == head.self_slots.len());
         let names = |region| {
             if region == regionck::STATIC { return Some("'static"); }

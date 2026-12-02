@@ -8687,6 +8687,18 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
 }
 
 #[test]
+fn trait_object_coercions_preserve_projected_source_regions() {
+    let types = "trait T<'a> {}\nstruct S<'a>(&'a u8);\nimpl<'a> T<'a> for S<'a> {}\nstruct W<'a, 'b> { first: S<'b>, last: S<'a> }\n";
+    let borrowed = "fn f<'o, 'a, 'b>(w: &'o W<'a, 'b>) -> &'o dyn T<'b> { let x: &dyn T = &w.first; x }";
+    errors_at(&format!("{types}{borrowed}\nfn main() {{}}"), &[], "the first field uses the second lifetime of the structure");
+    let other = borrowed.replace("dyn T<'b>", "dyn T<'a>");
+    errors_at(&format!("{types}{other}\nfn main() {{}}"), &[(5, "mismatched types")], "the other field's lifetime is independent");
+
+    let reference = "struct WRef<'a, 'b> { field: &'a S<'b> }\nfn f<'a, 'b>(w: WRef<'a, 'b>) -> &'a dyn T<'b> { let x: &dyn T = w.field; x }";
+    errors_at(&format!("{types}{reference}\nfn main() {{}}"), &[], "a projected reference keeps the field's pointee region");
+}
+
+#[test]
 fn inferred_trait_object_regions_use_the_impl_type_argument_bounds() {
     let types = "trait T<'a> {}\nstruct S<U>(U);\nimpl<'a, U: 'a> T<'a> for S<U> {}\n";
     for ty in ["u8", "&'a u8", "Vec<&'a u8>"] {
