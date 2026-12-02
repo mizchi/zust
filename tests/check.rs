@@ -2,6 +2,44 @@
 use zustc::{Options, Session};
 
 #[test]
+fn dynamic_formatters_check_the_receiver_type_and_object_lifetime() {
+    let cases = [
+        (r#"
+trait Tr<T> {}
+struct S;
+impl Tr<u16> for S {}
+impl std::fmt::Display for dyn Tr<u8> + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("u8") }
+}
+fn main() { let value: &dyn Tr<u16> = &S; println!("{}", value); }
+"#, "doesn't implement `Display`"),
+        (r#"
+trait Tr {}
+struct S;
+impl Tr for S {}
+impl std::fmt::Display for dyn Tr + Send + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Send") }
+}
+fn main() { let value: &dyn Tr = &S; println!("{}", value); }
+"#, "doesn't implement `Display`"),
+        (r#"
+trait Tr {}
+struct S<'a>(&'a u8);
+impl Tr for S<'_> {}
+impl std::fmt::Display for dyn Tr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("static") }
+}
+fn show<'a>(s: &'a S<'a>) { let value: &(dyn Tr + 'a) = s; println!("{}", value); }
+fn main() { let data = 7; show(&S(&data)); }
+"#, "`'a` must outlive `'static`"),
+    ];
+    for (source, message) in cases {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn body_error_column_on_an_items_first_line() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     for (prefix, body, expected) in [

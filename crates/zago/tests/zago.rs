@@ -364,6 +364,18 @@ fn files_with(d: &Path, ext: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Shapes of serde_core's that the check of a library crate (whose items its crate's name prefixes, `serde_shapes__`)
+/// once rejected: a closure in a method of an impl with a lifetime parameter (`.map(Wrapping)` asked the impl's
+/// `for<'de>` bounds of the closure), and a trait path call through `dyn Expected` (the prefixed trait name read as a
+/// module's)
+#[test]
+fn check_takes_serde_shapes() {
+    let m = fixture("serde-shapes/Cargo.toml");
+    let t = tdir("serde-shapes");
+    let (ok, _, err) = zago(&["check"], &m, &t);
+    assert!(ok && !err.contains("error"), "{err}");
+}
+
 #[test]
 fn check_reports_every_error() {
     let sc = Scratch::new("check");

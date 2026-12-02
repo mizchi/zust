@@ -4192,18 +4192,20 @@ impl Inf<'_> {
                 if let Some((d, sol)) = self.placeholder_decl(ps, n) {
                     let sig = &self.prog.sigs[d as usize];
                     let (ps, ret) = (sig.params[1..].to_vec(), sig.ret);
+                    // (the method's own type parameters are variables, which its arguments decide: so is a result that
+                    // names them (`fn deserialize_struct<V: Visitor<'de>>(self, .., v: V) -> Result<V::Value, Self::Error>`
+                    // with `v` a `RangeVisitor<Idx>`: `(Idx, Idx)`, by the impl of Visitor for it))
+                    let mut pv: Vec<Option<u32>> = sol.iter().map(|s| s.map(|t| self.known(t))).collect();
                     for (a, p) in avs.into_iter().zip(ps) {
                         let p = self.prog.partial_subst(p, &sol);
-                        if !self.prog.has_param(p) {
-                            let k = self.known(p);
-                            self.unify(a, k);
-                        }
+                        let k = if self.prog.has_param(p) { self.known_g(p, &mut pv) } else { self.known(p) };
+                        self.unify(a, k);
                     }
                     let ret = self.prog.partial_subst(ret, &sol);
                     if !self.prog.has_param(ret) {
                         return self.known(ret);
                     }
-                    return self.var();
+                    return self.known_g(ret, &mut pv);
                 }
             }
         }

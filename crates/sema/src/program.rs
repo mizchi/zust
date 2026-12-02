@@ -1407,7 +1407,13 @@ impl Insts {
                 // (a higher-ranked bound of a trait of the program's (`F: for<'tcx> Foo<'tcx>`) of a type parameter's
                 // placeholder that has the trait by its bounds for some lifetime only (`F: Foo<'x>`): it holds whatever
                 // the caller's parameters are, so it is reported from a placeholder instance)
-                if own && tr.contains('\'') && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) {
+                // (not of a closure's call: its bounds are the fn's it is in, whose lifetimes (an impl's `'de`) it does not
+                // list as its own, and were asked when that fn was)
+                if own
+                    && tr.contains('\'')
+                    && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some())
+                    && !prog.names[base as usize].contains("::{closure#")
+                {
                     let lts = b.regions.as_deref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
                     if let Some(goal) = prog.tdb.hr_env_lacks(prog, t, tr, lts) {
                         return Err(format!("the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
@@ -11842,6 +11848,8 @@ impl Program {
                     && Ty::prim(s).is_none()
                     && !self.struct_index.contains_key(s)
                     && !self.aliases.contains_key(s)
+                    // (nor a crate's trait, whose name its crate's prefix starts: `serde_core__de__Expected::fmt`)
+                    && !self.traits.contains_key(s)
                     && !p.segs[k].args);
             if !module {
                 break;

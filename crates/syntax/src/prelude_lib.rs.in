@@ -7882,6 +7882,17 @@ impl<T> From<Vec<T>> for Cow<T> {
     }
 }
 
+// (`cow.clone()`: a Cow, Borrowed the same elements or Owned a copy, not the slice it derefs to. Inherent: the prelude
+// declares Clone only for a program's own impls)
+impl<T: Clone> Cow<T> {
+    pub fn clone(&self) -> Cow<T> {
+        match self {
+            Cow::Borrowed(s) => Cow::Borrowed(*s),
+            Cow::Owned(v) => Cow::Owned(v.clone()),
+        }
+    }
+}
+
 impl From<&str> for __CowStr {
     fn from(s: &str) -> __CowStr {
         __CowStr::Borrowed(s)
@@ -7977,6 +7988,16 @@ impl Debug for __CowStr {
             __CowStr::Owned(v) => v.as_str(),
         };
         write!(f, "{:?}", s)
+    }
+}
+
+// (`cow.clone()`: a Cow, Borrowed the same text or Owned a copy of it, not the `&str` it derefs to. Inherent, as Cow's)
+impl __CowStr {
+    pub fn clone(&self) -> __CowStr {
+        match self {
+            __CowStr::Borrowed(s) => __CowStr::Borrowed(*s),
+            __CowStr::Owned(v) => __CowStr::Owned(v.clone()),
+        }
     }
 }
 
