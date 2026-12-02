@@ -1059,6 +1059,18 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (`b.m()` with b: `&Box<str>` (chrono's `Item::OwnedLiteral(ref prefix)`, `prefix.len()`): the Box's, below, of
+        //  `(*b).m()`; not the methods the Box's own impls answer through the reference)
+        if let Some(Ty::Ref(_, inner)) = local_ty.or_else(|| self.peek(recv)).filter(|t| matches!(t, Ty::Ref(..)) && self.strip_refs(*t) == Ty::Box(intern(Ty::Str))) {
+            if !matches!(method.as_str(), "into_string" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp") {
+                let d = paren(Expr::Unary("*".into(), recv.clone(), Default::default()));
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
+                if let Expr::MethodCall(r, ..) = ne {
+                    self.lets.insert(&**r as *const Expr as usize, *inner);
+                }
+                return self.expr(ne, expected);
+            }
+        }
         // (`b.m()` with b: Box<str>: the str's method, through `&*b` (#315); `into_string` the bytes back as a String,
         //  `clone` / `to_owned` a copy boxed again)
         if let Some(bt @ Ty::Box(Ty::Str)) = local_ty.or_else(|| self.peek(recv)) {
