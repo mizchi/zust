@@ -2986,6 +2986,13 @@ impl Cx<'_> {
             if let Some(id) = self.prog.self_method_of(ts, m).or_else(|| self.prog.self_default_method(ts, m)) {
                 return matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
             }
+            // (`drain`, a Vec's or a String's: `__drain(&mut self, ..)` once lowered, so `g.drain(..)` of a RefMut's
+            // is through `&mut *g` (mir/mir_drop_order.rs))
+            if m == "drain" {
+                if let Some(id) = self.prog.method(ts, "__drain") {
+                    return matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
+                }
+            }
         }
         // (a trait's method of a primitive type's (`impl Inc for i32 { fn inc(&mut self) }`): through `&mut *g`,
         // or it changes a copy)
