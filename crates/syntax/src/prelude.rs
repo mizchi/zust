@@ -1503,15 +1503,19 @@ fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
+    let function_at = |i: usize| {
+        text(i) == function || (text(i) == b"r" && text(i + 1) == b"#" && text(i + 2) == function
+            && tokens[i].2 == tokens[i + 1].1 && tokens[i + 1].2 == tokens[i + 2].1)
+    };
     (0..tokens.len()).any(|i| {
         if text(i) != module || text(i + 1) != b":" || text(i + 2) != b":" {
             return false;
         }
         if text(i + 3) == b"{" {
             return (i + 4..tokens.len()).take_while(|&j| text(j) != b"}")
-                .any(|j| text(j) == function && matches!(text(j - 1), b"{" | b","));
+                .any(|j| matches!(text(j - 1), b"{" | b",") && function_at(j));
         }
-        text(i + 3) == function
+        function_at(i + 3)
     })
 }
 
@@ -1893,7 +1897,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
-            "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
+            "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2679,7 +2683,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
     }
-    if need.contains("fs") && need.contains("copy") && sc.any("fs_copy", &has_fs_copy) {
+    if (need.contains("fs") || need.contains("r#fs")) && (need.contains("copy") || need.contains("r#copy"))
+        && sc.any("fs_copy", &has_fs_copy)
+    {
         need.insert("__exr_fs_copy");
     }
     if sc.has("env::") {
@@ -3620,6 +3626,9 @@ fn select_keeps_fs_copy_without_a_literal_call() {
         r#"fn f() { std::fs::copy ("a", "b"); }"#,
         "fn f() { let _ = std::fs /* comment */ ::copy::<&str, &str>; }",
         "use std::fs::{File, /* comment */ copy as copy_file};",
+        "fn f() { std::fs::r#copy(\"a\", \"b\"); }",
+        "fn f() { std::r#fs::copy(\"a\", \"b\"); }",
+        "use std::r#fs::{File, /* comment */ r#copy as copy_file};",
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");

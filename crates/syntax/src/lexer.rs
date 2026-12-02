@@ -5288,11 +5288,15 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     });
     // (only without modules: with them the pass runs anyway)
     let std_renames = !has_mod && renames_std(src);
-    if !has_mod && !std_renames && !variant_aliases {
+    let raw_fs_copy = !variant_aliases && src.match_indices("r#").any(|(at, _)| {
+        let name = &src[at + 2..];
+        name.starts_with("fs") || name.starts_with("copy")
+    });
+    if !has_mod && !std_renames && !variant_aliases && !raw_fs_copy {
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = variant_aliases && src.contains("r#");
+    let raw_alias_tokens = raw_fs_copy || variant_aliases && src.contains("r#");
     let mut toks = tokenize(s);
     let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -5325,7 +5329,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         k += 1;
     }
     // (no module: only for a `use` that renames an item of std)
-    if mods.is_empty() && !std_renames && !variant_aliases && !renames_std(src) {
+    if mods.is_empty() && !std_renames && !variant_aliases && !raw_fs_copy && !renames_std(src) {
         return None;
     }
     // トークン k のスコープ (いちばん内側のモジュール。なければ usize::MAX = ルート)。
@@ -6391,9 +6395,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
-            // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
-            //  path, so a bare `from_ref(r)` is slice's, not ptr's)
-            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()), (Some(b"slice"), b"from_ref" | b"from_mut"));
+            // Keep imports of shared function names tied to the module they name.
+            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
+                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy"));
             // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
             //  every namespace)
             let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);
