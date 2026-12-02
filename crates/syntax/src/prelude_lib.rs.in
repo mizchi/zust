@@ -7680,10 +7680,22 @@ pub fn __exr_fs_read<P>(path: P) -> Result<Vec<u8>, IoError> {
     r
 }
 
-// `fs::copy(from, to)`: from's bytes into to (created or truncated); the number of bytes copied
+// `fs::copy(from, to)`: from's bytes into to (created or truncated), and from's permission bits, as std's (an
+// executable stays one, a private file private); the number of bytes copied
 pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
+    let fc = __exr_c_path::<()>(from.__as_bytes());
+    let mut st = [0u64; 32];
+    if unsafe { __exr_stat(fc.as_ptr(), st.as_mut_ptr() as *mut u8) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    // (x86-64 Linux's struct stat: st_mode is the low half of its fourth word)
+    let mode = (st[3] as u32) & 0o7777;
+    let tc = __exr_c_path::<()>(to.__as_bytes());
     let b = __exr_fs_read(from)?;
     __exr_fs_write(to, b.as_slice())?;
+    if unsafe { __exr_chmod(tc.as_ptr(), mode) } != 0 {
+        return Err(IoError::last_os_error());
+    }
     Ok(b.len() as u64)
 }
 
