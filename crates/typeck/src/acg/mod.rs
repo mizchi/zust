@@ -1932,6 +1932,11 @@ impl Cx<'_> {
             let ty = if reborrow { Ty::Ref(false, intern(dyn_owner_inner(self.prog, ty)?)) } else { ty };
             return Some((origin, ty));
         }
+        if let Expr::Field(base, index, _) = e && blocks.is_empty() {
+            let Some(DynTupleField::Object(origin, ty)) = self.dyn_tuple_field(base, index) else { return None };
+            let ty = if reborrow { Ty::Ref(false, intern(dyn_owner_inner(self.prog, *ty)?)) } else { *ty };
+            return Some((*origin, ty));
+        }
         let Expr::Path(None, path) = e else { return None };
         let name = ident_of(path)?;
         if blocks.iter().any(|b| b.stmts.iter().any(|stmt| match stmt {
@@ -1973,6 +1978,70 @@ impl Cx<'_> {
             return Some((origin, dyn_call_result(self.prog, sig.ret, &bindings)));
         }
         None
+    }
+
+    fn stored_dyn_tuple(&self, e: &Expr) -> Option<&[Option<DynTupleField>]> {
+        match strip_paren(e) {
+            Expr::Path(None, path) => {
+                let (loc, _) = self.lookup(ident_of(path)?)?;
+                self.rg.dyn_tuples.iter().find(|(bound, _)| *bound == loc).map(|(_, fields)| fields.as_slice())
+            }
+            Expr::Field(base, index, _) => match self.dyn_tuple_field(base, index)? {
+                DynTupleField::Tuple(fields) => Some(fields),
+                DynTupleField::Object(..) => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn dyn_tuple_field(&self, base: &Expr, index: &str) -> Option<&DynTupleField> {
+        if self.rg.dyn_tuples.is_empty() { return None; }
+        self.stored_dyn_tuple(base)?.get(index.parse::<usize>().ok()?)?.as_ref()
+    }
+
+    fn dyn_tuple_fields(&self, e: &Expr) -> Option<Vec<Option<DynTupleField>>> {
+        if let Some(fields) = self.stored_dyn_tuple(e) { return Some(fields.to_vec()); }
+        let Expr::Tuple(items) = strip_paren(e) else { return None };
+        let fields: Vec<_> = items.iter().map(|item| {
+            if let Some((loc, ty)) = self.dyn_input(item) {
+                Some(DynTupleField::Object(loc, ty))
+            } else {
+                self.dyn_tuple_fields(item).map(DynTupleField::Tuple)
+            }
+        }).collect();
+        fields.iter().any(Option::is_some).then_some(fields)
+    }
+
+    fn inferred_dyn_tuple_matches(&mut self, e: &Expr, got: u32, want: u32, sp: Sp) -> bool {
+        let prog = self.prog;
+        if !prog.is_tuple(got) || prog.base_of(got) != prog.base_of(want) { return false; }
+        let Some(fields) = self.stored_dyn_tuple(e).map(<[_]>::to_vec) else { return false };
+        let initial_edges = self.rg.edges.len();
+        let matched = self.match_dyn_tuple_fields(&fields, got, want, sp);
+        if !matched { self.rg.edges.truncate(initial_edges); }
+        matched
+    }
+
+    fn match_dyn_tuple_fields(&mut self, fields: &[Option<DynTupleField>], got: u32, want: u32, sp: Sp) -> bool {
+        let prog = self.prog;
+        let from = &prog.structs[got as usize].args;
+        let to = &prog.structs[want as usize].args;
+        if fields.len() != from.len() || from.len() != to.len() { return false; }
+        for ((field, &actual), &expected) in fields.iter().zip(from).zip(to) {
+            match field {
+                Some(DynTupleField::Object(loc, ty)) if self.dyn_inference_groups(*loc)
+                    .is_some_and(|groups| self.dyn_slot_names(*ty, expected, groups).is_some()) => {
+                    self.rg_constrain_dyn_origin(*loc, *ty, expected, sp);
+                }
+                Some(DynTupleField::Tuple(fields)) if let (Ty::Struct(got), Ty::Struct(want)) = (actual, expected)
+                    && prog.is_tuple(got) && prog.base_of(got) == prog.base_of(want) => {
+                    if !self.match_dyn_tuple_fields(fields, got, want, sp) { return false; }
+                }
+                _ if actual == expected => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn dyn_inference_groups(&self, root: Loc) -> Option<&[Option<usize>]> {
@@ -2231,18 +2300,22 @@ impl Cx<'_> {
         let Some(DynCoercion { ty: actual, groups, bounds }) = self.dyn_coercion_lifetimes(e, t) else { return false; };
         let mut desired = Vec::new();
         if let Some(groups) = groups {
-            if !self.elided_dyn_instance(actual, want) { return false; }
-            let Some((pattern, _)) = dyn_lifetime_texts(self.prog, want, actual) else { return false; };
-            let Some((_, args)) = dyn_type_arguments(pattern) else { return false; };
-            desired = dyn_argument_regions(&args, &args).into_iter().map(|(_, expected, _)| expected).collect();
-            if desired.len() != groups.len() || groups.iter().enumerate().any(|(slot, group)| group.is_some_and(|group| desired[slot] != desired[group])) {
-                return false;
-            }
+            let Some(names) = self.dyn_slot_names(actual, want, &groups) else { return false; };
+            desired = names;
         } else if actual != want {
             return false;
         }
         self.rg_dyn_coercion_bounds(&bounds, None, &desired, value_pos(e));
         true
+    }
+
+    fn dyn_slot_names(&self, actual: Ty, want: Ty, groups: &[Option<usize>]) -> Option<Vec<&'static str>> {
+        if !self.elided_dyn_instance(actual, want) { return None; }
+        let (pattern, _) = dyn_lifetime_texts(self.prog, want, actual)?;
+        let (_, args) = dyn_type_arguments(pattern)?;
+        let desired: Vec<_> = dyn_argument_regions(&args, &args).into_iter().map(|(_, expected, _)| expected).collect();
+        (desired.len() == groups.len() && groups.iter().enumerate().all(|(slot, group)| group.is_none_or(|group| desired[slot] == desired[group])))
+            .then_some(desired)
     }
 
     /// Whether got is a trait object type that elides the lifetimes want names, and want's are the fn's own (its or
@@ -3819,7 +3892,15 @@ impl Cx<'_> {
                     let origin = if stable_dyn {
                         self.dyn_input(init)
                     } else { None };
+                    let tuple = if !self.rg.dyn_inference_groups.is_empty() && matches!(ty, Ty::Struct(s) if self.prog.is_tuple(s))
+                        && pat_mut(pat) == Some(false)
+                    {
+                        self.dyn_tuple_fields(init)
+                    } else { None };
                     self.bind(name.clone(), ty, v);
+                    if let Some(fields) = tuple && let Some((loc, _)) = self.lookup(&name) {
+                        self.rg.dyn_tuples.push((loc, fields));
+                    }
                     if let Some((source, _)) = origin && let Some((loc, _)) = self.lookup(&name) {
                         self.rg.dyn_origins.push((loc, source));
                     }
@@ -4985,6 +5066,12 @@ fn dyn_local_may_change(statements: &[Stmt], name: &str) -> bool {
         Stmt::Expr(e, _) => writes(e, name),
         Stmt::Item(_) => false,
     })
+}
+
+#[derive(Clone)]
+enum DynTupleField {
+    Object(Loc, Ty),
+    Tuple(Vec<Option<DynTupleField>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

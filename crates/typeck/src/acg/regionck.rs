@@ -165,6 +165,8 @@ pub struct RgSt {
     pub dyn_inference_groups: Vec<(Loc, Vec<Option<usize>>)>,
     /// Immutable copies of trait objects and the original place carrying their trait arguments.
     pub dyn_origins: Vec<(Loc, Loc)>,
+    /// Trait-object origins in immutable tuples, indexed by each field's position.
+    pub(super) dyn_tuples: Vec<(Loc, Vec<Option<super::DynTupleField>>)>,
     /// Fixed unnamed trait arguments of local values, by their position in the trait.
     dyn_lifetimes: Vec<(Loc, usize, u32)>,
     /// A closure's body (Rg::closure is set)
@@ -5292,7 +5294,17 @@ impl Cx<'_> {
     /// that a generic call uses. The object bound's region is tracked separately.
     fn rg_constrain_dyn_local(&mut self, e: &Expr, want: Ty, sp: Sp) {
         if self.rg.dyn_inference_groups.is_empty() { return; }
+        if let Ty::Struct(dest) = want && !self.rg.dyn_tuples.is_empty() && self.prog.is_tuple(dest)
+            && let Some(Ty::Struct(got)) = self.peek(e)
+        {
+            self.inferred_dyn_tuple_matches(e, got, dest, sp);
+            return;
+        }
         let Some((loc, ty)) = self.dyn_input(e) else { return };
+        self.rg_constrain_dyn_origin(loc, ty, want, sp);
+    }
+
+    pub(super) fn rg_constrain_dyn_origin(&mut self, loc: Loc, ty: Ty, want: Ty, sp: Sp) {
         let Some(groups) = self.dyn_inference_groups(loc).map(<[_]>::to_vec) else { return };
         let Some((expected, _)) = super::dyn_lifetime_texts(self.prog, want, ty) else { return };
         let Some((_, args)) = super::dyn_type_arguments(expected) else { return };

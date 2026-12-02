@@ -1177,6 +1177,11 @@ impl Cx<'_> {
             };
             self.at(err_pos(e), m)
         })?;
+        if let (Ty::Struct(got), Some(want @ Ty::Struct(dest))) = (t, expected)
+            && got != dest && !self.rg.dyn_tuples.is_empty() && self.inferred_dyn_tuple_matches(e, got, dest, value_pos(e))
+        {
+            return Ok((v, want));
+        }
         if let Some(want) = expected
             && super::dyn_owner_object(self.prog, want).is_some()
             && super::dyn_owner_object(self.prog, t).is_some()

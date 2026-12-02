@@ -8551,6 +8551,10 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
     errors_at(&format!("{method}impl M for S {{ fn f<'b, 'a>(&self, x: &dyn T<'a>, y: &dyn T<'b>) {{}} }}\nfn main() {{}}"), &[], "a reordered method binder preserves its lifetime relationships");
     errors_at(&format!("{method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'a>) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a shared method lifetime differs from two independent ones");
 
+    let mixed_method = "trait T<'a> {} trait M { fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &'b u8); } struct S;\n";
+    errors_at(&format!("{mixed_method}impl M for S {{ fn f<'q, 'p>(&self, x: &dyn T<'p>, y: &'q u8) {{}} }}\nfn main() {{}}"), &[], "reordered lifetimes keep their relationships with ordinary references");
+    errors_at(&format!("{mixed_method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "E0053")], "a trait object cannot acquire a relationship with an independent parameter");
+
     let forwarded = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{forwarded}fn f(x: &dyn T) {{ let y = id(x); take(x, y); take(id(y), x); }}\nfn main() {{}}"), &[], "call results can forward an unnamed input lifetime");
     errors_at(&format!("{forwarded}fn f(x: &dyn T, y: &dyn T) {{ let z = id(y); take(x, z); }}\nfn main() {{}}"), &[(4, "mismatched types")], "unrelated inputs keep distinct lifetimes across calls");
@@ -8580,6 +8584,13 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
 
     errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); let _: &dyn T<'b> = x; }}\nfn main() {{}}"), &[], "a wildcard annotation can use a constrained lifetime");
     errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); let _: &dyn T<'static> = x; }}\nfn main() {{}}"), &[(3, "may not live long enough")], "a wildcard annotation cannot replace the chosen lifetime");
+
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> (&'a dyn T<'a>,) {{ let x: &dyn T = s; let pair = (x,); pair }}\nfn main() {{}}"), &[], "a tuple preserves an inferred trait lifetime");
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> ((&'a dyn T<'a>, u8), u8) {{ let x: &dyn T = s; let pair = ((x, 2), 3); let copy = pair; copy }}\nfn main() {{}}"), &[], "copying a nested tuple preserves the object's origin");
+    errors_at(&format!("{fresh}fn f<'o, 'a>(s: &'o S, y: &dyn T<'a>) -> (&'o dyn T<'static>,) {{ let x: &dyn T = s; let pair = (x,); take(x, y); pair }}\nfn main() {{}}"), &[(3, "may not live long enough")], "a tuple cannot replace the lifetime fixed by an earlier call");
+    errors_at(&format!("{fresh}fn f<'o>(s: &'o dyn T) -> (&'o dyn T<'static>,) {{ let pair = (s,); pair }}\nfn main() {{}}"), &[(3, "mismatched types")], "a tuple cannot make an unnamed input lifetime static");
+
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; let pair = ((x,),); (pair.0).0 }}\nfn main() {{}}"), &[], "projection retains the nested object's origin");
 
     let partial = "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n";
     errors_at(&format!("{partial}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T<'a, '_> = s; x }}\nfn main() {{}}"), &[], "an explicit trait argument leaves other slots open");

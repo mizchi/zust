@@ -11658,8 +11658,32 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
     // One signature-wide order preserves relationships between different parameters.
     let canonical = |sig: &FnSig| {
         let mut order = Vec::new();
+        let mut ordinary = Vec::new();
         let regions = sig.regions.as_deref();
-        sig.params.iter().chain([&sig.ret]).map(|&ty| {
+        // Ordinary references, including the receiver, also bind relationships
+        // that must survive the renaming of trait-object arguments.
+        if let Some(r) = regions {
+            for codes in &r.slots {
+                let mut slots = Vec::new();
+                let mut i = 0;
+                while let Some(&code) = codes.get(i) {
+                    if code == crate::types::R_DYN_ARGS {
+                        i += 2 + codes.get(i + 1).copied().unwrap_or(0) as usize;
+                        continue;
+                    }
+                    i += 1;
+                    let slot = if code >= r.outer && let Some(name) = r.lts.get(code as usize) {
+                        Some(order.iter().position(|l| l == name).unwrap_or_else(|| {
+                            order.push(name.clone());
+                            order.len() - 1
+                        }))
+                    } else { None };
+                    slots.push(slot);
+                }
+                ordinary.push(slots);
+            }
+        }
+        let types = sig.params.iter().chain([&sig.ret]).map(|&ty| {
             let r = regions?;
             let name = p.tn(ty);
             if !name.contains("dyn ") || !name.contains('\'') { return None; }
@@ -11674,7 +11698,8 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
                 }
                 t.text
             }).collect::<Vec<_>>())
-        }).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        (types, ordinary)
     };
     let k0 = usize::from(ds.has_self);
     let types = |i| (ds.params.get(i).copied().unwrap_or(ds.ret), ms.params.get(i).copied().unwrap_or(ms.ret));
@@ -11687,8 +11712,13 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
     let normalized = normalize.then(|| (canonical(ds), canonical(ms)));
     let differ = |i| {
         let (a, b) = types(i);
-        if let Some((decl, imp)) = &normalized && let Some((decl, imp)) = decl[i].as_ref().zip(imp[i].as_ref()) {
-            return decl != imp && concrete(a) && concrete(b);
+        if let Some(((decl, decl_regions), (imp, imp_regions))) = &normalized {
+            let changed = decl[i].as_ref().zip(imp[i].as_ref()).is_some_and(|(a, b)| a != b)
+                || decl_regions.get(i).zip(imp_regions.get(i)).is_some_and(|(x, y)| {
+                    x.len() == y.len() && x.iter().zip(y).any(|(&a, &b)| a.zip(b).is_some_and(|(a, b)| a != b))
+                });
+            if changed { return concrete(a) && concrete(b); }
+            if decl[i].is_some() && imp[i].is_some() { return false; }
         }
         a != b && concrete(a) && concrete(b)
     };
