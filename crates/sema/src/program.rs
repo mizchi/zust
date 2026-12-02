@@ -1696,6 +1696,7 @@ fn rebase_aliased(sm: &mut Summary, map: &FxMap<String, String>) {
     }
 }
 
+
 impl Program {
     /// trait_scopes at item ii: the traits of a colliding name in scope there (the innermost scope around its source
     /// line). None when no trait name collides
@@ -2647,6 +2648,10 @@ impl Program {
                     continue;
                 }
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
+                // (an impl for a type of a length zustc's lengths cannot hold: left out, see syn_long_len)
+                if syn_long_len(&a.self_ty) {
+                    continue;
+                }
                 let self_ty = p
                     .resolve_g(&a.self_ty, &gn)
                     .map_err(|e| format!("{}:1: {e}", it.line))?;
@@ -2695,6 +2700,26 @@ impl Program {
                 if sums.get(h as usize).is_some_and(|x| x.impl_trait.is_some()) {
                     for a in &sm.assocs {
                         own_assocs.entry(h as usize).or_default().push((a.name.clone(), a.generics.clone(), a.value.clone()));
+                    }
+                }
+            }
+        }
+        // (an `IndexMut<X>` / `DerefMut` impl's `Self::Output` / `Self::Target` is its `Index<X>` / `Deref` impl's for the
+        // same type, not one of another `Index<Y>` (typenum's tuples, `impl IndexMut<U1> for (T0, T1)`): that impl's
+        // own, when its parameters are named alike)
+        let mut_heads: Vec<usize> = sums.iter().enumerate().filter(|(_, x)| x.impl_trait.as_deref().is_some_and(|t| t.starts_with("IndexMut") || t.starts_with("DerefMut"))).map(|(h, _)| h).collect();
+        for h in mut_heads {
+            let (sm, tr) = (&sums[h], sums[h].impl_trait.as_deref().unwrap_or(""));
+            let base = if tr.starts_with("IndexMut") { "Index" } else { "Deref" };
+            let gn = |x: &Summary| x.impl_generics.iter().map(|g| g.0.clone()).collect::<Vec<String>>();
+            let twin = sums.iter().enumerate().find(|(j, x)| {
+                *j != h && x.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == base) && x.impl_self_ty == sm.impl_self_ty && x.impl_trait_args == sm.impl_trait_args && gn(x) == gn(sm)
+            });
+            if let Some(v) = twin.and_then(|(j, _)| own_assocs.get(&j)).cloned() {
+                let mine = own_assocs.entry(h).or_default();
+                for a in v {
+                    if !mine.iter().any(|m| m.0 == a.0) {
+                        mine.push(a);
                     }
                 }
             }
@@ -11472,6 +11497,19 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
 }
 
 /// t names an associated type (`T::Item`, `<T as A>::B`) somewhere
+/// t names an array or const-argument length past what zustc's u32 lengths hold apart from a const parameter's mark
+/// (typenum's `impl ToUInt for Const<4294967296>` on 64-bit targets): an impl for it is left out, as it would wrap
+/// onto another's (`Const<0>`, E0119). A use of such a length elsewhere (zmij's `AArch64Mem<1_000_000_000_000_000>`)
+/// keeps the wrapped value, as before
+pub fn syn_long_len(t: &TySyn) -> bool {
+    match t {
+        TySyn::Array(i, len) => matches!(len, ArrLen::Lit(n) if *n >= crate::types::CONST_LEN_BASE as u64) || syn_long_len(i),
+        TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_long_len),
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Assoc(i, _) => syn_long_len(i),
+        _ => false,
+    }
+}
+
 fn syn_has_assoc(t: &TySyn) -> bool {
     match t {
         TySyn::Assoc(..) => true,

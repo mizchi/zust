@@ -348,6 +348,15 @@ impl Cx<'_> {
                     };
                     return err(self.op_pos(e), m);
                 }
+                // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
+                // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
+                let rhs_arg = |b: &String| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
+                if !assign && bs.iter().any(rhs_arg) {
+                    let m = tr.to_ascii_lowercase();
+                    let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
+                    self.bk.op_call = ne as *const Expr as usize;
+                    return self.expr(ne, expected);
+                }
             }
         }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`

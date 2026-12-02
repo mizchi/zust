@@ -365,6 +365,10 @@ impl TraitDb {
             if !db.user.contains(&tr) {
                 continue;
             }
+            // (nor one for a type of a length zustc cannot hold, which would wrap onto another's: syn_long_len)
+            if s.impl_self_ty.as_ref().is_some_and(crate::program::syn_long_len) {
+                continue;
+            }
             let gn: Vec<&str> = s.impl_generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = s.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
             let mut args = Some(Vec::new());
