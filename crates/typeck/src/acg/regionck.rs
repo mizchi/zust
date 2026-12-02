@@ -162,7 +162,7 @@ fn empty_st() -> &'static RgSt {
 pub struct RgSt {
     /// Inferred trait lifetimes of stable local values. Each slot names the first
     /// slot in the same equality group of the selected impl.
-    pub dyn_inference_groups: Vec<(Loc, Vec<usize>)>,
+    pub dyn_inference_groups: Vec<(Loc, Vec<Option<usize>>)>,
     /// Immutable copies of trait objects and the original place carrying their trait arguments.
     pub dyn_origins: Vec<(Loc, Loc)>,
     /// Fixed unnamed trait arguments of local values, by their position in the trait.
@@ -5271,7 +5271,7 @@ impl Cx<'_> {
                 let groups = loc.and_then(|l| self.dyn_inference_groups(l));
                 if !result.contains(&code_u8) && !reused && !bounded && groups.is_none() { continue; }
                 let inferred = groups.is_some();
-                let pos = groups.and_then(|g| g.get(pos)).copied().unwrap_or(pos);
+                let pos = groups.and_then(|g| g.get(pos)).copied().flatten().unwrap_or(pos);
                 let fixed = match given {
                     "'static" => Some(STATIC),
                     "'_" => None,

@@ -8559,6 +8559,21 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
 }
 
 #[test]
+fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
+    let fresh = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); take(y, x); }}\nfn main() {{}}"), &[], "named and inferred arguments in either order");
+    errors_at(&format!("{fresh}fn f<'b>(x: &dyn T, y: &dyn T<'b>) {{ take(x, y); }}\nfn main() {{}}"), &[(3, "mismatched types")], "an unnamed input stays fixed");
+
+    let mixed = "trait T<'a, 'b> {} struct S; impl<'a> T<'static, 'a> for S {}\n";
+    errors_at(&format!("{mixed}fn f<'a>(s: &'a S) -> &'a dyn T<'static, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "a fixed static slot beside a selectable slot");
+    errors_at(&format!("{mixed}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the static slot cannot be rebound");
+
+    let source = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
+    errors_at(&format!("{source}fn f<'a>(s: &'a S<'a>) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the trait slot of a concrete source's lifetime");
+    errors_at(&format!("{source}fn f<'a, 'b>(s: &'b S<'a>) -> &'b dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the source lifetime cannot be rebound");
+}
+
+#[test]
 fn part105_placeholders_of_the_function_in_closures_under_binders() {
     // (`takes(|x| need::<T>(x))` with `F: for<'hr> FnOnce(*mut &'hr ())` and `fn need<'a, T: 'a>(_: *mut &'a ())`:
     // T must outlive the closure's own placeholder, so 'static (E0310,
