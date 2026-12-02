@@ -5577,7 +5577,7 @@ impl Cx<'_> {
                         // `.map(|&e| (e, 1))`)
                         let copies = matches!(name.as_str(), "copied" | "cloned")
                             || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while") && args.first().is_some_and(Self::clo_copies_out))
-                            || self.bk_copies_items(recv);
+                            || name != "as_str" && self.bk_copies_items(recv);
                         if adapter || !copies {
                             self.bk_direct(recv, out);
                         }

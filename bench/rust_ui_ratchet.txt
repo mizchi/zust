@@ -10,4 +10,4 @@ check-pass	1623
 run-pass	2032
 check-pass	1625
 build-pass	108
-compile-fail	5648
+compile-fail	5649

@@ -17998,6 +17998,11 @@ impl Iterator for CharIndices {
 }
 
 impl CharIndices {
+    pub fn as_str(&self) -> &str {
+        __exr_sub::<()>(unsafe { self.ptr.add(self.i) }, self.len - self.i)
+    }
+
+
     // 後ろから: 継続バイト (10xxxxxx) を戻って文字の先頭を探す (len が後ろの端)
     pub fn next_back(&mut self) -> Option<(usize, char)> {
         if self.len <= self.i {

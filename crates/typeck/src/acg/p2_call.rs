@@ -1508,6 +1508,23 @@ impl Cx<'_> {
                     method,
                     "reverse" | "swap" | "fill" | "rotate_left" | "rotate_right" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "split_at_mut"
                 );
+                if method == "char_indices" && self.bk_on() {
+                    // Rebuilding the call below changes the AST identity. Attach the original
+                    // source loan to this call before constructing its implicit reference.
+                    let mut source = strip_paren(recv);
+                    while let Expr::Index(base, index, _) = source {
+                        if !matches!(&**index, Expr::Range(..)) { break; }
+                        source = strip_paren(base);
+                    }
+                    if let Expr::MethodCall(owner, name, _, args, _) = source
+                        && name == "as_str" && args.is_empty()
+                        && self.peek(owner).is_some_and(|t| matches!(self.strip_refs(t), Ty::Struct(id) if self.prog.structs[id as usize].name == "String"))
+                    { source = strip_paren(owner); }
+                    self.bk_builtin_recv(e, source, false, true);
+                    if let Some(ty @ Ty::Struct(id)) = self.peek(source) && self.prog.structs[id as usize].name == "String" {
+                        self.bk_char_indices_temp(e, source, ty);
+                    }
+                }
                 let nr = paren(Expr::Ref(mutating, Box::new(recv.clone())));
                 let ne = Expr::MethodCall(Box::new(nr), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 // (型推論が元の呼び出しに記録した型を、作り直したノードにも写す: `s[..4].try_into()`)
@@ -5437,7 +5454,11 @@ impl Cx<'_> {
         self.rg.depth += 1;
         let ha = std::mem::replace(&mut self.bk.hold_args, act.is_some());
         let aa0 = std::mem::take(&mut self.bk.arg_acts);
+        let has_recv = recv.is_some();
         let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);
+        if r.is_ok() && self.bk_on() && self.user_code {
+            self.bk_closure_stores(id, args, has_recv);
+        }
         let arg_acts = std::mem::replace(&mut self.bk.arg_acts, aa0);
         self.bk.hold_args = ha;
         // (the arguments are evaluated and their loans still live: the reservation ends, the `&mut` loan is taken)
@@ -5465,6 +5486,75 @@ impl Cx<'_> {
         self.rg.depth -= 1;
         self.bk_call_temps_end(t0);
         r
+    }
+
+    /// A closure passed where a bound gives its parameter one of the callee's lifetimes (`fn some_fn<'a>(_: &'a i32, _:
+    /// impl FnOnce(&'a i32))`), whose body stores the parameter in what it captures (`v.push(c)`, `*r = c`, a call of a
+    /// captured closure whose parameter has one region, `some_closure(c)`): that capture holds what the arguments for
+    /// the lifetime borrow, as rustc's closure region requirements make the function know (closures/issue-113087.rs).
+    /// The closure's body is checked on its own, with the regions from outside related to one another
+    fn bk_closure_stores(&mut self, id: u32, args: &[&Expr], has_recv: bool) {
+        if !args.iter().any(|a| matches!(strip_paren(a), Expr::Closure(..))) {
+            return;
+        }
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let Some(rs) = sig.regions.clone() else { return };
+        if prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= prog.prelude_from) {
+            return;
+        }
+        let off = has_recv as usize;
+        for (j, a) in args.iter().enumerate() {
+            let Expr::Closure(_, ins, _, body, _) = strip_paren(a) else { continue };
+            let Some(&pt) = sig.params.get(j + off) else { continue };
+            let Some((_, _, text)) = self.fn_bound_with_text(sig, pt) else { continue };
+            // (the bound's parameters' lifetimes: the callee's own, not a binder's)
+            if text.contains("for") {
+                continue;
+            }
+            let Ok(f) = crate::parse::parse_file(&format!("type __B = dyn {text};")) else { continue };
+            let Some(crate::parse::ItemKind::Type(_, _, _, Some(crate::parse::Ty::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { continue };
+            let Some(crate::parse::Bound::Trait(_, bp)) = bs.first() else { continue };
+            let Some((bps, _)) = bp.segs.last().and_then(|s| s.fn_args.clone()) else { continue };
+            for (pi, (pat, _)) in ins.iter().enumerate() {
+                let Pat::Ident(_, _, pname, None) = pat else { continue };
+                let Some(crate::parse::Ty::Ref(Some(l), _, _)) = bps.get(pi) else { continue };
+                let Some(code) = rs.lts.iter().position(|x| x == l) else { continue };
+                // (the arguments whose types name the lifetime: what it holds)
+                let mut srcs = vec![];
+                for (k, slots) in rs.slots.iter().enumerate().take(sig.params.len()) {
+                    if k == j + off || k < off || !slots.contains(&(code as u8)) {
+                        continue;
+                    }
+                    if let Some(x) = args.get(k - off) {
+                        self.bk_direct_pub(x, &mut srcs);
+                    }
+                }
+                if srcs.is_empty() {
+                    continue;
+                }
+                let mut targets: Vec<String> = vec![];
+                let params: Vec<&str> = ins.iter().filter_map(|(p, _)| if let Pat::Ident(_, _, n, None) = p { Some(n.as_str()) } else { None }).collect();
+                closure_stores(body, pname, &params, &mut targets, 0);
+                for t in targets {
+                    // (a local of the function's, not one the closure's body declares)
+                    if closure_declares(body, &t, 0) {
+                        continue;
+                    }
+                    let callee_closure = self.lookup(&t).is_some_and(|(_, ty)| matches!(ty, Ty::Struct(s) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(s))));
+                    let held = match self.lookup(&t) {
+                        Some((_, Ty::Struct(s))) if callee_closure => self.hr_lost.iter().any(|h| h.0 == self.prog.base_of(s)),
+                        _ => true,
+                    };
+                    if !held {
+                        continue;
+                    }
+                    let seg = crate::parse::Seg { name: t.clone(), args: vec![], fn_args: None, text: t.clone() };
+                    let e = Expr::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: Default::default() });
+                    self.bk_flow_into(&e, &srcs);
+                }
+            }
+        }
     }
 
     /// `__exr_atomic_{load,store,xchg,xadd,cas,fence}(p, ..)` as one instruction (None: not a type it has one for)
@@ -8343,5 +8433,122 @@ impl Cx<'_> {
             }
             _ => false,
         }
+    }
+}
+
+/// bk_closure_stores: the names of the places a closure's body stores its parameter p in: `x.push(p)`, `x.insert(k,
+/// p)`, `*x = p`, `x = p`, `x.f = p`, `x(p)` (a call of x), with x not another of its parameters
+fn closure_stores(e: &Expr, p: &str, params: &[&str], out: &mut Vec<String>, depth: u32) {
+    if depth > 24 {
+        return;
+    }
+    let is_p = |x: &Expr| matches!(strip_paren(x), Expr::Path(None, q) if q.segs.len() == 1 && q.segs[0].args.is_empty() && q.segs[0].name == p);
+    fn root(x: &Expr) -> Option<&str> {
+        match strip_paren(x) {
+            Expr::Field(i, ..) => root(i),
+            Expr::Unary(op, i, _) if op == "*" => root(i),
+            Expr::Path(None, q) if q.segs.len() == 1 && q.segs[0].args.is_empty() => Some(q.segs[0].name.as_str()),
+            _ => None,
+        }
+    }
+    let mut add = |n: &str| {
+        if !params.contains(&n) && !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    };
+    match e {
+        Expr::MethodCall(r, m, _, xs, _) => {
+            if matches!(m.as_str(), "push" | "push_back" | "push_front" | "insert") && xs.last().is_some_and(is_p) {
+                if let Some(n) = root(r) {
+                    add(n);
+                }
+            }
+            closure_stores(r, p, params, out, depth + 1);
+            for x in xs {
+                closure_stores(x, p, params, out, depth + 1);
+            }
+        }
+        Expr::Call(f, xs) => {
+            if xs.iter().any(is_p) {
+                if let Expr::Path(None, q) = strip_paren(f) {
+                    if q.segs.len() == 1 && q.segs[0].args.is_empty() {
+                        add(&q.segs[0].name);
+                    }
+                }
+            }
+            closure_stores(f, p, params, out, depth + 1);
+            for x in xs {
+                closure_stores(x, p, params, out, depth + 1);
+            }
+        }
+        Expr::Assign(l, r) => {
+            if is_p(r) {
+                if let Some(n) = root(l) {
+                    add(n);
+                }
+            }
+            closure_stores(r, p, params, out, depth + 1);
+        }
+        Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Field(x, ..) | Expr::Ref(_, x) | Expr::Try(x) | Expr::Cast(x, _) => closure_stores(x, p, params, out, depth + 1),
+        Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => closure_stores_block(b, p, params, out, depth + 1),
+        Expr::If(c, t, el) => {
+            closure_stores(c, p, params, out, depth + 1);
+            closure_stores_block(t, p, params, out, depth + 1);
+            if let Some(el) = el {
+                closure_stores(el, p, params, out, depth + 1);
+            }
+        }
+        Expr::While(_, c, b) => {
+            closure_stores(c, p, params, out, depth + 1);
+            closure_stores_block(b, p, params, out, depth + 1);
+        }
+        Expr::Match(x, arms) => {
+            closure_stores(x, p, params, out, depth + 1);
+            for a in arms {
+                closure_stores(&a.body, p, params, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn closure_stores_block(b: &crate::parse::Block, p: &str, params: &[&str], out: &mut Vec<String>, depth: u32) {
+    for st in &b.stmts {
+        match st {
+            // (a `let` that shadows the parameter: what follows is not it)
+            crate::parse::Stmt::Let(q, _, init, _, _) => {
+                if let Some(x) = init {
+                    closure_stores(x, p, params, out, depth + 1);
+                }
+                if matches!(q, Pat::Ident(_, _, n, _) if n == p) {
+                    return;
+                }
+            }
+            crate::parse::Stmt::Expr(x, _) => closure_stores(x, p, params, out, depth + 1),
+            crate::parse::Stmt::Item(_) => {}
+        }
+    }
+}
+
+/// A closure's body declares a local n (a `let`, a pattern of a `for` / `match` / closure): conservatively, any
+fn closure_declares(e: &Expr, n: &str, depth: u32) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    fn pat_names(q: &Pat, n: &str) -> bool {
+        format!("{q:?}").contains(&format!("\"{n}\""))
+    }
+    match e {
+        Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => b.stmts.iter().any(|st| match st {
+            crate::parse::Stmt::Let(q, _, init, _, _) => pat_names(q, n) || init.as_ref().is_some_and(|x| closure_declares(x, n, depth + 1)),
+            crate::parse::Stmt::Expr(x, _) => closure_declares(x, n, depth + 1),
+            crate::parse::Stmt::Item(_) => false,
+        }),
+        Expr::For(_, q, x, b) => pat_names(q, n) || closure_declares(x, n, depth + 1) || b.stmts.iter().any(|st| matches!(st, crate::parse::Stmt::Expr(x, _) if closure_declares(x, n, depth + 1)) || matches!(st, crate::parse::Stmt::Let(..))),
+        Expr::Match(x, arms) => closure_declares(x, n, depth + 1) || arms.iter().any(|a| pat_names(&a.pat, n) || closure_declares(&a.body, n, depth + 1)),
+        Expr::Closure(_, ins, _, b, _) => ins.iter().any(|(q, _)| pat_names(q, n)) || closure_declares(b, n, depth + 1),
+        Expr::If(c, t, el) => closure_declares(c, n, depth + 1) || closure_declares(&Expr::Block(None, false, t.clone()), n, depth + 1) || el.as_ref().is_some_and(|x| closure_declares(x, n, depth + 1)),
+        Expr::Let(q, x) => pat_names(q, n) || closure_declares(x, n, depth + 1),
+        _ => false,
     }
 }
