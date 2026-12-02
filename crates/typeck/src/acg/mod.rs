@@ -2044,8 +2044,8 @@ impl Cx<'_> {
         if fields.len() != from.len() || from.len() != to.len() { return false; }
         for ((field, &actual), &expected) in fields.iter().zip(from).zip(to) {
             match field {
-                Some(DynTupleField::Object(loc, ty)) if self.dyn_inference_groups(*loc)
-                    .is_some_and(|groups| self.dyn_slot_names(*ty, expected, groups).is_some()) => {
+                Some(DynTupleField::Object(loc, ty)) if let Some(groups) = self.dyn_inference_groups(*loc).map(<[_]>::to_vec)
+                    && self.match_dyn_slots(*ty, expected, &groups, sp).is_some() => {
                     self.rg_constrain_dyn_origin(*loc, *ty, expected, sp);
                 }
                 Some(DynTupleField::Tuple(fields)) if let (Ty::Struct(got), Ty::Struct(want)) = (actual, expected)
@@ -2327,7 +2327,7 @@ impl Cx<'_> {
         let Some(DynCoercion { ty: actual, groups, bounds }) = self.dyn_coercion_lifetimes(e, t) else { return false; };
         let mut desired = Vec::new();
         if let Some(groups) = groups {
-            let Some(names) = self.dyn_slot_names(actual, want, &groups) else { return false; };
+            let Some(names) = self.match_dyn_slots(actual, want, &groups, value_pos(e)) else { return false; };
             desired = names;
         } else if actual != want {
             return false;
@@ -2336,13 +2336,25 @@ impl Cx<'_> {
         true
     }
 
-    fn dyn_slot_names(&self, actual: Ty, want: Ty, groups: &[Option<usize>]) -> Option<Vec<&'static str>> {
+    fn match_dyn_slots(&mut self, actual: Ty, want: Ty, groups: &[Option<usize>], sp: Sp) -> Option<Vec<&'static str>> {
         if !self.elided_dyn_instance(actual, want) { return None; }
         let (pattern, _) = dyn_lifetime_texts(self.prog, want, actual)?;
         let (_, args) = dyn_type_arguments(pattern)?;
         let desired: Vec<_> = dyn_argument_regions(&args, &args).into_iter().map(|(_, expected, _)| expected).collect();
-        (desired.len() == groups.len() && groups.iter().enumerate().all(|(slot, group)| group.is_none_or(|group| desired[slot] == desired[group])))
-            .then_some(desired)
+        if desired.len() != groups.len() { return None; }
+        let mut equalities = Vec::new();
+        for (slot, group) in groups.iter().enumerate() {
+            let Some(group) = group else { continue };
+            let (a, b) = (desired[slot], desired[*group]);
+            if a == b { continue; }
+            if !self.rg_on() { return None; }
+            equalities.push((self.rg_named_dyn_region(a)?, self.rg_named_dyn_region(b)?));
+        }
+        for (a, b) in equalities {
+            self.rg.edge(a, b, sp);
+            self.rg.edge(b, a, sp);
+        }
+        Some(desired)
     }
 
     /// Whether got is a trait object type that elides the lifetimes want names, and want's are the fn's own (its or

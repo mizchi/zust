@@ -8539,6 +8539,16 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
 }
 
 #[test]
+fn inferred_dyn_argument_groups_use_outlives_equivalence() {
+    let header = "trait T<'a, 'b> {} struct S; impl<'a> T<'a, 'a> for S {}\n";
+    let source = |bounds| format!("{header}fn f<'o, {bounds}>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}");
+    errors_at(&source("'a: 'b, 'b: 'a"), &[], "reciprocal outlives bounds equate inferred trait arguments");
+    errors_at(&source("'a: 'b, 'b"), &[(2, "lifetime may not live long enough")], "one outlives bound does not equate trait arguments");
+    let tuple = format!("{header}fn f<'o, 'a: 'b, 'b: 'a>(s: &'o S) -> (&'o dyn T<'a, 'b>,) {{ let x: &dyn T = s; let pair = (x,); pair }}\nfn main() {{}}");
+    errors_at(&tuple, &[], "tuple elements use region equivalence too");
+}
+
+#[test]
 fn method_signatures_compare_anonymous_dyn_arguments() {
     let header = "trait T<'a> {} struct S;\n";
     let source = |decl, imp| format!("{header}trait M {{ fn f(&self, x: &dyn T<{decl}>); }}\nimpl M for S {{ fn f(&self, x: &dyn T<{imp}>) {{}} }}\nfn main() {{}}");
@@ -8559,7 +8569,7 @@ fn nested_boxes_preserve_elided_dyn_lifetimes() {
     errors_at(&format!("{head}fn f<'a>(x: Box<Box<dyn T<'a>>>) -> Box<Box<dyn T<'static>>> {{ x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a fixed input can not change the inner trait argument");
 
     let pair = "trait P<'a, 'b> {} struct S; impl<'a> P<'a, 'a> for S {}\n";
-    errors_at(&format!("{pair}fn f<'a, 'b>() -> Box<Box<dyn P<'a, 'b>>> {{ let inner: Box<dyn P> = Box::new(S); let outer = Box::new(inner); outer }}\nfn main() {{}}"), &[(2, "mismatched types")], "nested boxes cannot split one inferred lifetime into two");
+    errors_at(&format!("{pair}fn f<'a, 'b>() -> Box<Box<dyn P<'a, 'b>>> {{ let inner: Box<dyn P> = Box::new(S); let outer = Box::new(inner); outer }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "nested boxes cannot split one inferred lifetime into two");
 }
 
 #[test]
@@ -8661,7 +8671,7 @@ fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
 
     let nested = "trait T<U> {} struct S; impl<'a> T<(&'a u8, &'a u8)> for S {}\n";
     errors_at(&format!("{nested}fn f<'a>(s: &'a S) -> &'a dyn T<(&'a u8, &'a u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[], "equal inferred lifetimes in a tuple argument");
-    errors_at(&format!("{nested}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<(&'a u8, &'b u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the impl equates lifetimes within the tuple argument");
+    errors_at(&format!("{nested}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<(&'a u8, &'b u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "the impl equates lifetimes within the tuple argument");
 
     let bounded = "trait T<'a, 'b> {} struct S; impl<'a: 'b, 'b> T<'a, 'b> for S {}\n";
     errors_at(&format!("{bounded}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "equal lifetime arguments satisfy an impl's outlives bound");
@@ -8718,7 +8728,7 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     let obj = "trait T<'a,'b> {}\nstruct S;\n";
     let body = "pub fn f<'a,'b>(s: &'a S) -> &'a dyn T<'a,'b> { let x: &dyn T = s; x }\nfn main() {}\n";
     errors_at(&format!("{obj}impl<'a,'b> T<'a,'b> for S {{}}\n{body}"), &[], "each trait lifetime is independently selectable");
-    errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\n{body}"), &[(4, "mismatched types")], "the selected impl equates the trait lifetimes");
+    errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\n{body}"), &[(4, "lifetime may not live long enough")], "the selected impl equates the trait lifetimes");
     errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\nfn f<'a>(s: &'a S) -> &'a dyn T<'a,'a> {{ let x: &dyn T = s; let y = x; y }}\nfn main() {{}}"), &[], "a destination can preserve equal impl slots");
     let repeated = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take({{ let _ = 0; x }}, x); }}\nfn main() {{}}"), &[], "a block tail has the input's origin");
