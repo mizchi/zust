@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-02 12:59 UTC on `00a2c17`: 100 of 273 crates build (39.5% of their downloads); 595 errors in 128 packages.
+Survey of 2026-12-02 13:45 UTC on `8fbf427`: 101 of 273 crates build (39.9% of their downloads); 577 errors in 126 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.0% | 4 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 2 |
 | 2 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 6 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 0 |
 | 4 | the trait bound `…` is not satisfied (for `…`) (E0277) | none yet | 2.4% | 0 |
@@ -38,8 +38,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 10.7% | 31 | prelude: type `Weak` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.0% | 1 | mismatched types (to sort by cause) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 11.0% | 31 | prelude: type `Weak` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 1 | mismatched types (to sort by cause) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 4.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#257](https://github.com/mizchi/zust/issues/257) | 2.3% | 1 | parser: syntax zustc does not parse |
