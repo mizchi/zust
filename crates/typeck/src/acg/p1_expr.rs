@@ -6110,7 +6110,11 @@ impl Cx<'_> {
         // `&Q` (`let __q: &Q = a; __q.m(b)`), so it is Q's, not that of a type the argument derefs from (bytes' `Bytes`
         // calls `[u8]`'s in its own `partial_cmp`) (#265)
         if let (Expr::Path(Some(q), p), Some(first)) = (&**func, cargs.first()) {
-            if let Some(e) = self.builtin_ufcs(q, p, first, &cargs[1..]).or_else(|| self.dyn_ufcs(q, p, first, &cargs[1..])) {
+            let e = match self.builtin_ufcs(q, p, first, &cargs[1..]) {
+                Some(e) => Some(e),
+                None => self.dyn_ufcs(q, p, first, &cargs[1..])?,
+            };
+            if let Some(e) = e {
                 let e = self.keep_expr(e);
                 return self.expr(e, expected);
             }

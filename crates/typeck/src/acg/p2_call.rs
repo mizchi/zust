@@ -7638,7 +7638,19 @@ impl Cx<'_> {
     /// `<T as Tr>::m(t, ..)` where T is a trait object of Tr (a generic fn's `T: ?Sized + Tr` given a `dyn Tr`,
     /// dyn-clone's `<T as DynClone>::__clone_box(t, Private)`): the method call on `t`, through the object's vtable,
     /// not a blanket impl's for every T (`impl<T: Clone> DynClone for T`, whose bound the object does not meet)
-    pub(crate) fn dyn_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+    pub(crate) fn dyn_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> R<Option<Expr>> {
+        Ok(match self.dyn_ufcs_of(q, p, first, rest) {
+            Some((e, Some(id))) => {
+                self.check_unsafe_call(id, p.pos)?;
+                Some(e)
+            }
+            Some((e, None)) => Some(e),
+            None => None,
+        })
+    }
+
+    /// dyn_ufcs's rewrite, and the trait's method when it is `unsafe`
+    fn dyn_ufcs_of(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<(Expr, Option<u32>)> {
         let [.., tr, m] = &p.segs[..] else { return None };
         // (Q a type parameter of the fn, made a trait object by its instance: a `dyn X` written there is rustc's to
         // check as written, `<dyn X as X>::foo(&())` of a trait that is not dyn compatible is E0038)
@@ -7646,14 +7658,30 @@ impl Cx<'_> {
         if qp.segs.len() != 1 || !self.generic_args.iter().any(|a| a.0 == qp.segs[0].name) && !self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == qp.segs[0].name)) {
             return None;
         }
+        // (a receiver by reference: `self: Box<Self>` and other receivers by value go the way they went)
+        if !matches!(self.peek(first), Some(Ty::Ref(..))) {
+            return None;
+        }
         let Ty::Dyn(d) = self.parse_ty(q).ok()? else { return None };
-        // (the object's traits by their last segments, a crate's mangled `dyn_clone__DynClone` too)
+        // (the object's traits by their last segments, a crate's mangled `dyn_clone__DynClone` too; with the trait's
+        // arguments written, `<T as Pick<u16>>::pick`, only an object of that trait with the same ones, whose vtable is
+        // that impl's)
+        let squash = |x: &str| x.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let names_tr = d.as_str().split('+').any(|t| {
-            let t = t.trim().split('<').next().unwrap_or("").trim();
+            let full = t.trim();
+            let t = full.split('<').next().unwrap_or("").trim();
             let t = t.rsplit("::").next().unwrap_or(t);
-            t == tr.name || t.rsplit("__").next() == Some(tr.name.as_str())
+            let args = full.find('<').map(|i| squash(&full[i..])).unwrap_or_default();
+            (t == tr.name || t.rsplit("__").next() == Some(tr.name.as_str())) && (tr.args.is_empty() || tr.text.find('<').is_some_and(|i| squash(&tr.text[i..]) == args))
         });
-        names_tr.then(|| self.ufcs_block(q, tr, m, p.pos, first, rest))
+        if !names_tr {
+            return None;
+        }
+        // (an `unsafe` method: the call's E0133 outside an `unsafe` block, which the method call on the object does not
+        // check)
+        let ids = self.prog.traits.get(tr.name.as_str()).or_else(|| self.prog.traits.iter().find(|(k, _)| k.rsplit("__").next() == Some(tr.name.as_str())).map(|(_, v)| v));
+        let unsafe_m = ids.and_then(|ids| ids.iter().copied().find(|&i| self.prog.sigs[i as usize].is_unsafe && self.prog.names[i as usize].rsplit("::").next() == Some(m.name.as_str())));
+        Some((self.ufcs_block(q, tr, m, p.pos, first, rest), unsafe_m))
     }
 
     /// `S::clone(&guard)` / `S::eq(&a, &b)` of a trait S derives (no fn of that name, which a derive does not make):

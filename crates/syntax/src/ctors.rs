@@ -295,10 +295,17 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                     .then_some(1)
                 }),
             (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2).or_else(|| {
-                // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program has no enum of the name)
+                // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program declares no type of the
+                // name, an enum of unit variants too (`enum Bound { Included, Excluded }`, whose arities are none))
                 matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded"))
                     .then_some(1)
-                    .filter(|_| !ar.iter().any(|a| a.0 == t))
+                    .filter(|_| {
+                        !ar.iter().any(|a| a.0 == t)
+                            && !toks.windows(2).any(|w| {
+                                w[0].0 == 0 && w[1].0 == 0 && &s[w[1].1..w[1].2] == t.as_bytes()
+                                    && matches!(&s[w[0].1..w[0].2], b"enum" | b"struct" | b"union" | b"type")
+                            })
+                    })
             }),
         };
         // (Self::V is not rewritten, since its type is not known on the spot)

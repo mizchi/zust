@@ -11648,10 +11648,11 @@ impl Program {
             return Some(r);
         }
         let q = self.strip_mods_p(p)?;
-        // (a std module's path down to one name, `fmt::Error`: that module's item, not a variant a glob brings in by
-        // the name (the bare-name lookup's guess), where the program has no module of the name; a module of the
-        // program's may re-export variants, `m::A` of `mod m { pub use crate::m2::Foo::*; }`)
-        if q.segs.len() == 1 && p.segs.len() == 2 && !matches!(q.segs[0].name.as_str(), "Some" | "None" | "Ok" | "Err") {
+        // (a std module's path to its `Error`, `fmt::Error`: that module's item, not a variant a glob brings in by the
+        // name (the bare-name lookup's guess, chrono's formatting.rs), where the program has no module of the name with
+        // items of its own. Only that name: a module of the program's that only re-exports, `mod fmt { pub use
+        // crate::E::*; }`, leaves nothing in the flattened program to tell it from std's, and its `fmt::X` is E's)
+        if q.segs.len() == 1 && p.segs.len() == 2 && q.segs[0].name == "Error" {
             let m = p.segs[0].name.as_str();
             let std_mod = matches!(m, "fmt" | "io" | "num" | "str" | "string" | "char" | "error" | "ops" | "cmp" | "mem" | "ptr" | "iter" | "convert" | "collections" | "sync" | "cell" | "rc" | "boxed" | "vec" | "slice" | "time" | "env" | "fs" | "path" | "process" | "thread" | "hash" | "any" | "marker" | "option" | "result" | "array" | "ffi" | "net" | "alloc" | "borrow");
             let prefix = format!("{m}__");
