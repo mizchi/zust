@@ -6075,15 +6075,6 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             jj += 3;
             segs.push(tok(jj).to_vec());
         }
-        if segs.last().is_some_and(|n| n == b"spin_loop_hint")
-            && !sync_aliases.is_empty()
-            && let Some(full) = resolve_sync(k, &segs, leading, &names, &sync_aliases)
-            && full.len() == 4 && full[2] == b"atomic" && full != segs
-        {
-            repl.push((k, j, full.join(&b"::"[..])));
-            k = j + 1;
-            continue;
-        }
         let sc = scope_of(k);
         let block_type = !leading && !block_types.is_empty() && block_types.get(tok(k)).is_some_and(|defs| {
             let nearest = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max();
@@ -6295,6 +6286,15 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
             } else {
                 in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
             };
+            if nn.is_none() && segs.last().is_some_and(|n| n == b"spin_loop_hint")
+                && !sync_aliases.is_empty()
+                && let Some(full) = resolve_sync(k, &segs, leading, &names, &sync_aliases)
+                && full.len() == 4 && full[2] == b"atomic" && full != segs
+            {
+                repl.push((k, j, full.join(&b"::"[..])));
+                k = j + 1;
+                continue;
+            }
             // (not a macro's name: `use core::panic as p;` then `p!()` stays as it is written)
             let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
             // (a name before a `:` only when it is no field: the walk back to a `where` is for a name that is renamed)

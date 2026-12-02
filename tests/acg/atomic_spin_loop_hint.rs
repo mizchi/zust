@@ -24,6 +24,7 @@ fn main() {
     value_and_module_imports::run();
     same_named_associated_item::run();
     chained_standard_imports::run();
+    imported_module_shadowed_by_a_type::run();
 }
 
 fn imported() {
@@ -98,6 +99,21 @@ mod chained_standard_imports {
             use core::sync as threaded;
             use threaded::atomic::*;
             spin_loop_hint();
+        }
+    }
+}
+
+mod imported_module_shadowed_by_a_type {
+    use std::sync::atomic;
+
+    pub fn run() {
+        atomic::spin_loop_hint();
+        {
+            struct atomic;
+            impl atomic {
+                fn spin_loop_hint() -> u32 { 7 }
+            }
+            assert_eq!(atomic::spin_loop_hint(), 7);
         }
     }
 }
