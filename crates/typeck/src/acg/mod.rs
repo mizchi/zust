@@ -3850,9 +3850,14 @@ impl Cx<'_> {
             {
                 Some(if p.segs.iter().any(|s| s.name == "f32") { Ty::F32 } else { Ty::F64 })
             }
-            // `u64::MAX` / `i128::MIN` / `u32::BITS`
-            Expr::Path(None, p) if p.segs.len() == 2 && matches!(p.segs[1].name.as_str(), "MAX" | "MIN" | "BITS") && Ty::from_suffix(&p.segs[0].name).is_some() => {
-                if p.segs[1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[0].name) }
+            // `u64::MAX` / `i128::MIN` / `u32::BITS`, also through std's root (`core::isize::MAX`)
+            Expr::Path(None, p)
+                if (p.segs.len() == 2 || p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "core" | "std"))
+                    && matches!(p.segs[p.segs.len() - 1].name.as_str(), "MAX" | "MIN" | "BITS")
+                    && Ty::from_suffix(&p.segs[p.segs.len() - 2].name).is_some() =>
+            {
+                let n = p.segs.len();
+                if p.segs[n - 1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[n - 2].name) }
             }
             Expr::Path(None, p) if p.segs.len() == 2 && self.const_of(e).is_some() => Some(self.prog.consts[self.const_of(e)? as usize].ty),
             Expr::Path(None, _) if self.const_generic(e).is_some() => Some(self.const_generic_ty(e).unwrap_or(Ty::Usize)),
@@ -3897,7 +3902,11 @@ impl Cx<'_> {
                     None => self.callee(f).map(|(_, s)| s.ret),
                 }
             }
-            Expr::Path(None, p) => ident_of(p).and_then(|id| self.lookup(id)).map(|(_, t)| t).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
+            Expr::Path(None, p) => ident_of(p).and_then(|n| {
+                self.lookup(n).map(|(_, t)| t).or_else(|| {
+                    self.unit_struct_named(n).then(|| Ty::Struct(self.prog.struct_index[n]))
+                })
+            }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
             Expr::Call(f, _) => match self.callee(f) {
                 Some((_, s)) => Some(s.ret).filter(|&t| !self.prog.has_param(t)),
@@ -3918,6 +3927,12 @@ impl Cx<'_> {
             }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
+                if let Some(key @ Ty::Struct(_)) = self.peek(ix)
+                    && let Some((_, _, out)) = self.prog.index_method(t, key, "index")
+                    && !self.prog.has_param(out)
+                {
+                    return Some(out);
+                }
                 loop {
                     match t {
                         Ty::Array(e, _) => return Some(*e),

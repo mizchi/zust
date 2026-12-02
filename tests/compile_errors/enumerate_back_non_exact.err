@@ -1,0 +1,1 @@
+4:18: the trait bound `Filter<Iter<u8>, main::{closure#0}<&&u8, bool>>: ExactSizeIterator` is not satisfied (for `J`)

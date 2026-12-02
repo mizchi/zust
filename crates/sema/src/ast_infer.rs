@@ -585,6 +585,24 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A variant of the value's enum that a fn's `use E::*` brings in over a type of that name the module imports
+    /// (regex-automata's `PatternID { ref err, what }` of DeserializeErrorKind, `Look(ref look)` of HirKind): the
+    /// path, one name, is the variant's or the type's whose flattened name ends with it
+    fn variant_of_value(&mut self, p: &Path, v: u32) -> Option<(u32, usize)> {
+        let [seg] = &p.segs[..] else { return None };
+        let Some(Ty::Struct(x)) = self.resolve(v) else { return None };
+        self.prog.structs[x as usize].variants.iter().position(|vd| !vd.fields.is_empty() && crate::program::names_variant(&seg.name, &vd.name)).map(|vi| (x, vi))
+    }
+
+    /// The type of `T::C`, a non-generic type's associated const (`StateID::ZERO`), where it is a struct's of the
+    /// program's and names no parameter
+    fn assoc_const_ty(&self, segs: &[&str]) -> Option<Ty> {
+        let [.., ty, c] = segs else { return None };
+        let &ci = self.prog.const_index.get(format!("{ty}::{c}").as_str())?;
+        let t = self.prog.consts[ci as usize].ty;
+        (matches!(t, Ty::Struct(_)) && !self.prog.has_param(t)).then_some(t)
+    }
+
     fn struct_by(&self, p: &Path) -> Option<u32> {
         self.prog.struct_by_p(&PPath::of(p), self.self_sid)
     }
@@ -1208,7 +1226,7 @@ impl Inf<'_> {
             }
             Pat::TupleStruct(p, elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
-                let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p) {
+                let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi)).into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -1235,6 +1253,7 @@ impl Inf<'_> {
                 let (v, mode) = self.auto_deref(v, mode);
                 // (a unit variant has no fields: `Skip { iter, .. }` is the struct, even with `use E::*`'s variant `Skip`)
                 let variant = self.variant_by(p).filter(|&(sid, vi)| fps.is_empty() || !self.prog.structs[sid as usize].variants[vi].fields.is_empty() || self.struct_by(p).is_none());
+                let variant = variant.or_else(|| self.variant_of_value(p, v));
                 let fields = if let Some((sid, vi)) = variant {
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, Some(vi))
@@ -2075,6 +2094,13 @@ impl Inf<'_> {
                                     _ => f,
                                 })
                             }
+                            // (a type's associated const of a type of its own, `StateID::ZERO` (regex-automata): that
+                            // type, where its declaration names no parameter; a key of the program's Index impls is then
+                            // not a usize)
+                            None if self.assoc_const_ty(&segs).is_some() => {
+                                let t = self.assoc_const_ty(&segs).unwrap();
+                                self.known(t)
+                            }
                             // (`std::marker::PhantomData` / `m::S`: a unit struct through a module path)
                             _ => match self.prog.struct_index.get(crate::types::std_unit_name(&segs)).copied() {
                                 Some(sid)
@@ -2517,6 +2543,14 @@ impl Inf<'_> {
             let ks0 = self.prog.base_of(ks);
             let own = self.prog.struct_item.get(ks0 as usize).is_some_and(|&x| x < self.prog.prelude_from);
             if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks)))) {
+                // (an impl for `[u8]` or `str` whose Output is a slice of it, `impl Index<Span> for [u8] { type Output =
+                // [u8]; }` (regex-automata): that Output, by the impl whose Self is the base's)
+                if let Some(base) = self.resolve(d)
+                    && let Some((_, _, out)) = self.prog.index_method(base, Ty::Struct(ks), "index")
+                    && !self.prog.has_param(out)
+                {
+                    return self.known(out);
+                }
                 if let Some(e) = self.elem_of(b) {
                     return e;
                 }

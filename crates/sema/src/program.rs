@@ -3970,7 +3970,7 @@ impl Program {
             // ExactSizeIterator` says, a bound of std's trait that impl_applies does not check. `iter().filter(p).copied()`
             // is none)
             (Ty::Struct(sid), "ExactSizeIterator")
-                if base_name(t) == Some("Copied") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&i| self.implements(i, tr)))
             }
@@ -5835,6 +5835,36 @@ impl Program {
             t = *i;
         }
         matches!(t, Ty::Slice(_)) && Self::slice_mut_self(name)
+    }
+
+    /// Resolve an indexing impl for its concrete receiver and index type. Arrays
+    /// prefer their own impl before unsizing to a slice, and boxed slices dereference.
+    pub fn index_method(&self, mut base: Ty, key: Ty, method: &str) -> Option<(u32, Ty, Ty)> {
+        while let Ty::Ref(_, inner) = base {
+            base = *inner;
+        }
+        let tr = if method == "index_mut" { "IndexMut" } else { "Index" };
+        let methods = self.fns_named(method)?;
+        let probe = |ty| methods.iter().find_map(|&id| {
+            let sig = &self.sigs[id as usize];
+            if sig.impl_trait.as_deref() != Some(tr) {
+                return None;
+            }
+            let ([Ty::Ref(_, receiver), index], Ty::Ref(_, output)) = (sig.params.as_slice(), sig.ret) else { return None };
+            let mut substs = vec![None; sig.generics.len()];
+            if !self.match_ty_exact(**receiver, ty, &mut substs) || !self.match_ty_exact(*index, key, &mut substs) {
+                return None;
+            }
+            if !sig.generics.is_empty() && !self.impl_bounds_hold(id, ty) {
+                return None;
+            }
+            Some((id, ty, self.partial_subst(*output, &substs)))
+        });
+        probe(base).or_else(|| match base {
+            Ty::Array(e, _) => probe(Ty::Slice(e)),
+            Ty::Box(t @ Ty::Slice(_)) => probe(*t),
+            _ => None,
+        })
     }
 
     /// Whether `[T]` has a `&mut self` method of the name (std_inherent's)
@@ -11753,6 +11783,12 @@ pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u32> {
 }
 
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one
+/// Whether a pattern's one-name path names the variant v: as written, or as module flattening wrote a type of
+/// that name (`regex_automata__util__primitives__PatternID` for the variant `PatternID`)
+pub fn names_variant(name: &str, v: &str) -> bool {
+    name == v || name.strip_suffix(v).is_some_and(|pre| pre.ends_with("__"))
+}
+
 pub(crate) fn is_bool_expr(e: &crate::parse::Expr) -> bool {
     use crate::parse::Expr;
     match strip_parens(e) {
