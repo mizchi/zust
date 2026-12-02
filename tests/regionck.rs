@@ -8687,6 +8687,23 @@ fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
 }
 
 #[test]
+fn inferred_trait_object_regions_use_the_impl_type_argument_bounds() {
+    let types = "trait T<'a> {}\nstruct S<U>(U);\nimpl<'a, U: 'a> T<'a> for S<U> {}\n";
+    for ty in ["u8", "&'a u8", "Vec<&'a u8>"] {
+        let f = format!("fn f<'a>(s: &'a S<{ty}>) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}");
+        errors_at(&format!("{types}{f}\nfn main() {{}}"), &[], ty);
+    }
+
+    let known = "fn f<'a, 'b, U: 'b>(s: &'a S<U>, _: &'b ()) -> &'a dyn T<'b> { let x: &dyn T = s; x }";
+    errors_at(&format!("{types}{known}\nfn main() {{}}"), &[], "the caller's type parameter bound");
+    let unknown = known.replace("U: 'b", "U");
+    errors_at(&format!("{types}{unknown}\nfn main() {{}}"), &[(4, "the parameter type `U` may not live long enough")], "the caller needs the type parameter bound");
+
+    let shorter = "fn f<'a, 'b>(s: &'a S<&'a u8>, _: &'b ()) -> &'a dyn T<'b> { let x: &dyn T = s; x }";
+    errors_at(&format!("{types}{shorter}\nfn main() {{}}"), &[(4, "lifetime may not live long enough")], "the inferred region must fit within the borrow");
+}
+
+#[test]
 fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
     let fresh = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
     errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); take(y, x); }}\nfn main() {{}}"), &[], "named and inferred arguments in either order");

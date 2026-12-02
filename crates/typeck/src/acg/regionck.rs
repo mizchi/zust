@@ -1176,6 +1176,36 @@ pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     })
 }
 
+/// Find the source regions of the selected impl type argument in a `T: 'a` bound.
+pub(super) fn impl_bound_type_regions(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>], parameter: u8, source: Option<&[u32]>) -> Option<RT> {
+    let parameter = parameter as usize;
+    let ty = substitutions.get(parameter).copied().flatten()?;
+    if prog.has_param(ty) { return None; }
+    if count(prog, ty, 0)? == 0 { return Some(vec![]); }
+    let source = source?;
+    // The ordinary type region tree records the object's bound. Its trait arguments
+    // can carry additional regions that are needed to prove this outlives bound.
+    if prog.tn(ty).contains("dyn ") { return None; }
+
+    // Use the existing impl-header layout with unique markers for each type argument.
+    let mut layout = RgSt::default();
+    let arguments: Vec<Option<RT>> = substitutions.iter().map(|&arg| {
+        let size = count(prog, arg?, 0)?;
+        Some((0..size).map(|_| layout.var()).collect())
+    }).collect();
+    let lifetimes: Vec<u32> = head.lts.iter().map(|_| layout.var()).collect();
+    let tree = layout.instantiate(prog, self_ty, Some(&head.self_slots), &lifetimes, &arguments, &mut RgSt::var)?;
+    if tree.len() != source.len() { return None; }
+
+    let mut regions = Vec::new();
+    for marker in arguments[parameter].as_ref()? {
+        let start = regions.len();
+        regions.extend(tree.iter().zip(source).filter_map(|(slot, &actual)| (slot == marker).then_some(actual)));
+        if regions.len() == start { return None; }
+    }
+    Some(regions)
+}
+
 /// A deref of a reference of region r on the way to a place: a reborrow of the place lives no longer than r. Through
 /// a shared reference, no longer than it alone (NLL's supporting prefixes stop there: `&**p` with p: &mut &'y T lives
 /// as long as 'y)

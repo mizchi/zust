@@ -2215,14 +2215,12 @@ impl Cx<'_> {
             let Ok(ty) = self.parse_ty(&ty) else { return None };
             type_args.push(ty);
         }
-        let Some((clause, _)) = self.prog.tdb.select(self.prog, concrete, trait_name, (!types.is_empty()).then_some(type_args.as_slice())) else { return None };
+        let Some((clause, substitutions)) = self.prog.tdb.select(self.prog, concrete, trait_name, (!types.is_empty()).then_some(type_args.as_slice())) else { return None };
         let Some(head) = clause.head.as_ref() else { return None };
         if !lifetimes.is_empty() && lifetimes.len() != head.trait_lts.len() { return None; }
         if head.trait_lts.is_empty() && head.trait_args.iter().all(Vec::is_empty) { return None; }
-        let source_slots = local.and_then(|(loc, _, offset)| {
-            let slots = self.rg.locals.get(&loc)?.get(offset..)?;
-            (slots.len() == head.self_slots.len()).then_some(slots)
-        });
+        let source_regions = local.and_then(|(loc, _, offset)| self.rg.locals.get(&loc)?.get(offset..));
+        let source_slots = source_regions.filter(|slots| slots.len() == head.self_slots.len());
         let names = |region| {
             if region == regionck::STATIC { return Some("'static"); }
             self.rg.lts.iter().position(|&lt| lt == region).and_then(|i| self.rg.lt_names.get(i)).map(String::as_str)
@@ -2259,7 +2257,7 @@ impl Cx<'_> {
                 None => written_regions.iter().find_map(|&(c, name)| (c == code).then_some(name)).unwrap_or("'_"),
             };
             let group = if actual == "'_" {
-                if code as usize >= head.lts.len() || head.ty_outlives.iter().any(|&(_, b)| b == code) { return None; }
+                if code as usize >= head.lts.len() { return None; }
                 let slot = groups.len();
                 Some(selected.iter().find(|&&(c, _)| c == code).map_or(slot, |&(_, group)| group))
             } else {
@@ -2307,8 +2305,14 @@ impl Cx<'_> {
             }
             ((code as usize) < head.lts.len()).then_some(DynBoundRegion::Hidden(code))
         };
-        let bounds = head.outlives.iter().map(|&(long, short)| Some((bound_region(long)?, bound_region(short)?)))
+        let mut bounds = head.outlives.iter().map(|&(long, short)| Some((bound_region(long)?, bound_region(short)?)))
             .collect::<Option<Vec<_>>>()?;
+        for &(parameter, code) in &head.ty_outlives {
+            let Some(&(_, slot)) = selected.iter().find(|&&(inferred, _)| inferred == code) else { continue; };
+            let regions = regionck::impl_bound_type_regions(self.prog, clause.self_ty?, head, &substitutions, parameter, source_regions)?;
+            if !regions.is_empty() && !self.rg_on() { return None; }
+            bounds.extend(regions.into_iter().map(|r| (DynBoundRegion::Known(r), DynBoundRegion::Slot(slot))));
+        }
         let groups = groups.iter().any(Option::is_some).then_some(groups);
         let ty = if changed {
             let suffix = &obj[crate::types::dyn_autos(obj).0.len()..];
