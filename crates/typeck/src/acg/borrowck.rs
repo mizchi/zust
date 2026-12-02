@@ -293,7 +293,7 @@ pub struct Bk {
     /// error's index, the live locals that hold it then), the loans a returned value holds and the locals it is read
     /// from, with where it is returned. Such an E0716 is E0515 at the return, as rustc reports it (`for ref x in xs {
     /// v.push(x) } v`), also where a loop's next item drops the loan from what the returned local holds
-    pub ret_temps: std::cell::RefCell<(Vec<(u32, usize, Vec<u32>)>, Vec<(u32, Sp)>, Vec<(u32, Sp)>)>,
+    pub ret_temps: std::cell::RefCell<(Vec<(u32, usize, Vec<u32>, Option<String>)>, Vec<(u32, Sp)>, Vec<(u32, Sp)>)>,
     /// Locals that own a value whose type implements `Drop` (a user's), and the place of that value in the local,
     /// through boxes and fields (`Box<Scribble>`: `*`; `Wrapper(Scribble)`: `.0`): its `drop` may use what a `&mut`
     /// field points to, so a borrow through it must not outlive the local (E0713)
@@ -1732,10 +1732,14 @@ impl Bk {
         // (a temporary's loan that a returned value holds: E0515 where it is returned, not E0716 where it goes away)
         {
             let rt = self.ret_temps.borrow();
-            for (ln, ei, hs) in &rt.0 {
+            for (ln, ei, hs, name) in &rt.0 {
                 let ret = rt.1.iter().find(|r| r.0 == *ln).or_else(|| rt.2.iter().find(|r| hs.contains(&r.0)));
                 if let (Some(&(_, sp)), Some(e)) = (ret, errs.get_mut(*ei)) {
-                    *e = BkError { sp, msg: "cannot return value referencing temporary value (E0515)".to_string() };
+                    let msg = match name {
+                        Some(n) => format!("cannot return value referencing local variable `{n}` (E0515)"),
+                        None => "cannot return value referencing temporary value (E0515)".to_string(),
+                    };
+                    *e = BkError { sp, msg };
                 }
             }
         }
@@ -1898,10 +1902,15 @@ impl Bk {
                                     if name == TEMP {
                                         let live = &live_at[i * w..(i + 1) * w];
                                         let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
-                                        self.ret_temps.borrow_mut().0.push((ln, errs.len(), hs));
+                                        self.ret_temps.borrow_mut().0.push((ln, errs.len(), hs, None));
                                         errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                         continue;
                                     }
+                                    // (a value that holds the loan and is returned: E0515 where it is returned, as
+                                    // rustc's (`{ let x = 1; r.push(&x); } r`, `for x in v { r.push(&x); } Some(r)`))
+                                    let live = &live_at[i * w..(i + 1) * w];
+                                    let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
+                                    self.ret_temps.borrow_mut().0.push((ln, errs.len(), hs, Some(name.clone())));
                                     errs.push(BkError { sp: lo.sp, msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
                                 }
                             }
@@ -2023,9 +2032,11 @@ impl Bk {
                                 if lo.place.owned_len() < lo.place.proj.len() {
                                     errs.push(BkError { sp: lo.sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
                                 } else if name == TEMP {
-                                    self.ret_temps.borrow_mut().0.push((ln, errs.len(), vec![*l]));
+                                    self.ret_temps.borrow_mut().0.push((ln, errs.len(), vec![*l], None));
                                     errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                 } else {
+                                    // (E0515 where the local that keeps it is returned: `let y = { let z = 0; &z }; y`)
+                                    self.ret_temps.borrow_mut().0.push((ln, errs.len(), vec![*l], Some(name.clone())));
                                     errs.push(BkError { sp: lo.sp, msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
                                 }
                             }
@@ -2069,6 +2080,10 @@ impl Bk {
                             if let Some(&ln) = kept.iter().find(|ln| st.dead.binary_search(ln).is_ok() && self.loans[**ln as usize].place.owned_len() == self.loans[**ln as usize].place.proj.len()) {
                                 let lo = &self.loans[ln as usize];
                                 let name = path_str(&self.locals, &BPlace { local: lo.place.local, proj: vec![] });
+                                // (E0515 where the local is returned: `let y = { let z = 0; &z }; y`)
+                                if name != TEMP {
+                                    self.ret_temps.borrow_mut().0.push((ln, errs.len(), vec![*l], Some(name.clone())));
+                                }
                                 errs.push(BkError { sp: lo.sp, msg: if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") } });
                             }
                         }
