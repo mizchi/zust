@@ -32,12 +32,11 @@ fn main() {
     symlink(&keep, &root_link).unwrap();
     fs::remove_dir_all(&root_link).unwrap();
     println!("{} {}", fs::symlink_metadata(&root_link).is_err(), fs::metadata(keep.join("inner").join("k.txt")).is_ok());
-    // (a regular file given as the path: an error, the file kept)
-    let file = base.join("plain.txt");
-    fs::write(&file, "p").unwrap();
-    println!("{} {}", fs::remove_dir_all(&file).is_err(), fs::metadata(&file).is_ok());
     // (a path with a NUL is refused, by both)
     println!("{} {}", fs::remove_dir("a\0b").is_err(), fs::remove_dir_all("a\0b").is_err());
+    // (a regular file given as the path: an error, the file kept)
+    let file = keep.join("inner").join("k.txt");
+    println!("{} {}", fs::remove_dir_all(&file).is_err(), fs::metadata(&file).is_ok());
     fs::remove_dir_all(&base).unwrap();
     println!("{}", fs::metadata(&base).is_err());
 }
