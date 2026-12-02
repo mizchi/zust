@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796240013105,
+  "lastUpdate": 1796243164351,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -99692,6 +99692,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 62,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3690b74585f9bb7fdcd0576f127625d916444d83",
+          "message": "prelude std io: io::Write for Stdout, Stderr / StderrLock, IsTerminal, std::fmt::write (anstream, is_terminal_polyfill) (#656)\n\n* prelude std io: io::Write for Stdout and its lock, Stderr / StderrLock, IsTerminal, std::fmt::write\n\n- `impl Write for Stdout / StdoutLock` (bytes through stdio's buffer, in order with print!)\n- `Stderr` / `StderrLock` / `io::stderr()`: unbuffered fd 2, with write_str for write! and io::Write\n- `std::io::IsTerminal` (isatty) for File, Stdin(Lock), Stdout(Lock), Stderr(Lock)\n- `std::fmt::write(out, args)`: prep::std_renames names the `fmt::write` path `__fwr`, apart from ptr::write\n- fixture io-shapes (is_terminal_polyfill / anstream shapes), acg tests std_io_write_stderr, std_fmt_write_fn\n\nanstream 1.0.0 and is_terminal_polyfill 1.70.2 check clean; bytes 7 -> 6.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Resolve fmt write by its path and report stdout I/O errors\n\n* Select fmt write for grouped imports\n\n* Protect stderr writes with a reentrant stream lock\n\n* Match the platform open ABI in the stdout error fixture\n\n* Resolve formatting imports in scope and keep stderr guards thread-local\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T20:18:27Z",
+          "tree_id": "c7f7b291ad9b8c6dbadf6c7c19a51d41fedcc61f",
+          "url": "https://github.com/mizchi/zust/commit/3690b74585f9bb7fdcd0576f127625d916444d83"
+        },
+        "date": 1796243163633,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 132.658,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.668,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.95,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 42.034,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 26.246,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 148.962,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 806.546,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 604.207,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.661,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 68.719,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 197.012,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 60.094,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.548,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 635.119,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3976.617,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.236,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 83.851,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.273,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.492,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.384,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 142.108,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.181,
             "unit": "ms"
           }
         ]
