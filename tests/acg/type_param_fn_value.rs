@@ -52,7 +52,26 @@ fn by_ptr<T: Parse>(s: &str) -> Result<T, String> {
     f(s).and(g)
 }
 
+trait Build {
+    fn make() -> u8 { 7 }
+}
+
+struct DefaultBuild;
+impl Build for DefaultBuild {}
+
+struct ExplicitBuild;
+impl Build for ExplicitBuild {
+    fn make() -> u8 { 9 }
+}
+
+fn build_with<T: Build>() -> u8 {
+    let make = T::make;
+    make()
+}
+
 fn main() {
+    assert_eq!(build_with::<DefaultBuild>(), 7);
+    assert_eq!(build_with::<ExplicitBuild>(), 9);
     let n: Num = parse_str(" 42 ").unwrap();
     let b: Box<Num> = parse_str("7").unwrap();
     let e = parse_str::<Num>("x").err();

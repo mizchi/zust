@@ -5633,10 +5633,10 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call_fn(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
-        self.call_fn_mode(id, recv, args, turbofish, expected, span, false)
+        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false)
     }
 
-    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool) -> R<V> {
+    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool) -> R<V> {
         // (a compound assignment's: taken here, so that a call among its arguments does not)
         let act = self.bk.activate.take();
         let t0 = self.bk.call_temps.len();
@@ -5646,7 +5646,7 @@ impl Cx<'_> {
         let has_recv = recv.is_some();
         // (a path call of a generic trait's impl method, `ToolA::from(&buf)`: Cx::trait_pick. The prelude declares
         // From / TryFrom without their parameter)
-        let tp = recv.is_none()
+        let tp = recv.is_none() && !fixed_trait_args
             && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|t| matches!(t, "From" | "TryFrom") || self.prog.trait_ngen.get(t).is_some_and(|&n| n > 1));
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);

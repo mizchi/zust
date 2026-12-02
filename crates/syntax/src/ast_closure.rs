@@ -706,6 +706,15 @@ fn by_value(p: &Pat, _: &str) -> bool {
 
 type TakesPlace<'a> = &'a dyn Fn(&Expr, &[String], Option<&Pat>) -> bool;
 
+fn moves_in_assignee(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
+    match e {
+        Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(|x| moves_in_assignee(x, caps, takes)),
+        Expr::Struct(_, fields, _) => fields.iter().any(|(_, x)| moves_in_assignee(x, caps, takes)),
+        Expr::Paren(inner) => moves_in_assignee(inner, caps, takes),
+        _ => moves_in(e, caps, takes),
+    }
+}
+
 fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
     if caps.is_empty() {
         return false;
@@ -716,6 +725,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         Expr::Closure(mv, ..) => {
             return if *mv { free_vars(e).iter().any(|n| caps.contains(n)) } else { moves_capture_places(e, caps, takes) };
         }
+        Expr::Assign(place, value) => return moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
         Expr::MethodCall(..) if takes(e, caps, None) => return true,
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
@@ -1834,4 +1844,20 @@ pub fn let_bindings(body: &Block) -> Vec<(Pos, String)> {
     let mut out = vec![];
     block(body, &mut out);
     out
+}
+
+#[cfg(test)]
+#[test]
+fn destructuring_assignees_do_not_move_captures() {
+    let captures = ["value".to_string()];
+    for assignment in [
+        "(value,) = (String::new(),)",
+        "[value] = [String::new()]",
+        "Field { value } = Field { value: String::new() }",
+    ] {
+        let closure = crate::parse::parse_expr(&format!("move || {{ {assignment}; }}")).unwrap();
+        assert!(!moves_capture(&closure, &captures), "{assignment}");
+    }
+    let construction = crate::parse::parse_expr("move || Field { value }").unwrap();
+    assert!(moves_capture(&construction, &captures));
 }
