@@ -691,7 +691,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
-                        | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock"
+                        | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
                         | "BufWriter" | "BufReader" | "Cursor" | "ChunksMut" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
@@ -1488,6 +1488,22 @@ fn box_from_path(src: &str) -> bool {
         }
     }
     false
+}
+
+fn has_fmt_write(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
+    (0..tokens.len()).any(|i| {
+        if text(i) != b"fmt" || text(i + 1) != b":" || text(i + 2) != b":" {
+            return false;
+        }
+        if text(i + 3) == b"{" {
+            return (i + 4..tokens.len()).take_while(|&j| text(j) != b"}")
+                .any(|j| text(j) == b"write" && matches!(text(j - 1), b"{" | b","));
+        }
+        text(i + 3) == b"write"
+    })
 }
 
 pub fn select(user_src: &str, user_items: &[SrcItem]) -> String {
@@ -2731,6 +2747,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("stdout") || need.contains("BufWriter") {
         need.extend(["Stdout", "StdoutLock", "__core_stdout", "IoError", "Result", "write_str", "flush", "as_str"]);
     }
+    // (`io::stderr()` / the type: not "stderr" alone, which an `eprintln!`'s text often has)
+    if sc.has("stderr(") || sc.has("Stderr") {
+        need.extend(["Stderr", "StderrLock", "__core_stderr", "IoError", "Result", "write_str", "flush", "as_str"]);
+    }
+    if sc.has("IsTerminal") {
+        need.extend(["IsTerminal", "is_terminal"]);
+    }
+    if sc.has("fmt") && sc.has("write") && sc.any("fmt_write", &has_fmt_write) {
+        need.insert("__fwr");
+    }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
         need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
@@ -3537,4 +3563,19 @@ fn manually_drop_clone_selects_its_trait() {
     let selected = select(src, &crate::lexer::split(src).unwrap());
     assert!(!selected.contains("impl<T: Clone> Clone for ManuallyDrop<T>"));
     assert!(!selected.contains("pub trait Clone {"));
+}
+
+#[cfg(test)]
+mod fmt_write_tests {
+    #[test]
+    fn select_keeps_fmt_write_for_grouped_imports() {
+        for source in [
+            "use std::fmt::{write};",
+            "use core::fmt::{Arguments, /* comment */ write as render};",
+            "fn f() { std::fmt /* comment */ ::write(); }",
+        ] {
+            let items = crate::lexer::split(source).unwrap();
+            assert!(super::select(source, &items).contains("fn __fwr"), "{source}");
+        }
+    }
 }

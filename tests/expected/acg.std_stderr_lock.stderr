@@ -1,0 +1,4 @@
+guard write
+guard macro
+thread write
+thread macro

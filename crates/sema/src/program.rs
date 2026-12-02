@@ -5052,7 +5052,7 @@ impl Program {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
                     "Rc" | "Ref" | "RefMut" if ours => return false,
-                    "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" if !sync && ours => return false,
+                    "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
                     "Arc" | "RwLock" | "OnceLock" if ours && (sync || name == "Arc") => {
@@ -12227,6 +12227,7 @@ impl Program {
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
                 ("array", "from_fn") => Some("__exr_array_from_fn"),
+                ("fmt", "write") if n == 3 && matches!(name(0), "std" | "core") => Some("__fwr"),
                 ("atomic", "spin_loop_hint")
                     if n == 4 && matches!(name(0), "core" | "std") && name(1) == "sync" =>
                 {

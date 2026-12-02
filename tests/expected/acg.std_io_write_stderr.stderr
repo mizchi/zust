@@ -1,0 +1,6 @@
+to stderr
+err 2
+generic stderr
+stderr lock
+lock 3
+false true
