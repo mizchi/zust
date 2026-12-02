@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796221865451,
+  "lastUpdate": 1796221871297,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -228296,6 +228296,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/74d98596813192d6dfd172b5d0d5d0b3490533ce"
         },
         "date": 1796220756122,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2034,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5708,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c25546edb15715f19e8fd8fafb091cb5918bab22",
+          "message": "Merge pull request #644 from mizchi/fix/pad-integral-unicode-prefix\n\nCount Unicode prefixes in Formatter::pad_integral zero padding",
+          "timestamp": "2026-12-02T23:21:15+09:00",
+          "tree_id": "98bf6b107f2c8465ee6f093b20f8aa80acad576f",
+          "url": "https://github.com/mizchi/zust/commit/c25546edb15715f19e8fd8fafb091cb5918bab22"
+        },
+        "date": 1796221870093,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
