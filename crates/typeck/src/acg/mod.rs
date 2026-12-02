@@ -1912,7 +1912,7 @@ impl Cx<'_> {
     fn dyn_input(&self, expr: &Expr) -> Option<(Loc, Ty)> {
         let mut e = strip_paren(expr);
         let mut blocks = Vec::new();
-        let mut reborrow = false;
+        let mut reborrow = None;
         loop {
             match e {
                 Expr::Block(_, _, block) => {
@@ -1920,22 +1920,24 @@ impl Cx<'_> {
                     blocks.push(block);
                     e = strip_paren(tail);
                 }
-                Expr::Ref(false, x) if let Expr::Unary(op, x, _) = strip_paren(x) && op == "*" => {
-                    reborrow = true;
+                Expr::Ref(mutable, x) if let Expr::Unary(op, x, _) = strip_paren(x) && op == "*" => {
+                    reborrow.get_or_insert(*mutable);
                     e = strip_paren(x);
                 }
                 _ => break,
             }
         }
+        let reborrowed = |ty| match reborrow {
+            Some(mutable) => dyn_owner_object(self.prog, ty).map(|inner| Ty::Ref(mutable, intern(inner))),
+            None => Some(ty),
+        };
         if let Expr::Call(callee, args) = e && blocks.is_empty() {
             let (origin, ty) = self.dyn_call_origin(callee, args)?;
-            let ty = if reborrow { Ty::Ref(false, intern(dyn_owner_inner(self.prog, ty)?)) } else { ty };
-            return Some((origin, ty));
+            return Some((origin, reborrowed(ty)?));
         }
         if let Expr::Field(base, index, _) = e && blocks.is_empty() {
             let Some(DynTupleField::Object(origin, ty)) = self.dyn_tuple_field(base, index) else { return None };
-            let ty = if reborrow { Ty::Ref(false, intern(dyn_owner_inner(self.prog, *ty)?)) } else { *ty };
-            return Some((*origin, ty));
+            return Some((*origin, reborrowed(*ty)?));
         }
         let Expr::Path(None, path) = e else { return None };
         let name = ident_of(path)?;
@@ -1945,8 +1947,8 @@ impl Cx<'_> {
             Stmt::Expr(..) => false,
         })) { return None; }
         let (loc, ty) = self.lookup(name)?;
-        let inner = dyn_owner_object(self.prog, ty)?;
-        let ty = if reborrow { Ty::Ref(false, intern(inner)) } else { ty };
+        dyn_owner_object(self.prog, ty)?;
+        let ty = reborrowed(ty)?;
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
     }

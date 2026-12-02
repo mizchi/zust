@@ -8660,6 +8660,8 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     assert!(check_ed("trait T<'a> {}\nfn f<'a>(s: &'a mut T<'a>) -> &'a mut dyn T<'a> { s }\nfn main() {}\n", 2015).is_empty());
     let reb = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\n";
     errors_at(&format!("{reb}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; &*x }}\nfn main() {{}}"), &[], "reborrow of a freshly unsized object");
+    errors_at(&format!("{reb}fn f<'a>(s: &'a mut S) -> &'a mut dyn T<'a> {{ let x: &mut dyn T = s; &mut *x }}\nfn main() {{}}"), &[], "a mutable reborrow keeps the freshly unsized object’s lifetime");
+    errors_at(&format!("{reb}fn f<'a>(x: &'a mut dyn T) -> &'a mut dyn T<'static> {{ &mut *x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a mutable reborrow cannot choose a new lifetime for an input");
     errors_at(&format!("{reb}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let mut x: &dyn T = s; x }}\nfn main() {{}}"), &[], "an unmodified mutable binding keeps its coercion");
     errors_at(&format!("{reb}fn f<'a>(s: &'a S, a: &'a dyn T) -> &'a dyn T<'static> {{ let mut x: &dyn T = s; x = a; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a later assignment prevents choosing the initial trait lifetime");
     errors_at(&format!("{reb}fn f<'a>(s: &'a S, a: &'a dyn T) -> &'a dyn T<'static> {{ let mut x: &dyn T = s; let ref mut y = x; *y = a; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a mutable pattern can write the binding");
