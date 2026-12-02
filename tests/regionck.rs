@@ -8796,4 +8796,9 @@ fn part112_implied_bounds_of_a_projection_result() {
     errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    let f: fn(&'a str) -> &'b str = extend_inner;\n    f(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "fn pointer");
     errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "cast with holes");
     errors_at(&format!("{p}fn ok<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn ok2<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[], "bounds that give it");
+    // (CodeRabbit on #629: the result's regions are the part the impl's value is, not one whose type is alike (`type
+    // Out = &'static str;` of `impl<'a> Ret for &'a str`), and a part that names a type alias is not taken (its regions
+    // are in another order expanded))
+    errors_at("trait Ret { type Out; }\nimpl<'a> Ret for &'a str {\n    type Out = &'static str;\n}\nfn projected<'a>(_: &'a str) -> <&'a str as Ret>::Out {\n    \"ok\"\n}\nfn keep<'a>(x: &'a str) -> &'static str {\n    projected(x)\n}\nfn main() {}\n", &[], "a value of the impl's own");
+    errors_at("type Flip<'a, 'b> = (&'b str, &'a str);\ntrait Identity { type Out; }\nimpl<T> Identity for T { type Out = T; }\nfn projected<'a, 'b>(x: &'b str, y: &'a str) -> <Flip<'a, 'b> as Identity>::Out {\n    (x, y)\n}\nfn use_it<'a, 'b>(x: &'b str, y: &'a str) -> (&'b str, &'a str) {\n    projected(x, y)\n}\nfn main() {}\n", &[], "a part that names an alias");
 }
