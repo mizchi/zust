@@ -4226,7 +4226,15 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
 /// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
 /// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
 fn desugar_assoc_type_bounds(g: &mut Generics) {
-    let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))))));
+    // (`Item = impl Copy` is parsed as `Item: Copy` is: a segment written with `impl` is not one, and stays an error
+    // in generics)
+    fn written_impl(s: &Seg) -> bool {
+        s.text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| w == "impl")
+    }
+    fn has_atb(s: &Seg) -> bool {
+        s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))) && !written_impl(s)
+    }
+    let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(has_atb)));
     if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs))) && !g.preds.iter().any(|(_, bs)| atb(bs)) {
         return;
     }
@@ -4235,7 +4243,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
         for b in bs.iter_mut() {
             let Bound::Trait(_, p) = b else { continue };
             let Some(last) = p.segs.last_mut() else { continue };
-            if !last.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))) {
+            if !has_atb(last) {
                 continue;
             }
             let mut moved = vec![];
