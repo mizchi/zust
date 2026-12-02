@@ -90,6 +90,8 @@ pub struct Rg {
     /// lifetime (rg_opaque_obligations)
     pub opaque_hr: Vec<String>,
     pub began_late: bool,
+    /// An error of the signature's well-formedness found at the start (rg_adt_bounds): reported at the fn
+    pub early_err: Option<String>,
     pub rerun: bool,
     /// Nesting of call_fn (this and what follows: where lowering is, written whether the check is on or not)
     pub depth: u32,
@@ -1099,6 +1101,31 @@ fn written_lts(t: &str) -> Option<Vec<String>> {
 }
 
 /// The number of region slots of t (None: not followed)
+/// A parameter's type names a struct of the program's bounding a parameter by such a trait (adt_bound_regions)
+pub(crate) fn params_adt_bounded(prog: &Program, mut ps: impl Iterator<Item = Ty>) -> bool {
+    !prog.adt_trait_bounds.is_empty() && !prog.tdb.lt_traits.is_empty() && ps.any(|t| adt_bound_regions(prog, t, 0))
+}
+
+/// t names a struct of the program's that bounds a parameter by a trait whose impls relate regions (TraitDb::lt_traits),
+/// giving it a type with regions (rg_adt_bounds)
+fn adt_bound_regions(prog: &Program, t: Ty, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match t {
+        Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => adt_bound_regions(prog, *i, depth + 1),
+        Ty::Struct(sid) => {
+            let sd = &prog.structs[sid as usize];
+            let Some(base) = sd.base else { return false };
+            let own = prog.adt_trait_bounds.get(&base).is_some_and(|bs| {
+                bs.iter().any(|(k, tr)| prog.tdb.lt_traits.contains(tr.as_str()) && sd.args.get(*k).is_some_and(|&a| count(prog, a, 0).is_some_and(|n| n > 0)))
+            });
+            own || sd.args.iter().any(|&a| adt_bound_regions(prog, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     if depth > 24 {
         return None;
@@ -2975,7 +3002,10 @@ impl Cx<'_> {
         // (or one whose fn pointer type names a lifetime it binds more than once: `x: for<'a> fn(Inv<&'a u8>, Inv<&'a
         // u8>)`, whose binder a flow may not split (rel_fn_binders))
         let names_bound_twice = |r: &RSigSyn| r.slots.iter().any(|cs| cs.iter().enumerate().any(|(i, &c)| c >= R_BOUND_N && cs[i + 1..].contains(&c)));
-        rg.on = force || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
+        // (or a parameter's type that names a struct of the program's bounding its parameter by a trait whose impls
+        // relate regions, given a type with regions: rg_adt_bounds)
+        let adt_bounded = || params_adt_bounded(prog, params.iter().map(|p| p.1));
+        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {
@@ -3019,6 +3049,68 @@ impl Cx<'_> {
             }
         }
         self.rg = rg;
+        // (the parameters' types are well formed: a struct of the program's that bounds its parameter by a trait
+        // (`struct Bar<T: Trait>`) needs the bound of what the type gives it, and the impl that proves it may ask of
+        // its regions (`impl<X: 'static> Trait for (X,)` of `Bar<(&str,)>`: E0477, implied-bounds/from-trait-impl.rs);
+        // implied bounds come from the type's own declarations, not an impl's)
+        if self.rg.on && self.rg.inst_args.is_empty() && !prog.adt_trait_bounds.is_empty() && !prog.tdb.lt_traits.is_empty() {
+            let scope: Vec<(String, u32)> = self.rg.lt_names.iter().cloned().zip(self.rg.lts.iter().copied()).collect();
+            for &(loc, t) in params {
+                if let Some(tr) = self.rg.locals.get(&loc).cloned() {
+                    self.rg_adt_bounds(t, &tr, &scope, 0);
+                }
+            }
+        }
+    }
+
+    /// rg_begin: the trait bounds of the program's structs in a parameter's type t (tree: its regions), as obligations
+    fn rg_adt_bounds(&mut self, t: Ty, tree: &[u32], scope: &[(String, u32)], depth: u32) {
+        let prog = self.prog;
+        if depth > 8 {
+            return;
+        }
+        match t {
+            Ty::Ref(_, i) if !tree.is_empty() => self.rg_adt_bounds(*i, &tree[1..], scope, depth + 1),
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.rg_adt_bounds(*i, tree, scope, depth + 1),
+            Ty::Struct(sid) => {
+                let sd = &prog.structs[sid as usize];
+                let Some(base) = sd.base else { return };
+                if prog.closure_of_struct.contains_key(&base) {
+                    return;
+                }
+                let mut at = lts_of(prog, base);
+                let mut subs = vec![];
+                for &a in &sd.args {
+                    let Some(n) = count(prog, a, 0) else { return };
+                    subs.push((a, at, n));
+                    at += n;
+                }
+                if at != tree.len() {
+                    return;
+                }
+                if let Some(bs) = prog.adt_trait_bounds.get(&base) {
+                    for (k, tr) in bs {
+                        let Some(&(a, o, n)) = subs.get(*k) else { continue };
+                        if n == 0 || !prog.tdb.lt_traits.contains(tr.as_str()) || prog.has_param(a) || prog.holds_placeholder(a, 0) {
+                            continue;
+                        }
+                        let sub = tree[o..o + n].to_vec();
+                        let ok = self.rg.early_err.is_some() || self.rg.check().is_none();
+                        self.rg_obligation(a, &sub, tr, None, None, &[], &[], scope, Sp::default(), 0);
+                        // (an obligation the regions cannot meet: rustc's E0477 at the signature, apart from what
+                        // the body does)
+                        if ok && self.rg.early_err.is_none() && self.rg.check().is_some() {
+                            self.rg.early_err = Some(format!("the type `{}` does not fulfill the required lifetime (E0477)", prog.tn(a)));
+                        }
+                    }
+                }
+                for (a, o, n) in subs {
+                    let sub = tree[o..o + n].to_vec();
+                    self.rg_adt_bounds(a, &sub, scope, depth + 1);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The tree of a value (None: not followed)
@@ -3192,6 +3284,15 @@ impl Cx<'_> {
                 // (a raw pointer to a value with no trait object in it, cast to one to a trait object (`p as *const (dyn
                 // Tr + 'static)`), unsizes too; one between pointers to trait objects is not a coercion)
                 let unsize = to != it && has_dyn(prog, to, 0) && (!matches!(to, Ty::Ptr(..)) || !has_dyn(prog, it, 0));
+                // (a fn item cast to a fn pointer type with holes, `extend_inner as fn(_) -> _`: the item's pointer, its
+                // signature's regions (implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs))
+                if let (Ty::Fn(tf), Ty::Fn(xf)) = (to, it) {
+                    let hole = |a: Ty, b: Ty| a == b || a == Ty::Param(crate::program::HOLE);
+                    let fits = tf.params.len() == xf.params.len() && tf.params.iter().zip(&xf.params).all(|(&a, &b)| hole(a, b)) && hole(tf.ret, xf.ret);
+                    if to != it && fits && self.fn_item(strip(x)).is_some() {
+                        return Some((it, itr));
+                    }
+                }
                 if to != it && !unsize {
                     return None;
                 }
@@ -3307,8 +3408,12 @@ impl Cx<'_> {
             Expr::Field(x, _, _) => self.not_const(x),
             Expr::Block(None, _, b) if b.stmts.len() == 1 => matches!(&b.stmts[0], Stmt::Expr(t, false) if self.not_const(t)),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(|x| self.not_const(x)),
-            // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515)
-            Expr::Repeat(x, _) => self.not_const(x),
+            // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515. Not `[x; 0]`, an empty array rustc
+            // promotes whatever x is (x is moved and dropped where it is written): `let v: &'static [D; 0] = &[d; 0];`)
+            Expr::Repeat(x, len) => {
+                let empty = matches!(strip(len), Expr::Lit(l, _) if matches!(super::lit::lit(l), Some(super::lit::Lit::Int(i)) if i.value() == Some(0)));
+                !empty && self.not_const(x)
+            }
             Expr::Struct(_, fs, _) => fs.iter().any(|f| self.not_const(&f.1)),
             _ => false,
         }
@@ -3398,6 +3503,16 @@ impl Cx<'_> {
         let n = r.slots.len().saturating_sub(1);
         r.slots[..n].iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
             || r.derived.iter().any(|d| d.2 == R_STATIC && d.0.starts_with("#proj:"))
+    }
+
+    /// A parameter borrowed for a lifetime its referent's type names too (`x: &'a mut &'a str`, `&'a mut Vec<&'a T>`):
+    /// the borrow of the argument may last as long as the borrowed place's own type does, which only the region
+    /// check follows
+    /// (or one that declares a lifetime to outlive another (`impl<'a, 'b: 'a>`): what it relates of its arguments'
+    /// types may make one's borrow last as long as another's place)
+    pub(crate) fn callee_ties_place(r: &RSigSyn) -> bool {
+        let n = r.slots.len().saturating_sub(1);
+        !r.outlives.is_empty() || r.slots[..n].iter().any(|cs| cs.first().is_some_and(|&c| (c as usize) < r.lts.len() && cs[1..].contains(&c)))
     }
 
     pub(crate) fn needs_static(r: &RSigSyn) -> bool {
@@ -3697,7 +3812,7 @@ impl Cx<'_> {
         }
         let sol: Vec<Ty> = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
         let targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
-        self.rt_fn_sig(id, &sol, &targs)
+        self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
     /// The tree of a projection written as a type (`<&'static () as Foo>::Out`) whose associated type's value names
@@ -3983,7 +4098,7 @@ impl Cx<'_> {
         let tf: Vec<&PTy> = p.segs.last()?.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
         // (the instance: its type arguments as written, all of them)
         if tf.len() != sig.generics.len() || sig.trait_of.is_some() {
-            return if sig.generics.is_empty() { self.rt_fn_sig(id, &[], &[]) } else { None };
+            return if sig.generics.is_empty() { self.rt_fn_sig(id, &[], &[], super::borrowck::pos(e)) } else { None };
         }
         let mut sol = vec![];
         let mut targs = vec![];
@@ -3996,7 +4111,7 @@ impl Cx<'_> {
             targs.push(self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var()));
             sol.push(t);
         }
-        self.rt_fn_sig(id, &sol, &targs)
+        self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
     /// A function pointer used for `F: Fn(&T)` must accept a borrow of any duration.
@@ -4027,14 +4142,29 @@ impl Cx<'_> {
         })
     }
 
-    fn rt_fn_sig(&mut self, id: u32, sol: &[Ty], targs: &[Option<RT>]) -> Option<(Ty, RT)> {
+    fn rt_fn_sig(&mut self, id: u32, sol: &[Ty], targs: &[Option<RT>], sp: Sp) -> Option<(Ty, RT)> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
         let rs = sig.regions.clone();
         let codes = |i: usize| rs.as_deref().map(|r| r.slots.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
         // (its own lifetimes and those elided in it are its type's: a call through a local of it takes them afresh)
         let lts: Vec<u32> = rs.as_deref().map(|r| r.lts.iter().map(|_| self.rg.var()).collect()).unwrap_or_default();
-        self.rg.late_bound.extend(lts.iter().copied());
+        // (but not one its bounds name (`'a: 'b`, also as a projection's implied bound): early-bound, the item's
+        // instance's, which proves the bound where it is taken, as a call does)
+        let early = |c: usize| rs.as_deref().is_some_and(|r| c < r.outer as usize || r.outlives.iter().any(|&(a, b)| a as usize == c || b as usize == c) || r.ty_outlives.iter().any(|(_, b)| *b as usize == c));
+        for (k, &v) in lts.iter().enumerate() {
+            if !early(k) {
+                self.rg.late_bound.push(v);
+            }
+        }
+        if let Some(r) = rs.as_deref() {
+            for &(a, b) in &r.outlives {
+                let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
+                if let (Some(x), Some(y)) = (m(a), m(b)) {
+                    self.rg.edge(x, y, sp);
+                }
+            }
+        }
         let opt: Vec<Option<Ty>> = sol.iter().map(|&t| Some(t)).collect();
         let mut tree = vec![];
         let mut params = vec![];
@@ -4432,6 +4562,53 @@ impl Cx<'_> {
         let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
         let scope: Vec<(String, u32)> = names.into_iter().zip(lts.iter().copied()).collect();
         let gn: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+        // (a type parameter that only a bound's trait arguments name and the call leaves unknown (`U` of `fn f<T,
+        // U>(x: T) where T: Subtrait<U>`): the one impl for the bound's self type gives it, as rustc's selection
+        // does, with the impl's regions (rg_obligation relates them); it is well formed, as a call's type arguments
+        // are (implied-bounds/implied-bounds-on-trait-hierarchy-1.rs))
+        let mut sol_own;
+        let mut targs_own;
+        let mut inferred: Vec<usize> = vec![];
+        let (sol, targs) = if sol.iter().any(|t| t.is_none()) && !ph && self.rg.inst_args.is_empty() {
+            sol_own = sol.to_vec();
+            targs_own = targs.to_vec();
+            for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
+                let Some(&Some(t)) = sol.get(gi) else { continue };
+                if prog.has_param(t) || prog.holds_placeholder(t, 0) {
+                    continue;
+                }
+                for b in bounds {
+                    let tr = bound_trait(b);
+                    if !prog.tdb.lt_traits.contains(tr) {
+                        continue;
+                    }
+                    let Some(pr) = crate::traits::preds_of(prog, t, &[b.as_str()], &gn).pop() else { continue };
+                    let Some(pa) = pr.args.as_ref() else { continue };
+                    let open: Vec<(usize, u8)> = pa.iter().enumerate().filter_map(|(k, &x)| match x {
+                        Ty::Param(u) if sol_own.get(u as usize) == Some(&None) => Some((k, u)),
+                        _ => None,
+                    }).collect();
+                    if open.is_empty() {
+                        continue;
+                    }
+                    let Some((c, isol)) = prog.tdb.select_by_self(prog, t, tr) else { continue };
+                    let Some(ha) = c.args.as_ref().filter(|ha| ha.len() == pa.len()) else { continue };
+                    let Some(isol) = isol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };
+                    for (k, u) in open {
+                        let ut = prog.subst(ha[k], &isol);
+                        if prog.has_param(ut) || prog.holds_placeholder(ut, 0) {
+                            continue;
+                        }
+                        sol_own[u as usize] = Some(ut);
+                        targs_own[u as usize] = self.rg.fresh(prog, ut);
+                        inferred.push(u as usize);
+                    }
+                }
+            }
+            (&sol_own[..], &targs_own[..])
+        } else {
+            (sol, targs)
+        };
         let all: Option<Vec<Ty>> = sol.iter().copied().collect();
         for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
             let (Some(&Some(t)), Some(Some(tree))) = (sol.get(gi), targs.get(gi)) else { continue };
@@ -4458,6 +4635,13 @@ impl Cx<'_> {
                     continue;
                 }
                 self.rg_obligation(t, tree, b, pr.args.as_deref(), conc.as_deref(), &gn, targs, &scope, sp, 0);
+            }
+        }
+        for &u in &inferred {
+            if let (Some(&Some(ut)), Some(Some(tr))) = (sol.get(u), targs.get(u)) {
+                if tr.len() > 1 {
+                    self.rg.wf(prog, ut, tr, sp);
+                }
             }
         }
         // (its where clauses on what is not a parameter under a binder of their own (Program::fn_where_hr): their
@@ -4488,6 +4672,72 @@ impl Cx<'_> {
                 continue;
             }
             self.rg_obligation(wt, &wtree, &w.raw, w.args.as_deref(), conc.as_deref(), &gn, targs, &wscope, sp, 0);
+        }
+    }
+
+    /// The callee's bounds on a type parameter of the checked fn's own (its placeholder at the call), which its where
+    /// clause of the trait proves (`G: Get<&'a i32>`, its only bound of the trait): a trait's arguments are invariant, so
+    /// the bound's regions are the where clause's (variance-trait-matching's `pick(get, &22)` with `pick<'b, G>(get:
+    /// &'b G, ..) where G: Get<&'b i32>` asks `'b == 'a`, so that the argument's anonymous lifetime outlives 'a). Not a
+    /// bound or where clause under a binder of its own, nor a placeholder with two bounds of the trait (or none: a
+    /// supertrait's, an impl's)
+    pub(crate) fn rg_env_bound_args(&mut self, id: u32, sol: &[Option<Ty>], lts: &[u32], targs: &[Option<RT>], sp: Sp) {
+        let prog = self.prog;
+        if debug() {
+            eprintln!("regionck: env bound args of {} at {:?} (inst {:?}, sol {:?})", prog.names[id as usize], sp, self.rg.inst_args.iter().map(|&a| prog.tn(a)).collect::<Vec<_>>(), sol.iter().map(|a| a.map(|a| prog.tn(a))).collect::<Vec<_>>());
+        }
+        if self.rg.inst_args.is_empty() || !self.rg.inst_args.iter().all(|&a| prog.is_placeholder_ty(a)) {
+            return;
+        }
+        let sig0 = &prog.sigs[id as usize];
+        let Some(all) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else { return };
+        let Some(root) = prog.sigs.get(self.root as usize) else { return };
+        if root.generics.len() != self.rg.inst_args.len() {
+            return;
+        }
+        let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
+        let gn: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+        let rn: Vec<&str> = root.generics.iter().map(|g| g.0.as_str()).collect();
+        let hr = |b: &str| b.trim_start().starts_with("for") || !nested_binder_lts(b).is_empty();
+        for (gi, (_, bounds)) in sig0.generics.iter().enumerate() {
+            let Some(&Some(t @ Ty::Struct(ps))) = sol.get(gi) else { continue };
+            let Some(env) = prog.structs[ps as usize].placeholder.as_ref() else { continue };
+            for b in bounds.iter().filter(|b| b.contains('\'') && !hr(b)) {
+                let tr = bound_trait(b);
+                let mut es = env.iter().filter(|e| bound_trait(e) == tr);
+                let (Some(e), None) = (es.next(), es.next()) else { continue };
+                if !e.contains('\'') || hr(e) {
+                    continue;
+                }
+                let (Some(gp), Some(ep)) = (bound_type_args(b), bound_type_args(e)) else { continue };
+                let (Some(ga), Some(ea)) = (crate::traits::preds_of(prog, t, &[b.as_str()], &gn).pop().and_then(|p| p.args), crate::traits::preds_of(prog, t, &[e.as_str()], &rn).pop().and_then(|p| p.args)) else { continue };
+                if gp.len() != ga.len() || ep.len() != ea.len() || ga.len() != ea.len() {
+                    continue;
+                }
+                let rg = &mut self.rg;
+                let (cn, cl) = (rg.lt_names.clone(), rg.lts.clone());
+                for ((gpt, &g), (ept, &x)) in gp.iter().zip(&ga).zip(ep.iter().zip(&ea)) {
+                    let (g, x) = (prog.subst(g, &all), prog.subst(x, &rg.inst_args));
+                    if prog.has_param(g) || prog.has_param(x) || prog.holds_placeholder(g, 0) || prog.holds_placeholder(x, 0) {
+                        continue;
+                    }
+                    let mut sl = crate::regions::Slots { lts: names.clone(), tparams: gn.clone(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                    let mut gc = vec![];
+                    sl.slots(gpt, false, &mut gc);
+                    let mut el = crate::regions::Slots { lts: cn.clone(), tparams: rn.clone(), self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+                    let mut ec = vec![];
+                    el.slots(ept, false, &mut ec);
+                    let gt = rg.instantiate(prog, g, Some(&gc), lts, targs, &mut |me| me.var());
+                    let xt = rg.instantiate(prog, x, Some(&ec), &cl, &[], &mut |me| me.var());
+                    if let (Some(gt), Some(xt)) = (gt, xt) {
+                        if gt.len() == xt.len() {
+                            for (&a, &x) in gt.iter().zip(&xt) {
+                                rg.constrain(a, x, Var::Inv, sp);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5277,6 +5527,10 @@ impl Cx<'_> {
             }
             self.rg_obligations(id, sol, &lts2, &targs2, sp);
         }
+        {
+            let (lts2, targs2) = (lts.clone(), targs.clone());
+            self.rg_env_bound_args(id, sol, &lts2, &targs2, sp);
+        }
         let rg = &mut self.rg;
         // (the regions a type argument brings are not the signature's own: elision does not see them)
         let substituted: Vec<u32> = targs.iter().flatten().flatten().copied().collect();
@@ -5500,6 +5754,19 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a type argument that only the callee's bounds name (`U` of `fn f<T, U>(x: T) where T: Tr<U>`) is well
+        // formed, as each of a call's type arguments is: the parameters' trees make sure of the others. With the
+        // regions the obligation's impl gave it (`impl<'a, 'b> Tr<&'a &'b str> for (&'b str, &mut &'a str)`: 'b: 'a,
+        // implied-bounds/implied-bounds-on-trait-hierarchy-1.rs))
+        if !prelude && !through_trait && !prog.tdb.lt_traits.is_empty() {
+            for (gi, t) in sol.iter().enumerate() {
+                let (Some(t), Some(Some(at))) = (*t, targs.get(gi)) else { continue };
+                if at.len() < 2 || sig0.params.iter().chain(std::iter::once(&sig0.ret)).any(|&p| super::p2_call::names_param(prog, p, gi as u8, 0)) {
+                    continue;
+                }
+                rg.wf(prog, t, at, sp);
+            }
+        }
         // (a callee's trait bound on a type parameter filled by a type that only the caller's where clause makes
         // implement the trait (`impls_get::<&'min G>()` with `G: Get`, the caller's `&'max G: Get`, and no impl of Get
         // for a reference): the type is the where clause's, and a trait's `Self` is invariant, so the regions are
@@ -5582,7 +5849,7 @@ impl Cx<'_> {
         }
     }
 
-    pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>) {
+    pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>, holders_only: bool) {
         self.rg.recv = None;
         if !self.rg_on() {
             return;
@@ -5612,7 +5879,11 @@ impl Cx<'_> {
                 }
                 // (the borrow of the receiver, by the call (the borrow check's loan of it): see Rg::holders)
                 if let (None, Some(c)) = (&self.rg.closure, call) {
-                    self.rg.reborrows.push((c as *const Expr as usize, r));
+                    if holders_only {
+                        self.rg.owned_borrows.push((c as *const Expr as usize, r));
+                    } else {
+                        self.rg.reborrows.push((c as *const Expr as usize, r));
+                    }
                 }
                 let mut v = vec![r];
                 v.extend(tr);
@@ -5856,7 +6127,7 @@ impl Cx<'_> {
         let Expr::Closure(_, inputs, ret_ann, body, _) = c else { return };
         let prog = self.prog;
         // (its captures' regions that are universal here: the function's own, related as it knows)
-        let (caps, known, lts) = self.rg_capture_codes(cid);
+        let (caps, known, lts, self_tree) = self.rg_capture_codes(cid);
         let any_cap = caps.iter().flatten().flatten().any(|&c| c >= CLO_U || c < CAP_BOUND_END);
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
@@ -5943,7 +6214,7 @@ impl Cx<'_> {
             }
         }
         let mut g = self.insts.lock().unwrap();
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts, self_tree }));
         g.fx_log.push(cid);
     }
 
@@ -6063,11 +6334,11 @@ impl Cx<'_> {
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
-    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>) {
+    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>) {
         let prog = self.prog;
-        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![]) };
+        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None) };
         if !self.rg_on() {
-            return (vec![None; cd.captures.len()], vec![], vec![]);
+            return (vec![None; cd.captures.len()], vec![], vec![], None);
         }
         let mut us: Vec<u32> = vec![];
         let code = |us: &mut Vec<u32>, v: u32| -> u8 {
@@ -6100,6 +6371,11 @@ impl Cx<'_> {
         for (name, &v) in self.rg.lt_names.clone().iter().zip(self.rg.lts.clone().iter()) {
             lts.push((name.clone(), code(&mut us, v)));
         }
+        // (the impl's self type's tree, of the function's regions: `Self { .. }` in the closure)
+        let self_tree = self.rg.self_tree.clone().and_then(|(t, tr)| {
+            let cs: Option<Vec<u8>> = tr.iter().map(|&v| if v == STATIC { Some(R_STATIC) } else if univ.contains(&v) { Some(code(&mut us, v)) } else { None }).collect();
+            cs.map(|cs| (t, cs))
+        });
         let known = self
             .rg
             .known
@@ -6109,7 +6385,7 @@ impl Cx<'_> {
                 Some((CLO_U + i as u8, CLO_U + j as u8))
             })
             .collect();
-        (caps, known, lts)
+        (caps, known, lts, self_tree)
     }
 
     /// A closure's body begins: its parameters' trees and its result's from its region signature; what it
@@ -6236,6 +6512,11 @@ impl Cx<'_> {
             if let Some(u) = rg.univ.iter_mut().find(|u| u.0 == v) {
                 u.1 = n.clone();
             }
+        }
+        // (the function's impl's self type: `Self { .. }` in the closure is of its regions)
+        if let Some((t, cs)) = &clo.self_tree {
+            let tr: RT = cs.iter().map(|&c| reg(&mut rg, c)).collect();
+            rg.self_tree = Some((*t, tr));
         }
         let mut trees = vec![];
         for (i, &(loc, t)) in params.iter().enumerate() {
@@ -6662,14 +6943,17 @@ impl Cx<'_> {
             return;
         }
         let Some(r) = self.prog.adt_regions.get(&base) else { return };
-        if r.lts.len() < 2 {
+        // (or a field borrowed for a lifetime its referent's type names too (`struct P<'a>(&'a mut &'a str)`): the
+        // borrow given it may last as long as the borrowed place's own type does, as a call's (callee_ties_place))
+        let ties = || r.fields.iter().any(|f| f.first().is_some_and(|&c| c < R_STATIC && f[1..].contains(&c)));
+        if r.lts.is_empty() || (r.lts.len() < 2 && !ties()) {
             return;
         }
         let nests = r.fields.iter().any(|f| {
             let mut first = None;
             f.iter().any(|&c| c < R_STATIC && *first.get_or_insert(c) != c)
         });
-        if nests {
+        if nests || ties() {
             self.rg_late_on();
         }
     }
@@ -6764,6 +7048,9 @@ impl Cx<'_> {
         }
         if !self.rg.on {
             return Ok(());
+        }
+        if let Some(m) = self.rg.early_err.take() {
+            return Err(self.at(Sp::default(), m));
         }
         match self.rg.check() {
             // (a placeholder's type by its parameter's name: `T`, `<T as Tr>::Out`, not `T#`)

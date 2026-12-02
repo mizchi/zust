@@ -4739,3 +4739,57 @@ fn mut_self_method_stores_only_what_its_signature_lets() {
     assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed)".to_string())));
     assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n    n: usize,\n}\nimpl<'a> H<'a> {\n    fn look(&mut self, x: &u8) -> usize {\n        self.n += *x as usize;\n        self.n\n    }\n}\nfn main() {\n    let z = 2;\n    let mut h = H { v: vec![&z], n: 0 };\n    {\n        let y = 1;\n        h.look(&y);\n    }\n    println!(\"{} {}\", h.v.len(), h.n);\n}\n"), None);
 }
+
+/// `inner.as_ref()` of a type parameter bounded `L: AsRef<Target>`, in a macro's match (either's `for_both!`): a
+/// `&Target`, the bound's, not the `&L` the prelude's name-only `AsRef` declares
+#[test]
+fn as_ref_of_a_bound_with_its_target() {
+    let src = "pub enum Either<L, R> { Left(L), Right(R) }
+macro_rules! for_both {
+    ($value:expr, $pattern:pat => $result:expr) => {
+        match $value {
+            $crate::Either::Left($pattern) => $result,
+            $crate::Either::Right($pattern) => $result,
+        }
+    };
+}
+impl<L, R, Target> AsRef<Target> for Either<L, R> where L: AsRef<Target>, R: AsRef<Target> {
+    fn as_ref(&self) -> &Target { for_both!(self, inner => inner.as_ref()) }
+}
+impl<L, R, Target> AsMut<Target> for Either<L, R> where L: AsMut<Target>, R: AsMut<Target> {
+    fn as_mut(&mut self) -> &mut Target { for_both!(self, inner => inner.as_mut()) }
+}
+impl<L, R> AsRef<str> for Either<L, R> where L: AsRef<str>, R: AsRef<str> {
+    fn as_ref(&self) -> &str { for_both!(self, inner => inner.as_ref()) }
+}
+fn main() {}
+";
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+/// A std iterator type named by its module's path only in a macro's argument (itertools' `peeking_next_impl!
+/// (alloc::collections::btree_map::Iter<'a, K, V>)`): the prelude's type for it is brought in by the module's name
+#[test]
+fn btree_map_iter_by_its_path_in_a_macro() {
+    let src = r#"extern crate alloc;
+pub trait Peeking: Iterator {
+    fn peek_count(&self) -> usize;
+}
+macro_rules! peeking_impl {
+    ($t:ty) => {
+        impl<'a, K, V> Peeking for $t {
+            fn peek_count(&self) -> usize {
+                self.len()
+            }
+        }
+    };
+}
+peeking_impl!(alloc::collections::btree_map::Iter<'a, K, V>);
+fn main() {}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}

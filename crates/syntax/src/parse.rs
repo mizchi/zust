@@ -430,6 +430,9 @@ pub enum Bound {
     Lifetime(String),
 }
 
+/// FnSig::quals' mark of a C variadic fn, `fn printf(f: *const u8, ...)`
+pub const VARIADIC: &str = "...";
+
 /// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
 pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
 
@@ -1928,7 +1931,8 @@ impl Parser {
             if !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
             }
-            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(_, Ty::Impl(_)))))));
+            // (not `Output = impl Tr`, which is parsed as `Output: Tr` is: impl-trait/in-trait/late-bound-in-object-assocty.rs)
+            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
             if atb {
                 return Err(self.err("associated type bounds are not allowed in `dyn` types"));
             }
@@ -3459,6 +3463,12 @@ impl Parser {
     }
 
     fn where_clause(&mut self, g: &mut Generics) -> R<()> {
+        let r = self.where_clause_inner(g);
+        desugar_assoc_type_bounds(g);
+        r
+    }
+
+    fn where_clause_inner(&mut self, g: &mut Generics) -> R<()> {
         if !self.eat_ident("where") {
             return Ok(());
         }
@@ -3594,6 +3604,7 @@ impl Parser {
         let mut recv_ty: Option<Ty> = None;
         let mut params = Vec::new();
         let mut first = true;
+        let mut variadic = false;
         let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
@@ -3639,9 +3650,11 @@ impl Parser {
                 self.i = save;
             }
             first = false;
-            // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the rest is not checked)
+            // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the arguments past the named ones are passed
+            // as they are, FnSig::quals' VARIADIC)
             if self.punct_at(0, "...") {
                 self.i += 3;
+                variadic = true;
                 break;
             }
             let save = self.i;
@@ -3707,6 +3720,9 @@ impl Parser {
         // Sized)`), which the type itself does not tell from a bound, `Assoc: Sized`: a nested opaque type of its own
         // (regionck's nested_opaque_binder_capture). Marked with the trait's and the binding's names, `#ret_binding_impl:Tr:Assoc`)
         let mut quals = quals;
+        if variadic {
+            quals.push(VARIADIC.to_string());
+        }
         if ret.is_some() {
             for k in ret_at + 1..self.i.saturating_sub(1) {
                 let is = |k: usize, kind: TokKind, s: &str| self.toks.get(k).is_some_and(|t| t.kind == kind && t.text == s);
@@ -4213,6 +4229,166 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
     }
     let t = crate::types::Ty::from_suffix(&t.name).filter(|t| t.is_int())?;
     Some((t, c))
+}
+
+/// Associated type bounds of a generic parameter's or a where clause's trait bound (`A: Iterator<Item: Copy>`): the
+/// bound without them (`A: Iterator`) and a predicate of each on its projection (`<A as Iterator>::Item: Copy`), as
+/// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
+/// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
+fn desugar_assoc_type_bounds(g: &mut Generics) {
+    // (`Item = impl Copy` is parsed as `Item: Copy` is: only the one written with `:` is a bound, and the other stays
+    // an error in generics)
+    fn has_atb(s: &Seg) -> bool {
+        s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n)))
+    }
+    let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(has_atb)));
+    if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs))) && !g.preds.iter().any(|(_, bs)| atb(bs)) {
+        return;
+    }
+    // (the predicates a bound's associated type bounds make, the bound left without them)
+    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32) {
+        // (the names that more than one of the bounds bounds)
+        let mut seen: Vec<&str> = vec![];
+        let mut shared: Vec<String> = vec![];
+        for b in bs.iter() {
+            let Bound::Trait(_, p) = b else { continue };
+            let Some(last) = p.segs.last() else { continue };
+            let mut mine: Vec<&str> = last.args.iter().filter_map(|a| match a {
+                GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n) => Some(n.as_str()),
+                _ => None,
+            }).collect();
+            mine.dedup();
+            for n in mine {
+                if seen.contains(&n) {
+                    shared.push(n.to_string());
+                } else {
+                    seen.push(n);
+                }
+            }
+        }
+        for b in bs.iter_mut() {
+            let Bound::Trait(_, p) = b else { continue };
+            let Some(last) = p.segs.last_mut() else { continue };
+            if !has_atb(last) {
+                continue;
+            }
+            let mut moved = vec![];
+            let bounds: Vec<bool> = last.args.iter().map(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n))).collect();
+            let mut k = 0;
+            last.args.retain(|a| {
+                k += 1;
+                match a {
+                    GArg::Bind(n, Ty::Impl(ibs)) if bounds[k - 1] => {
+                        moved.push((n.clone(), ibs.clone()));
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            // (the segment's text, what the summaries read, without them: the other arguments as written, `(u8,)` and
+            // `3` too)
+            let names: Vec<String> = moved.iter().map(|m| m.0.clone()).collect();
+            last.text = text_without_bounds(&last.text, &names);
+            for (n, mut ibs) in moved {
+                let qualified = shared.contains(&n);
+                let assoc = Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n };
+                // (`A::Item` of a type parameter, as a where clause would write it; else, or when another of its bounds
+                // bounds an associated type of that name too (`T: A<Item: Copy> + B<Item: Clone>`), `<T as Tr>::Item`)
+                let q = match subject {
+                    Ty::Path(None, sp) if !sp.global && sp.segs.len() == 1 && sp.segs[0].args.is_empty() && !qualified => {
+                        Ty::Path(None, Path { global: false, segs: vec![sp.segs[0].clone(), assoc], pos: Default::default() })
+                    }
+                    _ => {
+                        let mut qp = p.clone();
+                        qp.segs.push(assoc);
+                        Ty::Path(Some(Box::new(subject.clone())), qp)
+                    }
+                };
+                if depth < 4 {
+                    split(&q, &mut ibs, out, depth + 1);
+                }
+                out.push((q, ibs));
+            }
+        }
+    }
+    let mut extra = vec![];
+    for gp in g.params.iter_mut() {
+        if let GParam::Ty(n, bs, _) = gp {
+            let subject = Ty::Path(None, Path { global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
+            split(&subject, bs, &mut extra, 0);
+        }
+    }
+    for (t, bs) in g.preds.iter_mut() {
+        split(t, bs, &mut extra, 0);
+    }
+    g.preds.extend(extra);
+}
+
+/// A segment's text without its arguments that bound the associated types names (`Tr<(u8,), Item: Copy>` as
+/// `Tr<(u8,)>`): the others as written
+fn text_without_bounds(t: &str, names: &[String]) -> String {
+    let Some(open) = t.find('<') else { return t.to_string() };
+    let Some(inner) = t[open + 1..].trim_end().strip_suffix('>') else { return t.to_string() };
+    let b = inner.as_bytes();
+    let (mut args, mut depth, mut start) = (vec![], 0i32, 0);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'>' | b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    let is_bound = |a: &str| {
+        let a = a.trim();
+        let n = a.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(a.len());
+        if !names.iter().any(|x| x == &a[..n]) {
+            return false;
+        }
+        let rest = a[n..].trim_start();
+        let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+        rest.starts_with(':') && !rest.starts_with("::")
+    };
+    let kept: Vec<&str> = args.into_iter().filter(|a| !is_bound(a)).map(str::trim).filter(|a| !a.is_empty()).collect();
+    let name = t[..open].trim_end();
+    if kept.is_empty() { name.to_string() } else { format!("{name}<{}>", kept.join(", ")) }
+}
+
+/// Whether segment s writes its argument for associated type n as a bound (`Item: Copy`), not as a binding
+/// (`Item = impl Copy`), which the parser gives alike: by its text, at the top of its arguments
+pub fn bind_is_bound(s: &Seg, n: &str) -> bool {
+    let t = s.text.as_str();
+    let Some(open) = t.find('<') else { return false };
+    let b = t.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'>' | b')' | b']' => depth -= 1,
+            _ if depth == 1 && t.get(i..).is_some_and(|r| r.starts_with(n)) && !id(b[i - 1]) && b.get(i + n.len()).is_none_or(|&c| !id(c)) => {
+                let rest = t[i + n.len()..].trim_start();
+                // (a generic associated type's arguments first, `Item<'a>: Tr`)
+                let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+                if rest.starts_with(':') && !rest.starts_with("::") {
+                    return true;
+                }
+                if rest.starts_with('=') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn path_text(p: &Path) -> String {

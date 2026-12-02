@@ -92,6 +92,18 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
 }
 
 /// The rewritten source (None if there is nothing to rewrite)
+/// The built-in methods of numbers and chars that take nothing but self (rewritten as closures where named as values)
+const PRIM_UNARY: &[&str] = &[
+    "is_ascii_digit", "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_uppercase", "is_ascii_lowercase",
+    "is_ascii_whitespace", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control", "is_ascii",
+    "to_ascii_uppercase", "to_ascii_lowercase", "count_ones", "count_zeros", "leading_zeros", "trailing_zeros",
+    "leading_ones", "trailing_ones", "is_power_of_two", "next_power_of_two", "swap_bytes", "reverse_bits", "to_be", "to_le",
+    "signum", "is_positive", "is_negative", "abs", "unsigned_abs", "wrapping_neg", "wrapping_abs", "checked_neg",
+    "checked_abs", "saturating_neg", "saturating_abs", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "isqrt", "ilog2",
+    "ilog10", "sqrt", "floor", "ceil", "round", "trunc", "fract", "is_nan", "is_finite", "is_infinite", "exp", "ln",
+    "log10", "log2", "sin", "cos", "tan", "to_bits", "recip", "is_sign_negative", "is_sign_positive",
+];
+
 pub fn rewrite_ctor_values(src: &str) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
@@ -199,6 +211,18 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                 continue;
             }
         }
+        // (a number's or a char's built-in method of no other parameter as a value, `read_while(u8::is_ascii_digit)` /
+        // `.map(u32::count_ones)` / `.map(f64::sqrt)` (chrono): the same closure, whose call the method answers)
+        if next_ok
+            && last == k + 3
+            && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
+            && crate::types::Ty::prim(&ty).is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
+            && PRIM_UNARY.contains(&name.as_str())
+        {
+            repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
+            k = last + 1;
+            continue;
+        }
         // (the name's own part: a crate's item, flattened, is `a__Handle` (same-file's `.map(Handle)`, #254))
         // (an uppercase name first; a flattened one only when it has a `_`: most names are neither)
         let upper = |n: &str| n.starts_with(|c: char| c.is_ascii_uppercase());
@@ -270,7 +294,19 @@ pub fn rewrite_ctor_values(src: &str) -> Option<String> {
                         && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     .then_some(1)
                 }),
-            (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2),
+            (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2).or_else(|| {
+                // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program declares no type of the
+                // name, an enum of unit variants too (`enum Bound { Included, Excluded }`, whose arities are none))
+                matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded"))
+                    .then_some(1)
+                    .filter(|_| {
+                        !ar.iter().any(|a| a.0 == t)
+                            && !toks.windows(2).any(|w| {
+                                w[0].0 == 0 && w[1].0 == 0 && &s[w[1].1..w[1].2] == t.as_bytes()
+                                    && matches!(&s[w[0].1..w[0].2], b"enum" | b"struct" | b"union" | b"type")
+                            })
+                    })
+            }),
         };
         // (Self::V is not rewritten, since its type is not known on the spot)
         let Some(n) = n.filter(|&n| n > 0 && ty != "Self") else {

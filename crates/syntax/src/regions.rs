@@ -1083,6 +1083,22 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
         s.slots(r, false, &mut v);
     }
     slots.push(v);
+    // (a projection's parts' slots, for the program to normalize the result's (RSigSyn::ret_proj))
+    let mut ret_proj = vec![];
+    if let Some(PTy::Path(Some(q), p)) = &sig.ret {
+        if let Some(tseg) = p.segs.len().checked_sub(2).map(|i| &p.segs[i]) {
+            let mut v = vec![];
+            s.slots(q, false, &mut v);
+            ret_proj.push(v);
+            for a in &tseg.args {
+                if let GArg::Ty(t) = a {
+                    let mut v = vec![];
+                    s.slots(t, false, &mut v);
+                    ret_proj.push(v);
+                }
+            }
+        }
+    }
     let (mut outlives, mut ty_outlives) = (outer.map(|o| o.outlives.clone()).unwrap_or_default(), outer.map(|o| o.ty_outlives.clone()).unwrap_or_default());
     s.derived = Some((vec![], vec![]));
     s.bounds(&sig.generics, &mut outlives, &mut ty_outlives);
@@ -1091,6 +1107,12 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
         ty_outlives.push((g.clone(), c));
     }
     let (mut derived, derived_ty) = s.derived.take().unwrap_or_default();
+    // (the result's too: `-> <&'b &'a () as ToArg<&'b str>>::Arg` implies 'a: 'b in the body, and a caller must prove
+    // it, as rustc asks of the instantiated signature's well-formedness (implied-bounds/implied-bounds-on-nested-
+    // references-plus-variance-unnormalized.rs))
+    if let Some(r) = &sig.ret {
+        s.qself_implied(r, &mut outlives);
+    }
     // (a parameter's type that is a projection (`<&'a &'b () as Tr>::Type`) is normalized away, and with it what its
     // well-formedness implies ('b: 'a): kept as declared bounds)
     for (_, t) in &sig.params {
@@ -1120,7 +1142,7 @@ pub fn sig_regions(sig: &PSig, outer: Option<&RImplSyn>, outer_tparams: &[&str],
     }
     let self_slots = outer.map(|o| o.self_slots.clone()).filter(|v| v.iter().any(|&c| c <= R_STATIC)).unwrap_or_default();
     let outer = outer.map_or(0, |o| o.lts.len().min(u8::MAX as usize) as u8);
-    Some(Box::new(RSigSyn { lts: s.lts, slots, outlives, ty_outlives, outer, self_slots, derived, derived_ty }))
+    Some(Box::new(RSigSyn { lts: s.lts, slots, outlives, ty_outlives, outer, self_slots, derived, derived_ty, ret_proj }))
 }
 
 /// The regions of a struct / enum definition with fields of types tys (all variants' in order)
@@ -1267,6 +1289,20 @@ pub fn has_fn_ptr(t: &PTy, depth: u32) -> bool {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_fn_ptr(i, depth + 1),
         PTy::Tuple(ts) => ts.iter().any(|x| has_fn_ptr(x, depth + 1)),
         PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) if has_fn_ptr(x, depth + 1)))),
+        _ => false,
+    }
+}
+
+/// t has a fn pointer type or a trait object in it (outside a trait object's own arguments)
+pub fn has_dyn_or_fn_ptr(t: &PTy, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match t {
+        PTy::Fn(..) | PTy::Dyn(_) => true,
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_dyn_or_fn_ptr(i, depth + 1),
+        PTy::Tuple(ts) => ts.iter().any(|x| has_dyn_or_fn_ptr(x, depth + 1)),
+        PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(x) if has_dyn_or_fn_ptr(x, depth + 1)))),
         _ => false,
     }
 }

@@ -291,6 +291,8 @@ pub struct SigSyn {
     pub ret: TySyn,
     pub symbol: String,
     pub is_extern: bool,
+    /// A C variadic fn's (parse::VARIADIC): the arguments past the named ones are passed as they are
+    pub variadic: bool,
     pub is_main: bool,
     /// For a fn inside an impl, the name of the self type
     pub impl_of: Option<String>,
@@ -391,6 +393,10 @@ pub struct RSigSyn {
     pub derived: Vec<(String, u8, u8)>,
     /// The same for type parameters (`E<'a, T>: 'b`: T: 'b): (paths, parameter, code)
     pub derived_ty: Vec<(String, String, u8)>,
+    /// A result that is a projection (`<&'b &'a () as ToArg<&'b str>>::Arg`), whose slots are not known: the slots of
+    /// its self type, then of each of its trait's type arguments, for the program to take those of the one its impl
+    /// gives as the value (`type Arg = T;` of `impl<T, U> ToArg<T> for U`)
+    pub ret_proj: Vec<Vec<u8>>,
 }
 
 /// The regions of an impl header of a trait, as a trait obligation selecting the impl relates them to its goal's
@@ -530,6 +536,10 @@ pub struct Summary {
     /// The self type is written with a path, `impl From<TokenStream> for proc_macro::TokenStream`: another type than
     /// a same-named one of this module, though the summary's name may be the last segment
     pub impl_self_path: bool,
+    /// The fn pointer types an impl header writes, in order, by their qualifiers, which its types do not keep: `p` for
+    /// `fn`, `u` for `unsafe fn`, `e<abi>` for `extern "abi" fn` (`ue..` both), comma-separated. Empty for a header
+    /// with none. `impl Tr for Option<fn() -> M>` and `.. for Option<unsafe fn() -> M>` do not overlap (zerocopy)
+    pub impl_fn_quals: String,
     /// The type arguments of the trait of an `impl Trait<A, B> for S` header
     pub impl_trait_args: Vec<TySyn>,
     /// The header's trait path writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`): its regions are not
@@ -657,6 +667,10 @@ pub struct Owner {
     pub is_trait: bool,
     /// The header's regions
     pub regions: Option<Box<RImplSyn>>,
+    /// The header's where clauses on its parameters' associated types (`impl<A: Iterator> S<A> where A::Item: Copy`,
+    /// `trait Case<A> where A: Iterator<Item: Copy>`): each member's too, as SigSyn::preds (Summary::assoc_bounds'
+    /// `#hdr` entries)
+    pub preds: Vec<(TySyn, String, Vec<String>)>,
 }
 
 /// The mark of a const generic (put in the place of a bound's name)
@@ -718,4 +732,11 @@ pub fn char_to_int_error(dst: Ty) -> Option<&'static str> {
         Ty::U8 | Ty::U16 | Ty::Usize => Some("TryFromCharError"),
         _ => None,
     }
+}
+
+/// Two impl headers whose fn pointer types differ in `unsafe` or their ABI (Summary::impl_fn_quals, each with as many):
+/// their types are others, which TySyn and Ty do not tell apart
+pub fn fn_quals_differ(a: &Summary, b: &Summary) -> bool {
+    let (qa, qb) = (&a.impl_fn_quals, &b.impl_fn_quals);
+    qa != qb && !qa.is_empty() && !qb.is_empty() && qa.matches(',').count() == qb.matches(',').count()
 }

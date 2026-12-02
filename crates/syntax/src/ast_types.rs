@@ -379,6 +379,8 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (an expression over other consts, `[u8; N * 2]` / `[T; ARR[0]]`: its text, for Program to evaluate)
                     // (at the length, its line in the item's text: tysyn's only error with a position)
                     Err(_) => match const_expr_text(x) {
+                        // (`Self::N` in a struct's own field type: the struct's const)
+                        Some(t) if t.contains("Self::") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },
@@ -563,6 +565,59 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("OptIter".into(), vec![item]));
     }
+    // `hash_map::Iter<'a, K, V>` / `btree_map::Keys<'a, K, V>` / `hash_set::Iter<'a, T>` / `vec_deque::IntoIter<T>`
+    // (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`): what the collections' methods give, the prelude's types of
+    // them. Not a type of the program's own `mod hash_map` (std's path, or the module's own two segments)
+    if n >= 2 && (n == 2 || std_root(n - 3) || p.segs[n - 3].name == "collections") {
+        let tys = || -> R<Vec<TySyn>> { last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(tysyn(t, self_ty)) } else { None }).collect() };
+        let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
+            ("hash_map", "Iter") => Some("HmIter"),
+            ("hash_map", "IterMut") => Some("HmIterMut"),
+            ("hash_map", "IntoIter") => Some("HmIntoIter"),
+            ("hash_map", "Keys") => Some("HmKeys"),
+            ("hash_map", "Values") => Some("HmValues"),
+            ("hash_map", "ValuesMut") => Some("HmValuesMut"),
+            ("btree_map", "Iter") => Some("BtIter"),
+            ("btree_map", "IterMut") => Some("BtIterMut"),
+            ("btree_map", "IntoIter") => Some("BtIntoIter"),
+            ("hash_set", "IntoIter") => Some("SetIntoIter"),
+            ("vec_deque", "Iter") => Some("DqIter"),
+            ("vec_deque", "IntoIter") => Some("DqIntoIter"),
+            _ => None,
+        };
+        if let Some(nm) = named {
+            return Ok(TySyn::App(nm.into(), tys()?));
+        }
+        match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
+            // (a HashSet's `iter()` is its map's keys)
+            ("hash_set", "Iter") => {
+                let a = tys()?;
+                return Ok(TySyn::App("HmKeys".into(), a.into_iter().chain([TySyn::Prim(Ty::Unit)]).collect()));
+            }
+            // (a BTreeMap's keys / values are its sorted keys' / values' slice iterators, as the prelude gives them)
+            ("btree_map", "Keys" | "Values" | "ValuesMut") => {
+                let a = tys()?;
+                let (k, it) = match last.name.as_str() {
+                    "Keys" => (0, "Iter"),
+                    "Values" => (1, "Iter"),
+                    _ => (1, "IterMut"),
+                };
+                let Some(t) = a.into_iter().nth(k) else {
+                    return Err(format!("`btree_map::{}` needs two type arguments", last.name));
+                };
+                return Ok(TySyn::App(it.into(), vec![t]));
+            }
+            // (a HashMap's drain: its pairs moved out)
+            ("hash_map", "Drain") => {
+                let a = tys()?;
+                if a.len() != 2 {
+                    return Err("`hash_map::Drain` needs two type arguments".to_string());
+                }
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Tuple(a)]));
+            }
+            _ => {}
+        }
+    }
     // `thread::Result<T>` (a join's result: Err is the panic's payload, the prelude's __ThreadPanic)
     if n >= 2 && p.segs[n - 2].name == "thread" && last.name == "Result" {
         let Some(GArg::Ty(a)) = last.args.first() else {
@@ -645,6 +700,29 @@ fn replace_self_word(s: &str, n: &str) -> String {
 
 /// The type name an associated const's path starts with: `Self` in an impl is its self type (`impl Sealed for u8`:
 /// `Self::MAX_STR_LEN` is `u8::MAX_STR_LEN`)
+/// `Self::N` in a const expression's text as the self type's name, where it has one (the text as it is otherwise)
+fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
+    let n = self_name("Self", self_ty);
+    if n == "Self" {
+        return t.to_string();
+    }
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        let word = |j: usize| j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_');
+        if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
+            out.push_str(&n);
+            i += 4;
+        } else {
+            let c = t[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 fn self_name(a: &str, self_ty: Option<&TySyn>) -> String {
     match (a, self_ty) {
         ("Self", Some(TySyn::Named(n))) => n.clone(),

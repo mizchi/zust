@@ -2473,6 +2473,7 @@ impl Session {
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
         prog.note_num_trait_methods();
+        prog.note_clone_gen(&src, &items[..user]);
         if !prog.variant_shadowed.is_empty() {
             imported_prelude_variants(&mut prog, &src, &items[..user]);
         }
@@ -2670,6 +2671,41 @@ impl Session {
             }
         }
         prog.opt = self.opts.opt;
+        // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`, an
+        // attributed one (`#[allow(unused_imports)] use ..`), a renamed one (`var as get_var`); before the opaque
+        // return types' inference, whose bodies may call them)
+        for it in &items[..user] {
+            // (an item's first byte first: most are no `use`)
+            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p' | b'#')) {
+                continue;
+            }
+            let mut text = src.get(it.start..it.end).unwrap_or("");
+            while let Some(rest) = text.strip_prefix("#[") {
+                let Some(close) = rest.find(']') else { break };
+                text = rest[close + 1..].trim_start();
+            }
+            let text = text.strip_prefix("pub ").unwrap_or(text);
+            let Some(rest) = text.strip_prefix("use ") else { continue };
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            for m in ["fs", "env"] {
+                let Some(list) = ["std::", "core::"].iter().find_map(|k| rest.strip_prefix(k)).and_then(|r| r.strip_prefix(m)).and_then(|r| r.strip_prefix("::")) else { continue };
+                let list = list.trim_end().trim_end_matches(';').trim();
+                let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
+                for entry in list.split(',').map(str::trim) {
+                    // (`var as get_var`: the local name, the fn's own)
+                    let (orig, local) = match entry.split_once(" as ") {
+                        Some((o, l)) => (o.trim(), l.trim()),
+                        None => (entry, entry),
+                    };
+                    let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                    // (not a module or a type, nor `self`)
+                    if lower(orig) && lower(local) && orig != "self" && local != "_" {
+                        prog.std_fn_imports.push((local.to_string(), m.to_string(), orig.to_string()));
+                    }
+                }
+            }
+        }
         resolve_opaque(&mut prog, &src, &items)?;
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
         // `use` keyword's to its `;`)
@@ -3306,7 +3342,7 @@ impl Session {
                 }
             }
         }
-        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all) {
+        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y))) {
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());
@@ -3578,10 +3614,76 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         }
     }
     if let Some(k) = done.iter().position(|d| !*d) {
+        if let Some(e) = opaque_tail_not_general(prog, src, items, ids[k]) {
+            return Err(e);
+        }
         let at = prog.item_of[ids[k] as usize].map(|ii| fn_name_at(src, &items[ii as usize])).unwrap_or_default();
         return Err(format!("{at}cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
     }
     Ok(())
+}
+
+/// `fn foo() -> impl for<'a> MyTrait<&'a str> { bar() }` with `fn bar<Input>() -> impl MyTrait<Input>`: the tail's
+/// opaque type implements the trait for the one type its parameter is (no argument tells it), which cannot be the
+/// result's for each lifetime of its binder (nll/relate_tys/opaque-hrtb.rs): "implementation of `MyTrait` is not
+/// general enough" at the call, as rustc reports where the bound would infer the parameter as a type of that lifetime
+fn opaque_tail_not_general(prog: &Program, src: &str, items: &[SrcItem], id: u32) -> Option<String> {
+    use crate::parse::{Bound, Expr, GArg, GParam, Stmt, Ty as P};
+    let it = items.get(prog.item_of.get(id as usize).copied().flatten()? as usize)?;
+    let f = parse_fn(src, it).ok()??;
+    let Some(P::Impl(bs)) = &f.sig.ret else { return None };
+    let Some(Stmt::Expr(Expr::Call(callee, _), false)) = f.block.stmts.last() else { return None };
+    let Expr::Path(None, p) = &**callee else { return None };
+    if p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+        return None;
+    }
+    let g = *prog.index.get(&p.segs[0].name)?;
+    if prog.sigs.get(g as usize).is_none_or(|s| s.generics.is_empty()) {
+        return None;
+    }
+    let gf = parse_fn(src, items.get(prog.item_of.get(g as usize).copied().flatten()? as usize)?).ok()??;
+    let Some(P::Impl(gbs)) = &gf.sig.ret else { return None };
+    // (a type parameter of the callee's that its parameters do not write: nothing at the call gives it)
+    let params: Vec<String> = gf.sig.params.iter().map(|(_, t)| crate::parse::ty_text(t)).collect();
+    let free = |n: &str| gf.sig.generics.params.iter().any(|q| matches!(q, GParam::Ty(x, ..) if x == n)) && !params.iter().any(|t| names_word(t, n));
+    // (a lifetime the fn does not declare: the bound's binder's)
+    let declared = |l: &str| l == "'static" || l == "'_" || f.sig.generics.params.iter().any(|q| matches!(q, GParam::Lifetime(x) if x == l));
+    let binder_lt = |t: &P| {
+        let text = crate::parse::ty_text(t);
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                let j = (i + 1..b.len()).find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_')).unwrap_or(b.len());
+                if j > i + 1 && !declared(&text[i..j]) {
+                    return true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    };
+    for b in bs {
+        let Bound::Trait(false, bp) = b else { continue };
+        let Some(seg) = bp.segs.last() else { continue };
+        for gb in gbs {
+            let Bound::Trait(false, gp) = gb else { continue };
+            let Some(gseg) = gp.segs.last() else { continue };
+            if gseg.name != seg.name || gseg.args.len() != seg.args.len() {
+                continue;
+            }
+            let hit = seg.args.iter().zip(&gseg.args).any(|(a, ga)| match (a, ga) {
+                (GArg::Ty(t), GArg::Ty(P::Path(None, tp))) => tp.segs.len() == 1 && tp.segs[0].args.is_empty() && free(&tp.segs[0].name) && binder_lt(t),
+                _ => false,
+            });
+            if hit {
+                return Some(format!("{}:{}: implementation of `{}` is not general enough", it.line + (p.pos.line as usize).max(1) - 1, p.pos.col + 1, seg.name));
+            }
+        }
+    }
+    None
 }
 
 /// The first `-> impl Tr` of the program's non-generic fns whose type from the body is surely not Tr: the trait solver's
@@ -4072,6 +4174,8 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
     }
     // (where an item starts in the file as written: its first line up to its `{` (a fn's body, which the items
     // hoisted out of it leave), found in the line it was written on)
+    // (the lines as written, split once: orig_at is asked for many items on one line, a macro's expansion)
+    let orig_lines: Vec<&str> = orig.split('\n').collect();
     let orig_at = |it: &SrcItem| -> Option<usize> {
         let text = text_of(it);
         let first = &text[..text.find('\n').unwrap_or(text.len())];
@@ -4079,7 +4183,7 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
         let first = first[skip..].trim_start();
         let head = first[..first.find('{').unwrap_or(first.len())].trim_end();
         let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
-        let l = orig.split('\n').nth(line.checked_sub(1)?)?;
+        let l = *orig_lines.get(line.checked_sub(1)?)?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + l.find(head).filter(|_| !head.is_empty())?)
     };
     // (the fn written at `a` has what is written at `b` in its body: no `}` closes the body between them)
@@ -4169,6 +4273,12 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             _ => vec![],
         }
     };
+    // (each item's lines once: the loop below asks them of every item for every hoisted one; its place as written and
+    // whether it has a fn, when asked)
+    let ranges: Vec<(usize, usize)> = items.iter().map(range).collect();
+    let at_cache: Vec<std::cell::OnceCell<Option<usize>>> = items.iter().map(|_| Default::default()).collect();
+    let orig_at_i = |i: usize| *at_cache[i].get_or_init(|| orig_at(&items[i]));
+    let has_fn: Vec<std::cell::OnceCell<bool>> = items.iter().map(|_| Default::default()).collect();
     for &h in &hoisted {
         let it = &items[h];
         let f = match parse_fn(src, it) {
@@ -4180,11 +4290,11 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             continue;
         }
         // (the locals of the fns it is written in)
-        let line = range(it).0;
+        let line = ranges[h].0;
         let mut outer: Vec<String> = vec![];
         for (g, gi) in items.iter().enumerate() {
-            let (a, b) = range(gi);
-            if g == h || !(a <= line && line <= b) || !text_of(gi).contains("fn ") {
+            let (a, b) = ranges[g];
+            if g == h || !(a <= line && line <= b) || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
                 continue;
             }
             // (on the line a fn starts or ends on, its columns say whether it is around: `fn a(x: u8) {} fn b() {
@@ -4192,13 +4302,13 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem]) -> Option<String>
             // (when the text as written does not have them, a macro's expansion on one line, `closures! { .. }` with
             // its `const _: () = { fn invoke() .. }`, it is not known to be around: no E0434)
             if line == a || line == b {
-                match (orig_at(gi), orig_at(it)) {
+                match (orig_at_i(g), orig_at_i(h)) {
                     (Some(x), Some(y)) if encloses(x, y) => {}
                     _ => continue,
                 }
             }
             let Ok(Some(gf)) = parse_fn(src, gi) else { continue };
-            match orig_at(gi).zip(orig_at(it)).filter(|(x, y)| x < y).and_then(|(x, y)| scoped_lets(x, y)) {
+            match orig_at_i(g).zip(orig_at_i(h)).filter(|(x, y)| x < y).and_then(|(x, y)| scoped_lets(x, y)) {
                 Some(lets) => {
                     if gf.sig.recv.is_some() {
                         outer.push("self".to_string());
@@ -5487,7 +5597,10 @@ fn first_unused_import(src: &str, items: &[SrcItem], lint_denied: bool, warn_den
             if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) || traits.contains(name) {
                 continue;
             }
-            if !used.contains(name) {
+            // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
+            // rename is followed, `cal(..)` read as `cc(..)`)
+            let orig = alias.map(|_| path.rsplit("::").next().unwrap_or(path));
+            if !used.contains(name) && !orig.is_some_and(|o| used.contains(o)) {
                 let shown = if list.len() == 1 && prefix.is_empty() { (*entry).to_string() } else { (*entry).to_string() };
                 return Some((line, 1, format!("unused import: `{shown}`")));
             }
@@ -7077,6 +7190,11 @@ fn private_path(
                 continue;
             }
             if defs.iter().any(|d| visible(cur, &d.vis, m)) {
+                return None;
+            }
+            // (nor when an import of the module brings in the name too, in the other namespace: `mod parse;` beside `pub
+            // use parse::parse;` (chrono's format), whose fn `use crate::format::parse` imports)
+            if binds[cur].contains(name) {
                 return None;
             }
             let d = defs[0];
@@ -14947,7 +15065,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
         // parameter its bounds do not make `Copy` (`dup(1u32)` of `fn dup<T>(x: T) -> (T, T) { (x, x) }`): those hide
         // what moving a T does, so the body is checked with placeholders too)
-        let (recheck, recheck_static) = match made.get(&(id as u32)) {
+        let (recheck, recheck_static, recheck_env) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -14963,15 +15081,21 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         || p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(|body| {
                             static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                         }));
-                if !moves && !statics {
+                // (or one whose bounds' trait arguments name its lifetimes (`G: Get<&'a i32>`, not under a binder of their
+                // own): a callee's bound that one proves has its regions (variance-trait-matching), which only the
+                // placeholders tell, an instance's impl proving it for any)
+                let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
+                    b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
+                });
+                if !moves && !statics && !env {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics)
+                (moves, statics, env)
             }
-            None => (false, false),
+            None => (false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -14989,6 +15113,17 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         let names_regions = sig.regions.as_deref().is_some_and(|r| {
             !r.lts.is_empty() || r.slots.iter().flatten().any(|&c| c == crate::types::R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)
         });
+        // (a reference the result's type writes: `-> Vec<&I::Item>`)
+        fn written_ref(p: &Program, t: Ty, depth: u32) -> bool {
+            depth < 8
+                && match t {
+                    Ty::Ref(..) => true,
+                    Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => written_ref(p, *i, depth + 1),
+                    Ty::Struct(s) => p.structs[s as usize].args.iter().any(|&a| written_ref(p, a, depth + 1)),
+                    _ => false,
+                }
+        }
+        let free_ret_ref = sig.impl_of.is_none() && sig.trait_of.is_none() && written_ref(p, sig.ret, 0);
         let calls_bound = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
             // (`Fn(..)` / `FnMut(..)` / `FnOnce(..)`: a call of the parameter is checked against the bound itself)
             if matches!(b.as_str(), "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || crate::ast_summary::parse_fn_bound(b).is_some() {
@@ -15003,6 +15138,33 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             let tr = b.split('<').next().unwrap_or(b).trim();
             let tail = format!("::{tr}");
             let decls = p.traits.get(tr).or_else(|| p.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v));
+            // (std's traits the program's table leaves out when nothing needs their declarations (`T: Clone`,
+            // `T: PartialEq`, `T: Default`): by their methods' names, and the operators for the comparisons. A body
+            // that calls none of them is checked, as for a trait the table has)
+            // (only for a fn whose signature names a lifetime or `'static`, or a free fn that returns a reference:
+            // what a borrow of its body may be returned as, which is what it is checked for. Checking each other
+            // generic fn bounded so costs its typeck (+0.78% of the patterns check KPI; the methods that return a
+            // reference, +0.17%))
+            if decls.is_none() && (names_regions || free_ret_ref) {
+                let short = tr.rsplit("::").next().unwrap_or(tr);
+                let (ms, ops): (&[&str], bool) = match short {
+                    "Clone" => (&["clone", "clone_from"], false),
+                    "PartialEq" | "Eq" => (&["eq", "ne"], true),
+                    "PartialOrd" | "Ord" => (&["cmp", "partial_cmp", "max", "min", "clamp", "lt", "le", "gt", "ge"], true),
+                    "Default" => (&["default"], false),
+                    "ToString" => (&["to_string"], false),
+                    "Into" => (&["into"], false),
+                    "From" => (&["from"], false),
+                    "AsRef" => (&["as_ref"], false),
+                    "AsMut" => (&["as_mut"], false),
+                    _ => (&[], false),
+                };
+                if !ms.is_empty() {
+                    let called = ms.iter().any(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || body.contains(&format!("{m}::<")));
+                    let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
+                    return called || compares;
+                }
+            }
             // (a trait not known: as calling)
             // (but a method whose declaration names lifetimes (the trait's `'a`, its own): its call says something of
             // the regions. So does one that returns an associated type of its `Self` (`fn into_item(self) ->
@@ -15057,6 +15219,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             if recheck_static {
                 g.recheck_static.insert(iid);
+            }
+            if recheck_env {
+                g.recheck_env.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);
@@ -19029,6 +19194,41 @@ fn adt_generic_bounds(text: &str) -> Option<Vec<(String, Vec<String>)>> {
     Some(out)
 }
 
+/// A bound's text without its associated type bindings and bounds: `X<'r, G = &'r u8>` as `X<'r>`
+fn without_bindings(b: &str) -> String {
+    let Some(open) = b.find('<') else { return b.to_string() };
+    let Some(inner) = b[open + 1..].trim_end().strip_suffix('>') else { return b.to_string() };
+    let (mut args, mut depth, mut start) = (vec![], 0i32, 0);
+    let bytes = inner.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' | b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    // (`G = ..`, `G<'b> = ..` and `G: Copy`, not `==` nor a path's `::`)
+    let binding = |a: &str| {
+        let a = a.trim();
+        let n = a.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(a.len());
+        let rest = a[n..].trim_start();
+        let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+        n > 0 && ((rest.starts_with('=') && !rest.starts_with("==")) || (rest.starts_with(':') && !rest.starts_with("::")))
+    };
+    let kept: Vec<&str> = args.into_iter().filter(|a| !binding(a)).map(str::trim).filter(|a| !a.is_empty()).collect();
+    if kept.is_empty() {
+        b[..open].trim_end().to_string()
+    } else {
+        format!("{}<{}>", b[..open].trim_end(), kept.join(", "))
+    }
+}
+
 /// hr_assoc_error's judgement of the shorthands `found` of one item: generics, its parameters' bounds; binders, the
 /// lifetimes its `for<..>` declare; text, where the projections are written (from the item's start)
 #[allow(clippy::too_many_arguments)]
@@ -19043,7 +19243,15 @@ fn hr_assoc_found(prog: &Program, found: Vec<(&str, &str)>, generics: &[(String,
                 continue;
             }
             // (nor a binding's lifetimes, which are of a projection, not of the trait's arguments:
-            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs)
+            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs; the trait's
+            // arguments beside a binding are, `T: for<'r> X<'r, G = u8>`)
+            let args_only;
+            let b = if b.contains('=') {
+                args_only = without_bindings(b);
+                args_only.as_str()
+            } else {
+                b.as_str()
+            };
             let nested = b.contains("for") || b.contains("fn") || b.contains('(') || b.contains('=');
             let bound = !nested && b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w.len() > 1 && w.starts_with('\'') && binders.contains(&w));
             if bound {
@@ -19249,6 +19457,16 @@ fn header_text(text: &str) -> &str {
 
 /// E0277, Sized: the program's definitions and signatures that put a maybe-unsized type where only a sized one may be
 fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    // (a type that names a projection of a type other than the fn's parameters: `Big::Bytes`, `Vec<Big::Item>`)
+    fn named_proj(t: &crate::types::TySyn, gn: &[&str]) -> bool {
+        use crate::types::TySyn;
+        match t {
+            TySyn::Assoc(b, _) => matches!(&**b, TySyn::Named(n) if !gn.contains(&n.as_str())) || named_proj(b, gn),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => named_proj(i, gn),
+            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| named_proj(x, gn)),
+            _ => false,
+        }
+    }
     let user_sm = |ii: usize| ii < user;
     // (a parameter declared `?Sized` whose other bounds imply Sized is sized: `T: Clone + ?Sized`)
     let implies_sized = |bs: &[String]| bs.iter().any(|b| {
@@ -19364,6 +19582,12 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
             for (k, t) in sig.params.iter().chain([&sig.ret]).enumerate() {
                 // (a primitive type is sized)
                 if matches!(t, crate::types::TySyn::Prim(_)) {
+                    continue;
+                }
+                // (a projection of a type by its name, as an impl's `-> Self::Bytes` is summarized (`Big::Bytes`): resolved
+                // by name here, it may be another impl's `type Bytes = [u8]` (num-bigint's `FromBytes` beside `ToBytes`).
+                // Not a parameter's, `T::Item`)
+                if named_proj(t, &gn) {
                     continue;
                 }
                 let Ok(t) = prog.resolve_g(t, &gn) else { continue };

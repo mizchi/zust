@@ -705,9 +705,13 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
                         s.params = pt.iter().map(|&t| AbiParam::new(t)).collect();
                         s.returns = rt.iter().map(|&t| AbiParam::new(t)).collect();
                         let sr = b.import_signature(s);
+                        // (a variadic C fn (its name marked \u{2}) reads al as the number of xmm registers passed
+                        // (minclif sets it). Cranelift has no way to set al, so the call goes to a trampoline after
+                        // the fn's code (`mov al, 8; jmp n`) that the relocations below point it at)
+                        let va = n.starts_with('\u{2}');
                         let idx = name_of(&n, &mut names);
                         let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
-                        let fr = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sr, colocated: false, patchable: false });
+                        let fr = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sr, colocated: va, patchable: false });
                         frefs.insert(key, fr);
                         fr
                     }
@@ -1052,6 +1056,9 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
     }
     let code = ctx.compiled_code().unwrap();
     let mut relocs = vec![];
+    let mut data = code.buffer.data().to_vec();
+    // (trampolines that set al: one per callee, after the code)
+    let mut tramps: Vec<(String, u32)> = vec![];
     for r in code.buffer.relocs() {
         let name = match r.target {
             RelocTarget::ExternalName(ExternalName::User(reff)) => {
@@ -1067,10 +1074,35 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
             CReloc::Abs8 => 1,
             k => return Err(format!("cranelift: unsupported reloc kind {k:?}")),
         };
+        if let Some(callee) = name.strip_prefix('\u{2}') {
+            let o = r.offset as usize;
+            // (a direct call's rel32, or the address loaded from the GOT (`mov reg, [rip+X]`), made a `lea` of the
+            // trampoline as a linker relaxes GOTPCRELX)
+            let got_load = kind == 9 && o >= 2 && data[o - 2] == 0x8B && data[o - 1] & 0xC7 == 0x05;
+            if kind != 4 && !got_load {
+                return Err(format!("cranelift: unexpected reloc kind {:?} for a call through a trampoline", r.kind));
+            }
+            if got_load {
+                data[o - 2] = 0x8D;
+            }
+            let at = match tramps.iter().find(|(n, _)| n == callee) {
+                Some(&(_, at)) => at,
+                None => {
+                    let at = data.len() as u32;
+                    // mov al, 8; jmp rel32
+                    data.extend_from_slice(&[0xB0, 0x08, 0xE9, 0, 0, 0, 0]);
+                    relocs.push(Reloc { offset: at + 3, name: callee.to_string(), kind: 4, addend: -4 });
+                    tramps.push((callee.to_string(), at));
+                    at
+                }
+            };
+            let rel = (at as i64 + r.addend - r.offset as i64) as i32;
+            data[r.offset as usize..r.offset as usize + 4].copy_from_slice(&rel.to_le_bytes());
+            continue;
+        }
         relocs.push(Reloc { offset: r.offset, name, kind, addend: r.addend });
     }
     let traps: Vec<(u32, u8)> = code.buffer.traps().iter().map(|t| (t.offset, t.code.as_raw().get())).collect();
-    let data = code.buffer.data().to_vec();
     ctx.clear();
     CTXS.with(|c| *c.borrow_mut() = Some((ctx, fctx)));
     Ok((data, relocs, traps))

@@ -133,6 +133,7 @@ impl Cx<'_> {
             "split_at" => Some(("__exr_slice_split_at", false)),
             "split_at_mut" => Some(("__exr_slice_split_at_mut", true)),
             "split_at_checked" => Some(("__exr_slice_split_at_checked", false)),
+            "split_at_mut_checked" => Some(("__exr_slice_split_at_mut_checked", true)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
@@ -149,6 +150,8 @@ impl Cx<'_> {
             // (a slice's: not a str's, which has its own (a receiver known to be no text))
             "starts_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_starts_with", false)),
             "ends_with" if self.slice_recv(mc_recv) => Some(("__exr_slice_ends_with", false)),
+            // (`[u8]::eq_ignore_ascii_case`, chrono's scan.rs)
+            "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -338,8 +341,16 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name || name == "escape_debug" {
+                if str_method != name || matches!(name.as_str(), "char_indices" | "escape_debug") {
                     self.bk_builtin_recv(mc, r, false, true);
+                }
+                // A CharIndices keeps the loan of the String, including an explicitly borrowed temporary.
+                if name == "char_indices" && self.bk_on() {
+                    let source = match strip_paren(r) {
+                        Expr::Ref(_, source) => &**source,
+                        _ => r,
+                    };
+                    self.bk_char_indices_temp(mc, source, rt);
                 }
                 let e: Expr = Expr::MethodCall(
                     Box::new(mcall(Expr::Paren(Box::new(r.clone())), "as_str", vec![])),
@@ -388,6 +399,11 @@ impl Cx<'_> {
         let vec_slice = matches!(rt, Ty::Struct(sid) if self.vec_fields(sid).is_some() && self.prog.self_method(sid, &name).is_none());
         if let (Some((f, m)), true) = (slice_fn, vec_slice || matches!(rt, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)))) {
             if let Some(&id) = self.prog.index.get(f) {
+                // (E0596: a `&mut self` method of a slice through a `&[T]`, `s.split_at_mut_checked(1)` / `s.sort()`, as
+                // `get_mut`'s)
+                if m && matches!(rt, Ty::Ref(false, Ty::Slice(_))) {
+                    return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
+                }
                 // Make the receiver `&[T]` / `&mut [T]`, and pass the arguments (closures too) as the original expressions
                 // (not through a reference (`s.sort()` of `s: &mut [i32]` needs no `mut s`)
                 if m && is_place_expr(&*mc_recv) && !matches!(rt, Ty::Ref(..)) {
@@ -757,7 +773,17 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
-        let (v, mut t) = self.expr(&*mc_recv, None)?;
+        let (v, mut t) = if mc_name == "char_indices" && self.bk_on() {
+            // Keep loans created by the string view on which char_indices is called.
+            let mark = self.bk.direct.len();
+            super::borrowck::direct_temps(self.prog, mc_recv, &mut self.bk.direct);
+            super::borrowck::direct_ref(self.prog, mc_recv, &mut self.bk.direct);
+            let result = self.expr(mc_recv, None);
+            self.bk.direct.truncate(mark);
+            result?
+        } else {
+            self.expr(mc_recv, None)?
+        };
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
@@ -2032,8 +2058,19 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
+    pub(crate) fn bk_char_indices_temp(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
+        if is_place_expr(source) || self.peek(source) != Some(ty) { return; }
+        let key = source as *const Expr as usize;
+        self.bk.direct.push(key);
+        self.bk_temp_borrow(source, false, ty);
+        self.bk.direct.pop();
+        if let Some(&loan) = self.bk.loan_of.get(&key) {
+            self.bk.loan_of.insert(mc as *const Expr as usize, loan);
+        }
+    }
+
     /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
-    fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+    pub(crate) fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
         if !self.bk_on() {
             return;
         }

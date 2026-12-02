@@ -78,7 +78,12 @@ fn append_unicode_tables(src: &mut String) {
     for (codepoint, c) in (0..=0x10FFFF).filter_map(|n| char::from_u32(n).map(|c| (n, c))) {
         alphanumeric.push(codepoint, u32::from(c.is_alphabetic()) | (u32::from(c.is_numeric()) << 1));
         case.push(codepoint, u32::from(c.is_uppercase()) | (u32::from(c.is_lowercase()) << 1));
-        debug_escape.push(codepoint, u32::from(c.escape_debug().next() == Some('\\')));
+        // Rust versions differ in how str::escape_debug treats subsequent grapheme extenders.
+        let mut utf8 = [0; 5];
+        utf8[0] = b'a';
+        let len = 1 + c.encode_utf8(&mut utf8[1..]).len();
+        let later = std::str::from_utf8(&utf8[..len]).unwrap().escape_debug().nth(1) == Some('\\');
+        debug_escape.push(codepoint, u32::from(c.escape_debug().next() == Some('\\')) | (u32::from(later) << 1));
         if !c.is_ascii() {
             record_case_mapping(&mut uppercase, c, c.to_uppercase());
             record_case_mapping(&mut lowercase, c, c.to_lowercase());

@@ -642,8 +642,14 @@ impl Cx<'_> {
         };
         if iterator {
             // `for (k, v) in &map`: without a next, go through iter() / iter_mut() / into_iter()
+            // (a placeholder bounded by Iterator (`I: Iterator<Item = u8>`, through a supertrait too) is its own
+            // iterator: std's blanket `impl<I: Iterator> IntoIterator for I` gives it, whose `into_iter` a placeholder
+            // has not)
             let struct_has_next = |cx: &Self, t: Option<Ty>| match t {
-                Some(Ty::Struct(s)) => cx.prog.method(s, "next").is_some(),
+                Some(Ty::Struct(s)) => {
+                    cx.prog.method(s, "next").is_some()
+                        || cx.prog.structs[s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| cx.prog.bound_implies(b, &["Iterator"], false, 0)))
+                }
                 _ => true,
             };
             // (`m.iter_mut()` is judged by the type of the whole expression, not by the peeled m)
@@ -2482,7 +2488,13 @@ impl Cx<'_> {
 
     /// Looks up the variant of a pattern's path, matched to the scrutinee's type t (an instance)
     pub(crate) fn variant_on(&self, p: &Path, t: Ty) -> Option<(u32, usize)> {
-        let (sid, vi) = self.prog.variant_by_p(&PPath::of(p), self.self_sid)?;
+        // (a variant a fn's `use E::*` brings in over a type of that name the module imports, `PatternID { .. }` of
+        // regex-automata's DeserializeErrorKind beside its PatternID type: the scrutinee's enum's, where it has one)
+        let Some((sid, vi)) = self.prog.variant_by_p(&PPath::of(p), self.self_sid) else {
+            let Ty::Struct(x) = t else { return None };
+            let [seg] = &p.segs[..] else { return None };
+            return self.prog.structs[x as usize].variants.iter().position(|v| crate::program::names_variant(&seg.name, &v.name)).map(|vi| (x, vi));
+        };
         // (`A::V(_)` with `type A = E<u8>;`: a variant of that instance only, not of an `E<u16>`)
         let other_alias = || {
             if p.segs.len() == 2 && !self.prog.struct_index.contains_key(&p.segs[0].name) && self.prog.aliases.contains_key(&p.segs[0].name) {
@@ -2635,6 +2647,11 @@ impl Cx<'_> {
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
         let Expr::Path(_, p) = e else { unreachable!() };
+        // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
+        let id = match self.fn_value_bound.take() {
+            Some(bp) => self.overload_fitting(id, &bp),
+            None => id,
+        };
         // (`mem::transmute` is an intrinsic in std, which has no fn pointer: where the program asks for one, `let f:
         // fn(i64) -> i64 = transmute;`, a parameter or field of a fn pointer type, or an `if` / `else` of it and
         // another fn, E0308. Not the fn item itself, `let f = transmute::<u32, f32>;`: inference gives it no fn
@@ -2877,6 +2894,15 @@ impl Cx<'_> {
             let ne: &Expr = self.keep_expr(crate::parse::parse_expr(&tuple).map_err(|e| self.at(p.pos, e))?);
             return self.expr(ne, _expected);
         }
+        // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
+        if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
+            if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char) && crate::program::prim_assoc_const(*t, &segs[1]).is_some()) {
+                let mut np = p.clone();
+                np.segs[0].name = self.prog.tn(t);
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.expr(ne, _expected);
+            }
+        }
         // `f64::MAX` / `f64::consts::PI` / `std::f64::consts::E` and so on
         let fl = segs.iter().position(|s| s == "f64" || s == "f32");
         if let Some(i) = fl {
@@ -3103,6 +3129,17 @@ impl Cx<'_> {
             let last = &p.segs.last()?.name;
             if !self.prog.const_by_last.contains_key(last) && !self.prog.const_index.contains_key(last) {
                 return None;
+            }
+        }
+        // (a primitive's own const before a trait impl's of the name: `Self::MANTISSA_DIGITS` in zmij's `impl Float
+        // for f64 { const MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is f64's)
+        if let (None, [s0, s1]) = (qself, p.segs.as_slice()) {
+            if s0.args.is_empty() && (s0.name == "Self" || crate::types::Ty::prim(&s0.name).is_some()) {
+                if let Some(t) = self.path_self_ty(p).filter(|t| t.is_int() || t.is_float() || *t == Ty::Char) {
+                    if crate::program::prim_assoc_const(t, &s1.name).is_some() {
+                        return None;
+                    }
+                }
             }
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part
