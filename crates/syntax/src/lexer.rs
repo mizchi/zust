@@ -1431,6 +1431,10 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
         assert!(out.contains("std::sync::atomic::spin_loop_hint(); atomic();"), "{out}");
 
+        let src = "mod own { pub fn atomic() {} } mod forwarded { pub use crate::own::atomic; } use forwarded::atomic; use std::sync::*; fn main() { atomic::spin_loop_hint(); atomic(); }";
+        let out = super::flatten_modules_fix(src, &[], &mut Vec::new()).unwrap();
+        assert!(out.contains("std::sync::atomic::spin_loop_hint(); atomic();"), "{out}");
+
         let src = "use std::sync::atomic::*; trait Tr<const N: u32> {} struct S; impl Tr<{ const fn spin_loop_hint() -> u32 { 7 } spin_loop_hint() }> for S {} fn main() { spin_loop_hint(); }";
         let out = super::rename_module_collisions_in(src, &[]).unwrap();
         assert!(out.contains("{ 7 } spin_loop_hint() }> for S"), "{out}");
@@ -5622,7 +5626,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         let lead = use_lead(k);
         for (i, (path, local)) in items.into_iter().enumerate() {
             if uses_spin_hint && !matches!(local.as_slice(), b"*" | b"_") && path.len() >= 2 {
-                sync_uses.push((k, path.clone(), local.clone()));
+                sync_uses.push((k, path.clone(), local.clone(), selfs.contains(&i)));
             }
             if uses_atomic && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
                 explicit_atomic_imports.push((k, path.clone(), local.clone(), selfs.contains(&i)));
@@ -6052,7 +6056,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     let mut sync_aliases = SyncAliases::default();
     loop {
         let before = sync_aliases.len();
-        for (at, path, local) in &sync_uses {
+        for (at, path, local, _) in &sync_uses {
             let key = (block_of[*at], local.clone());
             if sync_aliases.contains_key(&key) { continue; }
             let Some(full) = resolve_sync(*at, path, use_lead(*at), &sync_names, &sync_aliases) else { continue; };
@@ -6062,6 +6066,40 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         }
         if sync_aliases.len() == before { break; }
     }
+    // Track the source bindings behind explicit reexports before std glob
+    // names are synthesized. An alias can forward a value without a type.
+    let mut reexports: LMap<(usize, Vec<u8>), Vec<(usize, Vec<u8>, u8)>> = LMap::default();
+    if !explicit_atomic_imports.is_empty() {
+        for (at, path, local, self_item) in &sync_uses {
+            let sc = scope_of(*at);
+            if block_of[*at] != module_block(sc) || !pub_before(&toks, s, *at) { continue; }
+            let (name, parent) = path.split_last().unwrap();
+            if let Some(module) = resolve_path(sc, parent, *at, &sync_names, use_lead(*at)) {
+                let want = if *self_item { NS_TYPE } else { NS_ANY };
+                reexports.entry((sc, local.clone())).or_default().push((module, name.clone(), want));
+            }
+        }
+    }
+    let imported_namespaces = |viewer, module, name: &[u8]| {
+        let mut work = vec![(module, name.to_vec(), NS_ANY)];
+        let mut seen = LSet::default();
+        let mut ns = 0;
+        while let Some((module, name, want)) = work.pop() {
+            let key = (module, name);
+            if !seen.insert((module, key.1.clone(), want)) { continue; }
+            if sync_names.within(viewer, module) || vis.defs.contains(&key) {
+                ns |= def_ns.get(&key).copied().unwrap_or(0) & want;
+            }
+            if want & NS_TYPE != 0 && sync_names.child(viewer, module, &key.1).is_some() { ns |= NS_TYPE; }
+            if ns & NS_ANY == NS_ANY { break; }
+            work.extend(reexports.get(&key).into_iter().flatten().filter_map(|(target, name, forwarded)| {
+                let mask = want & forwarded;
+                (mask != 0).then(|| (*target, name.clone(), mask))
+            }));
+            work.extend(sync_names.globs_of(viewer, module).map(|target| (target, key.1.clone(), want)));
+        }
+        ns
+    };
     // Resolve the explicit imports before adding the fallback names from std globs.
     let mut atomic_import_ns = LMap::default();
     for (at, path, local, self_item) in explicit_atomic_imports {
@@ -6069,19 +6107,18 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         let path = resolve_sync(at, &path, use_lead(at), &sync_names, &sync_aliases).unwrap_or(path);
         let Some((name, parent)) = path.split_last() else { continue; };
         let lead = use_lead(at);
-        let ns = if self_item || resolve_path(sc, &path, at, &sync_names, lead).is_some() {
+        let ns = if self_item {
             NS_TYPE
         } else if let Some(m) = resolve_path(sc, parent, at, &sync_names, lead) {
-            def_ns.get(&(m, name.clone())).copied().unwrap_or(NS_ANY)
+            imported_namespaces(sc, m, name)
+        } else if resolve_path(sc, &path, at, &sync_names, lead).is_some() {
+            NS_TYPE
         } else if parent.first().is_some_and(|p| matches!(p.as_slice(), b"std" | b"core" | b"alloc")) {
-            match parent.last().map(Vec::as_slice).map(|p| std_shadows(p, name)) {
-                Some(ns) if ns != 0 => ns,
-                _ => NS_ANY,
-            }
+            std_shadows(parent.last().unwrap(), name)
         } else {
-            NS_ANY
+            0
         };
-        *atomic_import_ns.entry((block_of[at], local)).or_insert(0) |= ns;
+        *atomic_import_ns.entry((block_of[at], local)).or_insert(0) |= if ns == 0 { NS_ANY } else { ns };
     }
     drop(sync_names);
     let use_names = names_with!(&final_globs, &no_imports);

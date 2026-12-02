@@ -33,6 +33,7 @@ fn main() {
     split_namespaces::run();
     local_std_root::run();
     enum_variant_shadow::run();
+    forwarded_value::run();
 }
 
 fn imported() {
@@ -285,5 +286,27 @@ mod enum_variant_shadow {
             use E::spin_loop_hint;
             assert_eq!(variant_payload(spin_loop_hint(47)), 47);
         }
+    }
+}
+
+mod forwarded_value {
+    mod provider {
+        pub fn atomic() -> u32 { 53 }
+    }
+
+    mod first {
+        pub use super::provider::atomic as forwarded;
+    }
+
+    mod second {
+        pub use super::first::*;
+    }
+
+    use second::forwarded as atomic;
+    use std::sync::*;
+
+    pub fn run() {
+        let _: () = atomic::spin_loop_hint();
+        assert_eq!(atomic(), 53);
     }
 }
