@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796196673013,
+  "lastUpdate": 1796196676778,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -225328,6 +225328,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0d96de52fa9c46f0042761bbdac081805ba2b048"
         },
         "date": 1796196210879,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2032,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.63,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1625,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 108,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5707,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9aa7fd5b1919e7f14ff2b285b973f51dec887c42",
+          "message": "Merge pull request #620 from mizchi/codex/char-indices-as-str\n\nExpose the remaining str from CharIndices",
+          "timestamp": "2026-12-02T16:16:24+09:00",
+          "tree_id": "57816dd65cfa1e93139e2a18a66a78d82186d9a1",
+          "url": "https://github.com/mizchi/zust/commit/9aa7fd5b1919e7f14ff2b285b973f51dec887c42"
+        },
+        "date": 1796196676381,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
