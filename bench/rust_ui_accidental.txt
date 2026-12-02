@@ -79,4 +79,3 @@ compile-fail	impl-trait/in-trait/cycle-effective-visibilities-during-dyn-compati
 compile-fail	impl-trait/return-never-type.rs
 compile-fail	lifetimes/lifetime-elision-return-type-trait.rs
 compile-fail	wf/wf-fn-def-check-sig-1.rs
-compile-fail	implied-bounds/implied-bounds-on-trait-hierarchy-1.rs
