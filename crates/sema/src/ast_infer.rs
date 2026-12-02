@@ -2336,7 +2336,12 @@ impl Inf<'_> {
     }
 
     fn macro_expr(&mut self, p: &Path, g: &str) -> u32 {
-        let name = if p.segs.len() == 1 { p.segs[0].name.as_str() } else { "" };
+        // (std's macros by their paths too, `alloc::vec![]` / `std::vec![]` (regex-automata's determinize state))
+        let name = match &p.segs[..] {
+            [s] => s.name.as_str(),
+            [k, s] if matches!(k.name.as_str(), "std" | "alloc" | "core") => s.name.as_str(),
+            _ => "",
+        };
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
