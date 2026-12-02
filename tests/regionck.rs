@@ -8784,3 +8784,21 @@ fn part111_shorthand_of_a_bound_with_bindings() {
     errors_at("trait X<'a> {\n    type G;\n}\nfn b<T: for<'r> X<'r, G = &'r u8>>(g: T::G) {}\nfn main() {}\n", &[(4, "(E0212)")], "binding with the binder's lifetime");
     errors_at("trait X<'a> {\n    type G;\n}\nfn c<'a, T: for<'r> X<'a, G = u8>>(g: T::G) -> u8 { g }\nfn main() {}\n", &[], "binder not in the arguments");
 }
+
+#[test]
+fn part112_implied_bounds_of_a_projection_result() {
+    // (`fn extend_inner<'a, 'b>(x: &'a str) -> <&'b &'a () as ToArg<&'b str>>::Arg`: the result's projection's self type
+    // implies 'a: 'b in the body, and a caller must prove it, called directly, through a fn pointer annotation or a cast
+    // with holes (implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs); one whose own
+    // bounds give it is no error, each as rustc 1.97)
+    let p = "trait ToArg<T> {\n    type Arg;\n}\nimpl<T, U> ToArg<T> for U {\n    type Arg = T;\n}\nfn extend_inner<'a, 'b>(x: &'a str) -> <&'b &'a () as ToArg<&'b str>>::Arg { x }\n";
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "direct call");
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    let f: fn(&'a str) -> &'b str = extend_inner;\n    f(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "fn pointer");
+    errors_at(&format!("{p}fn extend<'a, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[(9, "lifetime may not live long enough")], "cast with holes");
+    errors_at(&format!("{p}fn ok<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    extend_inner(x)\n}}\nfn ok2<'a: 'b, 'b>(x: &'a str) -> &'b str {{\n    (extend_inner as fn(_) -> _)(x)\n}}\nfn main() {{}}\n"), &[], "bounds that give it");
+    // (CodeRabbit on #629: the result's regions are the part the impl's value is, not one whose type is alike (`type
+    // Out = &'static str;` of `impl<'a> Ret for &'a str`), and a part that names a type alias is not taken (its regions
+    // are in another order expanded))
+    errors_at("trait Ret { type Out; }\nimpl<'a> Ret for &'a str {\n    type Out = &'static str;\n}\nfn projected<'a>(_: &'a str) -> <&'a str as Ret>::Out {\n    \"ok\"\n}\nfn keep<'a>(x: &'a str) -> &'static str {\n    projected(x)\n}\nfn main() {}\n", &[], "a value of the impl's own");
+    errors_at("type Flip<'a, 'b> = (&'b str, &'a str);\ntrait Identity { type Out; }\nimpl<T> Identity for T { type Out = T; }\nfn projected<'a, 'b>(x: &'b str, y: &'a str) -> <Flip<'a, 'b> as Identity>::Out {\n    (x, y)\n}\nfn use_it<'a, 'b>(x: &'b str, y: &'a str) -> (&'b str, &'a str) {\n    projected(x, y)\n}\nfn main() {}\n", &[], "a part that names an alias");
+}

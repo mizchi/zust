@@ -2919,6 +2919,15 @@ impl Program {
                     is_unsafe: ss.is_unsafe,
                     regions: p.alias_spliced(&ss).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
                         let mut r = r;
+                        // (a result that is a projection: the slots of its part that is the result's type, the value
+                        // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))
+                        if !r.ret_proj.is_empty() && r.slots.last().is_some_and(|l| l.as_slice() == [crate::types::R_UNKNOWN]) {
+                            if let Some(codes) = p.proj_ret_codes(&ss.ret, ret, &r.ret_proj, &gnames) {
+                                if let Some(l) = r.slots.last_mut() {
+                                    *l = codes;
+                                }
+                            }
+                        }
                         // (what bounds on types imply of their parts, where no path the part is in is a type alias
                         // (`Erased<'a>: 'static` with `type Erased<'a> = ();` says nothing of 'a))
                         if !r.derived.is_empty() || !r.derived_ty.is_empty() {
@@ -7681,6 +7690,71 @@ impl Program {
     /// codes with the alias's spliced in where the summary has the one mark of a path written without lifetimes
     /// (R_ELIDED_ADT). A signature with no regions (`fn want_g(f: G)`) gets codes then, elided ones but for the
     /// alias's. None where no alias of them is written, or where a type the walk does not follow comes first
+    /// RSigSyn::ret_proj: the slots of the part of a projection result (its self type, or one of its trait's type
+    /// arguments) that its impl's value is: the one impl of the trait whose associated type of the name fits, with the
+    /// value one of its type parameters that its self type or a trait argument is as a whole (`type Arg = T;` of `impl<T,
+    /// U> ToArg<T> for U`). Not where the value writes a type of its own (`type Out = &'static str;`), nor a part that
+    /// names a type alias, whose regions are in another order once it is expanded
+    fn proj_ret_codes(&self, syn: &TySyn, ret: Ty, parts: &[Vec<u8>], names: &[&str]) -> Option<Vec<u8>> {
+        let TySyn::Assoc(base, aname) = syn else { return None };
+        let syns: Vec<&TySyn> = match &**base {
+            TySyn::Tuple(xs) if xs.len() == parts.len() => xs.iter().collect(),
+            b if parts.len() == 1 => vec![b],
+            _ => return None,
+        };
+        // (the trait and the associated type's name: `#targs:Tr#Name` with the trait's arguments, `#tr:Tr:Name` without)
+        let (tr, name) = match aname.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+            Some(rest) => rest.split_once('#')?,
+            None => match crate::ast_types::split_trait_assoc(aname) {
+                (n, Some(t)) => (t, n),
+                _ => return None,
+            },
+        };
+        let name = name.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        fn alias(p: &Program, t: &TySyn, depth: u32) -> bool {
+            depth < 16
+                && match t {
+                    TySyn::Named(n) => p.aliases.contains_key(n),
+                    TySyn::App(n, a) => p.aliases.contains_key(n) || a.iter().any(|x| alias(p, x, depth + 1)),
+                    TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => alias(p, i, depth + 1),
+                    TySyn::Tuple(ts) | TySyn::FnPtr(ts) => ts.iter().any(|x| alias(p, x, depth + 1)),
+                    TySyn::Assoc(b, _) => alias(p, b, depth + 1),
+                    _ => false,
+                }
+        }
+        let tys: Vec<Ty> = syns.iter().map(|s| self.resolve_g(s, names).ok()).collect::<Option<Vec<Ty>>>()?;
+        let (&qt, args) = tys.split_first()?;
+        let mut picked = None;
+        for a in self.assocs.iter().filter(|a| a.name == name && a.trait_name == tr && a.ngat == 0) {
+            let mut sol = vec![None; a.ngen];
+            if !self.match_ty_exact(a.self_ty, qt, &mut sol) {
+                continue;
+            }
+            let ta = a.trait_args.as_deref().unwrap_or(&[]);
+            if ta.len() != args.len() || !ta.iter().zip(args).all(|(&x, &y)| self.match_ty_exact(x, y, &mut sol)) {
+                continue;
+            }
+            if picked.is_some() {
+                return None;
+            }
+            picked = Some(a);
+        }
+        let a = picked?;
+        let Ty::Param(k) = a.value else { return None };
+        let ta = a.trait_args.as_deref().unwrap_or(&[]);
+        let part = if a.self_ty == Ty::Param(k) {
+            0
+        } else {
+            1 + ta.iter().position(|&x| x == Ty::Param(k))?
+        };
+        let (codes, s) = (parts.get(part)?, syns.get(part)?);
+        if codes.contains(&crate::types::R_UNKNOWN) || tys.get(part) != Some(&ret) || alias(self, s, 0) {
+            return None;
+        }
+        Some(codes.clone())
+    }
+
     pub fn alias_spliced(&self, ss: &SigSyn) -> Option<RSigSyn> {
         if self.alias_rcodes.is_empty() {
             return None;

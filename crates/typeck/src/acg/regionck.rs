@@ -3284,6 +3284,15 @@ impl Cx<'_> {
                 // (a raw pointer to a value with no trait object in it, cast to one to a trait object (`p as *const (dyn
                 // Tr + 'static)`), unsizes too; one between pointers to trait objects is not a coercion)
                 let unsize = to != it && has_dyn(prog, to, 0) && (!matches!(to, Ty::Ptr(..)) || !has_dyn(prog, it, 0));
+                // (a fn item cast to a fn pointer type with holes, `extend_inner as fn(_) -> _`: the item's pointer, its
+                // signature's regions (implied-bounds/implied-bounds-on-nested-references-plus-variance-unnormalized.rs))
+                if let (Ty::Fn(tf), Ty::Fn(xf)) = (to, it) {
+                    let hole = |a: Ty, b: Ty| a == b || a == Ty::Param(crate::program::HOLE);
+                    let fits = tf.params.len() == xf.params.len() && tf.params.iter().zip(&xf.params).all(|(&a, &b)| hole(a, b)) && hole(tf.ret, xf.ret);
+                    if to != it && fits && self.fn_item(strip(x)).is_some() {
+                        return Some((it, itr));
+                    }
+                }
                 if to != it && !unsize {
                     return None;
                 }
@@ -3803,7 +3812,7 @@ impl Cx<'_> {
         }
         let sol: Vec<Ty> = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
         let targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
-        self.rt_fn_sig(id, &sol, &targs)
+        self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
     /// The tree of a projection written as a type (`<&'static () as Foo>::Out`) whose associated type's value names
@@ -4089,7 +4098,7 @@ impl Cx<'_> {
         let tf: Vec<&PTy> = p.segs.last()?.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
         // (the instance: its type arguments as written, all of them)
         if tf.len() != sig.generics.len() || sig.trait_of.is_some() {
-            return if sig.generics.is_empty() { self.rt_fn_sig(id, &[], &[]) } else { None };
+            return if sig.generics.is_empty() { self.rt_fn_sig(id, &[], &[], super::borrowck::pos(e)) } else { None };
         }
         let mut sol = vec![];
         let mut targs = vec![];
@@ -4102,7 +4111,7 @@ impl Cx<'_> {
             targs.push(self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var()));
             sol.push(t);
         }
-        self.rt_fn_sig(id, &sol, &targs)
+        self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
     /// A function pointer used for `F: Fn(&T)` must accept a borrow of any duration.
@@ -4133,14 +4142,29 @@ impl Cx<'_> {
         })
     }
 
-    fn rt_fn_sig(&mut self, id: u32, sol: &[Ty], targs: &[Option<RT>]) -> Option<(Ty, RT)> {
+    fn rt_fn_sig(&mut self, id: u32, sol: &[Ty], targs: &[Option<RT>], sp: Sp) -> Option<(Ty, RT)> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
         let rs = sig.regions.clone();
         let codes = |i: usize| rs.as_deref().map(|r| r.slots.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
         // (its own lifetimes and those elided in it are its type's: a call through a local of it takes them afresh)
         let lts: Vec<u32> = rs.as_deref().map(|r| r.lts.iter().map(|_| self.rg.var()).collect()).unwrap_or_default();
-        self.rg.late_bound.extend(lts.iter().copied());
+        // (but not one its bounds name (`'a: 'b`, also as a projection's implied bound): early-bound, the item's
+        // instance's, which proves the bound where it is taken, as a call does)
+        let early = |c: usize| rs.as_deref().is_some_and(|r| c < r.outer as usize || r.outlives.iter().any(|&(a, b)| a as usize == c || b as usize == c) || r.ty_outlives.iter().any(|(_, b)| *b as usize == c));
+        for (k, &v) in lts.iter().enumerate() {
+            if !early(k) {
+                self.rg.late_bound.push(v);
+            }
+        }
+        if let Some(r) = rs.as_deref() {
+            for &(a, b) in &r.outlives {
+                let m = |c: u8| if c == R_STATIC { Some(STATIC) } else { lts.get(c as usize).copied() };
+                if let (Some(x), Some(y)) = (m(a), m(b)) {
+                    self.rg.edge(x, y, sp);
+                }
+            }
+        }
         let opt: Vec<Option<Ty>> = sol.iter().map(|&t| Some(t)).collect();
         let mut tree = vec![];
         let mut params = vec![];
