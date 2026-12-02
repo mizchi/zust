@@ -8593,6 +8593,10 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     let body = "pub fn f<'a,'b>(s: &'a S) -> &'a dyn T<'a,'b> { let x: &dyn T = s; x }\nfn main() {}\n";
     errors_at(&format!("{obj}impl<'a,'b> T<'a,'b> for S {{}}\n{body}"), &[], "each trait lifetime is independently selectable");
     errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\n{body}"), &[(4, "mismatched types")], "the selected impl equates the trait lifetimes");
+    errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\nfn f<'a>(s: &'a S) -> &'a dyn T<'a,'a> {{ let x: &dyn T = s; let y = x; y }}\nfn main() {{}}"), &[], "a destination can preserve equal impl slots");
+    let repeated = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take({{ let _ = 0; x }}, x); }}\nfn main() {{}}"), &[], "a block tail has the input's origin");
+    errors_at(&format!("{repeated}fn f(x: &dyn T, y: &dyn T) {{ take({{ let x = y; x }}, x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "a shadowed block tail does not take the outer origin");
     errors_at("pub fn h() -> Box<dyn Fn(&u8, &u8)> { let b: Box<dyn for<'b> Fn(&'b u8, &'b u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[(1, "mismatched types")], "dyn binder less general");
 }
 

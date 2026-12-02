@@ -1907,15 +1907,34 @@ impl Cx<'_> {
         self.bind_dyn_lifetimes(pattern, actual, &mut Vec::new(), bound, sp)
     }
 
-    /// The original local of a plain trait-object input or its shared reborrow.
+    /// The original local of a trait-object input, including a shared reborrow
+    /// or a block that yields the same local without shadowing it.
     fn dyn_input(&self, expr: &Expr) -> Option<(Loc, Ty)> {
         let mut e = strip_paren(expr);
-        let reborrow = if let Expr::Ref(false, x) = e && let Expr::Unary(op, x, _) = strip_paren(x) && op == "*" {
-            e = strip_paren(x);
-            true
-        } else { false };
+        let mut blocks = Vec::new();
+        let mut reborrow = false;
+        loop {
+            match e {
+                Expr::Block(_, _, block) => {
+                    let Stmt::Expr(tail, false) = block.stmts.last()? else { return None };
+                    blocks.push(block);
+                    e = strip_paren(tail);
+                }
+                Expr::Ref(false, x) if let Expr::Unary(op, x, _) = strip_paren(x) && op == "*" => {
+                    reborrow = true;
+                    e = strip_paren(x);
+                }
+                _ => break,
+            }
+        }
         let Expr::Path(None, path) = e else { return None };
-        let (loc, ty) = self.lookup(ident_of(path)?)?;
+        let name = ident_of(path)?;
+        if blocks.iter().any(|b| b.stmts.iter().any(|stmt| match stmt {
+            Stmt::Let(pat, ..) => crate::ast_closure::pat_binds_name_pub(pat, name),
+            Stmt::Item(_) => true,
+            Stmt::Expr(..) => false,
+        })) { return None; }
+        let (loc, ty) = self.lookup(name)?;
         let ty = match ty {
             Ty::Ref(_, inner @ Ty::Dyn(_)) | Ty::Box(inner @ Ty::Dyn(_)) if reborrow => Ty::Ref(false, inner),
             Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => ty,
@@ -1923,6 +1942,10 @@ impl Cx<'_> {
         };
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
+    }
+
+    fn dyn_inference_groups(&self, root: Loc) -> Option<&[usize]> {
+        self.rg.dyn_inference_groups.iter().find(|(loc, _)| *loc == root).map(|(_, groups)| groups.as_slice())
     }
 
     /// All arguments must agree on a single instantiation of the callee's lifetimes.
@@ -2022,7 +2045,7 @@ impl Cx<'_> {
     /// An elided trait argument can be chosen at a concrete unsizing site if the
     /// selected impl accepts every choice. An argument already passed as a trait
     /// object has a fixed (possibly unnamed) lifetime.
-    fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<(Ty, bool)> {
+    fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<(Ty, Option<Vec<usize>>)> {
         let obj = match target {
             Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) => s,
             _ => return None,
@@ -2037,8 +2060,8 @@ impl Cx<'_> {
             Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)),
             _ => None,
         };
-        if self.dyn_input(source).is_some_and(|(root, _)| self.rg.fresh_dyn_locals.contains(&root)) {
-            return Some((target, true));
+        if let Some((root, _)) = self.dyn_input(source) && let Some(groups) = self.dyn_inference_groups(root) {
+            return Some((target, Some(groups.to_vec())));
         }
         // The inferred expression type may already include the destination coercion.
         let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
@@ -2063,15 +2086,27 @@ impl Cx<'_> {
             let text = crate::parse::norm_tokens(&format!("{name}<{}>{suffix}", params.join(",")))?;
             let inner = intern(Ty::Dyn(crate::types::intern_str(&text)));
             let fixed = match target { Ty::Ref(m, _) => Ty::Ref(m, inner), Ty::Box(_) => Ty::Box(inner), _ => return None };
-            return Some((fixed, false));
+            return Some((fixed, None));
         }
         let fresh = head.self_slots.iter().all(|&s| s == crate::types::R_ELIDED_ADT)
             && head.outlives.is_empty() && head.ty_outlives.is_empty()
-            && head.trait_lts.iter().enumerate().all(|(i, &lt)| {
-                (lt as usize) < head.lts.len() && !head.trait_lts[..i].contains(&lt)
-                    && !head.trait_args.iter().flatten().any(|&arg| arg == lt)
+            && head.trait_lts.iter().all(|&lt| {
+                (lt as usize) < head.lts.len() && !head.trait_args.iter().flatten().any(|&arg| arg == lt)
             });
-        fresh.then_some((target, true))
+        if !fresh { return None; }
+        let slots = &head.trait_lts;
+        let groups = slots.iter().enumerate().map(|(i, lt)| slots[..i].iter().position(|x| x == lt).unwrap_or(i)).collect();
+        Some((target, Some(groups)))
+    }
+
+    fn inferred_dyn_coercion_matches(&self, e: &Expr, t: Ty, want: Ty) -> bool {
+        if !self.elided_dyn_instance(t, want) { return false; }
+        let Some((actual, groups)) = self.dyn_coercion_lifetimes(e, t) else { return false; };
+        let Some(groups) = groups else { return actual == want; };
+        let Some((pattern, _)) = dyn_lifetime_texts(want, t) else { return false; };
+        let Some((_, args)) = dyn_type_arguments(pattern) else { return false; };
+        let slots = args.iter().take_while(|arg| arg.starts_with('\'')).count();
+        slots == groups.len() && groups.iter().enumerate().all(|(slot, &group)| args[slot] == args[group])
     }
 
     /// Whether got is a trait object type that elides the lifetimes want names, and want's are the fn's own (its or
@@ -3636,9 +3671,9 @@ impl Cx<'_> {
                             Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
                             None => false,
                         };
-                    let (ty, fresh_dyn) = if stable_dyn {
-                        self.dyn_coercion_lifetimes(init, ty).unwrap_or((ty, false))
-                    } else { (ty, false) };
+                    let (ty, dyn_groups) = if stable_dyn {
+                        self.dyn_coercion_lifetimes(init, ty).unwrap_or((ty, None))
+                    } else { (ty, None) };
                     let origin = if stable_dyn {
                         self.dyn_input(init)
                     } else { None };
@@ -3646,8 +3681,8 @@ impl Cx<'_> {
                     if let Some((source, _)) = origin && let Some((loc, _)) = self.lookup(&name) {
                         self.rg.dyn_origins.push((loc, source));
                     }
-                    if fresh_dyn && let Some((loc, _)) = self.lookup(&name) {
-                        self.rg.fresh_dyn_locals.push(loc);
+                    if let Some(groups) = dyn_groups && origin.is_none() && let Some((loc, _)) = self.lookup(&name) {
+                        self.rg.dyn_inference_groups.push((loc, groups));
                     }
                     if opaque_once {
                         if let Some((loc, _)) = self.lookup(&name) { self.bk.opaque_once.push(loc); }
@@ -4928,7 +4963,7 @@ fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::typ
     let bounded = r.outlives.iter().any(|&(a, b)| a == code || b == code);
     if bounded && !cx.rg_on() { return false; }
     let local = |idx: usize| cx.dyn_input(args.get(idx.checked_sub(skip)?)?).map(|l| l.0);
-    let is_fresh = |idx| local(idx).is_some_and(|origin| cx.rg.fresh_dyn_locals.contains(&origin));
+    let is_fresh = |idx| local(idx).is_some_and(|origin| cx.dyn_inference_groups(origin).is_some());
     let mut fixed = local(slot).filter(|_| !is_fresh(slot)).map(|origin| (origin, position));
     for (idx, slots) in r.slots.iter().take(sig.params.len()).enumerate() {
         let mut i = 0;

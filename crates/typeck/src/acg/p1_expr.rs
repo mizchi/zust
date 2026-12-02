@@ -1179,7 +1179,7 @@ impl Cx<'_> {
         })?;
         if let Some(want @ (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))) = expected
             && t != want && matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
-            && self.elided_dyn_instance(t, want) && self.dyn_coercion_lifetimes(e, t).is_some_and(|(actual, fresh)| fresh || actual == want)
+            && self.inferred_dyn_coercion_matches(e, t, want)
         {
             return Ok((v, want));
         }

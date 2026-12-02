@@ -160,8 +160,9 @@ fn empty_st() -> &'static RgSt {
 /// What the region check of a function tracks (Rg::st)
 #[derive(Default)]
 pub struct RgSt {
-    /// Immutable local trait objects made from an impl that accepts arbitrary trait lifetimes.
-    pub fresh_dyn_locals: Vec<Loc>,
+    /// Inferred trait lifetimes of stable local values. Each slot names the first
+    /// slot in the same equality group of the selected impl.
+    pub dyn_inference_groups: Vec<(Loc, Vec<usize>)>,
     /// Immutable copies of trait objects and the original place carrying their trait arguments.
     pub dyn_origins: Vec<(Loc, Loc)>,
     /// Fixed unnamed trait arguments of local values, by their position in the trait.
@@ -5266,8 +5267,11 @@ impl Cx<'_> {
                 let reused = arguments.iter().filter(|&&(_, candidate, _)| candidate == name).count() > 1
                     || rs.slots.iter().take(sig.params.len()).enumerate().any(|(other, slots)| other != index && slots.contains(&code_u8));
                 let bounded = rs.outlives.iter().any(|&(a, b)| a == code_u8 || b == code_u8);
-                if !result.contains(&code_u8) && !reused && !bounded { continue; }
                 let loc = local.map(|l| l.0);
+                let groups = loc.and_then(|l| self.dyn_inference_groups(l));
+                if !result.contains(&code_u8) && !reused && !bounded && groups.is_none() { continue; }
+                let inferred = groups.is_some();
+                let pos = groups.and_then(|g| g.get(pos)).copied().unwrap_or(pos);
                 let fixed = match given {
                     "'static" => Some(STATIC),
                     "'_" => None,
@@ -5276,7 +5280,7 @@ impl Cx<'_> {
                 let cached = loc.and_then(|loc| self.rg.dyn_lifetimes.iter().find(|&&(l, p, _)| l == loc && p == pos).map(|x| x.2));
                 let actual = fixed.or(cached).unwrap_or_else(|| {
                     let v = self.rg.var();
-                    if !loc.is_some_and(|l| self.rg.fresh_dyn_locals.contains(&l)) {
+                    if !inferred {
                         self.rg.univ.push((v, "'_".into()));
                         // Only a reference origin ties the unnamed trait argument to its
                         // outer borrow. A box's first slot is its object bound, often static.
