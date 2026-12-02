@@ -1115,6 +1115,21 @@ fn unsafe_attributes() {
 }
 
 #[test]
+fn crate_only_outer_attribute_lint() {
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let error = |line| Some((line, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![crate_name]`".to_string()));
+    assert_eq!(check("#![deny(unused)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
+    assert_eq!(check("#[deny(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"]\n#[allow(unused_attributes)]\nfn main() {}"), None);
+    assert_eq!(check("#[crate_name = \"example\"]\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#![crate_name = \"example\"]\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg(any())]\n#[crate_name = \"example\"]\nfn disabled() {}\nfn main() {}"), None);
+}
+
+#[test]
 fn proc_macro_attributes_outside_a_proc_macro_crate() {
     // (a proc macro's attribute in a crate that is not `proc-macro`, as rustc 1.100 reports it: on a fn, the crate
     // type; on another item, the item's kind. A comment that names the crate type does not make the crate one)

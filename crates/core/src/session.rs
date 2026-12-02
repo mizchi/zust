@@ -6065,16 +6065,18 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     let inner: Vec<(&str, &str)> = inner_at.iter().map(|&(_, n, inp)| (n, inp)).collect();
     // (`#![crate_type = "proc-macro"]`)
     let proc_macro_crate = inner.iter().any(|&(n, inp)| n == "crate_type" && crate::cfg::blank_comments(inp).trim().strip_prefix('=').and_then(str_value).is_some_and(|v| v == "proc-macro"));
+    let lint_level = |n, inp: &str, names: &[&str]| {
+        if !matches!(n, "deny" | "forbid" | "warn" | "allow" | "expect") {
+            return None;
+        }
+        let list = inp.trim().strip_prefix('(')?.strip_suffix(')')?;
+        attr_entries(list).iter().any(|e| names.contains(&e.trim())).then_some(n)
+    };
     // (a lint's level at the crate: the last of its inner attributes that names it, or a group of it)
     let crate_level = |names: &[&str]| -> Option<&str> {
         let mut level = None;
         for &(n, inp) in &inner {
-            if matches!(n, "deny" | "forbid" | "warn" | "allow" | "expect") {
-                let list = inp.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or("");
-                if attr_entries(list).iter().any(|e| names.contains(&e.trim())) {
-                    level = Some(n);
-                }
-            }
+            level = lint_level(n, inp, names).or(level);
         }
         level
     };
@@ -6093,7 +6095,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     };
     let outside_unsafe_denied = edition >= 2024 || matches!(crate_level(&["unsafe_attr_outside_unsafe", "rust_2024_compatibility"]), Some("deny" | "forbid")) && !lowered();
     // (`unused_attributes` denied at the crate, by itself or a group)
-    let unused_attributes_denied = matches!(crate_level(&["unused_attributes", "unused", "warnings"]), Some("deny" | "forbid"));
+    let unused_lints = ["unused_attributes", "unused", "warnings"];
+    let unused_attributes_level = crate_level(&unused_lints);
+    let unused_attributes_denied = matches!(unused_attributes_level, Some("deny" | "forbid"));
     // (a `macro_rules!`'s attributes, read from the file as written: expansion takes the definition out of the items.
     // Those `unused_attributes` reports there, where the crate denies it)
     if unused_attributes_denied && src0.contains("macro_rules!") {
@@ -6167,8 +6171,24 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
             continue;
         }
         let attrs = leading(text);
+        let item_unused_attributes_level = || {
+            let mut level = unused_attributes_level;
+            for &(_, n, inp) in &attrs {
+                if level == Some("forbid") {
+                    break;
+                }
+                level = lint_level(n, inp, &unused_lints).or(level);
+            }
+            level
+        };
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
+            // (an outer spelling of a crate-only attribute is an unused_attributes lint)
+            if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit" | "windows_subsystem" | "no_std" | "no_main" | "no_builtins")
+                && matches!(item_unused_attributes_level(), Some("deny" | "forbid"))
+            {
+                return Some(format!("{}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`", line()));
+            }
             // (`#[test]` on what is no free fn, `--test` or not, at the attribute: rustc's test macro; a macro call's is
             // a warning)
             if name == "test" && input.trim().is_empty() && !test_target(text, it.kind) {
