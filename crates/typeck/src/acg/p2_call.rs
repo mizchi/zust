@@ -5478,6 +5478,15 @@ impl Cx<'_> {
         if let Some(tf) = turbofish.filter(|tf| tf.iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
             self.lifetime_args(&sig0, tf, recv.is_some())?;
         }
+        // (E0107: type arguments for a method of the program's without generic parameters, of its own or its impl's:
+        // `b.a::<'_, T>()` of `fn a(&self)` (lifetimes/late-bound-lifetime-parameters-60622.rs))
+        if let (Some(tf), Some(_), true, true) = (turbofish, recv, self.user_code, sig0.generics.is_empty()) {
+            let n = tf.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).count();
+            if n > 0 && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
+                let (a, was) = if n == 1 { ("argument", "was") } else { ("arguments", "were") };
+                return err(span, format!("method takes 0 generic arguments but {n} generic {a} {was} supplied (E0107)"));
+            }
+        }
         // (a callee that requires 'static (`fn f<T: 'static>`, `&'static T`): checked from its arguments on
         // (`f(&g())`: the temporary))
         // (or whose bounds are of traits an impl of which has regions to relate: the trait obligations they make)

@@ -8752,6 +8752,19 @@ fn part111_trait_object_bindings_against_their_traits_bounds() {
 }
 
 #[test]
+fn part111_bindings_to_impl_trait_and_late_bound_method_arguments() {
+    // (`Output = impl IntoIterator<..>` in a trait object is a binding, not an associated type bound
+    // (impl-trait/in-trait/late-bound-in-object-assocty.rs); a method's `&self` lifetime is late-bound, so `b.a::<'_>()`
+    // is the late_bound_lifetime_arguments lint, not E0107, and a type argument for it is E0107 (in a generic fn
+    // nothing calls too, lifetimes/late-bound-lifetime-parameters-60622.rs), each as rustc 1.97)
+    errors_at("trait Test {\n    fn foo<'a>(&'a self) -> Box<dyn Iterator<Item = impl Copy>> {\n        Box::new([1u8].into_iter())\n    }\n}\nfn main() {}\n", &[], "binding to impl Trait in dyn");
+    let b = "struct B;\nimpl B {\n    fn a(&self) {}\n}\n";
+    errors_at(&format!("{b}fn main() {{\n    B.a::<'_>();\n}}\n"), &[], "late-bound lifetime argument");
+    errors_at(&format!("{b}fn main() {{\n    B.a::<u8>();\n}}\n"), &[(6, "(E0107)")], "type argument");
+    errors_at(&format!("{b}fn f<T>(b: &B) {{\n    b.a::<'_, T>();\n}}\nfn main() {{}}\n"), &[(6, "(E0107)")], "type argument in an uncalled generic fn");
+}
+
+#[test]
 fn part111_shorthand_of_a_bound_with_bindings() {
     // (`T::G` in a signature with `T: for<'r> X<'r, G = u8>`: the binding does not say which 'r the trait's argument
     // is, E0212 as without it; a binder that the trait's arguments do not name is no error, each as rustc 1.97)

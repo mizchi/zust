@@ -11199,7 +11199,9 @@ fn syn_has_assoc(t: &TySyn) -> bool {
 /// the others are late-bound (an unused one too), and so is every elided lifetime of the parameters (`&self`,
 /// `_: &u8`). Lifetime arguments may be written (`f::<'a>()`) only when none is late-bound
 pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
-    let Some(r) = sig.regions.as_deref() else { return (0, false) };
+    // (no regions read: an elided reference among the parameters is a late-bound lifetime of its own, `fn a(&self)`'s
+    // (lifetimes/late-bound-lifetime-parameters-60622.rs))
+    let Some(r) = sig.regions.as_deref() else { return (0, sig.params.iter().any(|p| matches!(p, Ty::Ref(..)))) };
     let np = r.slots.len().saturating_sub(1);
     let (ins, out) = r.slots.split_at(np.min(r.slots.len()));
     if ins.iter().flatten().any(|&c| c == crate::types::R_ELIDED || c == crate::types::R_ELIDED_ADT) {
