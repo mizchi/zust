@@ -8594,6 +8594,22 @@ fn trait_object_coercions_infer_omitted_adt_lifetime_arguments() {
 }
 
 #[test]
+fn trait_object_coercions_keep_concrete_block_regions() {
+    let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
+    let plain = format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = {{ s }}; x }}\nfn main() {{}}");
+    errors_at(&plain, &[], "a block tail supplies the region of its concrete value");
+    let shadow = format!("{header}fn f<'o, 'a, 'b>(s: &'o S<'a>, other: &'o S<'b>) -> &'o dyn T<'b> {{ let x: &dyn T = {{ let s = other; {{ s }} }}; x }}\nfn main() {{}}");
+    errors_at(&shadow, &[], "the recorded tail refers to the shadowing local");
+    let bad = shadow.replace("dyn T<'b>", "dyn T<'a>");
+    errors_at(&bad, &[(2, "")], "the outer local's region does not determine the block's result");
+    let branch = format!("{header}fn f<'o, 'a: 'b, 'b>(go: bool, a: &'o S<'a>, b: &'o S<'b>) -> &'o dyn T<'b> {{ let x: &dyn T = if go {{ a }} else {{ b }}; x }}\nfn main() {{}}");
+    errors_at(&branch, &[], "a branch may shorten to a lifetime shared by both values");
+    errors_at(&branch.replace("'a: 'b", "'a"), &[(2, "lifetime may not live long enough")], "every branch constrains the result's lifetime");
+    let matched = branch.replace("if go { a } else { b }", "match go { true => a, false => b }");
+    errors_at(&matched, &[], "match arms also supply the region of their concrete values");
+}
+
+#[test]
 fn trait_object_coercions_keep_concrete_call_result_regions() {
     let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\nfn get<'o, 'a>(s: &'o S<'a>) -> &'o S<'a> { s }\n";
     let good = format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = get(s); x }}\nfn main() {{}}");

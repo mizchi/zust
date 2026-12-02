@@ -2196,6 +2196,10 @@ impl Cx<'_> {
                 Expr::Field(..) | Expr::Index(..) => self.rt_place(source).map(|(ty, regions, _)| {
                     (ty, regions, usize::from(matches!(ty, Ty::Ref(..))))
                 }),
+                // Branch and block tails are saved with their bindings still in scope.
+                Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..) => self.rt_expr(source).map(|(ty, regions)| {
+                    (ty, regions, usize::from(matches!(ty, Ty::Ref(..))))
+                }),
                 _ if call => self.rg.calls.get(&(source as *const Expr as usize)).map(|(ty, regions)| {
                     (*ty, regions.clone(), usize::from(matches!(*ty, Ty::Ref(..))))
                 }),
@@ -4026,12 +4030,8 @@ impl Cx<'_> {
                     if t != ty && (self.hr_dyn_subtype(t, ty) || self.hr_dyn_instance(t, ty, value_pos(init))) {
                         t = ty;
                     }
-                    // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
-                    self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
-                    self.bk.mut_next = pat_mut(pat);
-                    let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
-                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
-                    let stable_dyn = (dyn_owner_object(self.prog, ty).is_some()
+                    let written_dyn = dyn_owner_object(self.prog, ty);
+                    let stable_dyn = (written_dyn.is_some()
                         || !self.rg.dyn_inference_groups.is_empty()
                             && matches!(ty, Ty::Box(inner) if boxes_to_dyn(*inner)))
                         && match pat_mut(pat) {
@@ -4039,6 +4039,23 @@ impl Cx<'_> {
                             Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
                             None => false,
                         };
+                    let ty = if t != ty && stable_dyn && self.elided_dyn_instance(ty, t)
+                        && let Some((Ty::Dyn(written), Ty::Dyn(inferred))) = written_dyn.zip(dyn_owner_object(self.prog, t))
+                        && {
+                            let (_, written_send, written_sync) = crate::types::dyn_autos(written);
+                            let (_, inferred_send, inferred_sync) = crate::types::dyn_autos(inferred);
+                            (written_send, written_sync) == (inferred_send, inferred_sync)
+                        }
+                    {
+                        t
+                    } else {
+                        ty
+                    };
+                    // (a block's value is its tail's: rustc points there, `let _: ! = { 'a: while break 'a {} };`)
+                    self.same(SP, t, ty).map_err(|m| self.at(value_pos(init), m))?;
+                    self.bk.mut_next = pat_mut(pat);
+                    let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
+                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
                     let coercion = stable_dyn.then(|| self.dyn_coercion_lifetimes(init, ty)).flatten();
                     let ty = coercion.as_ref().map_or(ty, |c| c.ty);
                     let origin = if stable_dyn {
