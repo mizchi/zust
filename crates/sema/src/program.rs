@@ -660,6 +660,10 @@ pub struct Program {
     /// the names the program's `use` declarations write (fn bodies' too): a value of one is imported, not undeclared,
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
+    /// std's free fns the program's top-level `use`s bring in by their names, with their module: `use
+    /// std::fs::{read_link, read_to_string};` gives (read_link, fs) and (read_to_string, fs), so a call of the bare
+    /// name is `fs::read_to_string`'s (iana-time-zone)
+    pub std_fn_imports: Vec<(String, String)>,
     /// the fmt traits the program's `use` declarations import (fn bodies' too; of the whole program, not each
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
@@ -1947,6 +1951,7 @@ impl Program {
             ambiguous_methods: FxMap::default(),
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
+            std_fn_imports: vec![],
             fmt_imports: 0,
             borrow_imported: false,
             impl_selfs: FxMap::default(),
@@ -11629,6 +11634,17 @@ impl Program {
                 return Some(id);
             }
         }
+        // (a bare name a `use std::fs::{..}` / `use std::env::..` brought in: its module's)
+        if n == 1 && !p.global && !p.segs[0].args {
+            if let Some((_, m)) = self.std_fn_imports.iter().find(|(f, _)| *f == p.segs[0].name) {
+                let mut q = p.clone();
+                q.segs.insert(0, q.segs[0].clone());
+                q.segs[0].name = m.clone();
+                if let Some(r) = self.fn_by_p_inner(&q, self_sid) {
+                    return Some(r);
+                }
+            }
+        }
         let q = self.strip_mods_p(p)?;
         self.fn_by_p_inner(&q, self_sid)
     }
@@ -11681,6 +11697,7 @@ impl Program {
         if n >= 2 {
             let core = match (name(n - 2), name(n - 1)) {
                 ("fs", "read_to_string") => Some("__exr_fs_read_to_string"),
+                ("fs", "read_link") => Some("__exr_fs_read_link"),
                 ("fs", "read") => Some("__exr_fs_read"),
                 ("fs", "write") => Some("__exr_fs_write"),
                 ("env", "args") => Some("__exr_env_args"),

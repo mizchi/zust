@@ -2934,18 +2934,29 @@ impl String {
         __core_forget(self);
         unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
     }
-    pub fn replace_range(&mut self, r: Range<usize>, with: &str) {
+    // (any range of usize, `s.replace_range(..n, "")` too (iana-time-zone))
+    pub fn replace_range<R: RangeBounds<usize>>(&mut self, r: R, with: &str) {
         let b = self.as_bytes();
-        if r.start > r.end || r.end > b.len() {
-            panic!("range end index {} out of range for slice of length {}", r.end, b.len());
+        let start = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let end = match r.end_bound() {
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => b.len(),
+        };
+        if start > end || end > b.len() {
+            panic!("range end index {} out of range for slice of length {}", end, b.len());
         }
-        if (r.start < b.len() && (b[r.start] & 0xC0) == 0x80) || (r.end < b.len() && (b[r.end] & 0xC0) == 0x80) {
+        if (start < b.len() && (b[start] & 0xC0) == 0x80) || (end < b.len() && (b[end] & 0xC0) == 0x80) {
             panic!("assertion failed: self.is_char_boundary(n)");
         }
-        let mut v: Vec<u8> = Vec::with_capacity(b.len() - (r.end - r.start) + with.len());
-        v.extend_from_slice(&b[..r.start]);
+        let mut v: Vec<u8> = Vec::with_capacity(b.len() - (end - start) + with.len());
+        v.extend_from_slice(&b[..start]);
         v.extend_from_slice(with.as_bytes());
-        v.extend_from_slice(&b[r.end..]);
+        v.extend_from_slice(&b[end..]);
         self.vec = v;
     }
     // (`s.drain(a..b)`: the range's chars, taken out of the string now; the string is borrowed while the Drain
@@ -8999,6 +9010,13 @@ impl PathBuf {
     }
 }
 
+// (`os_string.into_string()`: OsString is the prelude's String, UTF-8 already)
+impl String {
+    pub fn into_string(self) -> Result<String, String> {
+        Ok(self)
+    }
+}
+
 impl Deref for PathBuf {
     type Target = str;
     fn deref(&self) -> &str {
@@ -9058,6 +9076,26 @@ impl __AsBytes for PathBuf {
 // `Path::new(s)`: 同じ文字列
 pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
     p.__as_path_str()
+}
+
+unsafe extern "C" {
+    #[link_name = "readlink"]
+    fn __exr_readlink(path: *const u8, buf: *mut u8, n: usize) -> isize;
+}
+
+// `fs::read_link(p)`: the link's target, as a PathBuf (a target past 4096 bytes is cut, as the buffer)
+pub fn __exr_fs_read_link<P>(path: P) -> Result<PathBuf, IoError> {
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    let mut buf: Vec<u8> = vec![0u8; 4096];
+    let n = unsafe { __exr_readlink(c.as_ptr(), buf.as_mut_ptr(), 4096) };
+    if n < 0 {
+        return Err(IoError::last_os_error());
+    }
+    buf.truncate(n as usize);
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(PathBuf { s }),
+        Err(_) => Err(IoError { code: -1, os: false, cx: 0 }),
+    }
 }
 
 pub fn __exr_fs_remove_file<P>(path: P) -> Result<(), IoError> {

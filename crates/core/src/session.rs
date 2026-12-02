@@ -2672,6 +2672,25 @@ impl Session {
         }
         prog.opt = self.opts.opt;
         resolve_opaque(&mut prog, &src, &items)?;
+        // (std's free fns the top-level `use`s bring in by name: `use std::fs::{read_link, read_to_string};`)
+        for it in &items[..user] {
+            let text = src.get(it.start..it.end).unwrap_or("").trim_start();
+            let text = text.strip_prefix("pub ").unwrap_or(text);
+            let Some(rest) = text.strip_prefix("use ") else { continue };
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            for m in ["fs", "env"] {
+                let Some(list) = ["std::", "core::"].iter().find_map(|k| rest.strip_prefix(k)).and_then(|r| r.strip_prefix(m)).and_then(|r| r.strip_prefix("::")) else { continue };
+                let list = list.trim_end().trim_end_matches(';').trim();
+                let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
+                for name in list.split(',').map(str::trim) {
+                    // (not a renamed one, `read as r`, nor a module or a type)
+                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && name != "self" {
+                        prog.std_fn_imports.push((name.to_string(), m.to_string()));
+                    }
+                }
+            }
+        }
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
         // `use` keyword's to its `;`)
         // (one search of the source first: most programs have no `use`)
