@@ -1177,18 +1177,27 @@ impl Cx<'_> {
             };
             self.at(err_pos(e), m)
         })?;
-        if let (Ty::Struct(got), Some(want @ Ty::Struct(dest))) = (t, expected)
-            && got != dest && !self.rg.dyn_tuples.is_empty() && self.inferred_dyn_tuple_matches(e, got, dest, value_pos(e))
-        {
-            return Ok((v, want));
-        }
-        if let Some(want) = expected
-            && super::dyn_owner_object(self.prog, want).is_some()
-            && super::dyn_owner_object(self.prog, t).is_some()
-            && t != want
-            && self.inferred_dyn_coercion_matches(e, t, want)
-        {
-            return Ok((v, want));
+        if let Some(want) = expected {
+            let dyn_mismatch = match (t, want) {
+                (Ty::Struct(got), Ty::Struct(dest)) if got != dest => {
+                    if !self.rg.dyn_tuples.is_empty()
+                        && self.inferred_dyn_tuple_matches(e, got, dest, value_pos(e))
+                    {
+                        return Ok((v, want));
+                    }
+                    super::dyn_owner_object(self.prog, t).is_some()
+                        && super::dyn_owner_object(self.prog, want).is_some()
+                }
+                (Ty::Ref(_, Ty::Dyn(_)), Ty::Ref(_, Ty::Dyn(_)))
+                | (Ty::Ptr(_, Ty::Dyn(_)), Ty::Ptr(_, Ty::Dyn(_))) => t != want,
+                (Ty::Box(got), Ty::Box(dest)) => {
+                    super::boxes_to_dyn(*got) && super::boxes_to_dyn(*dest) && got != dest
+                }
+                _ => false,
+            };
+            if dyn_mismatch && self.inferred_dyn_coercion_matches(e, t, want) {
+                return Ok((v, want));
+            }
         }
         // `&Box<T>` → `&T` (deref coercion: `e = x;` with x: &Box<Expr>)
         if let (Some(want @ Ty::Ref(m2, we)), Some(val), Ty::Ref(m1, Ty::Box(bi))) = (expected, v, t) {

@@ -8539,6 +8539,18 @@ fn part105_trait_objects_eliding_the_callees_lifetimes() {
 }
 
 #[test]
+fn nested_boxes_preserve_elided_dyn_lifetimes() {
+    let head = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\n";
+    errors_at(&format!("{head}fn f<'a>() -> Box<dyn T<'a>> {{ let inner: Box<dyn T> = Box::new(S); inner }}\nfn main() {{}}"), &[], "a Box constructor preserves inference of its object arguments");
+    errors_at(&format!("{head}fn f<'a>() -> Box<Box<dyn T<'a>>> {{ let inner: Box<dyn T> = Box::new(S); let outer = Box::new(inner); outer }}\nfn main() {{}}"), &[], "a nested Box local retains the inner object's origin");
+    errors_at(&format!("{head}fn f<'a>() -> Box<Box<Box<dyn T<'a>>>> {{ let inner: Box<dyn T> = Box::new(S); Box::new(Box::new(inner)) }}\nfn main() {{}}"), &[], "nested Box expressions retain the inner object's origin");
+    errors_at(&format!("{head}fn f<'a>(x: Box<Box<dyn T<'a>>>) -> Box<Box<dyn T<'static>>> {{ x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a fixed input can not change the inner trait argument");
+
+    let pair = "trait P<'a, 'b> {} struct S; impl<'a> P<'a, 'a> for S {}\n";
+    errors_at(&format!("{pair}fn f<'a, 'b>() -> Box<Box<dyn P<'a, 'b>>> {{ let inner: Box<dyn P> = Box::new(S); let outer = Box::new(inner); outer }}\nfn main() {{}}"), &[(2, "mismatched types")], "nested boxes cannot split one inferred lifetime into two");
+}
+
+#[test]
 fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
     let repeated = concat!(
         "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n",

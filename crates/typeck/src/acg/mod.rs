@@ -1928,11 +1928,20 @@ impl Cx<'_> {
             }
         }
         let reborrowed = |ty| match reborrow {
-            Some(mutable) => dyn_owner_object(self.prog, ty).map(|inner| Ty::Ref(mutable, intern(inner))),
+            Some(mutable) => {
+                let inner = dyn_owner_inner(self.prog, ty)?;
+                boxes_to_dyn(inner).then(|| Ty::Ref(mutable, intern(inner)))
+            }
             None => Some(ty),
         };
         if let Expr::Call(callee, args) = e && blocks.is_empty() {
-            let (origin, ty) = self.dyn_call_origin(callee, args)?;
+            let forwarded = self.dyn_call_origin(callee, args).or_else(|| {
+                let [value] = args.as_slice() else { return None; };
+                if !p2_call::is_box_new(e) || self.callee(callee).is_some() { return None; }
+                let (origin, ty) = self.dyn_input(value)?;
+                Some((origin, Ty::Box(intern(ty))))
+            });
+            let (origin, ty) = forwarded?;
             return Some((origin, reborrowed(ty)?));
         }
         if let Expr::Field(base, index, _) = e && blocks.is_empty() {
@@ -1947,7 +1956,11 @@ impl Cx<'_> {
             Stmt::Expr(..) => false,
         })) { return None; }
         let (loc, ty) = self.lookup(name)?;
-        dyn_owner_object(self.prog, ty)?;
+        if dyn_owner_object(self.prog, ty).is_none()
+            && !matches!(ty, Ty::Box(inner) if boxes_to_dyn(*inner))
+        {
+            return None;
+        }
         let ty = reborrowed(ty)?;
         let root = self.rg.dyn_origins.iter().find(|(copy, _)| *copy == loc).map_or(loc, |&(_, root)| root);
         Some((root, ty))
@@ -2154,6 +2167,14 @@ impl Cx<'_> {
     /// Determine which trait arguments a concrete coercion can infer and record
     /// the selected impl's requirements on those choices.
     fn dyn_coercion_lifetimes(&self, e: &Expr, target: Ty) -> Option<DynCoercion> {
+        let expr = strip_paren(e);
+        let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
+        if !self.rg.dyn_inference_groups.is_empty()
+            && let Some((root, _)) = self.dyn_input(source)
+            && let Some(groups) = self.dyn_inference_groups(root)
+        {
+            return Some(DynCoercion { ty: target, groups: Some(groups.to_vec()), bounds: vec![] });
+        }
         let Ty::Dyn(obj) = dyn_owner_inner(self.prog, target)? else { return None };
         let Some((name, args)) = dyn_type_arguments(crate::types::dyn_autos(obj).0) else { return None };
         let (lifetimes, types) = args.split_at(args.iter().take_while(|l| l.starts_with('\'')).count());
@@ -2162,15 +2183,10 @@ impl Cx<'_> {
         if segments.clone().any(|part| part.is_empty() || !part.chars().all(|c| c == '_' || c.is_alphanumeric())) { return None; }
         // The solver indexes the last segment of the resolved (possibly flattened) trait path.
         let trait_name = segments.last()?;
-        let expr = strip_paren(e);
-        let source = match expr { Expr::Cast(x, _) => strip_paren(x), _ => expr };
         let local = match source {
             Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)),
             _ => None,
         };
-        if let Some((root, _)) = self.dyn_input(source) && let Some(groups) = self.dyn_inference_groups(root) {
-            return Some(DynCoercion { ty: target, groups: Some(groups.to_vec()), bounds: vec![] });
-        }
         // The inferred expression type may already include the destination coercion.
         let source_ty = local.map(|(_, t)| t).or_else(|| self.peek(source));
         let concrete = source_ty.filter(|&ty| same_dyn_owner(self.prog, target, ty)
@@ -2181,7 +2197,11 @@ impl Cx<'_> {
                 // in inference. Their sole argument is the original concrete value.
                 let Expr::Call(path, args) = source else { return None; };
                 let [value] = args.as_slice() else { return None; };
-                let (callee, _) = self.callee(path)?;
+                let resolved = self.callee(path);
+                if resolved.is_none() && matches!(target, Ty::Box(_)) && p2_call::is_box_new(source) {
+                    return self.peek(value);
+                }
+                let (callee, _) = resolved?;
                 let prog = self.prog;
                 let item = prog.item_of.get(callee as usize).copied().flatten()?;
                 let sig = prog.sigs.get(callee as usize)?;
@@ -3887,7 +3907,9 @@ impl Cx<'_> {
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
                     let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
-                    let stable_dyn = dyn_owner_object(self.prog, ty).is_some()
+                    let stable_dyn = (dyn_owner_object(self.prog, ty).is_some()
+                        || !self.rg.dyn_inference_groups.is_empty()
+                            && matches!(ty, Ty::Box(inner) if boxes_to_dyn(*inner)))
                         && match pat_mut(pat) {
                             Some(false) => true,
                             Some(true) => !dyn_local_may_change(&blk.stmts[i + 1..], &name),
@@ -5112,6 +5134,14 @@ fn dyn_owner_object(prog: &crate::program::Program, ty: Ty) -> Option<Ty> {
         }
         _ => None,
     }
+}
+
+/// Whether repeated owned boxes lead to a trait object.
+fn boxes_to_dyn(mut ty: Ty) -> bool {
+    while let Ty::Box(inner) = ty {
+        ty = *inner;
+    }
+    matches!(ty, Ty::Dyn(_))
 }
 
 fn same_dyn_owner(prog: &crate::program::Program, a: Ty, b: Ty) -> bool {

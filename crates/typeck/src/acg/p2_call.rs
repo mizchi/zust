@@ -8281,7 +8281,7 @@ pub(crate) fn is_float_lit(e: &Expr) -> bool {
 }
 
 /// `Box::new(..)` (also `std::boxed::Box::new(..)`), in parentheses or not
-fn is_box_new(e: &Expr) -> bool {
+pub(super) fn is_box_new(e: &Expr) -> bool {
     match e {
         Expr::Paren(x) => is_box_new(x),
         Expr::Call(f, _) => matches!(&**f, Expr::Path(None, p) if p.segs.len() >= 2 && p.segs[p.segs.len() - 2].name == "Box" && p.segs[p.segs.len() - 1].name == "new"),
