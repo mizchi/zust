@@ -19143,6 +19143,41 @@ fn adt_generic_bounds(text: &str) -> Option<Vec<(String, Vec<String>)>> {
     Some(out)
 }
 
+/// A bound's text without its associated type bindings and bounds: `X<'r, G = &'r u8>` as `X<'r>`
+fn without_bindings(b: &str) -> String {
+    let Some(open) = b.find('<') else { return b.to_string() };
+    let Some(inner) = b[open + 1..].trim_end().strip_suffix('>') else { return b.to_string() };
+    let (mut args, mut depth, mut start) = (vec![], 0i32, 0);
+    let bytes = inner.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' | b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    // (`G = ..`, `G<'b> = ..` and `G: Copy`, not `==` nor a path's `::`)
+    let binding = |a: &str| {
+        let a = a.trim();
+        let n = a.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(a.len());
+        let rest = a[n..].trim_start();
+        let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
+        n > 0 && ((rest.starts_with('=') && !rest.starts_with("==")) || (rest.starts_with(':') && !rest.starts_with("::")))
+    };
+    let kept: Vec<&str> = args.into_iter().filter(|a| !binding(a)).map(str::trim).filter(|a| !a.is_empty()).collect();
+    if kept.is_empty() {
+        b[..open].trim_end().to_string()
+    } else {
+        format!("{}<{}>", b[..open].trim_end(), kept.join(", "))
+    }
+}
+
 /// hr_assoc_error's judgement of the shorthands `found` of one item: generics, its parameters' bounds; binders, the
 /// lifetimes its `for<..>` declare; text, where the projections are written (from the item's start)
 #[allow(clippy::too_many_arguments)]
@@ -19157,7 +19192,15 @@ fn hr_assoc_found(prog: &Program, found: Vec<(&str, &str)>, generics: &[(String,
                 continue;
             }
             // (nor a binding's lifetimes, which are of a projection, not of the trait's arguments:
-            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs)
+            // `T: for<'b> Fun<F<'b> = T>` with `T::F<'a>`, generic-associated-types/issue-68648-1.rs; the trait's
+            // arguments beside a binding are, `T: for<'r> X<'r, G = u8>`)
+            let args_only;
+            let b = if b.contains('=') {
+                args_only = without_bindings(b);
+                args_only.as_str()
+            } else {
+                b.as_str()
+            };
             let nested = b.contains("for") || b.contains("fn") || b.contains('(') || b.contains('=');
             let bound = !nested && b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w.len() > 1 && w.starts_with('\'') && binders.contains(&w));
             if bound {

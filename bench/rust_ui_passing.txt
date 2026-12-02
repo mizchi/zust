@@ -208,6 +208,7 @@ compile-fail	associated-type-bounds/suggest-removing-impl.rs
 check-pass	associated-type-bounds/supertrait-referencing-self.rs
 check-pass	associated-type-bounds/supertrait-referencing.rs
 check-pass	associated-type-bounds/supertrait-where-referencing-self.rs
+check-pass	associated-type-bounds/trait-params.rs
 check-pass	associated-type-bounds/traits-assoc-anonymized.rs
 check-pass	associated-type-bounds/traits-assoc-type-macros.rs
 check-pass	associated-type-bounds/type-alias.rs
@@ -3679,6 +3680,7 @@ check-pass	impl-trait/in-trait/early.rs
 compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
 check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
+check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
 check-pass	impl-trait/in-trait/lifetime-in-associated-trait-bound.rs
 compile-fail	impl-trait/in-trait/mismatched-where-clauses.rs
 compile-fail	impl-trait/in-trait/missing-lt-outlives-in-rpitit-114274.rs
@@ -8142,6 +8144,7 @@ compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
+compile-fail	suggestions/move-generic-to-trait-in-method-with-params.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_discontinuous_arities.rs
 compile-fail	suggestions/mut-ref-reassignment.rs
@@ -8409,7 +8412,11 @@ compile-fail	traits/associated_type_bound/116464-invalid-assoc-type-suggestion-i
 compile-fail	traits/associated_type_bound/assoc-type-bounds-with-the-same-name-with-lacking-generic-arg-148121.rs
 check-pass	traits/associated_type_bound/assoc-type-via-another-trait-issue-19479.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-1.rs
+run-pass	traits/associated_type_bound/check-trait-object-bounds-2-ok.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-2.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-4.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-5.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-6.rs
 check-pass	traits/associated_type_bound/hrtb-associated.rs
 check-pass	traits/associated_type_bound/impl-is-shadowed.rs
 check-pass	traits/associated_type_bound/issue-51446.rs

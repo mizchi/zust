@@ -994,7 +994,12 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let is_trait = owner.is_some_and(|o| o.is_trait);
     let preds = {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-        other_preds(&sig.generics, self_ty, &names)
+        let mut ps = other_preds(&sig.generics, self_ty, &names);
+        // (and the header's on its parameters' associated types: the member's environment too)
+        if let Some(o) = owner {
+            ps.extend(o.preds.iter().cloned());
+        }
+        ps
     };
     Ok(SigSyn {
         track_caller: false,
@@ -4012,6 +4017,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         }
     }
     collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
+    hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
     for (t, bs) in &g.preds {
@@ -4198,6 +4204,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         }
     }
     collect_generics(g, &mut sm.impl_generics, Some(&[]))?;
+    hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
     // (E0207: a type parameter must appear in the self type or the trait; a where clause counts too)
@@ -4787,6 +4794,55 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
     }
 }
 
+/// The where clauses of an impl / trait header g on an associated type of one of its type parameters (`A::Item:
+/// Copy`, as an associated type bound `A: Iterator<Item: Copy>` makes them too): `#hdr` entries of
+/// Summary::assoc_bounds, (the type's text, "", ["#hdr", bounds..]), which owner_of gives each member (Owner::preds)
+fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
+    let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
+    for (t, bs) in &g.preds {
+        // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
+        let tr = match t {
+            PTy::Path(None, p) => {
+                let [a, _] = p.segs.as_slice() else { continue };
+                if p.global || p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) {
+                    continue;
+                }
+                String::new()
+            }
+            PTy::Path(Some(q), p) => {
+                let PTy::Path(None, qp) = &**q else { continue };
+                let ([a], [.., tr, x]) = (qp.segs.as_slice(), p.segs.as_slice()) else { continue };
+                if qp.global || !a.args.is_empty() || !param(&a.name) || !x.args.is_empty() || x.fn_args.is_some() {
+                    continue;
+                }
+                tr.name.clone()
+            }
+            _ => continue,
+        };
+        let Ok(names) = bound_names(bs) else { continue };
+        if names.is_empty() {
+            continue;
+        }
+        out.push((crate::parse::ty_text(t), tr, std::iter::once("#hdr".to_string()).chain(names).collect()));
+    }
+}
+
+/// Owner::preds from a header's summary (hdr_assoc_preds)
+fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+    let mut out = vec![];
+    for (t, tr, bs) in &hs.assoc_bounds {
+        if bs.first().is_none_or(|b| b != "#hdr") {
+            continue;
+        }
+        let Ok(f) = crate::parse::parse_file(&format!("type __P = {t};")) else { continue };
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(pt))) = f.items.first().map(|i| &i.kind) else { continue };
+        if let Ok(ts) = tysyn(pt, None) {
+            out.push((ts, tr.clone(), bs[1..].to_vec()));
+        }
+    }
+    out
+}
+
 /// Makes the members' owner from the summary of an impl / trait header (same as driver.rs)
 pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
     match it.kind {
@@ -4800,6 +4856,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
                 generics: hs.impl_generics.clone(),
                 is_trait: false,
                 regions: hs.hdr_regions.clone(),
+                preds: hdr_preds_of(hs),
             })
         }
         LexKind::TraitMember(h) => sums[h as usize].trait_decl.clone().map(|n| Owner {
@@ -4810,6 +4867,7 @@ pub fn owner_of(it: &SrcItem, sums: &[Summary]) -> Option<Owner> {
             trait_args: vec![],
             is_trait: true,
             regions: sums[h as usize].hdr_regions.clone(),
+            preds: hdr_preds_of(&sums[h as usize]),
         }),
         _ => None,
     }

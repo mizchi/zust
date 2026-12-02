@@ -140,7 +140,7 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
         // with late-bound lifetimes (E0794, the late_bound_lifetime_arguments lint), another number of them (E0107))
         || e.ends_with("constant provided when a type was expected (E0747)")
         || e.contains("cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")
-        || (e.ends_with("(E0107)") && e.contains(" lifetime argument"))
+        || (e.ends_with("(E0107)") && (e.contains(" lifetime argument") || e.contains("method takes 0 generic arguments")))
         // (a generic fn passed where a bound gives its parameter a type of every lifetime (`f(data, identity)` with
         // `impl Fn(&T) -> S`): its own type parameter is one type, whatever the caller's are)
         || e.contains("is not general enough (the fn's type parameter is one type for one lifetime")

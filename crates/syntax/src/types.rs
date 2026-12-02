@@ -657,6 +657,10 @@ pub struct Owner {
     pub is_trait: bool,
     /// The header's regions
     pub regions: Option<Box<RImplSyn>>,
+    /// The header's where clauses on its parameters' associated types (`impl<A: Iterator> S<A> where A::Item: Copy`,
+    /// `trait Case<A> where A: Iterator<Item: Copy>`): each member's too, as SigSyn::preds (Summary::assoc_bounds'
+    /// `#hdr` entries)
+    pub preds: Vec<(TySyn, String, Vec<String>)>,
 }
 
 /// The mark of a const generic (put in the place of a bound's name)
