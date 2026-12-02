@@ -4771,6 +4771,27 @@ impl Program {
                 }
             }
         }
+        // (std's `From<X> for Vec<E>`, which zustc's `Vec::from` builds by X's type (vec_from), as a bound:
+        // `R: From<Cow<'a, [u8]>>` with R = Vec<u8> (serde's borrow_cow_bytes), `R: From<&str>`)
+        if let (Ty::Struct(sid), Some(x)) = (t, tr.strip_prefix("From").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))) {
+            let base = self.base_of(sid);
+            if self.structs[base as usize].name == "Vec" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+                if let Some(&e) = self.structs[sid as usize].args.first() {
+                    let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
+                    let x = plain(x);
+                    let en = plain(&self.tn(e));
+                    let u8s = e == Ty::U8;
+                    let fits = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>"), format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")]
+                        .iter()
+                        .any(|f| *f == x)
+                        || (x.starts_with(&format!("[{en};")) || x.starts_with(&format!("&[{en};")))
+                        || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
+                    if fits {
+                        return true;
+                    }
+                }
+            }
+        }
         // (`t: Into<X>` for a type X of the program's: std's `impl<T, U: From<T>> Into<U> for T`, so X's `From<t>`, X
         // itself, or the program's `impl Into<X> for t`; anything else as before)
         if let Some(x) = tr.strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(str::trim) {

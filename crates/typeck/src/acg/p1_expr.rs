@@ -5914,10 +5914,27 @@ impl Cx<'_> {
         // `From` names no argument, so its own signature would take it from x)
         if let (Expr::Path(None, p), [arg], Some(want @ Ty::Struct(sid))) = (strip_paren(func), cargs.as_slice(), expected) {
             let from = p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty());
-            if from && !self.prog.tdb.user.contains("From") {
+            // (a type parameter's placeholder, `R: From<Cow<'a, str>>` (serde's borrow_cow_str): its bound's `from`,
+            // `R::from(x)`, not one of an impl the argument's type picks)
+            if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_some() {
+                if let Some(g) = self.env.params.iter().find(|(_, t)| *t == want).map(|(g, _)| g.clone()) {
+                    let mut gp = path_of(&g);
+                    gp.segs.push(crate::parse::Seg { name: "from".into(), args: vec![], fn_args: None, text: "from".into() });
+                    let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, gp)), vec![arg.clone()]));
+                    return self.expr(ne, expected);
+                }
+            }
+            if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_none() {
                 if let Some(id) = self.prog.method(sid, "from") {
                     let args: [&Expr; 1] = [arg];
                     return self.call_fn(id, None, &args, None, Some(want), SP);
+                }
+                // (into a Vec: std's impls by the argument's type, as `Vec::from(x)`; `From::from(cow)` as a
+                // `Vec<u8>`)
+                if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" && !self.prog.index.contains_key("Vec::from") {
+                    if let Some(ne) = self.vec_from(p.pos, arg, Some(want))? {
+                        return self.expr(ne, expected);
+                    }
                 }
             }
         }

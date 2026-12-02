@@ -8034,6 +8034,35 @@ pub enum __CowStr {
     Owned(String),
 }
 
+// (std's `From<..> for String` beside the inherent `String::from(&str)`: a `char` / `Cow<str>` / `Box<str>` argument
+// (a String's own is the reflexive `From<T> for T`), and the bound `R: From<Cow<'a, str>>` (serde's borrow_cow_str) of a String)
+impl From<&str> for String {
+    fn from(s: &str) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(s);
+        r
+    }
+}
+impl From<char> for String {
+    fn from(c: char) -> String {
+        let mut r = String::new();
+        r.push(c);
+        r
+    }
+}
+impl From<__CowStr> for String {
+    fn from(s: __CowStr) -> String {
+        s.into_owned()
+    }
+}
+impl From<Box<str>> for String {
+    fn from(s: Box<str>) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(&s);
+        r
+    }
+}
+
 impl __CowStr {
     pub fn into_owned(self) -> String {
         match self {

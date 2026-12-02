@@ -348,6 +348,9 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
+                    // String by From / into, not for every `String::from("..")`)
+                    ["impl", "From", .., "for", "String"] => Some("__string_from"),
                     // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
                     ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
                     // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
@@ -2222,7 +2225,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
-    if need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into") {
+    // (and a Vec given as a `From` bound's type, `R::from(x)` / `.map(From::from)` with R = Vec<u8>)
+    if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
         need.extend(["Vec", "with_capacity", "push", "to_vec", "__exr_slice_to_vec", "as_bytes", "into_bytes"]);
     }
     if sc.has("Cow") {
@@ -3169,6 +3173,24 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if !include_from && need.contains("TryLockError") {
             include_from = true;
             op_impls.push("From");
+            changed = true;
+        }
+        // (String's From impls beside its inherent `from(&str)` (gated_impl's `__string_from`): for a program that
+        // converts into a String by From / into, or from a Cow; in the loop, as String can enter `need` late)
+        if !need.contains("__string_from")
+            && need.contains("String")
+            && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From"))
+        {
+            if !include_from {
+                include_from = true;
+                op_impls.push("From");
+            }
+            // (`impl From<__CowStr> for String` brings __CowStr, whose `impl Deref` wants the trait: decided before
+            // the loop for a program that names Cow, not for this one)
+            if !op_impls.contains(&"Deref") {
+                op_impls.push("Deref");
+            }
+            need.extend(["__string_from", "from"]);
             changed = true;
         }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
