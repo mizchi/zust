@@ -5930,7 +5930,7 @@ impl Cx<'_> {
         let Expr::Closure(_, inputs, ret_ann, body, _) = c else { return };
         let prog = self.prog;
         // (its captures' regions that are universal here: the function's own, related as it knows)
-        let (caps, known, lts) = self.rg_capture_codes(cid);
+        let (caps, known, lts, self_tree) = self.rg_capture_codes(cid);
         let any_cap = caps.iter().flatten().flatten().any(|&c| c >= CLO_U || c < CAP_BOUND_END);
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
@@ -6017,7 +6017,7 @@ impl Cx<'_> {
             }
         }
         let mut g = self.insts.lock().unwrap();
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts, self_tree }));
         g.fx_log.push(cid);
     }
 
@@ -6137,11 +6137,11 @@ impl Cx<'_> {
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
-    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>) {
+    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>) {
         let prog = self.prog;
-        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![]) };
+        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None) };
         if !self.rg_on() {
-            return (vec![None; cd.captures.len()], vec![], vec![]);
+            return (vec![None; cd.captures.len()], vec![], vec![], None);
         }
         let mut us: Vec<u32> = vec![];
         let code = |us: &mut Vec<u32>, v: u32| -> u8 {
@@ -6174,6 +6174,11 @@ impl Cx<'_> {
         for (name, &v) in self.rg.lt_names.clone().iter().zip(self.rg.lts.clone().iter()) {
             lts.push((name.clone(), code(&mut us, v)));
         }
+        // (the impl's self type's tree, of the function's regions: `Self { .. }` in the closure)
+        let self_tree = self.rg.self_tree.clone().and_then(|(t, tr)| {
+            let cs: Option<Vec<u8>> = tr.iter().map(|&v| if v == STATIC { Some(R_STATIC) } else if univ.contains(&v) { Some(code(&mut us, v)) } else { None }).collect();
+            cs.map(|cs| (t, cs))
+        });
         let known = self
             .rg
             .known
@@ -6183,7 +6188,7 @@ impl Cx<'_> {
                 Some((CLO_U + i as u8, CLO_U + j as u8))
             })
             .collect();
-        (caps, known, lts)
+        (caps, known, lts, self_tree)
     }
 
     /// A closure's body begins: its parameters' trees and its result's from its region signature; what it
@@ -6310,6 +6315,11 @@ impl Cx<'_> {
             if let Some(u) = rg.univ.iter_mut().find(|u| u.0 == v) {
                 u.1 = n.clone();
             }
+        }
+        // (the function's impl's self type: `Self { .. }` in the closure is of its regions)
+        if let Some((t, cs)) = &clo.self_tree {
+            let tr: RT = cs.iter().map(|&c| reg(&mut rg, c)).collect();
+            rg.self_tree = Some((*t, tr));
         }
         let mut trees = vec![];
         for (i, &(loc, t)) in params.iter().enumerate() {

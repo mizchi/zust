@@ -1190,6 +1190,8 @@ pub struct CloRg {
     pub known: Vec<(u8, u8)>,
     /// The function's named lifetimes (a `let` annotation in the closure names them)
     pub lts: Vec<(String, u8)>,
+    /// The function's impl's self type and its codes (`Self { .. }` in the closure is of it)
+    pub self_tree: Option<(Ty, Vec<u8>)>,
 }
 
 /// Program::prim_picks: a clone of the program starts it afresh
