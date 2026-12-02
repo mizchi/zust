@@ -11722,6 +11722,11 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
     let header = imp_header.filter(|h| !h.trait_lts.is_empty()).zip(ds.regions.as_deref()).filter(|(h, r)| {
         h.trait_lts.len() == r.outer as usize
     });
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MethodRegion {
+        Named(usize),
+        ElidedInput(usize, usize),
+    }
     let mut method_regions = Vec::new();
     let mut pair_method_region = |i, j| {
         if let Some(&(di, mi)) = method_regions.iter().find(|&&(di, mi)| di == i || mi == j) {
@@ -11734,12 +11739,28 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         && dr.slots.iter().any(|slots| slots.contains(&R_DYN_ARGS))
     {
         // References in the signature can share a method lifetime with a trait-object argument.
+        let region = |sig: &FnSig, r: &crate::types::RSigSyn, code, parameter, depth| {
+            let (code, parameter, depth) = if code == R_ELIDED && parameter == sig.params.len() {
+                // A method's elided result uses the lifetime of its borrowed receiver.
+                if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) { return None; }
+                (*r.slots.first()?.first()?, 0, 0)
+            } else {
+                (code, parameter, depth)
+            };
+            if code == R_ELIDED && parameter < sig.params.len() {
+                Some(MethodRegion::ElidedInput(parameter, depth))
+            } else if code >= r.outer && (code as usize) < r.lts.len() {
+                Some(MethodRegion::Named(code as usize))
+            } else {
+                None
+            }
+        };
         let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
         for (i, ((mut dt, mut mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
-            for (&d, &m) in dslots.iter().zip(mslots) {
+            for (depth, (&d, &m)) in dslots.iter().zip(mslots).enumerate() {
                 let (Ty::Ref(_, di), Ty::Ref(_, mi)) = (dt, mt) else { break; };
-                if d >= dr.outer && (d as usize) < dr.lts.len() && m >= mr.outer && (m as usize) < mr.lts.len()
-                    && !pair_method_region(d as usize, m as usize)
+                if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth), region(ms, mr, m, i, depth))
+                    && !pair_method_region(d, m)
                 {
                     return Some(if i < ds.params.len() { format!("p{i}") } else { "r".into() });
                 }
@@ -11782,7 +11803,7 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
                     let Some(j) = ms.regions.as_deref().and_then(|r| {
                         r.lts.iter().enumerate().skip(r.outer as usize).find_map(|(j, name)| (*name == b.text).then_some(j))
                     }) else { return false; };
-                    pair_method_region(i, j)
+                    pair_method_region(MethodRegion::Named(i), MethodRegion::Named(j))
                 });
                 return !same && !an.contains("Self") && !bn.contains("Self");
             }

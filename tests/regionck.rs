@@ -8588,6 +8588,20 @@ fn trait_object_method_regions_agree_with_ordinary_references() {
     let narrower = implementation.replace("y: &'a u8", "y: &'b u8");
     let errors = check_ed(&format!("{header}{narrower}\nfn main() {{}}"), 2021);
     assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    let elided = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &u8");
+    let errors = check_ed(&format!("{elided}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check_ed(&format!("{elided}{narrower}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    let returning = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>) -> &u8; }\nstruct S;\n";
+    let tied_to_receiver = "impl<'x> Tr<'x> for S { fn f<'b, 'r>(&'r self, x: &dyn Obj<'x, 'b>) -> &'r u8 { &0 } }";
+    let errors = check_ed(&format!("{returning}{tied_to_receiver}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let tied_to_argument = tied_to_receiver.replace("-> &'r u8", "-> &'b u8");
+    let errors = check_ed(&format!("{returning}{tied_to_argument}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
 }
 
 #[test]
