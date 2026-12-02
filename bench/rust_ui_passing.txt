@@ -4271,6 +4271,7 @@ compile-fail	lifetimes/issue-26638.rs
 compile-fail	lifetimes/issue-34979.rs
 build-pass	lifetimes/issue-36744-without-calls.rs
 check-pass	lifetimes/issue-54378.rs
+compile-fail	lifetimes/issue-55796.rs
 compile-fail	lifetimes/issue-64173-unused-lifetimes.rs
 check-pass	lifetimes/issue-67498.rs
 compile-fail	lifetimes/issue-69314.rs
