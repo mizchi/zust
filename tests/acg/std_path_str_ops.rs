@@ -26,6 +26,14 @@ fn takes_path(p: &Path) -> usize {
     p.as_os_str().len()
 }
 
+struct PathLen(usize);
+
+impl From<&Path> for PathLen {
+    fn from(path: &Path) -> Self {
+        Self(path.as_os_str().len())
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let dir = std::env::temp_dir().join(format!("zust_path_ops_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -55,6 +63,7 @@ fn main() -> std::io::Result<()> {
     let mut literal = PathBuf::from("a");
     literal.push("b");
     assert_eq!(literal.as_os_str(), Path::new("a").join("b").as_os_str());
+    assert_eq!(<PathLen as From<&Path>>::from(&literal).0, 3);
     println!("{}", q.ends_with("b.txt/c/d"));
     let stem = b.file_stem().unwrap().to_string_lossy();
     println!("{}", stem);
@@ -76,6 +85,14 @@ fn main() -> std::io::Result<()> {
     assert_eq!(mixed.next_back(), Some("x"));
     assert_eq!(mixed.next(), Some(""));
     assert_eq!(mixed.next(), None);
+    let mut unicode = "éaéébé".split_terminator('é');
+    assert_eq!(unicode.next_back(), Some("b"));
+    assert_eq!(unicode.next(), Some(""));
+    assert_eq!(unicode.next_back(), Some(""));
+    assert_eq!(unicode.next(), Some("a"));
+    assert_eq!(unicode.next(), None);
+    let parts: Vec<&str> = "a🦀b🦀c".split_terminator('🦀').collect();
+    assert_eq!(parts, vec!["a", "b", "c"]);
     let libs = vec![String::from("ssl")];
     let mut order: Vec<String> = Vec::new();
     for lib in &libs {
