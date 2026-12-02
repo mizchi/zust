@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796219076505,
+  "lastUpdate": 1796219081218,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -188674,6 +188674,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/00a2c17d4ebea41cd7635e8520a996b0abfda0dc"
         },
         "date": 1796216365598,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 62.069,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.731,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8fbf4272a10a498f113b60604ff427bb245ed92f",
+          "message": "Bound methods on a clone of a type parameter's value, AsRef/AsMut targets of a placeholder's bound (#640)\n\n- `let mut acc = base.clone();` of `base: T` (a T or `&T`, T bounded Clone or Copy)\n  is a value of T for the bound-method lookup, so `acc.checked_mul(&base)` is the\n  bound's `CheckedMul::checked_mul(&self, &Self)`, not u8's inherent one\n  (num-traits' checked_pow: num-integer 6 errors to none, num-bigint 7 to 1).\n- `inner.as_ref()` of a placeholder bounded `L: AsRef<Target>` (and `as_mut`,\n  `borrow`, `borrow_mut`) is a `&Target`, the bound's target, not the `&L` that the\n  prelude's name-only declaration gives (either's `for_both!` impls: 12 errors to\n  none; itertools 13 to 1).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T13:37:34Z",
+          "tree_id": "78819d2a1b985e51e9a73b0d5d0099e361c43e72",
+          "url": "https://github.com/mizchi/zust/commit/8fbf4272a10a498f113b60604ff427bb245ed92f"
+        },
+        "date": 1796219080518,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
