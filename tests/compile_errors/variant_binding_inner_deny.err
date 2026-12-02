@@ -1,0 +1,1 @@
+5:15: pattern binding `Red` is named the same as one of the variants of the type `Color` (E0170)

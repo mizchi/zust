@@ -19,10 +19,6 @@ pub fn __core_drop<T>(_x: T) {}
 // `std::hint::black_box(x)`: 値をそのまま返す (最適化はしないので何もしなくてよい)
 // `std::hint::spin_loop()`: a hint to the processor in a busy-wait loop; nothing to do here
 pub fn __core_spin_loop() {}
-// The deprecated atomic spelling has the same behavior.
-pub fn __core_spin_loop_hint() {
-    __core_spin_loop();
-}
 /// std::convert::identity
 pub fn __core_identity<T>(x: T) -> T {
     x
@@ -4968,6 +4964,47 @@ impl Formatter {
     // 幅・精度・寄せを効かせて文字列を書く
     pub fn pad(&mut self, s: &str) -> Result<(), __FmtError> {
         __exr_fmt_str::<()>(self, s);
+        Ok(())
+    }
+    // (an integer's digits a program wrote, with its sign, its `{:#}` prefix and `{:0N}` / `{:N}` padding: num-bigint's
+    // `Display`. A precision does not cut it; the digits are ASCII, so their length is their width)
+    pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result<(), __FmtError> {
+        let mut s = String::new();
+        if !is_nonnegative {
+            s.push('-');
+        } else if self.plus {
+            s.push('+');
+        }
+        if self.alt {
+            s.push_str(prefix);
+        }
+        if self.zero {
+            let mut n = buf.len() + usize::from(!is_nonnegative || self.plus);
+            if self.alt {
+                for &byte in prefix.as_bytes() {
+                    if byte & 0xC0 != 0x80 {
+                        n += 1;
+                    }
+                }
+            }
+            while n < self.width {
+                s.push('0');
+                n += 1;
+            }
+            s.push_str(buf);
+            self.buf.push_str(&s);
+            return Ok(());
+        }
+        s.push_str(buf);
+        // (a number is right-aligned unless the spec says otherwise)
+        let (p, a) = (self.has_prec, self.align);
+        self.has_prec = false;
+        if a == 0 {
+            self.align = 2;
+        }
+        __exr_fmt_str::<()>(self, &s);
+        self.has_prec = p;
+        self.align = a;
         Ok(())
     }
     pub fn write_str(&mut self, s: &str) -> Result<(), __FmtError> {
@@ -13566,8 +13603,9 @@ impl<T> RefMut<T> {
 
 impl<T> Drop for RefMut<T> {
     fn drop(&mut self) {
+        // (one mutable borrow is -1, each guard of `RefMut::map_split` one more below 0: back to 0 with the last)
         unsafe {
-            *self.__b = 0;
+            *self.__b += 1;
         }
     }
 }
@@ -13586,6 +13624,29 @@ pub fn __exr_refmut_map<T, U, F: FnOnce(&mut T) -> &mut U>(orig: RefMut<T>, f: F
     let b = orig.__b;
     __core_forget(orig);
     RefMut { __v: v, __b: b }
+}
+
+// `Ref::map_split(r, |v| v.split_at(1))` / `RefMut::map_split(..)`: two guards of the old one's borrow, each counted
+pub fn __exr_ref_map_split<T, U, V, F: FnOnce(&T) -> (&U, &V)>(orig: Ref<T>, f: F) -> (Ref<U>, Ref<V>) {
+    let (a, b) = f(unsafe { &*orig.__v });
+    let (a, b) = (a as *const U, b as *const V);
+    let fl = orig.__b;
+    __core_forget(orig);
+    unsafe {
+        *fl += 1;
+    }
+    (Ref { __v: a, __b: fl }, Ref { __v: b, __b: fl })
+}
+
+pub fn __exr_refmut_map_split<T, U, V, F: FnOnce(&mut T) -> (&mut U, &mut V)>(orig: RefMut<T>, f: F) -> (RefMut<U>, RefMut<V>) {
+    let (a, b) = f(unsafe { &mut *orig.__v });
+    let (a, b) = (a as *mut U, b as *mut V);
+    let fl = orig.__b;
+    __core_forget(orig);
+    unsafe {
+        *fl -= 1;
+    }
+    (RefMut { __v: a, __b: fl }, RefMut { __v: b, __b: fl })
 }
 
 pub fn __exr_ref_clone<T>(orig: &Ref<T>) -> Ref<T> {
@@ -17514,6 +17575,27 @@ fn __exr_str_to_ascii_lowercase<G>(s: &str) -> String {
         i += n;
     }
     r
+}
+
+fn __exr_str_make_ascii_uppercase<G>(s: &mut str) {
+    __exr_change_str_ascii_case::<()>(s, true);
+}
+
+fn __exr_str_make_ascii_lowercase<G>(s: &mut str) {
+    __exr_change_str_ascii_case::<()>(s, false);
+}
+
+fn __exr_change_str_ascii_case<G>(s: &mut str, uppercase: bool) {
+    let len = s.len();
+    let ptr = s as *mut str as *mut u8;
+    // ASCII case changes preserve the length and validity of the UTF-8 string.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    let mut i = 0;
+    while i < len {
+        let byte = bytes[i];
+        bytes[i] = if uppercase { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+        i += 1;
+    }
 }
 
 fn __exr_str_eq_ignore_ascii_case<G>(s: &str, t: &str) -> bool {

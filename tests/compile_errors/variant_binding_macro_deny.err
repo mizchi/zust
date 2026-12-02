@@ -1,0 +1,1 @@
+6:71: pattern binding `A` is named the same as one of the variants of the type `E` (E0170)

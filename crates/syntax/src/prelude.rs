@@ -1867,7 +1867,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
-            "abort",
+            "abort", "spin_loop_hint",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2044,6 +2044,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Repeat") && !sc.has("iter::") && !sc.has("__p_Repeat") {
         need.remove("Repeat");
     }
+    // (`btree_map::Iter<'a, K, V>` / `vec_deque::Iter<'a, T>` / `hash_set::Iter<'a, T>`, named by their std paths: the
+    // prelude's types ast_types gives them, `BtIter` / `DqIter` / `HmKeys`, which the program does not name (itertools'
+    // `impl PeekingNext for alloc::collections::btree_map::Iter<'a, K, V>`). The module's name alone: a macro's expansion
+    // spaces the path its fragment gives)
+    for (m, tys) in [
+        ("btree_map", &["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"][..]),
+        ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
+        ("hash_map", &["HashMap"][..]),
+        ("hash_set", &["HashSet", "SetIntoIter", "HashMap"][..]),
+    ] {
+        if sc.has(m) {
+            need.extend(tys.iter().copied());
+        }
+    }
     // (`a.zip(&v)` / `a.chain([x])`: codegen makes Vec / array arguments `.iter()` / `.into_iter()`; `a.zip(dst)` with
     //  dst: &mut [T] is its `.iter_mut()`)
     if need.contains("zip") || need.contains("chain") {
@@ -2118,10 +2132,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(f);
         }
     }
-    for (path, f) in [("Ref::map", "__exr_ref_map"), ("RefMut::map", "__exr_refmut_map"), ("Ref::clone", "__exr_ref_clone")] {
+    for (path, f) in [
+        ("Ref::map", "__exr_ref_map"),
+        ("RefMut::map", "__exr_refmut_map"),
+        ("Ref::clone", "__exr_ref_clone"),
+        ("Ref::map_split", "__exr_ref_map_split"),
+        ("RefMut::map_split", "__exr_refmut_map_split"),
+    ] {
         if sc.has(path) {
             need.extend([f, "__core_forget", "forget"]);
         }
+    }
+    if need.contains("spin_loop_hint") {
+        need.insert("spin_loop");
     }
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
@@ -3065,6 +3088,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
+        if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")) {
+            changed |= need.insert("as_mut_str");
+        }
         if !as_mut_gate && need.contains("String") && need.contains("as_mut") {
             as_mut_gate = true;
             changed = true;

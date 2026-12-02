@@ -2685,6 +2685,16 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        // (`str::trim(s)` / `str::to_string(s)`: a method of `str` by the primitive's path, the method call on s, as
+        // the code generator's; what `.map(str::trim)` is written as (ctors). Not `core::str`'s functions,
+        // `str::from_utf8(b)`, nor a program's own `str` module's)
+        if let (Expr::Path(None, p), [x, rest @ ..]) = (f, args) {
+            if let [ty, m] = &p.segs[..] {
+                if ty.name == "str" && ty.args.is_empty() && m.args.is_empty() && !p.global && !m.name.starts_with("from_") && !self.prog.index.contains_key(&format!("str::{}", m.name)) {
+                    return self.method_call(x, &m.name, &vec![], rest);
+                }
+            }
+        }
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array (aho-corasick's buckets); also `<&[T;
         // N]>::try_from(&s[..N])` of a slice (chrono))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
@@ -4539,7 +4549,17 @@ impl Inf<'_> {
                     let k = self.known(Ty::Usize);
                     self.unify(a, k);
                 }
-                self.var()
+                // (the two halves, `(&[T], &[T])` / `(&mut [T], &mut [T])`: a closure returning them types its own
+                // return, `Ref::map_split(r, |s| s.split_at(1))`)
+                let m = n == "split_at_mut";
+                let halves: Vec<u32> = (0..2)
+                    .map(|_| {
+                        let sl = self.with(Shape::Slc(el));
+                        self.with(Shape::Ref(m, sl))
+                    })
+                    .collect();
+                let base = self.prog.tuple_base(2);
+                self.adt(base, halves)
             }
             "iter" | "iter_mut" => {
                 let name = if n == "iter" { "Iter" } else { "IterMut" };

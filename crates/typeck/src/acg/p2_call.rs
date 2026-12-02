@@ -7285,14 +7285,35 @@ impl Cx<'_> {
             // too (num-traits' checked_pow), not u8's inherent one)
             // (of a `T` or a `&T`: through `&&T` it is `&T`'s clone, a `&T`)
             Expr::MethodCall(r, m, _, margs, _) if m == "clone" && margs.is_empty() && matches!(self.gen_ty(r, depth + 1), Some(Ty::Param(_) | Ty::Ref(_, Ty::Param(_)))) => {
-                let i = match self.gen_ty(r, depth + 1)? {
-                    Ty::Param(i) => i,
-                    Ty::Ref(_, &Ty::Param(i)) => i,
+                let receiver = self.gen_ty(r, depth + 1)?;
+                let i = match receiver {
+                    Ty::Param(i) | Ty::Ref(_, &Ty::Param(i)) => i,
                     _ => return None,
                 };
                 let gens = &self.prog.sigs.get(self.root as usize)?.generics;
-                let bs = &gens.get(i as usize)?.1;
-                bs.iter().any(|b| matches!(b.trim().rsplit("::").next(), Some("Clone" | "Copy"))).then_some(Ty::Param(i))
+                let bounds = &gens.get(i as usize)?.1;
+                if !bounds.iter().any(|b| self.prog.bound_implies(b, &["Clone", "Copy"], false, 0)) {
+                    return None;
+                }
+                let mut remaining: Vec<&str> = bounds.iter().map(String::as_str).collect();
+                let mut seen = Vec::new();
+                while let Some(bound) = remaining.pop() {
+                    let tr = bound.split('<').next().unwrap_or(bound).trim();
+                    if seen.contains(&tr) { continue; }
+                    seen.push(tr);
+                    if self.prog.user_traits.contains(tr) && let Some(kind) = self.prog.trait_recv_kind(tr, m) {
+                        // Compare receiver steps with Clone::clone(&self). A shared
+                        // receiver reaches Clone before a by-value or mutable method.
+                        let competes = match kind {
+                            Some(false) => true,
+                            Some(true) => matches!(receiver, Ty::Ref(true, _)),
+                            None => !matches!(receiver, Ty::Ref(false, _)),
+                        };
+                        if competes { return None; }
+                    }
+                    remaining.extend(self.prog.trait_supers.get(tr).into_iter().flatten().map(String::as_str));
+                }
+                Some(Ty::Param(i))
             }
             Expr::MethodCall(r, m, ..) => {
                 let sid = match self.peek(r).map(|t| self.strip_refs(t)) {
@@ -7722,6 +7743,9 @@ impl Cx<'_> {
                 let first = self.prog.sigs[id as usize].params.first().copied();
                 let takes_ref = matches!(first, Some(Ty::Ref(..)));
                 let takes_mut = matches!(first, Some(Ty::Ref(true, _)));
+                if method == "clone" && takes_mut && matches!(self.peek(recv), Some(Ty::Ref(false, _))) {
+                    continue;
+                }
                 // (at the receiver: an error of the call (a bound of the method's) is the method call's)
                 let bound = if b.contains('<') && b.split('<').next().unwrap_or(b).trim() == tr {
                     let names: Vec<_> = gens.iter().map(|g| g.0.as_str()).collect();
@@ -7754,6 +7778,23 @@ impl Cx<'_> {
     /// `{ let __q: &Q = a; __q.m(b..) }`, a's form (`&Q`, `&mut Q`, `Q`) as it is passed, so a coerces to Q's
     /// reference as rustc's call does (`&Bytes` derefs to `&[u8]`) and the method is Q's (#265)
     pub(crate) fn builtin_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+        // (`<[u8]>::get_unchecked(s, ..mid)` / `<str>::len(s)`: an inherent method of a slice, array or `str` by its
+        // path, which no impl of the program's gives: the method call on the first argument as a `&Q`, as above
+        // (zerocopy's `SplitByteSlice for &[u8]`))
+        // (only a slice, array or `str` written as such: no other `<T>::m` is resolved here)
+        let builtin = match q {
+            crate::parse::Ty::Slice(_) | crate::parse::Ty::Array(..) => true,
+            crate::parse::Ty::Path(None, qp) => matches!(&qp.segs[..], [s] if s.name == "str"),
+            _ => false,
+        };
+        if let ([m], true) = (&p.segs[..], builtin) {
+            let qt = self.parse_ty(q).ok()?;
+            if !matches!(qt, Ty::Slice(_) | Ty::Str | Ty::Array(..)) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+                return None;
+            }
+            let none = crate::parse::Seg { name: String::new(), args: vec![], fn_args: None, text: String::new() };
+            return Some(self.ufcs_block(q, &none, m, p.pos, first, rest));
+        }
         let [.., tr, m] = &p.segs[..] else { return None };
         let std_trait = matches!(
             tr.name.as_str(),

@@ -4768,3 +4768,108 @@ fn main() {}
     let d = s.check(src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+/// A std iterator type named by its module's path only in a macro's argument (itertools' `peeking_next_impl!
+/// (alloc::collections::btree_map::Iter<'a, K, V>)`): the prelude's type for it is brought in by the module's name
+#[test]
+fn btree_map_iter_by_its_path_in_a_macro() {
+    let src = r#"extern crate alloc;
+pub trait Peeking: Iterator {
+    fn peek_count(&self) -> usize;
+}
+macro_rules! peeking_impl {
+    ($t:ty) => {
+        impl<'a, K, V> Peeking for $t {
+            fn peek_count(&self) -> usize {
+                self.len()
+            }
+        }
+    };
+}
+peeking_impl!(alloc::collections::btree_map::Iter<'a, K, V>);
+fn main() {}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn copy_through_a_supertrait_bound_on_a_type_parameter() {
+    // `O: ByteOrder` where `ByteOrder: Copy` makes the derived `U16<O>: Copy`.
+    let src = r#"use std::marker::PhantomData;
+use std::fmt::Debug;
+pub trait ByteOrder: Copy + Clone + Debug + Eq + PartialEq {}
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BE {}
+impl ByteOrder for BE {}
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct U16<O>([u8; 2], PhantomData<O>);
+impl<O: ByteOrder> U16<O> {
+    pub const fn new(n: u16) -> U16<O> { U16(n.to_be_bytes(), PhantomData) }
+    pub fn get(self) -> u16 { u16::from_be_bytes(self.0) }
+}
+impl<O: ByteOrder> PartialOrd for U16<O> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.get().partial_cmp(&other.get())
+    }
+}
+impl<O: ByteOrder> Debug for U16<O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("U16").field(&self.get()).finish()
+    }
+}
+fn main() {
+    let a: U16<BE> = U16::new(3);
+    let b: U16<BE> = U16::new(5);
+    println!("{:?} {:?}", a.partial_cmp(&b), a);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn impls_for_distinct_simd_vector_types_do_not_conflict() {
+    let src = r#"use core::arch::x86_64::{__m128, __m128i, __m128d};
+pub trait Tr { fn k() -> u8; }
+impl Tr for __m128 { fn k() -> u8 { 1 } }
+impl Tr for __m128i { fn k() -> u8 { 2 } }
+impl Tr for __m128d { fn k() -> u8 { 3 } }
+fn main() { println!("{}", <__m128i as Tr>::k()); }
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn a_type_named_like_the_preludes_imported_from_an_inline_module() {
+    // (`Error`, a name the prelude has too: the program's own, through `use foo::Error`, no false E0432)
+    let src = r#"mod foo {
+    #[derive(Debug)]
+    pub struct Error {
+        pub k: u8,
+    }
+}
+pub use foo::Error;
+fn main() {
+    let e = Error { k: 1 };
+    println!("{:?}", e);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn imports_of_names_starting_with_the_prelude_prefix() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    for names in ["__u_Local", "{__u_Local, Other}"] {
+        let src = format!("mod foo {{ pub struct __u_Local; pub struct Other; }}\nuse foo::{names};\nfn main() {{ let _ = __u_Local; }}");
+        let d = s.check(&src);
+        assert!(d.is_empty(), "{d:?}");
+    }
+}
