@@ -3883,7 +3883,11 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     // (the region codes of a body with a fn pointer type in it, of an alias without parameters: a use of it written
     // without lifetimes stands for them. Not one with a trait object (its default lifetime is the alias's own) or a
     // type the codes do not follow)
-    if g.params.is_empty() && crate::regions::has_fn_ptr(t, 0) {
+    // (and of an alias with lifetime parameters only, whose body names no other lifetime: its codes name its own
+    // lifetimes by their indices, which a use's lifetimes take the place of (`type Putter<'a> = Box<dyn FnMut() +
+    // 'a>`: `Putter` and `Putter<'_>` in a signature are an object of an elided lifetime, not 'static))
+    let lt_only = !own.is_empty() && own.len() == g.params.len() && !sm.alias_fixed_lts.contains(n);
+    if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0)) {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);

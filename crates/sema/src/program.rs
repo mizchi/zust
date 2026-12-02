@@ -7621,6 +7621,25 @@ impl Program {
                 if args.is_empty() && tps.contains(&n.as_str()) {
                     return true;
                 }
+                // (an alias with lifetime parameters: its codes with each of its own lifetimes the use's, elided ones
+                // where the use writes none)
+                if let (Some(ac), Some(&k), true) = (self.alias_rcodes.get(n), self.alias_lts.get(n), args.is_empty()) {
+                    let k = k as usize;
+                    let given: Vec<u8> = match codes {
+                        None => vec![elided; k],
+                        Some(c) if c.get(*pos) == Some(&R_ELIDED_ADT) => {
+                            *pos += 1;
+                            vec![elided; k]
+                        }
+                        Some(c) => {
+                            let Some(g) = c.get(*pos..*pos + k) else { return false };
+                            *pos += k;
+                            g.to_vec()
+                        }
+                    };
+                    out.extend(ac.iter().map(|&x| if (x as usize) < k { given[x as usize] } else { x }));
+                    return true;
+                }
                 if let (Some(ac), true) = (self.alias_rcodes.get(n), args.is_empty()) {
                     // (the alias written without lifetimes: its one mark, its own codes for it)
                     if next(pos).is_some_and(|x| x != Some(R_ELIDED_ADT)) {
