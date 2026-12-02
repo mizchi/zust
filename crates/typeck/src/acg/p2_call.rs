@@ -2500,7 +2500,7 @@ impl Cx<'_> {
                     // through the Box's value is tied to what that borrows, `Box::new(S(&x)).get()`)
                     if !via_deref {
                         let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
-                        self.rg_recv(recv, Ty::Box(bi), sid, user.then_some(e));
+                        self.rg_recv(recv, Ty::Box(bi), sid, user.then_some(e), false);
                     }
                     if self.rg_on() || self.rg.eligible {
                         self.rg.call_sp = borrowck::pos(e);
@@ -2761,21 +2761,37 @@ impl Cx<'_> {
         }
         // (a receiver borrowed for a lifetime the signature names (`fn insert(&'a mut self)` in `impl<'a> Foo<'a>`):
         // checked from here on, as the borrow may last as long as the value)
-        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && matches!(recv_ty, Ty::Ref(..)) {
+        // (or one whose impl or signature ties a borrow to a place, by value too: `impl<'a, 'b: 'a> Tr for (&'b str,
+        // &mut &'a str)`'s `(x.as_str(), &mut d).action()`, see callee_ties_place)
+        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 {
             // (or an argument borrowed for a lifetime of the impl: `fn set(&mut self, x: &'a mut u8)` stores it)
+            let by_ref = matches!(recv_ty, Ty::Ref(..));
             let named = self.prog.sigs[id as usize].regions.as_deref().is_some_and(|r| {
                 let n = r.slots.len().saturating_sub(1);
-                r.slots.first().and_then(|s| s.first()).is_some_and(|&c| c < crate::types::R_STATIC) || r.slots[..n].iter().skip(1).flatten().any(|&c| c < r.outer)
+                by_ref && (r.slots.first().and_then(|s| s.first()).is_some_and(|&c| c < crate::types::R_STATIC) || r.slots[..n].iter().skip(1).flatten().any(|&c| c < r.outer)) || Self::callee_ties_place(r)
             });
             if named {
                 self.rg_late_on();
+                // (a receiver built before the check began (`(x.as_str(), &mut d).action()`) has no tree: the function
+                // again, checked from its start)
+                if self.rg.on && !matches!(strip_paren(recv), Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Unary(..) | Expr::Lit(..)) {
+                    self.rg.rerun = true;
+                }
             }
         }
         if !via_deref {
             // (the receiver's borrow is followed for the program's methods: the prelude's results are tied to self
-            // as an approximation, `Iterator::next`'s too)
+            // as an approximation, `Iterator::next`'s too. Not an iterator's, a prelude type's (`x.as_str()`) is
+            // exact: what it holds of the receiver's loan, held by a local whose type it flows into (Rg::holders))
             let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
-            self.rg_recv(recv, recv_ty, sid, user.then_some(e));
+            // (not `NonNull::as_ref`'s, whose result is of a lifetime of its own (bk_ret_from); and for Rg::holders only:
+            // what such a result must outlive is reported where it is returned, as before)
+            let exact = !user
+                && matches!(recv_ty, Ty::Ref(..))
+                && self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
+                && self.prog.method(sid, "next").is_none()
+                && !self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("NonNull::as_ref") || n.ends_with("NonNull::as_mut"));
+            self.rg_recv(recv, recv_ty, sid, (user || exact).then_some(e), exact);
         }
         // (the region check reports at the method call: call_fn is given no span for it; also when it may begin there)
         if self.rg_on() || self.rg.eligible {
@@ -5368,7 +5384,7 @@ impl Cx<'_> {
         // (or whose result's type has a struct or an enum that bounds a type parameter by 'static: what it requires of
         // the result's regions is the caller's to prove, rg_call)
         let ret_static = || self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) && super::regionck::has_static_bound_adt(self.prog, sig0.ret, 0);
-        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(Self::callee_needs_static) || sig0.params.iter().any(|&p| Self::static_object(p)) || lt_bound() || ret_static()) {
+        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(p)) || lt_bound() || ret_static()) {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;

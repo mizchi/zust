@@ -3404,6 +3404,16 @@ impl Cx<'_> {
             || r.derived.iter().any(|d| d.2 == R_STATIC && d.0.starts_with("#proj:"))
     }
 
+    /// A parameter borrowed for a lifetime its referent's type names too (`x: &'a mut &'a str`, `&'a mut Vec<&'a T>`):
+    /// the borrow of the argument may last as long as the borrowed place's own type does, which only the region
+    /// check follows
+    /// (or one that declares a lifetime to outlive another (`impl<'a, 'b: 'a>`): what it relates of its arguments'
+    /// types may make one's borrow last as long as another's place)
+    pub(crate) fn callee_ties_place(r: &RSigSyn) -> bool {
+        let n = r.slots.len().saturating_sub(1);
+        !r.outlives.is_empty() || r.slots[..n].iter().any(|cs| cs.first().is_some_and(|&c| (c as usize) < r.lts.len() && cs[1..].contains(&c)))
+    }
+
     pub(crate) fn needs_static(r: &RSigSyn) -> bool {
         r.slots.iter().flatten().any(|&c| c == R_STATIC) || r.ty_outlives.iter().any(|x| x.1 == R_STATIC) || r.outlives.iter().any(|x| x.1 == R_STATIC) || r.self_slots.contains(&R_STATIC)
     }
@@ -5656,7 +5666,7 @@ impl Cx<'_> {
         }
     }
 
-    pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>) {
+    pub(crate) fn rg_recv(&mut self, recv: &Expr, recv_ty: Ty, sid: u32, call: Option<&Expr>, holders_only: bool) {
         self.rg.recv = None;
         if !self.rg_on() {
             return;
@@ -5686,7 +5696,11 @@ impl Cx<'_> {
                 }
                 // (the borrow of the receiver, by the call (the borrow check's loan of it): see Rg::holders)
                 if let (None, Some(c)) = (&self.rg.closure, call) {
-                    self.rg.reborrows.push((c as *const Expr as usize, r));
+                    if holders_only {
+                        self.rg.owned_borrows.push((c as *const Expr as usize, r));
+                    } else {
+                        self.rg.reborrows.push((c as *const Expr as usize, r));
+                    }
                 }
                 let mut v = vec![r];
                 v.extend(tr);
@@ -6746,14 +6760,17 @@ impl Cx<'_> {
             return;
         }
         let Some(r) = self.prog.adt_regions.get(&base) else { return };
-        if r.lts.len() < 2 {
+        // (or a field borrowed for a lifetime its referent's type names too (`struct P<'a>(&'a mut &'a str)`): the
+        // borrow given it may last as long as the borrowed place's own type does, as a call's (callee_ties_place))
+        let ties = || r.fields.iter().any(|f| f.first().is_some_and(|&c| c < R_STATIC && f[1..].contains(&c)));
+        if r.lts.is_empty() || (r.lts.len() < 2 && !ties()) {
             return;
         }
         let nests = r.fields.iter().any(|f| {
             let mut first = None;
             f.iter().any(|&c| c < R_STATIC && *first.get_or_insert(c) != c)
         });
-        if nests {
+        if nests || ties() {
             self.rg_late_on();
         }
     }
