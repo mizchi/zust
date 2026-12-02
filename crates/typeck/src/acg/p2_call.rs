@@ -837,6 +837,54 @@ impl Cx<'_> {
         if let Some(r) = self.rhs_cmp_method(e)? {
             return Ok(r);
         }
+        // (a method of what a prelude `Pin<&mut &[u8]>` points at, which is no struct: `self.len()` of `self: Pin<&mut
+        //  &[u8]>` (tokio's `impl AsyncRead for &[u8]`), called on `*self`, the `&[u8]`. Not Pin's own, nor a method
+        //  that takes the pin, `self: Pin<&mut Self>`)
+        if let Some(Ty::Struct(sid)) = self.peek(recv) {
+            let base = self.prog.base_of(sid);
+            let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
+            // (a method that takes this pin, of an impl for the reference it points at, `impl AsyncRead for &[u8]`'s
+            //  `poll_read(self: Pin<&mut Self>, ..)`: that impl's, called with the pin)
+            if pin && matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Ref(_, Ty::Ref(..)))) {
+                let suffix = format!("::__ref_{method}");
+                let pt = Ty::Struct(sid);
+                let cand = (0..self.prog.names.len()).find(|&i| self.prog.names[i].ends_with(&suffix) && self.prog.sigs[i].params.first() == Some(&pt));
+                if let Some(c) = cand {
+                    let f = self.prog.names[c].clone();
+                    let mut args = vec![(**recv).clone()];
+                    args.extend(margs.iter().cloned());
+                    let call: &Expr = self.keep_expr(Expr::Call(Box::new(with_targs(f.split('#').next().unwrap_or(&f), gargs)), args));
+                    if self.prog.index.get(f.split('#').next().unwrap_or(&f)).copied() != Some(c as u32) {
+                        self.keep_overload.set(Some(c as u32));
+                    }
+                    let r = self.expr(call, expected);
+                    self.keep_overload.set(None);
+                    return r;
+                }
+            }
+            let pointee = match self.prog.structs[sid as usize].args.first() {
+                Some(Ty::Ref(_, i @ Ty::Ref(..))) => Some(**i),
+                _ => None,
+            };
+            if let Some(pt) = pointee.filter(|_| {
+                pin && self.prog.method(sid, method).is_none()
+                    && !self.prog.names.iter().zip(&self.prog.sigs).any(|(n, sg)| {
+                        n.rsplit("::").next() == Some(method.as_str()) && matches!(sg.params.first(), Some(Ty::Struct(ps)) if self.prog.base_of(*ps) == base)
+                    })
+            }) {
+                // (the reference the pin's pointer points at, read into a local of its type, whose method is called)
+                let d: &Expr = self.keep_expr(Expr::Unary("*".into(), recv.clone(), Default::default()));
+                let (v, _) = self.expr(d, Some(pt))?;
+                let Some(v) = v else { return Ok((None, Ty::Never)) };
+                let n = "__exr_pinrecv".to_string();
+                self.scopes.push(vec![]);
+                self.bind(n.clone(), pt, Some(v));
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(path_expr(&n)), method.clone(), gargs.clone(), margs.clone(), msp));
+                let r = self.expr(ne, expected);
+                self.scopes.pop();
+                return r;
+            }
+        }
         // A receiver's autoref selects Index or IndexMut before the indexed place
         // is evaluated. Unsized outputs also need their reference representation.
         let mut root = strip_paren(recv);
@@ -2557,7 +2605,14 @@ impl Cx<'_> {
             // (not a blanket impl's whose bounds do not hold of a type that derefs: rustc's probe goes on to what it
             // derefs to, `self.inner.clone_box()` of a `Box<NoDrop<dyn IterTrait>>` beside `impl<I: Clone + ..>
             // IterTrait for I` is the object's (syn's punctuated.rs))
-            let own = self.prog.self_method_at(sid, &name, wrap).filter(|&id| fits_pin(id));
+            // (of impls for several instances, `impl AW for C<u8>` and `impl AW for C<u16>`, the one whose `self: Pin<&mut
+            //  Self>` is this pin's: the lookup gives the first of them (tokio's AsyncWrite for the io::Cursor kinds))
+            let own = self.prog.self_method_at(sid, &name, wrap).and_then(|id| {
+                if fits_pin(id) {
+                    return Some(id);
+                }
+                self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c))
+            });
             let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id))).filter(|&id| {
                 if self.prog.blanket.get(&name) != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;

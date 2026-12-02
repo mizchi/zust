@@ -1996,7 +1996,14 @@ impl Cx<'_> {
         if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, i) if !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) {
             return None;
         }
-        Some(Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()))
+        let d = Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default());
+        // (the prelude's `Pin<P>` derefs to P, std's to P's target: `*self` of `self: Pin<&mut &[u8]>` is the `&[u8]`
+        //  (tokio's `impl AsyncRead for &[u8]`), one more step through the reference or Box)
+        let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
+        if pin && matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Ref(..) | Ty::Box(_))) {
+            return Some(Expr::Unary("*".into(), Box::new(paren(&d)), crate::parse::Span::default()));
+        }
+        Some(d)
     }
 
     /// The trait method that takes `*x` to a slice or str place.

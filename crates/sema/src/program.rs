@@ -13080,6 +13080,7 @@ impl Program {
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
                 ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
+                ("future", "poll_fn") if !self.index.contains_key("future::poll_fn") => Some("__exr_future_poll_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),

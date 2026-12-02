@@ -2649,8 +2649,12 @@ pub fn prelude_item_name<'a>(src: &'a str, idents: &[(u32, u32)], normal: bool, 
     let mut ids = idents.iter().map(|&(a, b)| &src[a as usize..b as usize]);
     ids.find(|w| matches!(*w, "fn" | "struct" | "enum" | "static" | "const") || (normal && *w == "type"))?;
     let mut n = ids.next()?;
-    // (`const fn f`: f; `static mut X`: X, not `mut`, which almost every program names)
-    if n == "fn" || n == "mut" {
+    // (`const fn f`: f; `static mut X`: X, not `mut`, which almost every program names;
+    // `const unsafe fn f`: f, not `unsafe`, which the runtime names, so the item would be in every program)
+    if matches!(n, "unsafe" | "async" | "extern") {
+        ids.find(|w| *w == "fn")?;
+        n = ids.next()?;
+    } else if n == "fn" || n == "mut" {
         n = ids.next()?;
     }
     Some(n.strip_prefix("__core_").unwrap_or(n))
