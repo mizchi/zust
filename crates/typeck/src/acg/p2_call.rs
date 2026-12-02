@@ -274,7 +274,7 @@ impl Cx<'_> {
     /// probe goes on to the target
     fn trait_impl_of_other_instance(&self, id: u32, sid: u32) -> bool {
         let sg = &self.prog.sigs[id as usize];
-        let Some(st @ Ty::Struct(ss)) = sg.self_ty else { return false };
+        let Some(Ty::Struct(ss)) = sg.self_ty else { return false };
         if sg.impl_trait.is_none() || !sg.has_self || ss == sid || self.prog.structs[sid as usize].base.is_none() {
             return false;
         }
@@ -282,12 +282,14 @@ impl Cx<'_> {
         if self.prog.has_param(t) || has_hole(self.prog, t) || self.prog.method(sid, "deref").is_none() {
             return false;
         }
+        // (an impl that fits by its self type but whose bounds do not hold of this instance, `impl<P: PrefilterI +
+        // ?Sized> PrefilterI for Arc<P>` on an `Arc<dyn Strategy>` (regex-automata's `self.imp.strat.memory_usage()`):
+        // not this receiver's either)
         let fits = |c: u32| {
             let sg = &self.prog.sigs[c as usize];
-            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]))
+            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)])) && self.prog.impl_bounds_hold(c, t)
         };
-        !self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)])
-            && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
+        !fits(id) && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
     }
 
     fn other_instances_only(&self, id: u32, sid: u32) -> bool {
