@@ -248,7 +248,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-02, 0a166e8<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-02, 16ebf32<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -260,10 +260,10 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2403 | 2033 (84.6%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1626 (89.7%) |
+| run-pass (builds, runs, same output) | 2403 | 2034 (84.6%) |
+| check-pass (accepted by `zustc check`) | 1813 | 1628 (89.8%) |
 | build-pass | 135 | 108 (80.0%) |
-| compile-fail (rejected at an annotated line) | 7386 | 5707 (77.3%) |
+| compile-fail (rejected at an annotated line) | 7386 | 5708 (77.3%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.
@@ -276,10 +276,10 @@ table, with instruction counts, cache and binary sizes and memory, is in [PERFOR
 <!-- auto:kpi-summary -->
 | | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 131 ms | 609 ms |
-| no-op build | 0.7 ms | 0.6 ms |
-| build after editing one function | 17.4 ms | 67.4 ms |
-| `check` | 42 ms | 192 ms |
+| cold build | 110 ms | 427 ms |
+| no-op build | 1.1 ms | 1.1 ms |
+| build after editing one function | 19.7 ms | 63.7 ms |
+| `check` | 40 ms | 172 ms |
 <!-- /auto:kpi-summary -->
 
 Against `rustc -C incremental` on gen1000 (a snapshot measured by hand): about 6x faster cold, 15x faster after an
