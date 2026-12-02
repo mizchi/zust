@@ -13,7 +13,15 @@ fn local_owner() {
     println!("{} {}", choose::<()>(), generic(3u8));
 }
 
+fn raw_alias() {
+    enum E { A = 4 }
+    use E::A as r#match;
+    use E::A as r#ordinary;
+    println!("{} {} {}", r#match as u8, ordinary as u8, r#ordinary as u8);
+}
+
 fn main() {
+    raw_alias();
     local_owner();
     let blue = Color::Blue;
     {

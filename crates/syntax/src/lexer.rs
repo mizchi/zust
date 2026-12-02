@@ -2407,6 +2407,34 @@ fn is_keyword(n: &[u8]) -> bool {
     )
 }
 
+// The alias resolver needs the complete span of a raw name. Plain raw names
+// share their lookup key with the equivalent spelling without the prefix.
+fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet<usize> {
+    let mut unraw = LSet::default();
+    let (mut read, mut write) = (0, 0);
+    while read < tokens.len() {
+        let token = tokens[read];
+        if let [r, hash, name, ..] = &tokens[read..] && r.0 == 0 && &s[r.1..r.2] == b"r"
+            && hash.0 == 1 && s[hash.1] == b'#' && hash.1 == r.2 && name.0 == 0 && name.1 == hash.2
+        {
+            let start = if is_keyword(&s[name.1..name.2]) {
+                r.1
+            } else {
+                unraw.insert(name.1);
+                name.1
+            };
+            tokens[write] = (0, start, name.2);
+            read += 3;
+        } else {
+            tokens[write] = token;
+            read += 1;
+        }
+        write += 1;
+    }
+    tokens.truncate(write);
+    unraw
+}
+
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
     let n = s.len();
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
@@ -5040,7 +5068,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let raw_alias_tokens = variant_aliases && src.contains("r#");
+    let mut toks = tokenize(s);
+    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
@@ -6094,9 +6124,17 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     // (the names as the rewrite sees them: through globs, by namespace, with what `use` imports)
     let names = names_with!(&final_globs, &imp_map);
     let mut k = 0;
+    let source_start = |k: usize| {
+        let start = toks[k].1;
+        if raw_alias_tokens && toks[k].0 == 0 && unraw.contains(&start) {
+            start - 2
+        } else {
+            start
+        }
+    };
     while k < toks.len() {
         // (not a lifetime's name, `'union`: a lifetime is no item to rename)
-        if toks[k].0 != 0 || skip[k] || (toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'') {
+        if toks[k].0 != 0 || skip[k] || (source_start(k) >= 1 && s[source_start(k) - 1] == b'\'') {
             k += 1;
             continue;
         }
@@ -6429,7 +6467,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     // (行頭からの文字数: 前に数えた所から数え足す)
     let (mut cl, mut cp, mut cc) = (usize::MAX, 0usize, 0u32);
     for (a, b, t) in &repl {
-        let (st, en) = (toks[*a].1, toks[*b].2);
+        let (st, en) = (source_start(*a), toks[*b].2);
         if st < last {
             continue;
         }
