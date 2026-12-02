@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796238340376,
+  "lastUpdate": 1796238346507,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -142660,6 +142660,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 189.883,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b54fcc21596009c2b0e17c252f1a355cbd9862f2",
+          "message": "serde_core checks clean: HRTB closures, V::Value inference, crate-prefixed trait paths (#259) (#654)\n\n* serde_core checks clean: HRTB bounds of closures, V::Value of a method generic, crate-prefixed trait paths (#259)\n\n- Insts::request: a closure's instance does not re-ask its enclosing fn's\n  higher-ranked bounds (`.map(Wrapping)` in `impl<'de, T> Deserialize<'de>`)\n- ast_infer: a bound method on a placeholder solves the method's own\n  generics from its arguments, so `Result<V::Value, _>` resolves through\n  the impl instead of defaulting to `()` (`Range<()>`)\n- strip_mods_p: a crate-prefixed trait name (`serde_core__de__Expected`)\n  is not a module, so `Expected::fmt(self, f)` on `dyn Expected` keeps\n  its vtable route\n- `{}`/`{:?}` of `dyn Tr` call the user's `impl Display/Debug for dyn Tr`\n- prelude: `Cow::clone` keeping the variant (inherent: Clone is gated)\n- tests: zago fixture serde-shapes, acg dyn_display_impl / cow_clone\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Match dynamic formatters to the full receiver type\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T18:57:32Z",
+          "tree_id": "3e669768707b5b1d7b1a697dd5d855a5069ba99f",
+          "url": "https://github.com/mizchi/zust/commit/b54fcc21596009c2b0e17c252f1a355cbd9862f2"
+        },
+        "date": 1796238345787,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.456,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.209,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.196,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 28.591,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.579,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.224,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.468,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 283.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 189.723,
             "unit": "MiB"
           }
         ]
