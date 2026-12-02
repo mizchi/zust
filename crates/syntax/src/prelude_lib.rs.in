@@ -7687,12 +7687,11 @@ unsafe extern "C" {
 
 // Copy a regular file's contents and permissions to the destination.
 pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
-    let source = File::open(from)?;
+    let mut source = File::open(from)?;
     let metadata = source.metadata()?;
     if !metadata.is_file() {
         return Err(IoError { code: -8, os: false, cx: 0 });
     }
-    let b = __exr_read_fd_all::<()>(source.__f_fd)?;
     let mode = metadata.__mode() & 0o7777;
     // O_WRONLY | O_CREAT | O_TRUNC. A new file starts with the source mode.
     let mut dest = __exr_file_open::<()>(to.__as_bytes(), 0x241, mode as i32)?;
@@ -7707,8 +7706,16 @@ pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
             }
         }
     }
-    Write::write_all(&mut dest, b.as_slice())?;
-    Ok(b.len() as u64)
+    let mut buffer = [0u8; 8192];
+    let mut copied = 0u64;
+    loop {
+        let n = Read::read(&mut source, &mut buffer[..])?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        Write::write_all(&mut dest, &buffer[..n])?;
+        copied += n as u64;
+    }
 }
 
 pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {

@@ -23,6 +23,14 @@ fn main() {
     assert!(fs::copy(&bad, &q).is_err());
     assert_eq!(fs::read_to_string(&q).unwrap(), "secret");
     assert!(fs::copy(&d, d.join("subdir")).is_err());
+    let mut many_chunks = vec![b'x'; 32 * 1024 + 3];
+    many_chunks[0] = b'a';
+    many_chunks[8192] = b'b';
+    let last = many_chunks.len() - 1;
+    many_chunks[last] = b'c';
+    fs::write(&p, &many_chunks).unwrap();
+    assert_eq!(fs::copy(&p, &q).unwrap(), many_chunks.len() as u64);
+    assert_eq!(fs::read(&q).unwrap(), many_chunks);
     println!("{}", fs::copy(d.join("missing"), d.join("x")).is_err());
     fs::remove_dir_all(&d).unwrap();
 }
