@@ -7624,8 +7624,9 @@ impl Program {
                     return true;
                 }
                 // (an alias with lifetime parameters: its codes with each of its own lifetimes the use's, elided ones
-                // where the use writes none)
-                if let (Some(ac), Some(&k), true) = (self.alias_rcodes.get(n), self.alias_lts.get(n), args.is_empty()) {
+                // where the use writes none; type arguments only of no region, whose codes (none, or a path's mark) are
+                // read and left out)
+                if let (Some(ac), Some(&k)) = (self.alias_rcodes.get(n), self.alias_lts.get(n)) {
                     let k = k as usize;
                     let given: Vec<u8> = match codes {
                         None => vec![elided; k],
@@ -7639,6 +7640,12 @@ impl Program {
                             g.to_vec()
                         }
                     };
+                    for a in args {
+                        let mut tmp = vec![];
+                        if !self.splice_alias_codes(a, codes, pos, &mut tmp, tps, in_fn, depth + 1) || tmp.iter().any(|&c| c != R_ELIDED_ADT) {
+                            return false;
+                        }
+                    }
                     out.extend(ac.iter().map(|&x| if (x as usize) < k { given[x as usize] } else { x }));
                     return true;
                 }
