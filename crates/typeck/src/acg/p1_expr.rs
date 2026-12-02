@@ -3014,6 +3014,45 @@ impl Cx<'_> {
         })
     }
 
+    /// Borrow an evaluated place. Method receivers can include an effectful projection.
+    pub(crate) fn borrow_resolved_place(&mut self, rexpr: &Expr, pl: Place, m: bool, expected: Option<Ty>) -> R<V> {
+        // (`&mut x as *mut _` / coerced to a raw pointer: not a loan)
+        if !matches!(expected, Some(Ty::Ptr(..))) {
+            self.bk_borrow(rexpr, m, err_pos(rexpr));
+            // (`&*Box::new(1)`: a borrow of what a temporary owns, which goes away with it (E0716))
+            // (not `&*p.as_ptr()` / `&*f()` of a raw pointer or a reference: what it points to is not the
+            // temporary's (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()`))
+            let through_ptr = matches!(strip_paren(rexpr), Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..))));
+            if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() && !through_ptr {
+                self.bk_temp_borrow(rexpr, m, pl.ty());
+            } else if let Some(t) = self.temp_root(rexpr).and_then(|r| self.peek(r)).filter(|_| self.bk_on() && self.bk_place(rexpr).is_none()) {
+                // (`&f().0`, `&x.borrow().1`: a borrow of a place in a temporary, which goes away with it)
+                self.bk_temp_borrow(rexpr, m, t);
+            }
+        }
+        match pl {
+            // `&mut v[i]` (v: Vec<Box<T>>) in a `&mut T` position: points to the Box's contents (deref coercion)
+            Place::Mem(a, o, Ty::Box(x)) if matches!(expected, Some(Ty::Ref(_, e)) if *e == *x) && !x.is_unsized() => {
+                let p = self.b.ins().load(PTR, mf(), a, o);
+                Ok((Some(p), Ty::Ref(m, x)))
+            }
+            Place::Mem(a, o, t) => Ok((Some(self.addr_plus(a, o)), Ty::Ref(m, intern(t)))),
+            Place::Zst(t) => {
+                let a = self.temp(t);
+                Ok((Some(a), Ty::Ref(m, intern(t))))
+            }
+            // (a value in a register: a const read as a place (`assert_eq!(B, 3)` borrows `B`) or a local the
+            // address-taken scan did not see: borrow a copy in a temporary)
+            Place::Var(v, t) if !matches!(rexpr, Expr::Path(_, p) if ident_of(p).is_some_and(|n| self.lookup(n).is_some()) && m) => {
+                let val = self.b.use_var(v);
+                let a = self.temp(t);
+                self.b.ins().store(mf(), val, a, 0);
+                Ok((Some(a), Ty::Ref(m, intern(t))))
+            }
+            Place::Var(..) => err(SP, "internal: borrowed local is not in memory"),
+        }
+    }
+
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
         let m = *m;
@@ -3195,41 +3234,7 @@ impl Cx<'_> {
                     return Ok((Some(v), Ty::Ref(m, want)));
                 }
             }
-            // (`&mut x as *mut _` / coerced to a raw pointer: not a loan)
-            if !matches!(expected, Some(Ty::Ptr(..))) {
-                self.bk_borrow(rexpr, m, err_pos(rexpr));
-                // (`&*Box::new(1)`: a borrow of what a temporary owns, which goes away with it (E0716))
-                // (not `&*p.as_ptr()` / `&*f()` of a raw pointer or a reference: what it points to is not the
-                // temporary's (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()`))
-                let through_ptr = matches!(strip_paren(rexpr), Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..))));
-                if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() && !through_ptr {
-                    self.bk_temp_borrow(rexpr, m, pl.ty());
-                } else if let Some(t) = self.temp_root(rexpr).and_then(|r| self.peek(r)).filter(|_| self.bk_on() && self.bk_place(rexpr).is_none()) {
-                    // (`&f().0`, `&x.borrow().1`: a borrow of a place in a temporary, which goes away with it)
-                    self.bk_temp_borrow(rexpr, m, t);
-                }
-            }
-            return match pl {
-                // `&mut v[i]` (v: Vec<Box<T>>) in a `&mut T` position: points to the Box's contents (deref coercion)
-                Place::Mem(a, o, Ty::Box(x)) if matches!(expected, Some(Ty::Ref(_, e)) if *e == *x) && !x.is_unsized() => {
-                    let p = self.b.ins().load(PTR, mf(), a, o);
-                    Ok((Some(p), Ty::Ref(m, x)))
-                }
-                Place::Mem(a, o, t) => Ok((Some(self.addr_plus(a, o)), Ty::Ref(m, intern(t)))),
-                Place::Zst(t) => {
-                    let a = self.temp(t);
-                    Ok((Some(a), Ty::Ref(m, intern(t))))
-                }
-                // (a value in a register: a const read as a place (`assert_eq!(B, 3)` borrows `B`) or a local the
-                // address-taken scan did not see: borrow a copy in a temporary)
-                Place::Var(v, t) if !matches!(rexpr.as_ref(), Expr::Path(_, p) if ident_of(p).is_some_and(|n| self.lookup(n).is_some()) && m) => {
-                    let val = self.b.use_var(v);
-                    let a = self.temp(t);
-                    self.b.ins().store(mf(), val, a, 0);
-                    Ok((Some(a), Ty::Ref(m, intern(t))))
-                }
-                Place::Var(..) => err(SP, "internal: borrowed local is not in memory"),
-            };
+            return self.borrow_resolved_place(rexpr, pl, m, expected);
         }
         // A reference to a temporary: put it in a temporary area and take its address
         let inner_exp = match expected {

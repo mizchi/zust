@@ -727,12 +727,30 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
-        // (`haystack[span].iter()` of the program's `impl Index<Span> for [u8]` whose Output is a slice or a str
-        // (regex-automata): the method of what `&haystack[span]` points to, `&mut` for a `&mut self` one)
-        if let Expr::Index(b, k, _) = strip_paren(recv) {
-            if let Some(rt @ (Ty::Slice(_) | Ty::Str)) = self.peek(recv).filter(|_| !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k)) {
-                let m = crate::program::Program::mut_self_inherent(rt, method) || self.prog.prim_self_method(rt, method).is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))));
-                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(m, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
+        // A receiver's autoref selects Index or IndexMut before the indexed place
+        // is evaluated. Unsized outputs also need their reference representation.
+        let mut root = strip_paren(recv);
+        let indexed = loop {
+            match root {
+                Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
+                Expr::Field(base, ..) | Expr::Index(base, ..) => root = strip_paren(base),
+                Expr::Unary(op, base, _) if op == "*" => root = strip_paren(base),
+                _ => break false,
+            }
+        };
+        if indexed && let Some(rt) = self.peek(recv)
+        {
+            let mut_of = |this: &Self, t: Ty| this.takes_mut_self(t, method) || crate::program::Program::mut_self_inherent(t, method) || this.deref_mut_recv(t, method).is_some();
+            // (through Boxes too, which the receiver's walk dereferences: `items[k].update()` of a `Box<Counter>`
+            // output and `Counter::update(&mut self)`)
+            let mut mutable = mut_of(self, rt);
+            let mut bt = rt;
+            while let (false, Ty::Box(i)) = (mutable, bt) {
+                bt = *i;
+                mutable = mut_of(self, bt);
+            }
+            if mutable || matches!(rt, Ty::Slice(_) | Ty::Str) {
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(Expr::Ref(mutable, recv.clone())))), method.clone(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
         }
@@ -2299,14 +2317,21 @@ impl Cx<'_> {
                         // (a trait's default method of a reference to a slice or an array whose impl for that reference
                         // has the trait's other fns: `r.read_exact(..)` with `R = &[u8]` of `impl Read for &[u8]`,
                         // which writes only read)
-                        if let Ty::Ref(_, inner @ (Ty::Slice(_) | Ty::Array(..))) = p0_ty {
-                            let base = if matches!(inner, Ty::Slice(_)) { "__slice" } else { "__array" };
-                            let short = |d: u32| self.prog.names[d as usize].rsplit("::").next().unwrap_or("").to_string();
-                            let found = self.prog.traits.values().find_map(|ds| {
-                                let d = ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body && short(d) == *method)?;
-                                ds.iter().any(|&o| self.prog.index.contains_key(&format!("{base}::__ref_{}", short(o)))).then_some(d)
+                        if let Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)) = p0_ty {
+                            let mut candidates = self.prog.traits.iter().filter_map(|(tr, ds)| {
+                                let d = ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body
+                                    && self.prog.names[d as usize].rsplit("::").next() == Some(method))?;
+                                // The trait solver tracks user impls. Prelude reference impls are
+                                // recorded with their self type in the reference impl table.
+                                let applies = if self.prog.tdb.user.contains(tr) {
+                                    self.prog.tdb.select(self.prog, p0_ty, tr, None).is_some()
+                                } else { self.prog.ref_impl_pat_holds(p0_ty, tr) };
+                                applies.then_some(d)
                             });
-                            if let Some(d) = found {
+                            if let Some(d) = candidates.next() {
+                                if candidates.next().is_some() {
+                                    return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)"));
+                                }
                                 self.check_unsafe_call(d, msp.start)?;
                                 let args: Vec<&Expr> = margs.iter().collect();
                                 // (Self is the reference: a `&mut self` / `&self` method takes a reference to the place
@@ -2316,11 +2341,18 @@ impl Cx<'_> {
                                     _ => None,
                                 };
                                 if is_place_expr(recv) {
-                                    let re: &Expr = match by_ref {
-                                        Some(m) => self.keep_expr(Expr::Ref(m, Box::new(recv.clone()))),
-                                        None => recv,
+                                    let (v, t) = if let Some(m) = by_ref {
+                                        if m { self.forget_variant(recv); }
+                                        self.borrow_resolved_place(recv, p_recv, m, None)?
+                                    } else {
+                                        self.bk_acc(recv, if matches!(p0_ty, Ty::Ref(true, _)) { borrowck::Acc::Move } else { borrowck::Acc::Read });
+                                        let (v, t) = self.read(p_recv);
+                                        if let Some(v) = v && t.is_agg() {
+                                            let copy = self.temp(t);
+                                            self.copy(copy, v, t);
+                                            (Some(copy), t)
+                                        } else { (v, t) }
                                     };
-                                    let (v, t) = self.expr(re, None)?;
                                     let Some(v) = v else { return Ok((None, Ty::Never)) };
                                     return self.call_fn(d, Some((v, t)), &args, tf, expected, SP);
                                 }

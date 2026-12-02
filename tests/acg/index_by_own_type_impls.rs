@@ -73,7 +73,53 @@ impl core::ops::Index<Alternate> for [u8] {
     type Output = [u8];
     fn index(&self, _: Alternate) -> &[u8] { &self[..1] }
 }
+struct Counter(u8);
+impl Counter {
+    fn update(&mut self) { self.0 += 1; }
+    fn value(&self) -> u8 { self.0 }
+}
+impl core::ops::Index<Alternate> for [Counter] {
+    type Output = Counter;
+    fn index(&self, _: Alternate) -> &Counter { &self[0] }
+}
+impl core::ops::IndexMut<Alternate> for [Counter] {
+    fn index_mut(&mut self, _: Alternate) -> &mut Counter { &mut self[1] }
+}
+struct Pair(Counter);
+impl core::ops::Index<Alternate> for [Pair] {
+    type Output = Pair;
+    fn index(&self, _: Alternate) -> &Pair { &self[0] }
+}
+impl core::ops::IndexMut<Alternate> for [Pair] {
+    fn index_mut(&mut self, _: Alternate) -> &mut Pair { &mut self[1] }
+}
+impl core::ops::Index<Alternate> for [[Counter; 1]] {
+    type Output = [Counter; 1];
+    fn index(&self, _: Alternate) -> &[Counter; 1] { &self[0] }
+}
+impl core::ops::IndexMut<Alternate> for [[Counter; 1]] {
+    fn index_mut(&mut self, _: Alternate) -> &mut [Counter; 1] { &mut self[1] }
+}
+impl core::ops::Index<Alternate> for [Box<Counter>] {
+    type Output = Box<Counter>;
+    fn index(&self, _: Alternate) -> &Box<Counter> { &self[0] }
+}
+impl core::ops::IndexMut<Alternate> for [Box<Counter>] {
+    fn index_mut(&mut self, _: Alternate) -> &mut Box<Counter> { &mut self[1] }
+}
 fn main() {
+    let mut boxed = [Box::new(Counter(10)), Box::new(Counter(20))];
+    (*boxed[Alternate]).update();
+    println!("{} {}", boxed[0].value(), boxed[1].value());
+    let mut rows = [[Counter(10)], [Counter(20)]];
+    rows[Alternate][0].update();
+    println!("{} {}", rows[Alternate][0].value(), rows[1][0].value());
+    let mut pairs = [Pair(Counter(10)), Pair(Counter(20))];
+    pairs[Alternate].0.update();
+    println!("{} {}", pairs[0].0.value(), pairs[1].0.value());
+    let mut counters = [Counter(10), Counter(20)];
+    counters[Alternate].update();
+    println!("{} {}", counters[Alternate].value(), counters[1].0);
     let mut words = [3u32, 4];
     words[Alternate] = 9;
     let via_slice: &[u32] = &words;
