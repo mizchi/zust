@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796247629120,
+  "lastUpdate": 1796247633704,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -143572,6 +143572,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 190.445,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3656d7951f1ff45f50a317b50cbbc7811f4ca840",
+          "message": "Merge pull request #610 from mizchi/fix/constrain-elided-dyn-lifetimes\n\nConstrain elided trait-object lifetimes at coercions and calls",
+          "timestamp": "2026-12-03T06:27:13+09:00",
+          "tree_id": "1ae183952b8940f91573481cf48d0bc3851362f8",
+          "url": "https://github.com/mizchi/zust/commit/3656d7951f1ff45f50a317b50cbbc7811f4ca840"
+        },
+        "date": 1796247633007,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.539,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.216,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.5,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 28.92,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.815,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.398,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.876,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 307.719,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 193.773,
             "unit": "MiB"
           }
         ]
