@@ -4549,6 +4549,9 @@ fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
         if let ItemKind::Static(m, n, t, _) = &fi.kind {
             let sym = link_name(&fi.attrs).unwrap_or_else(|| n.clone());
             let at = |m: &str| format!("{}:1: {m}", fi.line);
+            if fi.init_text != crate::parse::EXTERN_STATIC {
+                return Err(at("incorrect `static` inside `extern` block"));
+            }
             if sym.starts_with("__enzyme_") {
                 return Err(at("linking to Enzyme intrinsics is experimental"));
             }
@@ -4572,8 +4575,14 @@ fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
             if matches!(fi.kind, ItemKind::Fn(_, Some(_))) {
                 return Err(format!("{}:1: incorrect function inside `extern` block", fi.line));
             }
+            if matches!(fi.kind, ItemKind::Const(..)) {
+                return Err(format!("{}:1: extern items cannot be `const`", fi.line));
+            }
             return err("only fns and statics are supported in extern blocks");
         };
+        if fs.quals.iter().any(|qualifier| qualifier == "const") {
+            return Err(format!("{}:1: functions in `extern` blocks cannot have `const` qualifier", fi.line));
+        }
         if link_name(&fi.attrs).unwrap_or_else(|| fs.name.clone()).starts_with("__enzyme_") {
             return Err(format!("{}:1: linking to Enzyme intrinsics is experimental", fi.line));
         }
