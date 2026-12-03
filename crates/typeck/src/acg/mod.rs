@@ -517,6 +517,8 @@ impl<'p> Cx<'p> {
             int_as_float: 0,
             raw_ref: 0,
             unsafe_ok: 0,
+            const_fn: false,
+            const_initializer: false,
             trait_pick: false,
             overflow_checks: prog.overflow_checks,
             traps: vec![],
@@ -715,6 +717,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.ret = sig.ret;
     cx.is_main = sig.is_main;
     cx.user_code = user_code;
+    cx.const_fn = prog.sigs[body_id as usize].is_const;
     // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
     cx.unsafe_ok = (!user_code || sig.is_unsafe) as u32;
     cx.overflow_checks = prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks")));
@@ -740,7 +743,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
     cx.generic_args = {
-        let mut g = generic_args_of(prog, &f.sig.params, root);
+        let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
         if root != body_id {
             g.extend(capture_generic_args(prog, root, body_id));
         }
@@ -1445,6 +1448,8 @@ pub struct Cx<'p> {
     pub int_as_float: usize,
     /// > 0 inside `unsafe { }`, an `unsafe fn`, or code not checked for E0133 (the prelude)
     pub unsafe_ok: u32,
+    const_fn: bool,
+    const_initializer: bool,
     /// Lowering the arguments of a path call to a generic trait's impl method (`ToolA::from(&buf)`): the impl is
     /// chosen by the argument's own type, so a `&PathBuf` is not coerced to the `&Path` (`&str`) of one of them
     pub trait_pick: bool,
@@ -3781,7 +3786,10 @@ impl Cx<'_> {
                             _ => full,
                         };
                         let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
-                        let r = self.expr(init, exp);
+                        let r = match strip_paren(init) {
+                            repeat @ Expr::Repeat(..) => self.repeat_lit(repeat, exp, true).map_err(|m| self.at(err_pos(init), m)),
+                            _ => self.expr(init, exp),
+                        };
                         self.ann_init = ai0;
                         let (mut v, mut t) = r?;
                         if t == Ty::Never {
@@ -4006,8 +4014,8 @@ impl Cx<'_> {
                     if t == Ty::Never {
                         // (the code after it is unreachable but still checked: `let y: u32 = x;` with `x: !`)
                         diverged = true;
-                        // (with an annotation, the binding has that type: `let n: Option<!> = loop {};`)
-                        match ann.filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a) && !self.needs_drop(a)) {
+                        // Keep the binding's type for checking unreachable code. Its initializer never supplies a value.
+                        match ann.filter(|&a| !has_hole(self.prog, a) && !self.prog.has_param(a)) {
                             Some(a) => {
                                 let v = if a.is_agg() {
                                     let tmp = self.temp(a);
@@ -4016,6 +4024,7 @@ impl Cx<'_> {
                                 } else {
                                     clif_ty(a).map(|ct| if ct == types::I128 { self.int_const(Ty::I128, 0) } else if ct.is_float() { if ct == types::F64 { self.b.ins().f64const(0.0) } else { self.b.ins().f32const(0.0) } } else { self.b.ins().iconst(ct, 0) })
                                 };
+                                self.bk.uninit_next = self.needs_drop(a);
                                 self.bind(name.clone(), a, v);
                                 // (and the annotation's type is well formed, as with any initializer:
                                 // `let _: &'a S<'b> = loop {};` needs 'b: 'a)
@@ -4024,8 +4033,6 @@ impl Cx<'_> {
                                 }
                             }
                             None => {
-                                // (the annotation's type is well formed here too, a type that needs Drop
-                                // (`let x: Box<&'a S<'b>> = loop {};`): its tree is not the binding's, which has none)
                                 if let Some(at) = ann_ty.as_ref() {
                                     self.rg_let_uninit(None, at, *let_at);
                                 }
@@ -4682,7 +4689,7 @@ impl Cx<'_> {
                         // (a type that derefs to a slice or a str, `&c[a..b]` of a `Cow<[u8]>` (data-encoding's
                         // `self.0[0 .. 256].try_into()`): the range of what it points to)
                         None => self.unsized_deref_method(b, m).and_then(|(_, _, ret)| match ret {
-                            Ty::Ref(_, inner) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
+                            Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
                             _ => None,
                         }),
                     },
@@ -5091,20 +5098,36 @@ impl Cx<'_> {
     }
 }
 
-/// The parameters of a fn declared as one of its type parameters (`x: T` / `x: &T`), root being the fn whose generics
-/// they name: (name, type parameter)
-pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crate::parse::Ty)], root: u32) -> Vec<(String, String)> {
+/// Parameters declared as type parameters, including argument-position `impl Trait`.
+/// A closure may name its parent's type parameters, but its parameters have their own signature.
+pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crate::parse::Ty)], root: u32, own: bool) -> Vec<(String, String)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     params
         .iter()
-        .filter_map(|(p, t)| {
+        .enumerate()
+        .filter_map(|(i, (p, t))| {
             let crate::parse::Pat::Ident(_, _, n, None) = p else { return None };
             let t = match t {
                 crate::parse::Ty::Ref(_, _, i) => &**i,
                 t => t,
             };
-            let crate::parse::Ty::Path(None, tp) = t else { return None };
-            (tp.segs.len() == 1 && tp.segs[0].args.is_empty() && rs.generics.iter().any(|g| g.0 == tp.segs[0].name)).then(|| (n.clone(), tp.segs[0].name.clone()))
+            match t {
+                crate::parse::Ty::Impl(_) if own => {
+                    let t = *rs.params.get(i + usize::from(rs.has_self))?;
+                    let t = match t {
+                        Ty::Ref(_, inner) => *inner,
+                        t => t,
+                    };
+                    let Ty::Param(g) = t else { return None };
+                    Some((n.clone(), rs.generics.get(g as usize)?.0.clone()))
+                }
+                crate::parse::Ty::Path(None, tp)
+                    if tp.segs.len() == 1 && tp.segs[0].args.is_empty() && rs.generics.iter().any(|g| g.0 == tp.segs[0].name) =>
+                {
+                    Some((n.clone(), tp.segs[0].name.clone()))
+                }
+                _ => None,
+            }
         })
         .collect()
 }

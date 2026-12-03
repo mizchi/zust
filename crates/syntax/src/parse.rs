@@ -42,17 +42,21 @@ fn is_ident_start(c: char) -> bool {
     if c.is_ascii() {
         return c == '_' || c.is_ascii_alphabetic();
     }
-    c.is_alphabetic()
+    unicode_ident::is_xid_start(c)
 }
 
 fn is_ident_cont(c: char) -> bool {
     if c.is_ascii() {
         return c == '_' || c.is_ascii_alphanumeric();
     }
-    c.is_alphanumeric()
+    unicode_ident::is_xid_continue(c)
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+    tokenize_source(src, false)
+}
+
+fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
     let b = src.as_bytes();
     let mut out: Vec<Tok> = Vec::new();
     let mut raws: Vec<usize> = Vec::new();
@@ -141,9 +145,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             i = skip_suffix(src, i);
             kind = TokKind::Lit;
         } else if (c == b'r' && (b.get(i + 1) == Some(&b'"') || (b.get(i + 1) == Some(&b'#') && raw_follows(b, i + 1))))
-            || (c == b'b' && b.get(i + 1) == Some(&b'r') && matches!(b.get(i + 2), Some(&b'"') | Some(&b'#')))
+            || ((c == b'b' || fragment && c == b'c') && b.get(i + 1) == Some(&b'r') && matches!(b.get(i + 2), Some(&b'"') | Some(&b'#')))
         {
-            i += if c == b'b' { 2 } else { 1 };
+            i += if c == b'r' { 1 } else { 2 };
             let mut h = 0;
             while i < b.len() && b[i] == b'#' {
                 h += 1;
@@ -1053,17 +1057,21 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 }
 
 pub fn parse_file(src: &str) -> R<File> {
-    parse_file_recording(src, None).map(|(f, _)| f)
+    parse_file_recording(src, None, false).map(|(f, _)| f)
 }
 
 pub fn parse_file_with_parens(src: &str) -> R<(File, ParsedParens)> {
-    let (f, parens) = parse_file_recording(src, Some(Box::default()))?;
+    let (f, parens) = parse_file_recording(src, Some(Box::default()), false)?;
     Ok((f, *parens.unwrap()))
 }
 
-fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File, Option<Box<ParsedParens>>)> {
-    let toks = tokenize(src)?;
-    let mut p = Parser { parens, fragment: false, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+pub(crate) fn validate_disabled_item(src: &str) -> R<()> {
+    parse_file_recording(src, None, true).map(|_| ())
+}
+
+fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>, fragment: bool) -> R<(File, Option<Box<ParsedParens>>)> {
+    let toks = tokenize_source(src, fragment)?;
+    let mut p = Parser { parens, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1072,7 +1080,7 @@ fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File
     while p.i < p.toks.len() {
         items.push(p.item()?);
     }
-    if let Some(d) = p.deferred {
+    if !fragment && let Some(d) = p.deferred {
         return Err(format!("\u{7}{d}"));
     }
     Ok((File { attrs, items }, p.parens))
@@ -1544,7 +1552,19 @@ impl Parser {
                 let b = self.block()?;
                 v.push(GArg::Const(Expr::Block(None, false, b)));
             } else {
-                v.push(GArg::Ty(self.ty()?));
+                let arg = self.ty()?;
+                if self.fragment && let Ty::Path(None, path) = &arg && !path.global && path.segs.len() == 1
+                {
+                    if !self.punct_at(0, "::") && self.eat_punct(":") {
+                        v.push(GArg::Bind(path.segs[0].name.clone(), Ty::Impl(self.bounds()?)));
+                    } else if !self.punct_at(0, "==") && self.eat_punct("=") {
+                        v.push(GArg::Bind(path.segs[0].name.clone(), self.ty()?));
+                    } else {
+                        v.push(GArg::Ty(arg));
+                    }
+                } else {
+                    v.push(GArg::Ty(arg));
+                }
             }
             if !self.eat_punct(",") {
                 if self.eat_close_angle() {
@@ -1613,7 +1633,8 @@ impl Parser {
             } else if self.punct_at(0, "::") && self.punct_at(2, "<") {
                 self.i += 3;
                 seg.args = self.generic_args()?;
-            } else if in_ty && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+            } else if (in_ty && (self.fragment || matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"))
+                || self.fragment && self.punct_at(0, "::"))
                 && (self.is_open("(") || self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "("))
             {
                 if self.punct_at(0, "::") { self.i += 2; }
@@ -1722,6 +1743,19 @@ impl Parser {
             return Err(self.err_plain("nested quantification of lifetimes (E0316)"));
         }
         self.i += 1;
+        self.binder_args()
+    }
+
+    fn binder_args(&mut self) -> R<Vec<GArg>> {
+        if self.fragment && self.is_punct("<") {
+            let defaults = std::mem::take(&mut self.gdefaults);
+            let binders = self.generics();
+            self.gdefaults = defaults;
+            return Ok(binders?.params.into_iter().filter_map(|param| match param {
+                GParam::Lifetime(name) => Some(GArg::Lifetime(name)),
+                _ => None,
+            }).collect());
+        }
         self.expect_punct("<")?;
         self.generic_args()
     }
@@ -1762,38 +1796,71 @@ impl Parser {
         self.ty_inner(false)
     }
 
+    /// A receiver parses as a function pointer parameter before AST validation.
+    #[cold]
+    fn fragment_fn_param(&mut self) -> R<Ty> {
+        let start = self.i;
+        if self.eat_punct("&") {
+            self.lifetime();
+        }
+        self.eat_ident("mut");
+        if self.eat_ident("self") {
+            return if self.eat_punct(":") { self.ty() } else { Ok(Ty::Infer) };
+        }
+        self.i = start;
+        if self.pat().is_ok() && self.is_punct(":") && !self.punct_at(0, "::") {
+            self.i += 1;
+            return self.ty();
+        }
+        self.i = start;
+        self.ty()
+    }
+
     fn ty_inner(&mut self, plus: bool) -> R<Ty> {
         if self.eat_punct("!") {
             return Ok(Ty::Never);
         }
+        if self.fragment && (self.is_punct("?")
+            || self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) && self.punct_at(1, "+"))
+        {
+            let bounds = self.bounds()?;
+            if bounds.is_empty() {
+                return Err(self.err("expected a type bound"));
+            }
+            return Ok(Ty::Dyn(bounds));
+        }
         // (a higher-ranked type `for<'a> fn(&'a u8)` / `for<'a> Fn(&'a T)`: the binder is dropped)
         if self.is_ident("for") && self.punct_at(1, "<") {
-            self.i += 2;
+            self.i += 1;
             let mut binder: Vec<String> = vec![];
-            // (what rustc's parser takes there: `'a`, `'a:`, `'a: 'b + 'c`, a type parameter (rejected later); `,` alone
-            // is a parse error)
-            while !self.eat_close_angle() {
-                if let Some(l) = self.lifetime() {
-                    binder.push(l);
-                    if self.eat_punct(":") {
-                        let at = self.i;
-                        while self.lifetime().is_some() {
-                            if !self.eat_punct("+") {
-                                break;
+            if self.fragment {
+                self.binder_args()?;
+            } else {
+                self.i += 1;
+                // A lifetime parameter may have bounds. Other kinds of parameters are checked after parsing.
+                while !self.eat_close_angle() {
+                    if let Some(l) = self.lifetime() {
+                        binder.push(l);
+                        if self.eat_punct(":") {
+                            let at = self.i;
+                            while self.lifetime().is_some() {
+                                if !self.eat_punct("+") {
+                                    break;
+                                }
+                            }
+                            if self.i > at {
+                                self.defer(at, "bounds cannot be used in this context");
                             }
                         }
-                        if self.i > at {
-                            self.defer(at, "bounds cannot be used in this context");
-                        }
+                    } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) {
+                        self.defer(self.i, "only lifetime parameters can be used in this context");
+                        self.i += 1;
+                    } else {
+                        return Err(self.err_plain("expected one of `#`, `>`, `const`, identifier, or lifetime"));
                     }
-                } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) {
-                    self.defer(self.i, "only lifetime parameters can be used in this context");
-                    self.i += 1;
-                } else {
-                    return Err(self.err_plain("expected one of `#`, `>`, `const`, identifier, or lifetime"));
-                }
-                if !self.eat_punct(",") && !self.punct_at(0, ">") {
-                    return Err(self.err("expected one of `,`, `:`, or `>`"));
+                    if !self.eat_punct(",") && !self.punct_at(0, ">") {
+                        return Err(self.err("expected one of `,`, `:`, or `>`"));
+                    }
                 }
             }
             if self.is_ident("dyn") || self.is_ident("impl") {
@@ -1868,7 +1935,16 @@ impl Parser {
             }
             self.expect_close(")")?;
             if v.len() == 1 && !comma {
-                return Ok(v.pop().unwrap());
+                let ty = v.pop().unwrap();
+                if self.fragment && plus && self.eat_punct("+") {
+                    let mut bounds = Vec::new();
+                    if let Ty::Path(None, path) = ty {
+                        bounds.push(Bound::Trait(false, path));
+                    }
+                    bounds.extend(self.bounds()?);
+                    return Ok(Ty::Dyn(bounds));
+                }
+                return Ok(ty);
             }
             return Ok(Ty::Tuple(v));
         }
@@ -1935,14 +2011,16 @@ impl Parser {
             self.outer_bounds = saved.0;
             self.pred_binder = saved.1;
             let bs = bs?;
-            // (`dyn Tr<Item: Bound>`)
-            if !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
+            if !self.fragment && !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
             }
-            // (not `Output = impl Tr`, which is parsed as `Output: Tr` is: impl-trait/in-trait/late-bound-in-object-assocty.rs)
-            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
-            if atb {
-                return Err(self.err("associated type bounds are not allowed in `dyn` types"));
+            if !self.fragment {
+                // AST validation rejects an associated type bound here. An equality such as
+                // `Output = impl Tr` uses the same AST node, but does not have this restriction.
+                let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
+                if atb {
+                    return Err(self.err("associated type bounds are not allowed in `dyn` types"));
+                }
             }
             // (`dyn Future<Output = T>` (+ Send ..): futures run at once, so behind `Box` / `Pin<Box<..>>` the type is T;
             // a marker type until the Box or Pin around it)
@@ -1958,7 +2036,9 @@ impl Parser {
             }
             return Ok(Ty::Dyn(bs));
         }
-        if self.is_ident("fn") || self.is_ident("unsafe") || self.is_ident("extern") {
+        let safe_fn = self.fragment && self.is_ident("safe") && self.peek_ident(1, "fn");
+        if self.is_ident("fn") || self.is_ident("unsafe") || self.is_ident("extern") || safe_fn {
+            self.i += usize::from(safe_fn);
             while self.eat_ident("unsafe") || self.eat_ident("extern") {
                 if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
                     self.i += 1;
@@ -1970,15 +2050,25 @@ impl Parser {
             self.expect_open("(")?;
             let mut ps = Vec::new();
             while !self.is_close() {
-                // (a C variadic function pointer, `extern "C" fn(u8, ...)`)
-                if self.punct_at(0, "...") {
-                    self.i += 3;
-                    break;
+                if self.is_punct("#") {
+                    self.attrs()?;
                 }
-                if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
+                let variadic = self.punct_at(0, "...");
+                let named = self.tok(0).is_some_and(|t| t.kind == TokKind::Ident)
+                    && self.punct_at(1, ":") && !self.punct_at(1, "::");
+                if named {
                     self.i += 2;
                 }
-                ps.push(self.ty()?);
+                // A variadic parameter's position is checked after configuration.
+                if variadic || self.fragment && named && self.punct_at(0, "...") {
+                    self.i += 3;
+                    if self.fragment && self.eat_punct(",") {
+                        continue;
+                    }
+                    break;
+                }
+                let param = if self.fragment { self.fragment_fn_param()? } else { self.ty()? };
+                ps.push(param);
                 if !self.eat_punct(",") {
                     break;
                 }
@@ -1995,7 +2085,9 @@ impl Parser {
             if self.eat_ident("as") {
                 let st = self.i;
                 path = self.path(true)?;
-                constraint_check(&self.toks, &path, st)?;
+                if !self.fragment {
+                    constraint_check(&self.toks, &path, st)?;
+                }
             }
             if !self.eat_close_angle() {
                 return Err(self.err("expected `>`"));
@@ -2083,7 +2175,7 @@ impl Parser {
         while !self.is_close() {
             let p = self.pat()?;
             // (`[a @ 3.., ..]`: a nightly feature)
-            if close == "]" {
+            if !self.fragment && close == "]" {
                 let sub = match &p {
                     Pat::Ident(_, _, _, Some(b)) => &**b,
                     p => p,
@@ -2110,6 +2202,9 @@ impl Parser {
 
     fn pat_lit_expr(&mut self) -> R<Expr> {
         let p0 = self.pos();
+        if self.fragment && self.is_punct("<") {
+            return self.primary_expr(false);
+        }
         if self.eat_punct("-") {
             let lp = self.pos();
             let t = self.tok(0).ok_or_else(|| self.err("expected a literal"))?.text.clone();
@@ -2127,7 +2222,7 @@ impl Parser {
 
     fn range_pat(&self, lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, incl: bool) -> R<Pat> {
         let is_str = |e: &Option<Box<Expr>>| matches!(e.as_deref(), Some(Expr::Lit(t, _)) if t.starts_with('"') || t.starts_with("b\"") || t.starts_with('r'));
-        if is_str(&lo) || is_str(&hi) {
+        if !self.fragment && (is_str(&lo) || is_str(&hi)) {
             return Err(self.err("only `char` and numeric types are allowed in range patterns"));
         }
         Ok(Pat::Range(lo, hi, incl))
@@ -2154,6 +2249,7 @@ impl Parser {
             let lo = match p {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
+                Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
                 _ => return Ok(p),
             };
             self.i += 2;
@@ -2164,6 +2260,10 @@ impl Parser {
     }
 
     fn pat_atom(&mut self) -> R<Pat> {
+        if self.fragment && self.eat_ident("box") {
+            // Only the syntax is checked in a fragment. Active box patterns are unsupported.
+            return self.pat_atom();
+        }
         if self.is_ident("_") {
             self.i += 1;
             return Ok(Pat::Wild);
@@ -2246,7 +2346,7 @@ impl Parser {
             return Ok(Pat::Lit(Box::new(self.pat_lit_expr()?)));
         }
         // (a qualified path to a constant, `<T as Tr>::C`)
-        if self.is_punct("<") && !self.punct_at(0, "<<") {
+        if self.is_punct("<") && (self.fragment || !self.punct_at(0, "<<")) {
             return Ok(Pat::Lit(Box::new(self.primary_expr(false)?)));
         }
         // (`true` / `false` are literal patterns)
@@ -2287,7 +2387,16 @@ impl Parser {
                 }
                 let r = self.eat_ident("ref");
                 let m = self.eat_ident("mut");
-                let n = self.decl_ident()?;
+                let n = match self.tok(0) {
+                    Some(t) if self.fragment && t.kind == TokKind::Lit && !r && !m && self.punct_at(1, ":")
+                        && t.text.as_bytes()[0].is_ascii_digit() =>
+                    {
+                        let name = t.text.clone();
+                        self.i += 1;
+                        name
+                    }
+                    _ => self.decl_ident()?,
+                };
                 // (`Foo { ref x: pat }`: a binding mode is the shorthand's, so no `:` follows it, rustc's "expected `,`"
                 // at the `:`)
                 if (r || m) && self.is_punct(":") && !self.punct_at(1, ":") {
@@ -2328,7 +2437,8 @@ impl Parser {
 
     fn pat_ref_rest(&mut self) -> R<Pat> {
         let m = self.eat_ident("mut");
-        Ok(Pat::Ref(m, Box::new(self.pat_atom()?)))
+        let inner = if self.fragment && self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
+        Ok(Pat::Ref(m, Box::new(inner)))
     }
 
     // ------------------------------------------------ Expressions
@@ -2378,7 +2488,8 @@ impl Parser {
             None => false,
             Some(t) => match t.kind {
                 TokKind::Close => false,
-                TokKind::Punct => matches!(t.text.as_str(), "-" | "*" | "!" | "&" | "|" | "<" | ":") && !(t.text == "=" ),
+                TokKind::Punct => matches!(t.text.as_str(), "-" | "*" | "!" | "&" | "|" | "<" | ":")
+                    || self.fragment && t.text == "#",
                 // (`{` too: `(1..{ 2 })`; the callers do not take it where a block follows (`for i in 0.. {`))
                 TokKind::Open => true,
                 _ => !(t.kind == TokKind::Ident && t.text == "as"),
@@ -2496,6 +2607,9 @@ impl Parser {
     }
 
     fn unary_expr(&mut self, ss: bool) -> R<Expr> {
+        if self.fragment && self.is_punct("#") {
+            self.attrs()?;
+        }
         if self.is_punct("-") || self.is_punct("!") || (self.is_punct("*") && !self.punct_at(0, "*=")) {
             let p0 = self.pos();
             let op = self.toks[self.i].text.clone();
@@ -2769,6 +2883,9 @@ impl Parser {
         } else {
             self.expect_punct("|")?;
             while !self.is_punct("|") {
+                if self.fragment && self.is_punct("#") {
+                    self.attrs()?;
+                }
                 let p = self.pat_no_or()?;
                 let t = if self.eat_punct(":") { Some(self.ty_no_bounds()?) } else { None };
                 ps.push((p, t));
@@ -2789,8 +2906,15 @@ impl Parser {
     }
 
     fn primary_expr(&mut self, ss: bool) -> R<Expr> {
+        if self.fragment && self.punct_at(0, "..") && !self.punct_at(0, "...") {
+            return self.range_expr(ss);
+        }
         let Some(t) = self.tok(0) else { return Err(self.err("expected an expression")) };
         let t = t.clone();
+        if self.fragment && t.kind == TokKind::Ident && t.text == "try" && self.peek_is(1, "{") {
+            self.i += 1;
+            return Ok(Expr::Block(None, false, self.block()?));
+        }
         // `async { .. }` / `async move { .. }`: run at once (no executor: `.await` is the value itself), as a
         // closure called on the spot so that `return` / `?` leave the block
         if t.kind == TokKind::Ident && t.text == "async" && (self.peek_is(1, "{") || (self.peek_ident(1, "move") && self.peek_is(2, "{"))) {
@@ -2823,14 +2947,15 @@ impl Parser {
                         "0B" => Some(2),
                         _ => None,
                     });
-                    let msg = if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
-                        format!("invalid digit for a base {base} literal")
-                    } else if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
-                        "invalid base prefix for number literal".to_string()
-                    } else {
-                        format!("invalid suffix `{sfx}` for number literal")
-                    };
-                    return Err(self.err(&msg));
+                    if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
+                        return Err(self.err(&format!("invalid digit for a base {base} literal")));
+                    }
+                    if !self.fragment {
+                        if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
+                            return Err(self.err("invalid base prefix for number literal"));
+                        }
+                        return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
+                    }
                 }
                 self.i += 1;
                 return Ok(Expr::Lit(t.text, lp));
@@ -2925,7 +3050,9 @@ impl Parser {
                     if self.eat_ident("as") {
                         let st = self.i;
                         path = self.path(true)?;
-                        constraint_check(&self.toks, &path, st)?;
+                        if !self.fragment {
+                            constraint_check(&self.toks, &path, st)?;
+                        }
                         had_as = Some(());
                     }
                     if !self.eat_close_angle() {
@@ -2991,6 +3118,7 @@ impl Parser {
                 self.i += 1;
                 let e = self.expr(false)?;
                 self.expect_open("{")?;
+                self.fragment_inner_attrs()?;
                 let mut arms = Vec::new();
                 while !self.is_close() {
                     self.attrs()?;
@@ -3085,6 +3213,9 @@ impl Parser {
     }
 
     fn expr_follows(&self) -> bool {
+        if self.fragment && self.is_punct(".") && !self.punct_at(0, "..") {
+            return false;
+        }
         match self.tok(0) {
             None => false,
             Some(t) => match t.kind {
@@ -3131,6 +3262,9 @@ impl Parser {
                 }
                 if self.punct_at(0, "..") {
                     self.i += 2;
+                    if self.fragment && self.is_close() {
+                        break;
+                    }
                     base = Some(Box::new(self.expr(true)?));
                     break;
                 }
@@ -3176,6 +3310,7 @@ impl Parser {
 
     pub fn block(&mut self) -> R<Block> {
         self.expect_open("{")?;
+        self.fragment_inner_attrs()?;
         let mut stmts = Vec::new();
         // (the statements' starts, kept only for a block with a statement whose expression has no position of its own:
         // `loop` / `unsafe` / `const` / `async` blocks, a block, `return;`, `[]`, `()`, `match () {}`. Most blocks have
@@ -3248,6 +3383,18 @@ impl Parser {
         Ok(Block { stmts, spos: Spos::of(spos) })
     }
 
+    fn specialization_modifier(&self, at: usize) -> bool {
+        self.fragment && self.peek_ident(at, "default")
+            && ["fn", "type", "const", "impl", "async", "unsafe", "extern"].iter().any(|q| self.peek_ident(at + 1, q))
+    }
+
+    fn fragment_inner_attrs(&mut self) -> R<()> {
+        while self.fragment && self.is_punct("#") && self.peek_is(1, "!") {
+            self.attr()?;
+        }
+        Ok(())
+    }
+
     fn item_follows(&self) -> bool {
         let mut k = 0;
         if self.peek_ident(0, "pub") {
@@ -3261,13 +3408,17 @@ impl Parser {
             return false;
         }
         match t.text.as_str() {
-            "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "use" | "static" | "type" | "extern" | "union" => {
-                !(t.text == "union" && !self.tok(k + 1).is_some_and(|x| x.kind == TokKind::Ident))
-            }
+            "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "use" | "static" | "type" | "extern" => true,
+            "union" => self.tok(k + 1).is_some_and(|name| {
+                name.kind == TokKind::Ident && (!self.fragment || !reserved_kw(&name.text, true) && !unused_kw(&name.text))
+            }),
             "const" => self.tok(k + 1).is_some_and(|x| x.kind == TokKind::Ident && x.text != "move") || self.peek_is(k + 1, "_"),
             "unsafe" => self.peek_ident(k + 1, "fn") || self.peek_ident(k + 1, "impl") || self.peek_ident(k + 1, "trait") || self.peek_ident(k + 1, "extern"),
             "async" => self.peek_ident(k + 1, "fn"),
             "macro_rules" => self.punct_at(k + 1, "!"),
+            "macro" => self.fragment,
+            "auto" => self.fragment && self.peek_ident(k + 1, "trait"),
+            "default" => self.specialization_modifier(k),
             _ => false,
         }
     }
@@ -3277,7 +3428,7 @@ impl Parser {
         self.is_open("{")
             || self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime)
             || ["if", "match", "loop", "while", "for"].iter().any(|k| self.is_ident(k))
-            || (self.tok(1).is_some_and(|t| t.kind == TokKind::Open && t.text == "{") && (self.is_ident("unsafe") || self.is_ident("const")))
+            || (self.tok(1).is_some_and(|t| t.kind == TokKind::Open && t.text == "{") && (self.is_ident("unsafe") || self.is_ident("const") || self.fragment && self.is_ident("try")))
     }
 
     fn stmt(&mut self) -> R<Stmt> {
@@ -3369,6 +3520,9 @@ impl Parser {
         loop {
             if self.eat_close_angle() {
                 break;
+            }
+            if self.fragment && self.is_punct("#") {
+                self.attrs()?;
             }
             if let Some(l) = self.lifetime() {
                 if self.eat_punct(":") {
@@ -3497,13 +3651,12 @@ impl Parser {
             } else {
                 let mut binder = vec![];
                 if self.eat_ident("for") {
-                    self.expect_punct("<")?;
-                    binder = self.generic_args()?;
+                    binder = self.binder_args()?;
                 }
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)
                 let st = self.i;
                 let t = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
-                if let Ty::Path(None, p) = &t {
+                if !self.fragment && let Ty::Path(None, p) = &t {
                     constraint_check(&self.toks, p, st)?;
                 }
                 if self.i > st + 1 {
@@ -3669,6 +3822,9 @@ impl Parser {
             if self.punct_at(0, "...") {
                 self.i += 3;
                 variadic = true;
+                if self.fragment && self.eat_punct(",") {
+                    continue;
+                }
                 break;
             }
             let save = self.i;
@@ -3680,9 +3836,8 @@ impl Parser {
                     self.no_double_binding(&p)?;
                     p
                 }
-                // (an anonymous parameter of a 2015 trait method, `fn f(u8, u8);`: read as a pattern first, so that
-                // `fn f(&'a str)` is still an error)
-                Err(e) => return Err(e),
+                // A fragment can contain legacy anonymous parameters that do not parse as patterns.
+                Err(e) if !self.fragment => return Err(e),
                 r => {
                     let at = self.i;
                     self.i = save;
@@ -3798,7 +3953,7 @@ impl Parser {
         let line = self.tok(0).map(|t| t.line).unwrap_or(0);
         let vis = self.vis()?;
         self.init_text = String::new();
-        let derive_default = if self.is_ident("enum") {
+        let derive_default = if self.is_ident("enum") && !self.fragment {
             // Find Default in the derive that requests it. Other attributes can also name it.
             let mut i = attr_start;
             attrs.iter().find_map(|attr| {
@@ -3829,10 +3984,18 @@ impl Parser {
     }
 
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
+        if self.fragment && (self.punct_at(0, "::")
+            || self.is_ident("union") && self.punct_at(1, "!")
+            || self.is_ident("macro_rules") && self.punct_at(1, "!") && self.tok(2).is_some_and(|t| t.kind == TokKind::Open))
+        {
+            return self.item_macro();
+        }
         let mut quals = Vec::new();
         loop {
-            if self.is_ident("const") && (self.peek_ident(1, "fn") || self.peek_ident(1, "unsafe") || self.peek_ident(1, "extern")) {
+            if self.is_ident("const") && (self.peek_ident(1, "fn") || self.peek_ident(1, "unsafe") || self.peek_ident(1, "extern") || self.fragment && self.peek_ident(1, "async")) {
                 quals.push("const".to_string());
+                self.i += 1;
+            } else if self.specialization_modifier(0) {
                 self.i += 1;
             } else if self.is_ident("safe") && (self.peek_ident(1, "fn") || self.peek_ident(1, "static")) {
                 // (`unsafe extern { safe fn f(); }`)
@@ -3858,11 +4021,13 @@ impl Parser {
             }
         }
         let Some(t) = self.tok(0) else { return Err(self.err("expected an item")) };
-        let kw = t.text.clone();
         if t.kind != TokKind::Ident {
             return Err(self.err("expected an item"));
         }
-        match kw.as_str() {
+        let kw = t.text.as_str();
+        let is_union = kw == "union";
+        let is_auto = kw == "auto";
+        match kw {
             "fn" => {
                 self.i += 1;
                 let sig = self.fn_sig(quals)?;
@@ -3905,7 +4070,7 @@ impl Parser {
                 self.where_clause(&mut g)?;
                 self.self_wf_overflow(w1, &n);
                 self.eat_punct(";");
-                if kw == "union" {
+                if is_union {
                     return Ok(ItemKind::Union(n, g, f));
                 }
                 Ok(ItemKind::Struct(n, g, f))
@@ -3936,6 +4101,9 @@ impl Parser {
                             }
                             non_exhaustive |= attr == "#[ non_exhaustive ]";
                         }
+                    }
+                    if self.fragment {
+                        self.vis()?;
                     }
                     let vat = self.i;
                     let vn = self.decl_ident()?;
@@ -3981,7 +4149,20 @@ impl Parser {
             }
             "impl" => {
                 self.i += 1;
-                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") { self.generics()? } else { Generics::default() };
+                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") {
+                    let start = self.i;
+                    match self.generics() {
+                        Err(_) if self.fragment => {
+                            // An opening angle can belong to a qualified self type.
+                            self.i = start;
+                            self.gdefaults.clear();
+                            Generics::default()
+                        }
+                        parsed => parsed?,
+                    }
+                } else {
+                    Generics::default()
+                };
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, false);
                 }
@@ -3997,7 +4178,18 @@ impl Parser {
                         Ty::Path(None, p) => p,
                         _ => return Err(self.err("expected a trait path")),
                     };
-                    (Some((neg, p)), if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? })
+                    let ty = if self.punct_at(0, "..") && !self.punct_at(0, "...") {
+                        if !self.fragment {
+                            return Err(self.err_plain("`impl Trait for .. {}` is an obsolete syntax"));
+                        }
+                        self.i += 2;
+                        Ty::Infer
+                    } else if self.fragment || self.is_ident("dyn") {
+                        self.ty()?
+                    } else {
+                        self.ty_no_bounds()?
+                    };
+                    (Some((neg, p)), ty)
                 } else {
                     (None, first)
                 };
@@ -4005,12 +4197,18 @@ impl Parser {
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Impl(g, tr, self_ty, items))
             }
-            "trait" => {
-                self.i += 1;
+            "trait" | "auto" if !is_auto || self.fragment && self.peek_ident(1, "trait") => {
+                self.i += if is_auto { 2 } else { 1 };
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, true);
+                }
+                if self.fragment && self.eat_punct("=") {
+                    self.bounds()?;
+                    self.where_clause(&mut g)?;
+                    self.expect_punct(";")?;
+                    return Ok(ItemKind::Trait(n, g, Vec::new(), Vec::new()));
                 }
                 let sup = if self.eat_punct(":") { self.bounds()? } else { Vec::new() };
                 self.where_clause(&mut g)?;
@@ -4114,7 +4312,7 @@ impl Parser {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for statics (E0121)"));
                 }
                 // (`static X: T;` in an extern block: a symbol of the program it links with, no initializer)
-                if self.is_punct(";") && !self.in_extern {
+                if self.is_punct(";") && !self.in_extern && !self.fragment {
                     return Err(self.err("free static item without body"));
                 }
                 if self.eat_punct(";") {
@@ -4171,6 +4369,17 @@ impl Parser {
                 self.in_extern = outer;
                 Ok(ItemKind::Extern(items?))
             }
+            "macro" if self.fragment => {
+                self.i += 1;
+                let name = self.ident()?;
+                if self.is_open("(") {
+                    self.group_text()?;
+                }
+                if !self.is_open("{") {
+                    return Err(self.err("expected `{`"));
+                }
+                Ok(ItemKind::MacroRules(name, self.group_text()?))
+            }
             "macro_rules" => {
                 self.i += 1;
                 self.expect_punct("!")?;
@@ -4183,16 +4392,20 @@ impl Parser {
                 if quals.iter().any(|q| q == "unsafe") && self.is_open("{") {
                     return Err(self.err("expected an item"));
                 }
-                // `name!(..);` (a macro in item position)
-                let p = self.path(false)?;
-                if !self.eat_punct("!") {
-                    return Err(self.err("expected an item"));
-                }
-                let g = self.group_text()?;
-                self.eat_punct(";");
-                Ok(ItemKind::Macro(p, g))
+                self.item_macro()
             }
         }
+    }
+
+    /// A macro invocation in item position.
+    fn item_macro(&mut self) -> R<ItemKind> {
+        let path = self.path(false)?;
+        if !self.eat_punct("!") {
+            return Err(self.err("expected an item"));
+        }
+        let group = self.group_text()?;
+        self.eat_punct(";");
+        Ok(ItemKind::Macro(path, group))
     }
 }
 

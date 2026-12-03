@@ -55,6 +55,8 @@ struct ChkEnt {
 
 /// 解析の結果
 pub struct Analysis {
+    /// This standalone native build produces a static archive.
+    archive: bool,
     /// An error the type check precedes: reported only where it finds none (E0451, rustc's privacy pass)
     pub late_err: Option<String>,
     /// 宣言の指紋: fn アイテムは要約 (シグネチャ・クロージャ)、ほかのアイテムはテキストのハッシュを並べたもの。
@@ -618,7 +620,7 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
         // (the probe's initializer from its third line: in the check's lines, which start at CONST_CHECK_LINE)
         let first = CONST_CHECK_LINE + body_out.matches('\n').count() + 2;
         places.push(starts[k].map(|(l, c)| ConstPlace { first, lines: init.matches('\n').count() + 1, line: l, col: c }));
-        body_out.push_str(&format!("#[allow(dead_code, unused)] fn {name}{k}() {{\n    let _zc: {ty} = (\n{init}\n    );\n}}\n"));
+        body_out.push_str(&format!("#[allow(dead_code, unused)] const fn {name}{k}() {{\n    let _zc: {ty} = (\n{init}\n    );\n}}\n"));
     }
     Some((body_out, lines, name, places))
 }
@@ -1167,9 +1169,12 @@ impl Session {
         let src0 = if self.ctx.map.inputs.is_empty() {
             let cfg = self.opts.cfg_with(&self.opts.features);
             let mut ext = vec![];
-            let configured = crate::cfg::strip_configured(src0, &cfg, &mut ext);
+            let mut cfg_syntax_error = None;
+            let configured = crate::cfg::strip_configured_validating(src0, &cfg, &mut ext, &mut cfg_syntax_error);
             if cfg_err.is_none() {
-                cfg_err = crate::cfg::fn_qualifier_order(src0).or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg));
+                cfg_err = crate::cfg::fn_qualifier_order(src0)
+                    .or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg))
+                    .or(cfg_syntax_error);
             }
             match configured {
                 Some(t) => {
@@ -1185,6 +1190,8 @@ impl Session {
         } else {
             src0
         };
+        let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
+            && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
         let mut crates = self.ctx.deps.clone();
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
@@ -2496,7 +2503,7 @@ impl Session {
             }
         }
         unsafe_impls(&src, &items[..user_src])?;
-        let need_main = self.ctx.lib.is_none() && !lib_attr;
+        let need_main = self.ctx.lib.is_none() && !lib_attr && !archive;
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
         let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.opts.edition, deny_bare));
         let kept = match (&self.prog_keep, prog_fp) {
@@ -2512,6 +2519,14 @@ impl Session {
                 k.prog = Some((f, prog.clone()));
             }
             k.last = f;
+        }
+        if archive {
+            for sig in &mut prog.sigs {
+                if sig.is_main {
+                    sig.is_main = false;
+                    sig.symbol = format!("_x{}", sig.symbol);
+                }
+            }
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
@@ -3569,7 +3584,7 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11584,7 +11599,7 @@ fn name_line(e: &str, src: &str, items: &[SrcItem]) -> String {
         let col = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
         return format!("{}:{col}: {m}", src[..at].matches('\n').count() + 1);
     }
-    // (`\u{6}part\u{6}msg`: at that part of the method's signature, as sig_part reads it)
+    // (`\u{6}part\u{6}msg`: at a specific part of the item, as sig_part reads it)
     if let Some((part, m)) = rest.strip_prefix('\u{6}').and_then(|r| r.split_once('\u{6}')) {
         let at = items.iter().find(|it| it.line == line).and_then(|it| Some(it.start + sig_part(src.get(it.start..it.end.min(src.len()))?, part)?));
         let Some(at) = at else { return format!("{line}:1: {m}") };
@@ -11730,6 +11745,35 @@ fn attribute_open(b: &[u8], at: usize) -> Option<(usize, bool)> {
     (b.get(open) == Some(&b'[')).then_some((open, inner))
 }
 
+fn native_archive(src: &str) -> bool {
+    let b = src.as_bytes();
+    let start = if b.starts_with(b"#!") && attribute_open(b, 0).is_none() {
+        src.find('\n').unwrap_or(b.len())
+    } else {
+        0
+    };
+    let mut cursor = skip_space(b, start);
+    let mut archive = false;
+    while let Some((open, true)) = attribute_open(b, cursor) {
+        let Some(close) = attr_close(b, open) else { break };
+        let attribute = &src[open + 1..close];
+        if attribute.contains("crate_type") {
+            let clean = crate::cfg::blank_comments(attribute);
+            if let Some((name, value)) = clean.trim().split_once('=')
+                && matches!(name.trim(), "crate_type" | "r#crate_type")
+            {
+                match str_value(value.trim()).as_deref() {
+                    Some("lib" | "rlib" | "staticlib") => archive = true,
+                    Some("bin" | "dylib" | "cdylib" | "proc-macro") => return false,
+                    _ => {}
+                }
+            }
+        }
+        cursor = skip_space(b, close + 1);
+    }
+    archive
+}
+
 /// The `]` of the attribute whose `[` is at b[i], past the literals inside (`#[doc = "]"]`)
 fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
     let mut d = 0i32;
@@ -11812,6 +11856,16 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
 /// Where a part of a fn's signature starts in its item's text, as rustc points at it: `f` the signature (after the
 /// attributes), `p{i}` the `i`th parameter (a receiver itself, another parameter's type), `r` the result's type
 fn sig_part(text: &str, part: &str) -> Option<usize> {
+    if let Some(variant) = part.strip_prefix("discriminant ") {
+        let file = crate::parse::parse_file(text).ok()?;
+        let [item] = file.items.as_slice() else { return None };
+        let crate::parse::ItemKind::Enum(_, _, variants) = &item.kind else { return None };
+        let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
+        let pos = crate::parse::expr_pos(discriminant.as_ref()?);
+        let line = pos.line.checked_sub(1)? as usize;
+        let start = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).nth(line)?;
+        return text[start..].char_indices().nth(pos.col as usize).map(|(i, _)| start + i);
+    }
     let toks = crate::lexer::tokenize(text.as_bytes());
     let tk = |k: usize| &text[toks[k].1..toks[k].2];
     // (the attributes: `#` and its bracketed group)
@@ -14923,7 +14977,9 @@ impl Session {
                                     // that has no size, which rustc rejects another way)
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
-                                    let m = e.find("cycle detected when const-evaluating").or_else(|| e.find("mismatched types").filter(|&m| {
+                                    let m = e.find("cycle detected when const-evaluating")
+                                        .or_else(|| e.find("cannot call non-const "))
+                                        .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
                                         let unsized_ty = |t: &str| t == "str" || t.starts_with('[') && !t.contains(';') || t.starts_with("dyn ");
                                         let derefs = |t: &str| {
@@ -14939,10 +14995,11 @@ impl Session {
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
+                                        let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)");
                                         // (at its place in the initializer, where the check's error has one in it)
                                         match self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e)) {
-                                            Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {}", &e[m..])),
-                                            None => errs.push(format!("{l}:1: {}", &e[m..])),
+                                            Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {diagnostic}")),
+                                            None => errs.push(format!("{l}:1: {diagnostic}")),
                                         }
                                     }
                                 }
@@ -15095,12 +15152,19 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     for c in named.chain(&a.prog.anonymous_consts) {
         if a.ext_items.get(c.item as usize) == Some(&true) || c.name.contains("::") { continue; }
-        if !c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':')) { continue; }
+        let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
+        if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
+            c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
+                c.is_alphanumeric() || matches!(c, '_' | ']' | ')' | '}' | '"')
+            })
+        }) {
+            continue;
+        }
         let scalar = c.ty.is_int() || c.ty == Ty::Bool;
         let error = a.prog.const_error_origin(|| {
             if scalar && a.prog.const_index.contains_key(&c.name) {
                 a.prog.const_int(&c.name, 0).err()
-            } else if scalar || matches!(c.ty, Ty::Array(..) | Ty::Struct(_)) {
+            } else if scalar || matches!(c.ty, Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
         });
@@ -15121,6 +15185,7 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
         [crate::parse::Stmt::Expr(x, false)] => const_value_error(prog, x, ty),
+        [crate::parse::Stmt::Expr(x @ Expr::Macro(..), true)] => prog.const_macro_failure(x, 0),
         _ => None,
     };
     let fields = |p: &crate::parse::Path, sid: u32| {
@@ -15130,6 +15195,7 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
         (prog.base_of(base) == prog.base_of(sid)).then(|| sd.variants[v].fields.as_slice())
     };
     match (e, ty) {
+        (Expr::Macro(..), _) => prog.const_macro_failure(e, 0),
         (Expr::Paren(x), _) => const_value_error(prog, x, ty),
         (Expr::Block(None, _, b), _) => tail(b),
         (Expr::If(c, b, Some(other)), _) => match prog.eval_const_placed(c, Ty::Bool) {

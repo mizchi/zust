@@ -223,6 +223,12 @@ pub mod proc_macro2 {
         }
     }
 
+    impl FromIterator<TokenTree> for TokenStream {
+        fn from_iter<I: IntoIterator<Item = TokenTree>>(iter: I) -> Self {
+            Self { toks: iter.into_iter().collect() }
+        }
+    }
+
     impl IntoIterator for TokenStream {
         type Item = TokenTree;
         type IntoIter = std::vec::IntoIter<TokenTree>;

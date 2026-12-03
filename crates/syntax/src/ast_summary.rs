@@ -112,6 +112,21 @@ fn link_name(attrs: &[String]) -> Option<String> {
     None
 }
 
+fn export_name(attrs: &[String]) -> Option<String> {
+    for attr in attrs.iter().filter(|a| a.contains("export_name")) {
+        let attr = crate::cfg::blank_comments(attr);
+        let Some(inner) = attr.strip_prefix("#[").and_then(|a| a.strip_suffix(']')) else { continue };
+        let inner = inner.trim();
+        let inner = inner.strip_prefix("unsafe").and_then(|a| a.trim_start().strip_prefix('('))
+            .and_then(|a| a.strip_suffix(')')).unwrap_or(inner);
+        let Some((name, value)) = inner.split_once('=') else { continue };
+        if name.trim() == "export_name" {
+            return crate::cfg::str_value(value);
+        }
+    }
+    None
+}
+
 fn self_of(name: &str, generics: &[String]) -> TySyn {
     if generics.is_empty() {
         TySyn::Named(name.to_string())
@@ -1045,6 +1060,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             let masked = owner.filter(|o| !o.is_trait && o.impl_trait.is_some()).and_then(|_| mask_self_assoc(base));
             crate::regions::sig_regions(masked.as_ref().unwrap_or(base), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
         },
+        is_const: sig.quals.iter().any(|q| q == "const"),
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),
@@ -4007,8 +4023,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..)))) && !sup.iter().any(|x| x == "#Eq") {
                 sup.push("#Eq".to_string());
             }
-            // (the where clause's other supertraits are left as they were)
-            if from_where {
+            // Callable bounds on Self also govern method feature gating.
+            if from_where && !p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Fn" | "FnMut" | "FnOnce")) {
                 continue;
             }
             if let Some(s) = p.segs.last() {
@@ -4396,7 +4412,11 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
     note_const_fn(item, sm, fs, &name, false);
-    let export = has_attr(&item.attrs, "no_mangle");
+    let no_mangle = has_attr(&item.attrs, "no_mangle");
+    // The executable uses the root main directly as its native entry point.
+    // A renamed module function has already received its flattened Rust name.
+    let exported_symbol = if name != "main" || no_mangle { export_name(&item.attrs) } else { None };
+    let export = exported_symbol.is_some() || no_mangle;
     // (`zustc --test`'s entry point, crate::test_harness: a `main` too. The program keeps it as the one, and
     //  the crate's own `main` as an ordinary function: sema::program)
     let entry = has_attr(&item.attrs, "zust_test_entry");
@@ -4419,7 +4439,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     }
     if export {
         sig.export = true;
-        sig.symbol = name.clone();
+        sig.symbol = exported_symbol.unwrap_or_else(|| name.clone());
     }
     if has_attr(&item.attrs, "panic_handler") {
         sig.panic_handler = true;

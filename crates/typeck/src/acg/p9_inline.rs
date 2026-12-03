@@ -132,6 +132,8 @@ impl<'p> Cx<'p> {
         self.origin = user_origin.unwrap_or(caller_origin);
         let s_ipb = self.index_panic_block.take();
         let s_caller = std::mem::replace(&mut self.caller_loc, false);
+        let s_const_fn = std::mem::replace(&mut self.const_fn, self.prog.sigs[body_id as usize].is_const);
+        let s_const_initializer = std::mem::take(&mut self.const_initializer);
         let s_self = std::mem::replace(&mut self.self_sid, env.self_sid);
         let s_sret = std::mem::replace(&mut self.sret, if sret { args.first().copied() } else { None });
         let s_lets = std::mem::replace(&mut self.lets, lets);
@@ -140,7 +142,7 @@ impl<'p> Cx<'p> {
         let s_caps = std::mem::replace(&mut self.caps, caps);
         let s_root = std::mem::replace(&mut self.root, root);
         // (the callee's own: its parameters declared as its type parameters, and a closure's captures that are root's)
-        let mut gargs = generic_args_of(self.prog, &f.sig.params, root);
+        let mut gargs = generic_args_of(self.prog, &f.sig.params, root, root == body_id);
         if root != body_id {
             gargs.extend(super::capture_generic_args(self.prog, root, body_id));
         }
@@ -181,6 +183,8 @@ impl<'p> Cx<'p> {
         self.overflow_checks = s_ovf;
         self.index_panic_block = s_ipb;
         self.caller_loc = s_caller;
+        self.const_fn = s_const_fn;
+        self.const_initializer = s_const_initializer;
         self.self_sid = s_self;
         self.sret = s_sret;
         self.lets = s_lets;

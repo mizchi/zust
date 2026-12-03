@@ -8,4 +8,12 @@ impl T {
         T { data }
     }
 }
-fn main() { let t = T::new(); println!("{:?}", t.data); }
+fn main() {
+    let t = T::new();
+    println!("{:?}", t.data);
+
+    let mut visits = 0u32;
+    let _ = [{ visits += 1; 0u8 }; 4_000_000_000];
+    let _ = [{ visits += 1; () }; 4_000_000_000];
+    assert_eq!(visits, 2);
+}

@@ -625,6 +625,9 @@ impl Cx<'_> {
             Expr::Unary(op, x, sp) if op == "*" => {
                 // `*g` (g: a type that implements Deref, such as MutexGuard): `*g.deref_mut()` / `*g.deref()`
                 let rewritten = if let Some((method, tr, _)) = self.unsized_deref_method(x, self.bk.place_mut) {
+                    if self.bk.place_mut && method == "deref" {
+                        return err(sp.start, "cannot borrow data as mutable through a type without `DerefMut` (E0596)");
+                    }
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     self.explicit_traits.insert((&*call as *const Expr) as usize, tr.to_string());
                     Some(Expr::Unary("*".into(), call, Default::default()))
@@ -2209,7 +2212,7 @@ impl Cx<'_> {
                 }
                 r
             }
-            Expr::Repeat(..) => self.repeat_lit(e, expected),
+            Expr::Repeat(..) => self.repeat_lit(e, expected, false),
             Expr::Index(_, ix, _) if matches!(&**ix, Expr::Range(..)) => err(SP, "range indexing needs a reference: `&a[lo..hi]`"),
             Expr::Index(b, _, _) => {
                 // (a reference copied out of what an `index` call gives (`m[&1]` with `m: HashMap<u8, &str>`): it does
@@ -2676,7 +2679,10 @@ impl Cx<'_> {
                 if let Some(at) = self.const_reads_local(e) {
                     return Err(self.at(at, "attempt to use a non-constant value in a constant (E0435)".into()));
                 }
-                self.block(b, expected)
+                let saved = std::mem::replace(&mut self.const_initializer, true);
+                let result = self.block(b, expected);
+                self.const_initializer = saved;
+                result
             }
             e => {
                 let k = format!("{e:?}");

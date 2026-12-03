@@ -9,3 +9,4 @@ build = "build.rs"
 [dependencies]
 zust-base = { path = "../base" }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+unicode-ident = "1"
