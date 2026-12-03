@@ -4729,6 +4729,7 @@ impl DoubleEndedIterator for StrDrain {
 }
 
 // UTF-8 を char に復号しながら回す
+#[derive(Clone)]
 pub struct Chars {
     ptr: *const u8,
     len: usize,
@@ -18871,6 +18872,7 @@ fn __exr_str_splitn<G>(s: &str, n: usize, t: &str) -> SplitNStr {
 }
 
 // `s.char_indices()` / `s.bytes()`
+#[derive(Clone)]
 pub struct CharIndices {
     ptr: *const u8,
     len: usize,
@@ -18925,6 +18927,7 @@ fn __exr_str_char_indices<G>(s: &str) -> CharIndices {
     CharIndices { ptr: s.as_ptr(), len: s.len(), i: 0 }
 }
 
+#[derive(Clone)]
 pub struct Bytes {
     ptr: *const u8,
     len: usize,

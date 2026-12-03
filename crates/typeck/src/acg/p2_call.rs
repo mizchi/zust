@@ -5021,6 +5021,19 @@ impl Cx<'_> {
             let pargs: Vec<Ty> = sol.iter().enumerate().map(|(i, s)| s.unwrap_or(Ty::Param(i as u8))).collect();
             let Some(st) = self.prog.pred_subject(syn, q, sig, &names, &pargs) else { continue };
             for b in bounds {
+                // (`where &'a I: IntoIterator<Item = E>`: E is the subject's associated type, once the subject is known
+                // (strsim's `generic_jaro`))
+                if let Some((name, want)) = assoc_constraint(b).filter(|_| !self.prog.has_param(st)) {
+                    if let (Ok(want), Some(actual)) = (self.prog.resolve_g(&want, &names), self.prog.assoc_of(st, &name)) {
+                        if self.prog.has_param(self.prog.partial_subst(want, sol)) && !self.prog.has_param(actual) {
+                            let mut s2 = sol.to_vec();
+                            if self.prog.match_ty(want, actual, &mut s2) {
+                                sol.copy_from_slice(&s2);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
                 let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
                 if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
