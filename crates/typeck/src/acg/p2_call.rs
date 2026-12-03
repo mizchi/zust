@@ -130,15 +130,9 @@ impl Cx<'_> {
         if !self.distinguish_bound_receivers {
             return self.method_call_in(e, expected);
         }
-        // (the receiver, for the call's own resolution (impl_args_from_caller_bound): `wrap` of `wrap.val()`; a call
-        // among its arguments has its own)
-        let saved = self.recv_expr;
-        self.recv_expr = match e {
-            Expr::MethodCall(r, ..) => &**r as *const Expr as usize,
-            _ => 0,
-        };
+        let saved = std::mem::replace(&mut self.bound_call, e as *const Expr as usize);
         let r = self.method_call_in(e, expected);
-        self.recv_expr = saved;
+        self.bound_call = saved;
         r
     }
 
@@ -4938,16 +4932,33 @@ impl Cx<'_> {
         let cn: Vec<&str> = cg.iter().map(|g| g.0.as_str()).collect();
         let Some(cargs) = cg.iter().map(|g| self.env.params.iter().find(|(n, _)| *n == g.0).map(|p| p.1)).collect::<Option<Vec<Ty>>>() else { return };
         let mut cands: Vec<Vec<Ty>> = vec![];
-        // (two parameters of the one type, `P: Static<Option<u8>>` and `W: Static<Option<(usize, &[u8])>>` both given
-        // `On` (data-encoding): the bound of the one the receiver is declared of, `wrap.val()` of `wrap: W`)
-        // (recv_expr is the receiver of the call being resolved, set by the method_call / call this runs in, which
-        // holds the expression)
-        let recv = (self.recv_expr != 0).then(|| unsafe { &*(self.recv_expr as *const Expr) });
-        let own = recv.filter(|_| sig.params.first().is_some_and(|&p| self.strip_refs(self.prog.partial_subst(p, sol)) == st))
-            .and_then(|r| match self.gen_ty(r, 0).map(|t| self.strip_refs(t)) {
-            Some(Ty::Param(g)) => Some(g as usize).filter(|&g| cargs.get(g) == Some(&st)),
-            _ => None,
-        });
+        // When P and W have the same concrete type, `W::make(p)` uses W's bound. A method
+        // such as `Static::val(wrap)` can recover its bound from the receiver's declared type.
+        let call = (self.bound_call != 0).then(|| unsafe { &*(self.bound_call as *const Expr) });
+        let (owner, recv) = match call {
+            Some(Expr::Call(callee, args)) => {
+                let owner = match &**callee {
+                    Expr::Path(None, p) if !p.global && p.segs.len() == 2 => p.segs.first(),
+                    Expr::Path(Some(q), _) => match &**q {
+                        crate::parse::Ty::Path(None, p) if !p.global && p.segs.len() == 1 => p.segs.first(),
+                        _ => None,
+                    },
+                    _ => None,
+                }.filter(|s| s.args.is_empty() && s.fn_args.is_none());
+                (owner, args.first())
+            }
+            Some(Expr::MethodCall(recv, ..)) => (None, Some(&**recv)),
+            _ => (None, None),
+        };
+        let own = owner.and_then(|owner| cg.iter().position(|g| g.0 == owner.name)).or_else(|| {
+            let r = recv.filter(|_| sig.has_self && sig.params.first().is_some_and(|&p| {
+                self.strip_refs(self.prog.partial_subst(p, sol)) == st
+            }))?;
+            match self.gen_ty(r, 0).map(|t| self.strip_refs(t)) {
+                Some(Ty::Param(g)) => Some(g as usize),
+                _ => None,
+            }
+        }).filter(|&g| cargs.get(g) == Some(&st));
         for (gi, (_, bs)) in cg.iter().enumerate() {
             if cargs[gi] != st || own.is_some_and(|g| g != gi) {
                 continue;

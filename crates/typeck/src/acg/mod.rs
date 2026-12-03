@@ -610,7 +610,7 @@ impl<'p> Cx<'p> {
             deref_depth: 0,
             inlined: 0,
             try_into_hint: None,
-            recv_expr: 0,
+            bound_call: 0,
             distinguish_bound_receivers: false,
             types_rec: false,
         }
@@ -1633,9 +1633,8 @@ pub struct Cx<'p> {
     pub inlined: u32,
     /// `x.try_into().unwrap()` の unwrap の期待型 (型推論が try_into の行き先を記録していないとき)
     pub try_into_hint: Option<Ty>,
-    /// The receiver of the call being lowered (a method call's, or a path call's first argument), as the address of
-    /// its expression, 0 for none: read only while that call is lowered (impl_args_from_caller_bound)
-    pub recv_expr: usize,
+    /// Address of the call expression, or 0, for recovering its generic owner or receiver during lowering.
+    bound_call: usize,
     /// Whether the current body's generic parameters share a trait with arguments.
     distinguish_bound_receivers: bool,
 }

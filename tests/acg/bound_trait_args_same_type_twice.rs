@@ -46,7 +46,23 @@ fn both<P: Static<Option<u8>>, W: Static<Option<(usize, u8)>>>(pad: P, wrap: W) 
     let p = &pad;
     (p.val(), (&wrap).val())
 }
+trait Pick<T> {
+    fn make<U>(other: &U) -> Self;
+}
+struct Picked(usize);
+impl<T> Pick<T> for Picked {
+    fn make<U>(_: &U) -> Self { Self(std::mem::size_of::<T>()) }
+}
+fn by_owner<P: Pick<u8>, W: Pick<u16>>(p: &P) -> W {
+    W::make(p)
+}
+fn by_qualified_owner<P: Pick<u8>, W: Pick<u16>>(p: &P) -> W {
+    <W as Pick<u16>>::make(p)
+}
 fn main() {
+    let p = Picked(0);
+    assert_eq!(by_owner::<Picked, Picked>(&p).0, 2);
+    assert_eq!(by_qualified_owner::<Picked, Picked>(&p).0, 2);
     let e: &[u8] = b"\r\n";
     println!("{} {}", wrap_len(N3, On, On, 10), wrap_len(N3, Os(1u8), Os((3usize, e)), 10));
     println!("{} {}", wrap_len(N3, On, Os((2usize, e)), 10), wrap_len(N3, Os(1u8), On, 10));

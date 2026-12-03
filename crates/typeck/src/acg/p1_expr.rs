@@ -5924,15 +5924,9 @@ impl Cx<'_> {
         if !self.distinguish_bound_receivers {
             return self.call_in(c, expected);
         }
-        // (the first argument, the receiver of a method called by its path, `Static::val(wrap)`, or of one a method
-        // call was lowered as: recv_expr)
-        let saved = self.recv_expr;
-        self.recv_expr = match c {
-            Expr::Call(_, args) => args.first().map_or(0, |a| a as *const Expr as usize),
-            _ => 0,
-        };
+        let saved = std::mem::replace(&mut self.bound_call, c as *const Expr as usize);
         let r = self.call_in(c, expected);
-        self.recv_expr = saved;
+        self.bound_call = saved;
         r
     }
 
